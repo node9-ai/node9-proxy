@@ -29,8 +29,19 @@ import { ensureOwnDir, isSameOwnDir } from './utils/own-dir';
  *  has no such flag). */
 const NO_FOLLOW = fs.constants.O_NOFOLLOW ?? 0;
 
+/** A link at `file`. Where the platform has no O_NOFOLLOW (Windows) this is
+ *  the guard: checked right before the open. */
+function isLink(file: string): boolean {
+  try {
+    return fs.lstatSync(file).isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
 /** Appends to a journal file without following a link at its path. */
 function appendNoFollow(file: string, text: string): void {
+  if (NO_FOLLOW === 0 && isLink(file)) return;
   const fd = fs.openSync(
     file,
     fs.constants.O_WRONLY | fs.constants.O_APPEND | fs.constants.O_CREAT | NO_FOLLOW,
@@ -167,6 +178,7 @@ export function noteCheckedCall(key: string, now: number = Date.now()): void {
 function fileHasLine(file: string, want: string, bytes?: number): boolean {
   let fd: number;
   try {
+    if (NO_FOLLOW === 0 && isLink(file)) return false;
     fd = fs.openSync(file, fs.constants.O_RDONLY | NO_FOLLOW);
   } catch {
     return false;
