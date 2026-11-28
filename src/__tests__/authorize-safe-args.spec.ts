@@ -60,3 +60,20 @@ describe('authorizeHeadless reads a safe copy of the arguments', () => {
     ).not.toMatch(/^threw/);
   });
 });
+
+describe('the SDK path', () => {
+  it('protect() decides on an argument that contains itself instead of hanging', async () => {
+    const { protect } = await import('../index.js');
+    const req: Record<string, unknown> = { path: '/health' };
+    req.self = req;
+    const ping = protect('ping', async (r: unknown) => (r as { path: string }).path);
+    const outcome = await Promise.race([
+      ping(req).then(
+        (v) => `ran: ${v}`,
+        (e) => `stopped: ${String(e)}`
+      ),
+      new Promise<string>((resolve) => setTimeout(() => resolve('hung'), 5000)),
+    ]);
+    expect(outcome).not.toBe('hung');
+  });
+});

@@ -141,7 +141,18 @@ function reasonSentence(reason: string | undefined): string {
  * It says plainly that this is not a judgement about the call, so the agent
  * neither argues with a rule that does not exist nor looks for another way.
  */
-export function buildCheckFailedMessage(toolName: string): string {
+export function buildCheckFailedMessage(
+  toolName: string,
+  what: 'call' | 'prompt' = 'call'
+): string {
+  if (what === 'prompt') {
+    return withUserLine(
+      'Node9 stopped your prompt: it could not check it',
+      'NODE9: Not checked. node9 hit an internal error before it could check this prompt, and ' +
+        'this machine is set to stop what was not checked. The prompt was not sent. Run ' +
+        '`node9 doctor` in a terminal; the error is in ~/.node9/hook-debug.log.'
+    );
+  }
   const tool = userLineValue(toolName, 60) || 'a tool call';
   return withUserLine(
     `Node9 stopped ${tool}: it could not check this call`,

@@ -6,7 +6,9 @@ import os from 'os';
 import path from 'path';
 import {
   agentFromRawPayload,
+  callIdsFromRawPayload,
   describeHookErrorPolicy,
+  hookErrorText,
   eventFromRawPayload,
   HOOK_ERROR_ENV,
   readHookErrorPolicy,
@@ -61,19 +63,28 @@ describe('readHookErrorPolicy', () => {
     writeManaged('allow');
     writeLocal('block');
     expect(readHookErrorPolicy(home, { [HOOK_ERROR_ENV]: 'allow' }).policy).toBe('block');
-
-    writeLocal('allow');
-    expect(readHookErrorPolicy(home, { [HOOK_ERROR_ENV]: 'BLOCK ' }).policy).toBe('block');
   });
 
-  it.each([true, 1, 'yes', 'blocked', ['block'], { v: 'block' }, null])(
-    'reads %j as silence, not as block',
-    (junk) => {
-      writeManaged(junk);
-      writeLocal(junk);
-      expect(readHookErrorPolicy(home, {}).policy).toBe('allow');
-    }
-  );
+  // Exactly `block`: the config schema rejects anything else (and says so on
+  // every run), so the fail policy must not honour a value the loader drops.
+  it.each([
+    'Block',
+    'BLOCK',
+    ' block ',
+    true,
+    1,
+    'yes',
+    'blocked',
+    ['block'],
+    { v: 'block' },
+    null,
+  ])('reads %j as silence, not as block', (junk) => {
+    writeManaged(junk);
+    writeLocal(junk);
+    expect(readHookErrorPolicy(home, {}).policy).toBe('allow');
+    if (typeof junk === 'string')
+      expect(readHookErrorPolicy(home, { [HOOK_ERROR_ENV]: junk }).policy).toBe('allow');
+  });
 
   it('survives files that are not what they should be', () => {
     fs.writeFileSync(path.join(home, '.node9', 'rules-cache.json'), '{"managedConfig":');
@@ -89,6 +100,25 @@ describe('readHookErrorPolicy', () => {
       policy: 'block',
       source: 'env',
     });
+  });
+});
+
+describe('hookErrorText', () => {
+  it('never throws, whatever was thrown', () => {
+    expect(hookErrorText(Object.create(null))).toBe('non-error thrown: [object Object]');
+    expect(hookErrorText(Symbol('x'))).toBe('non-error thrown: Symbol(x)');
+    expect(hookErrorText(new TypeError('bad\nthing'))).toBe('TypeError: bad thing');
+  });
+});
+
+describe('callIdsFromRawPayload', () => {
+  it('reads the call ids out of a payload cut short', () => {
+    expect(
+      callIdsFromRawPayload(
+        '{"session_id":"s\\"1","tool_use_id":"toolu_9","tool_input":{"command":"ls'
+      )
+    ).toEqual({ session_id: 's"1', tool_use_id: 'toolu_9' });
+    expect(callIdsFromRawPayload('{"tool_use_id":"toolu_9","tool_inp')).toBeNull();
   });
 });
 
@@ -213,7 +243,11 @@ describe('a payload that did not parse', () => {
   it('names the agent from the fields only its dialect has', () => {
     expect(agentFromRawPayload('{"turn_id":"t1","tool_name":"Bash","tool_inp')).toBe('Codex');
     expect(agentFromRawPayload('{"conversationId": "c","toolCall":{"na')).toBe('Antigravity');
-    expect(agentFromRawPayload('{"hook_event_name":"PreToolUse","tool_')).toBeUndefined();
+    expect(agentFromRawPayload('{"hook_event_name":"PreToolUse","tool_')).toBe('Claude Code');
+    expect(agentFromRawPayload('{"session_id":"s","tool_use_id":"t","tool_inp')).toBe(
+      'Claude Code'
+    );
+    expect(agentFromRawPayload('{"hook_event_name":"BeforeTool","tool_')).toBeUndefined();
   });
 
   it('names the event when the text still has it', () => {

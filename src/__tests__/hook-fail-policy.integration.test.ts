@@ -319,25 +319,62 @@ describe('a stop that cannot be delivered is still a stop', () => {
   });
 });
 
-describe('only a tool call is ever stopped', () => {
+describe('a prompt and a session start', () => {
   const prompt = { hook_event_name: 'UserPromptSubmit', session_id: 'sess-1', prompt: 'hello' };
 
-  it("a failed prompt check lets the person's prompt through under block, and records it", () => {
-    const r = check(prompt, { NODE9_TEST_HOOK_FAULT: 'prompt', ...STRICT });
+  it('a failed prompt check goes through by default, and is recorded without its text', () => {
+    const r = check(prompt, { NODE9_TEST_HOOK_FAULT: 'prompt' });
     expect(r.status).toBe(0);
     expect(r.stdout).toBe('');
     const rows = hookErrorRows();
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({ tool: 'UserPromptSubmit', decision: 'allow' });
-    // The prompt's text is never in the row.
     expect(JSON.stringify(rows[0])).not.toContain('hello');
-    expect(hookErrorLogLines()[0]).toMatchObject({ policySource: 'not-a-tool-call' });
   });
 
-  it('the same for a prompt payload that did not parse', () => {
+  it('under block, a failed prompt check stops the prompt and tells the person why', () => {
+    // The prompt check is the paste-DLP gate: under block it must not let a
+    // prompt it could not scan reach the model.
+    const r = check(prompt, { NODE9_TEST_HOOK_FAULT: 'prompt', ...STRICT });
+    expect(r.status).toBe(2);
+    expect(r.stderr).toBe('');
+    const out = JSON.parse(r.stdout) as {
+      decision: string;
+      systemMessage: string;
+      hookSpecificOutput: { hookEventName: string; permissionDecision: string };
+    };
+    expect(out.decision).toBe('block');
+    expect(out.hookSpecificOutput).toMatchObject({
+      hookEventName: 'UserPromptSubmit',
+      permissionDecision: 'deny',
+    });
+    expect(out.systemMessage).toContain('stopped your prompt');
+    expect(hookErrorRows()[0]).toMatchObject({ tool: 'UserPromptSubmit', decision: 'deny' });
+    expect(JSON.stringify(hookErrorRows()[0])).not.toContain('hello');
+  });
+
+  it('under block, a Codex prompt is stopped the way Codex reads a prompt block', () => {
+    const r = check(prompt, { NODE9_TEST_HOOK_FAULT: 'prompt', ...STRICT }, ['--agent', 'codex']);
+    expect(r.status).toBe(2);
+    expect(r.stdout).toBe('');
+    expect(r.stderr).toContain('stopped your prompt');
+  });
+
+  it('a prompt payload that did not parse is stopped under block too', () => {
     const r = check('{"hook_event_name":"UserPromptSubmit","prompt":"hel', STRICT);
+    expect(r.status).toBe(2);
+    expect(hookErrorRows()[0]).toMatchObject({ decision: 'deny' });
+  });
+
+  it('a session start is never stopped', () => {
+    const r = check(
+      '{"hook_event_name":"SessionStart","session_id":"s","source":"startup","cwd',
+      STRICT,
+      ['--agent', 'codex']
+    );
     expect(r.status).toBe(0);
-    expect(hookErrorRows()[0]).toMatchObject({ decision: 'allow' });
+    expect(r.stdout).toBe('');
+    expect(hookErrorLogLines()[0]).toMatchObject({ policySource: 'session-start' });
   });
 });
 
@@ -356,7 +393,7 @@ describe('node9 doctor', () => {
     const r = doctor(STRICT);
     expect(r.stdout).toContain('the call is stopped (set by NODE9_ON_HOOK_ERROR=block)');
     expect(r.stdout).toContain(
-      '2 calls were not checked in the last 7 days because node9 failed (1 ran, 1 stopped)'
+      '2 calls were not checked in the last 7 days (node9 failed, or its check did not finish) (1 ran, 1 stopped)'
     );
     expect(r.stdout).toContain('hook-error:engine:Error');
   });
@@ -494,6 +531,18 @@ describe('phase 3: a call whose before-run hook never finished', () => {
     check(claude({ command: 'ls' }, { tool_use_id: 'toolu_other', turn_id: 'turn-1' }));
     log(after({ turn_id: 'turn-1' }));
     expect(hookErrorRows()).toEqual([]);
+  });
+
+  it('a payload that did not parse is reported once, not again by its after-run hook', () => {
+    settleJournal();
+    check(claude({ command: 'ls' }, { tool_use_id: 'toolu_other' }));
+    // Cut inside the arguments: the call ids are still in the text.
+    const r = check(
+      '{"hook_event_name":"PreToolUse","session_id":"sess-1","tool_use_id":"toolu_1","tool_name":"Bash","tool_input":{"command":"ls'
+    );
+    expect(r.status).toBe(0);
+    log(after());
+    expect(hookErrorRows().map((x) => x.ruleName)).toEqual(['hook-error:parse:SyntaxError']);
   });
 
   it('says nothing while the journal is new: the check may have run before it existed', () => {

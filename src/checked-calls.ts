@@ -23,6 +23,25 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { blockedCallKey } from './blocked-calls';
+import { ensureOwnDir, isSameOwnDir } from './utils/own-dir';
+
+/** Opens never follow a link planted at a journal path (0 where the platform
+ *  has no such flag). */
+const NO_FOLLOW = fs.constants.O_NOFOLLOW ?? 0;
+
+/** Appends to a journal file without following a link at its path. */
+function appendNoFollow(file: string, text: string): void {
+  const fd = fs.openSync(
+    file,
+    fs.constants.O_WRONLY | fs.constants.O_APPEND | fs.constants.O_CREAT | NO_FOLLOW,
+    0o600
+  );
+  try {
+    fs.writeSync(fd, text);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
 
 // Resolved at call time so HOME takes effect in a hook subprocess.
 function storeDir(): string {
@@ -99,18 +118,31 @@ export function reportableCallKey(
 export function noteCheckedCall(key: string, now: number = Date.now()): void {
   try {
     const dir = storeDir();
+    // A real directory of this user, never a link planted under ~/.node9:
+    // the journal's writes must not land in a directory the agent chose.
+    const own = ensureOwnDir(dir);
+    if (!own) return;
     const current = path.join(dir, CURRENT);
     let size = -1;
     try {
-      size = fs.statSync(current).size;
+      size = fs.lstatSync(current).size;
     } catch {
       /* no journal yet */
     }
     if (size < 0) {
-      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-      // `wx`: the first hook ever writes the start time, later ones keep it.
+      // O_EXCL: the first hook ever writes the start time, later ones keep
+      // it; a link already at the path also fails it.
       try {
-        fs.writeFileSync(path.join(dir, SINCE), String(now), { mode: 0o600, flag: 'wx' });
+        const fd = fs.openSync(
+          path.join(dir, SINCE),
+          fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | NO_FOLLOW,
+          0o600
+        );
+        try {
+          fs.writeSync(fd, String(now));
+        } finally {
+          fs.closeSync(fd);
+        }
       } catch {
         /* already there */
       }
@@ -123,7 +155,8 @@ export function noteCheckedCall(key: string, now: number = Date.now()): void {
         /* another hook rotated first */
       }
     }
-    fs.appendFileSync(current, lineOf(key) + '\n', { mode: 0o600 });
+    if (!isSameOwnDir(dir, own)) return;
+    appendNoFollow(current, lineOf(key) + '\n');
   } catch {
     /* a lost line can only cost a false report, never a verdict */
   }
@@ -134,7 +167,7 @@ export function noteCheckedCall(key: string, now: number = Date.now()): void {
 function fileHasLine(file: string, want: string, bytes?: number): boolean {
   let fd: number;
   try {
-    fd = fs.openSync(file, 'r');
+    fd = fs.openSync(file, fs.constants.O_RDONLY | NO_FOLLOW);
   } catch {
     return false;
   }
@@ -163,9 +196,14 @@ export type CheckedState =
 export function checkedCallState(key: string, now: number = Date.now()): CheckedState {
   try {
     const dir = storeDir();
+    // A journal in a planted link says nothing about this machine's checks.
+    const st = fs.lstatSync(dir);
+    if (st.isSymbolicLink() || !st.isDirectory()) return 'unknown';
+    if (typeof process.getuid === 'function' && st.uid !== process.getuid()) return 'unknown';
     const current = path.join(dir, CURRENT);
     const want = lineOf(key);
     if (fileHasLine(current, want, FIRST_READ_BYTES)) return 'checked';
+    if (fs.lstatSync(path.join(dir, SINCE)).isSymbolicLink()) return 'unknown';
     const since = Number(fs.readFileSync(path.join(dir, SINCE), 'utf-8'));
     // Too young to speak for a call that may have started before it existed.
     if (!Number.isFinite(since) || since <= 0 || now - since < JOURNAL_SETTLE_MS) return 'unknown';

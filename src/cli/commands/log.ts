@@ -209,9 +209,17 @@ export function registerLogCommand(program: Command): void {
         try {
           if (!raw || raw.trim() === '') process.exit(0);
           const parsed: unknown = JSON.parse(raw);
-          // Not a JSON object: no call to record.
-          if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed))
+          // Not a JSON object: no call to record, but never without a trace
+          // (an agent that starts sending such bodies would otherwise lose
+          // every audit row unseen).
+          if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            appendToLog(HOOK_DEBUG_LOG, {
+              ts: new Date().toISOString(),
+              event: 'log-payload-not-object',
+              type: parsed === null ? 'null' : Array.isArray(parsed) ? 'array' : typeof parsed,
+            });
             process.exit(0);
+          }
           // The same safe copy `check` inspects (hook-payload.ts), so both
           // hooks derive the same keys for one call.
           const payload = inspectablePayload(parsed) as {
@@ -686,7 +694,16 @@ export function registerLogCommand(program: Command): void {
                 // there, never reported back). Secret redaction follows the
                 // data.secrets row; injection framing below follows injectionScan.
                 // Design: claude-output-redaction-design.md.
-                const inPlace = agent === 'Claude Code' && config.policy.dlp.enabled;
+                // The output handed back must be the tool's own. The inspected
+                // copy differs from it only for a result node9 had to make safe
+                // (a key that shadows toString, nesting past 64 levels: see
+                // hook-payload.ts); such a result is not rewritten, so the
+                // agent never reads node9's renamed keys or folded text in
+                // place of what the tool returned. The warning and the taint
+                // below still run for it.
+                const ownShape =
+                  payload.tool_response === (parsed as { tool_response?: unknown }).tool_response;
+                const inPlace = agent === 'Claude Code' && config.policy.dlp.enabled && ownShape;
                 const redactedNames = new Set<string>();
                 let updatedToolOutput: unknown = undefined;
                 if (inPlace) {
@@ -741,7 +758,7 @@ export function registerLogCommand(program: Command): void {
                     if (spotlightApplies) {
                       injectedLeaf = (leaf) => scanInjection(leaf, injCtx) !== null;
                     }
-                    if (agent === 'Claude Code' && !spotlightApplies) {
+                    if (agent === 'Claude Code' && !spotlightApplies && ownShape) {
                       // Frame the leaves that carry the injection, inside the
                       // shape. A result the gateway already framed whole is
                       // framed with node9's frame in place of the gateway's
@@ -794,7 +811,7 @@ export function registerLogCommand(program: Command): void {
                     const word = shellExposure?.fetches
                       ? shellSourceWord(shellExposure.fetchKinds)
                       : sourceWord(tool);
-                    if (agent === 'Claude Code') {
+                    if (agent === 'Claude Code' && ownShape) {
                       // Every leaf of substance is framed; short leaves (ids,
                       // flags) only lose any text imitating a node9 marker.
                       const base = updatedToolOutput ?? payload.tool_response;

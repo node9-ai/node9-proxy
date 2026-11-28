@@ -36,8 +36,11 @@ export const HOOK_ERROR_CHECKED_BY = 'hook-error';
  */
 export type HookErrorStage = 'parse' | 'engine' | 'no-verdict';
 
+/** The value that asks for a stop: exactly `block`, as the config schema
+ *  and the workspace sync write it. Anything else is silence; a near miss
+ *  ("Block") is not honoured here while the config loader rejects it. */
 function asksForBlock(value: unknown): boolean {
-  return typeof value === 'string' && value.trim().toLowerCase() === 'block';
+  return value === 'block';
 }
 
 /** A JSON object from a file, or null for a missing, unreadable or malformed one. */
@@ -64,7 +67,8 @@ function child(obj: Record<string, unknown> | null, key: string): Record<string,
  * workspace's managed settings (the daemon's `rules-cache.json`), the
  * `NODE9_ON_HOOK_ERROR` environment variable, and the user's own
  * `~/.node9/config.json`. The strictest wins, so none of them can loosen
- * another: an `allow` anywhere is the same as saying nothing.
+ * another: an `allow` anywhere is the same as saying nothing. The value must
+ * be exactly `block` in all three.
  *
  * The files are read raw, without the config loader or its schema: that
  * loader may be the thing that failed. A file that cannot be read says
@@ -85,8 +89,15 @@ export function readHookErrorPolicy(
 
 /** The error's class and message, bounded and on one line. */
 export function hookErrorText(err: unknown): string {
-  const text =
-    err instanceof Error ? `${err.name}: ${err.message}` : `non-error thrown: ${String(err)}`;
+  let text: string;
+  try {
+    text =
+      err instanceof Error ? `${err.name}: ${err.message}` : `non-error thrown: ${String(err)}`;
+  } catch {
+    // A value that cannot be turned into text (a null-prototype object): its
+    // kind is all there is to say, and saying it must never throw.
+    text = `non-error thrown: ${Object.prototype.toString.call(err)}`;
+  }
   return text.replace(/\s+/g, ' ').slice(0, 200);
 }
 
@@ -148,11 +159,38 @@ export function eventFromRawPayload(raw: string): string | undefined {
   return /"hook_event_name"\s*:\s*"([A-Za-z_]{1,40})"/.exec(raw)?.[1];
 }
 
+/** The call ids a payload that could not be parsed still carries in its text
+ *  (the session and the per-call id), or null when it does not name both. */
+export function callIdsFromRawPayload(
+  raw: string
+): { session_id: string; tool_use_id: string } | null {
+  const field = (name: string) =>
+    new RegExp(`"${name}"\\s*:\\s*"((?:[^"\\\\]|\\\\.){1,200})"`).exec(raw)?.[1];
+  const tool_use_id = field('tool_use_id');
+  const session_id = field('session_id');
+  if (!tool_use_id || session_id === undefined) return null;
+  try {
+    // JSON string escapes, as the parsed payload would hold them.
+    return {
+      tool_use_id: JSON.parse(`"${tool_use_id}"`) as string,
+      session_id: JSON.parse(`"${session_id}"`) as string,
+    };
+  } catch {
+    return null;
+  }
+}
+
 /** Which agent wrote a payload that could not be parsed, from the field names
  *  only its dialect has. Undefined when the text names none. */
 export function agentFromRawPayload(raw: string): string | undefined {
+  // The same fingerprints, in the same order, as check.ts detectAiAgent.
   if (/"turn_id"\s*:/.test(raw)) return 'Codex';
   if (/"(toolCall|conversationId)"\s*:/.test(raw)) return 'Antigravity';
+  if (
+    /"(tool_use_id|permission_mode)"\s*:/.test(raw) ||
+    /"hook_event_name"\s*:\s*"(PreToolUse|PostToolUse)"/.test(raw)
+  )
+    return 'Claude Code';
   return undefined;
 }
 
@@ -222,7 +260,12 @@ export function recentHookErrors(
 /** The fail policy in a person's words, for `node9 doctor`. */
 export function describeHookErrorPolicy(reading: HookErrorPolicyReading): string {
   if (reading.policy === 'allow') {
-    return 'If node9 itself fails on a call, the call runs and the failure is recorded (default)';
+    // The variable is read from the agent's own environment, which a terminal
+    // need not share (IT can set it for the agent app alone).
+    return (
+      'If node9 itself fails on a call, the call runs and the failure is recorded ' +
+      `(default; a ${HOOK_ERROR_ENV} set only for the agent app does not show here)`
+    );
   }
   const by =
     reading.source === 'workspace'

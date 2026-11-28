@@ -189,7 +189,7 @@ export function registerDoctorCommand(program: Command, version: string): void {
       if (notChecked.count > 0) {
         const ran = notChecked.count - notChecked.stopped;
         warn(
-          `${notChecked.count} ${notChecked.count === 1 ? 'call was' : 'calls were'} not checked in the last 7 days because node9 failed` +
+          `${notChecked.count} ${notChecked.count === 1 ? 'call was' : 'calls were'} not checked in the last 7 days (node9 failed, or its check did not finish)` +
             ` (${ran} ran, ${notChecked.stopped} stopped)`,
           `Last: ${notChecked.last?.ts ?? ''} ${notChecked.last?.what ?? ''} · details: ~/.node9/hook-debug.log (event "hook-error")`
         );

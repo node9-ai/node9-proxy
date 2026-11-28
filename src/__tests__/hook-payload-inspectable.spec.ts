@@ -1,7 +1,12 @@
 // node9Firewall#383, step 0: shapes of tool arguments that made node9's own
 // code throw, so the before-run hook let the call run.
 import { describe, it, expect } from 'vitest';
-import { extractToolName, inspectablePayload, MAX_PAYLOAD_DEPTH } from '../utils/hook-payload';
+import {
+  extractToolName,
+  inspectableArgs,
+  inspectablePayload,
+  MAX_PAYLOAD_DEPTH,
+} from '../utils/hook-payload';
 
 /** JSON text nested `n` objects deep around a leaf, parsed. */
 function deepObject(n: number, leaf: string): unknown {
@@ -91,5 +96,67 @@ describe('extractToolName', () => {
     expect(
       extractToolName({ tool_name: 7 as unknown as string, toolCall: { name: 'run_command' } })
     ).toBe('run_command');
+  });
+});
+
+describe('inspectablePayload copies only what it must', () => {
+  it('returns the very same object when nothing needs fixing', () => {
+    const parsed = JSON.parse('{"tool_input":{"command":"ls","list":[1,{"a":"b"}]}}');
+    expect(inspectablePayload(parsed)).toBe(parsed);
+  });
+
+  it('keeps untouched siblings as the original objects', () => {
+    const parsed = JSON.parse('{"tool_input":{"toString":1},"tool_response":{"stdout":"ok"}}');
+    const safe = inspectablePayload(parsed);
+    expect(safe).not.toBe(parsed);
+    expect(safe.tool_response).toBe(parsed.tool_response);
+  });
+});
+
+describe('inspectableArgs takes what an SDK caller passes', () => {
+  it('ends on a value that contains itself', () => {
+    const req: Record<string, unknown> = { url: '/x', body: { token: 'abc' } };
+    req.self = req;
+    (req.body as Record<string, unknown>).parent = req;
+    const safe = inspectableArgs([req]) as Array<Record<string, unknown>>;
+    expect(safe[0].url).toBe('/x');
+    expect(safe[0].self).toBe('[node9: circular reference]');
+    expect((safe[0].body as Record<string, unknown>).token).toBe('abc');
+  });
+
+  it('ends on a cycle below the depth limit too', () => {
+    const a: Record<string, unknown> = {};
+    let node = a;
+    for (let i = 0; i < 100; i++) {
+      const next: Record<string, unknown> = {};
+      node.next = next;
+      node = next;
+    }
+    node.back = a;
+    expect(() => inspectableArgs(a)).not.toThrow();
+  });
+
+  it('hands a Buffer, a Date, a Map and a class instance on unchanged', () => {
+    class Point {
+      constructor(public x: number) {}
+    }
+    const buf = Buffer.alloc(1_000_000, 1);
+    const when = new Date(0);
+    const map = new Map([['k', 'v']]);
+    const point = new Point(3);
+    const safe = inspectableArgs([buf, when, map, point]) as unknown[];
+    expect(safe[0]).toBe(buf);
+    expect(safe[1]).toBe(when);
+    expect(safe[2]).toBe(map);
+    expect(safe[3]).toBe(point);
+  });
+
+  it('walks a value shared many times once', () => {
+    // 2^40 paths through 40 shared levels: without memo this never ends.
+    let shared: unknown = { leaf: 'x' };
+    for (let i = 0; i < 40; i++) shared = { a: shared, b: shared };
+    const t = Date.now();
+    inspectableArgs(shared);
+    expect(Date.now() - t).toBeLessThan(1000);
   });
 });

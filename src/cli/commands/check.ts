@@ -28,6 +28,7 @@ import {
 } from '../../policy/negotiation';
 import {
   agentFromRawPayload,
+  callIdsFromRawPayload,
   eventFromRawPayload,
   HOOK_ERROR_CHECKED_BY,
   hookErrorText,
@@ -333,9 +334,11 @@ type CheckPayload = {
  * whatever happens next. Then the machine's fail policy decides: `allow` lets
  * the call run, as node9 always has; `block` stops it.
  *
- * Only a tool call is ever stopped. A prompt the person typed and a session
- * start go through under either policy: stopping the person's own prompt
- * leaves them no way to ask what went wrong.
+ * A tool call and a prompt are stopped under `block`: the prompt check is the
+ * one that keeps a pasted credential from reaching the model, so an org that
+ * asked for unchecked things to stop gets that for prompts too, and the
+ * person is told why. A session start is never stopped: it carries nothing
+ * to check, and stopping it would end the session.
  *
  * Nothing here loads the config or the engine (either may be what failed),
  * and every step is on its own: a failed log or audit write still ends in
@@ -365,7 +368,8 @@ function failHook(
   } catch {
     /* an unknown agent gets the default block shape below */
   }
-  const isToolCall = event !== 'UserPromptSubmit' && event !== 'SessionStart';
+  const isPrompt = event === 'UserPromptSubmit';
+  const isToolCall = !isPrompt && event !== 'SessionStart';
   const reading = readHookErrorPolicy();
   // A paused node9 checks nothing, so it has nothing to stop either.
   let paused = process.env.NODE9_PAUSED === '1';
@@ -374,15 +378,28 @@ function failHook(
   } catch {
     /* an unreadable pause file is not a pause */
   }
-  const stop = reading.policy === 'block' && isToolCall && !paused;
+  const stop = reading.policy === 'block' && (isToolCall || isPrompt) && !paused;
   if (stop) failHookExit = 2;
+  // A payload that did not parse still names its call in its text: noting it
+  // says this hook finished, so the after-run hook does not report the same
+  // call a second time as one whose check never ran.
+  let callPayload: Record<string, unknown> = ctx.payload as Record<string, unknown>;
+  if (stage === 'parse' && isToolCall) {
+    try {
+      const ids = callIdsFromRawPayload(ctx.raw);
+      if (ids) callPayload = ids;
+      if (ids && agent) noteThisCallOnExit(ids, agent);
+    } catch {
+      /* a second row for this call is the worst case */
+    }
+  }
   const decision = stop ? 'deny' : 'allow';
 
   recordHookError(stage, err, {
     agent,
     tool,
     decision,
-    policySource: !isToolCall ? 'not-a-tool-call' : paused ? 'paused' : reading.source,
+    policySource: !isToolCall && !isPrompt ? 'session-start' : paused ? 'paused' : reading.source,
   });
 
   // The row is shipped, so it names the stage and the error's class only: a
@@ -399,7 +416,7 @@ function failHook(
     sessionId,
     ruleName: `${HOOK_ERROR_CHECKED_BY}:${stage}:${err instanceof Error ? err.name : 'thrown'}`,
   };
-  const auditTool = tool || (event === 'UserPromptSubmit' ? 'UserPromptSubmit' : 'unknown');
+  const auditTool = tool || (isPrompt ? 'UserPromptSubmit' : 'unknown');
   try {
     appendLocalAudit(
       auditTool,
@@ -427,7 +444,7 @@ function failHook(
   // the agent runs the call anyway, its after-run hook records that.
   if (stop) {
     try {
-      const key = blockedCallKey(ctx.payload as Record<string, unknown>, agent ?? 'Unknown Agent');
+      const key = blockedCallKey(callPayload, agent ?? 'Unknown Agent');
       if (key) {
         noteBlockedCall({
           key,
@@ -471,11 +488,12 @@ function failHook(
     // fixed fallback, and a block that cannot be delivered still exits 2.
     let message = 'NODE9: Not checked. node9 hit an internal error and stopped this call.';
     try {
-      message = buildCheckFailedMessage(tool);
+      message = buildCheckFailedMessage(tool, isPrompt ? 'prompt' : 'call');
     } catch {
       /* the fixed message */
     }
     try {
+      if (isPrompt) deliverPromptBlock(agent ?? 'Unknown Agent', message);
       deliverBlock(agent ?? 'Unknown Agent', message);
     } catch {
       /* stdout is gone: the exit code still says stop */
@@ -483,6 +501,30 @@ function failHook(
     process.exit(2);
   }
   process.exit(0);
+}
+
+/**
+ * Stop a prompt the person typed, in the shape the prompt hook honours: the
+ * same contract the paste-DLP gate below speaks (Codex: the reason on stderr;
+ * everyone else: a `UserPromptSubmit` block and exit 2). The person sees why
+ * in `systemMessage`; the prompt never reaches the model.
+ */
+function deliverPromptBlock(agent: string, message: string): never {
+  if (agent === 'Codex') exitCodexBlock(message);
+  const userLine = userLineOf(message) ?? message;
+  process.stdout.write(
+    JSON.stringify({
+      decision: 'block',
+      reason: message,
+      systemMessage: userLine,
+      hookSpecificOutput: {
+        hookEventName: 'UserPromptSubmit',
+        permissionDecision: 'deny',
+        permissionDecisionReason: message,
+      },
+    }) + '\n'
+  );
+  process.exit(2);
 }
 
 /** Set once failHook has started: the exit code it decided on (see failHook). */

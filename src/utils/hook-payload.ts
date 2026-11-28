@@ -61,14 +61,37 @@ export const MAX_PAYLOAD_DEPTH = 64;
  *  there, coercing the object throws. JSON can only put a non-function there. */
 const COERCION_KEYS = new Set(['toString', 'valueOf']);
 
-/** Text of a subtree: its keys and leaves in document order, one per line. No recursion. */
+/** Stands in for a value that contains itself (only an SDK caller can pass one). */
+const CIRCULAR = '[node9: circular reference]';
+
+/**
+ * A plain object or an array: what JSON produces, and the only values copied.
+ * Anything else an SDK caller passes (a Buffer, a Date, a Map, a class
+ * instance) is handed on unchanged, as it always was: walking a Buffer key by
+ * key would turn every byte into a property.
+ */
+function isPlainContainer(value: object): boolean {
+  if (Array.isArray(value)) return true;
+  const proto = Object.getPrototypeOf(value) as unknown;
+  return proto === Object.prototype || proto === null;
+}
+
+/** Text of a subtree: its keys and leaves in document order, one per line. No
+ *  recursion, each object visited once. */
 function subtreeText(root: object): string {
   const out: string[] = [];
   const stack: unknown[] = [root];
+  const seen = new WeakSet<object>();
   while (stack.length > 0) {
     const v = stack.pop();
     if (v === null || typeof v !== 'object') {
-      out.push(typeof v === 'string' ? v : JSON.stringify(v));
+      out.push(typeof v === 'string' ? v : String(JSON.stringify(v)));
+      continue;
+    }
+    if (seen.has(v)) continue;
+    seen.add(v);
+    if (!isPlainContainer(v)) {
+      out.push(Object.prototype.toString.call(v));
       continue;
     }
     const children: unknown[] = [];
@@ -85,23 +108,60 @@ function subtreeText(root: object): string {
   return `[node9: nested deeper than ${MAX_PAYLOAD_DEPTH} levels]\n` + out.join('\n');
 }
 
-function inspectableValue(value: unknown, depth: number): unknown {
+/**
+ * The safe form of one value. Copy on change: a value with nothing to fix is
+ * returned as it is, so an ordinary payload costs one walk and no copy, and
+ * code that hands a value back to the agent gets the original.
+ */
+function inspectableValue(
+  value: unknown,
+  depth: number,
+  path: WeakSet<object>,
+  done: WeakMap<object, unknown>
+): unknown {
   if (value === null || typeof value !== 'object') return value;
-  if (depth >= MAX_PAYLOAD_DEPTH) return subtreeText(value);
-  if (Array.isArray(value)) return value.map((v) => inspectableValue(v, depth + 1));
-  const entries: [string, unknown][] = [];
-  const taken = new Set(Object.keys(value));
-  for (const [k, v] of Object.entries(value)) {
-    let key = k;
-    if (COERCION_KEYS.has(k)) {
-      do key += '_';
-      while (taken.has(key));
-      taken.add(key);
-    }
-    entries.push([key, inspectableValue(v, depth + 1)]);
+  if (!isPlainContainer(value)) return value;
+  if (path.has(value)) return CIRCULAR;
+  // A value reached twice without a cycle (an SDK caller can share one) is
+  // walked once.
+  if (done.has(value)) return done.get(value);
+  if (depth >= MAX_PAYLOAD_DEPTH) {
+    const text = subtreeText(value);
+    done.set(value, text);
+    return text;
   }
-  // fromEntries defines own properties: a `__proto__` key stays a key.
-  return Object.fromEntries(entries);
+  path.add(value);
+  let result: unknown;
+  if (Array.isArray(value)) {
+    let changed = false;
+    const items = value.map((v) => {
+      const safe = inspectableValue(v, depth + 1, path, done);
+      if (safe !== v) changed = true;
+      return safe;
+    });
+    result = changed ? items : value;
+  } else {
+    let changed = false;
+    const entries: [string, unknown][] = [];
+    const taken = new Set(Object.keys(value));
+    for (const [k, v] of Object.entries(value)) {
+      let key = k;
+      if (COERCION_KEYS.has(k)) {
+        changed = true;
+        do key += '_';
+        while (taken.has(key));
+        taken.add(key);
+      }
+      const safe = inspectableValue(v, depth + 1, path, done);
+      if (safe !== v) changed = true;
+      entries.push([key, safe]);
+    }
+    // fromEntries defines own properties: a `__proto__` key stays a key.
+    result = changed ? Object.fromEntries(entries) : value;
+  }
+  path.delete(value);
+  done.set(value, result);
+  return result;
 }
 
 /**
@@ -116,6 +176,7 @@ function inspectableValue(value: unknown, depth: number): unknown {
  * Nothing is dropped, so no check loses sight of a value: a subtree past
  * {@link MAX_PAYLOAD_DEPTH} is kept as one text value listing its keys and
  * leaves, and a shadowing key is kept under the same name with `_` appended.
+ * Only what needs it is copied: a part with neither is the original value.
  * A payload that is not a JSON object becomes an empty one, which the hook
  * already reports as unrecognised. The call itself is not changed: this is
  * only what node9 reads.
@@ -124,7 +185,7 @@ function inspectableValue(value: unknown, depth: number): unknown {
  */
 export function inspectablePayload(parsed: unknown): Record<string, unknown> {
   if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
-  return inspectableValue(parsed, 0) as Record<string, unknown>;
+  return inspectableValue(parsed, 0, new WeakSet(), new WeakMap()) as Record<string, unknown>;
 }
 
 /**
@@ -134,7 +195,7 @@ export function inspectablePayload(parsed: unknown): Record<string, unknown> {
  * already safe value changes nothing.
  */
 export function inspectableArgs(args: unknown): unknown {
-  return inspectableValue(args, 0);
+  return inspectableValue(args, 0, new WeakSet(), new WeakMap());
 }
 
 /**

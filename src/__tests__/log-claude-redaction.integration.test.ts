@@ -196,3 +196,30 @@ describe('node9 log on Claude Code — redact in place', () => {
     expect(out?.updatedToolOutput).toBeUndefined();
   });
 });
+
+// node9Firewall#383: the hooks read a safe copy of the payload, which renames a
+// key that shadows toString and folds nesting past 64 levels. What the model
+// reads back must be the tool's own output, never that copy.
+describe('node9 log on Claude Code — the output handed back is the tool’s own', () => {
+  it('an ordinary result is still replaced in shape', () => {
+    const out = runLog(bashWith(`github_token: ${FAKE_GH_TOKEN}\n`));
+    expect(JSON.stringify(out?.updatedToolOutput)).toContain(MARK);
+  });
+
+  it('a result node9 had to make safe is not rewritten; the warning still goes', () => {
+    const p = fixture('claude-bash.json');
+    const payload = {
+      ...p,
+      tool_response: {
+        ...p.tool_response,
+        stdout: `github_token: ${FAKE_GH_TOKEN}\n`,
+        meta: { toString: 'a method name the tool listed' },
+      },
+    };
+    const out = runLog(payload);
+    expect(out?.updatedToolOutput).toBeUndefined();
+    expect(out?.additionalContext).toMatch(/GitHub Token/);
+    // Nothing of node9's safe copy leaks into what the agent is handed.
+    expect(JSON.stringify(out)).not.toContain('toString_');
+  });
+});

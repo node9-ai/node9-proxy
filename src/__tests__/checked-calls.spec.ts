@@ -124,3 +124,33 @@ describe('reportableCallKey', () => {
     expect(reportableCallKey(payload, undefined)).toBeNull();
   });
 });
+
+describe('a link planted in the journal', () => {
+  it('a linked store directory receives no writes and speaks for no call', () => {
+    const elsewhere = fs.mkdtempSync(path.join(os.tmpdir(), 'journal-elsewhere-'));
+    try {
+      fs.mkdirSync(path.join(os.homedir(), '.node9'), { recursive: true });
+      fs.symlinkSync(elsewhere, dir());
+      noteCheckedCall(key(1), LONG_AGO);
+      expect(fs.readdirSync(elsewhere)).toEqual([]);
+      expect(checkedCallState(key(2), NOW)).toBe('unknown');
+    } finally {
+      fs.rmSync(dir(), { force: true });
+      fs.rmSync(elsewhere, { recursive: true, force: true });
+    }
+  });
+
+  it('a linked journal file is not written through', () => {
+    noteCheckedCall(key(1), LONG_AGO);
+    const victim = path.join(os.tmpdir(), `journal-victim-${process.pid}`);
+    fs.writeFileSync(victim, 'keep\n');
+    try {
+      fs.rmSync(path.join(dir(), 'current.log'));
+      fs.symlinkSync(victim, path.join(dir(), 'current.log'));
+      noteCheckedCall(key(2), NOW);
+      expect(fs.readFileSync(victim, 'utf-8')).toBe('keep\n');
+    } finally {
+      fs.rmSync(victim, { force: true });
+    }
+  });
+});
