@@ -722,7 +722,7 @@ export async function _authorizeHeadlessCore(
   } catch (error) {
     // The hook's outer catch fails open. An operand this analysis cannot
     // evaluate is held for approval instead; legacy path DLP stays in force.
-    // The message never carries the operand (picomatch reports only lengths).
+    // The message never carries the operand.
     try {
       appendToLog(HOOK_DEBUG_LOG, {
         ts: new Date().toISOString(),

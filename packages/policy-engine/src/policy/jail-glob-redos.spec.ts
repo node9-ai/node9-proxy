@@ -2,25 +2,30 @@ import { describe, it, expect } from 'vitest';
 import { analyzeFsOperation } from '../shell/index';
 
 // ─────────────────────────────────────────────────────────────────────────────
-// GHSA-fc5q-39xc-vjpf: picomatch <= 4.0.7 backtracks exponentially on
-// single-branch repeated extglobs (`+(*a)`) against crafted input. No patched
-// version exists, and the jail compiles globs taken from the agent's own
-// command (`find -name P`, `cat ~/.e*`), so the PATTERN is agent-controlled.
+// picomatch (4.0.7, the latest) backtracks exponentially on extglob and brace
+// patterns. The advisory that named it, GHSA-fc5q-39xc-vjpf, was withdrawn on
+// 2026-11-18, but the cost below was measured on node9's own inputs and does
+// not depend on it. The jail judges globs taken from the agent's own command
+// (`find -name P`, `cat ~/.e*`), so the PATTERN is hostile input.
 //
-// The INPUT never is. Every picomatch call on this path matches against
-// node9's own short names (`.env`, `n9-any-name`, `.ssh`) or the absolute
-// protected paths, and measured on 2026-11-17 no hostile pattern took more
-// than a few milliseconds against them (the 26 s blow-up needs a long run of
-// one character in the input). That is why the npm audit finding is exempted
-// for a limited time in scripts/audit-exemptions.json.
+// Until node9Firewall#509 those patterns went to picomatch, on the reasoning
+// that the INPUT is always one of node9's own short names. That reasoning was
+// wrong: against `id_rsa`, picomatch needs 363 ms for `+(*)z`, over 8 s for
+// `+(*)+(*)z` and for ten `{*,?}`, and the real 2.75.0 hook did not return in
+// 150 s on `find . -name '+(!(e))+(!(e))+(!(e))+(!(e))+(!(e))z' | xargs cat`.
+// A hook that does not return is a hook that fails open at its time limit.
 //
-// This test is the guard on that reasoning: real jail evaluation of hostile
-// commands must stay fast. If a change ever feeds agent text in as the INPUT,
-// these cases become slow and the exemption must go.
+// Agent-written patterns no longer reach picomatch at all. The jail and the
+// file gate use shell/glob-match.ts, which moves a set of positions through
+// the pattern and never backtracks; eslint keeps picomatch out of shell/ and
+// files/. picomatch stays for smart-rule patterns, which the rule author
+// writes, not the agent.
 //
-// Not `noextglob`: an agent can run `shopt -s extglob`, and `cat .e*@(nv)`
-// would then stop matching `.env`.
+// This test is the guard at the command level: real jail evaluation of
+// hostile commands must stay fast, through every path a pattern can take.
 // ─────────────────────────────────────────────────────────────────────────────
+
+const repeat = (unit: string, times: number): string => unit.repeat(times);
 
 const HOSTILE = [
   `find . -name '+(*a)+(*a)+(*a)+(*a)+(*a)+(*a)z' -exec cat {} +`,
@@ -31,9 +36,26 @@ const HOSTILE = [
   `cat ~/+(*/)+(*/)+(*/)+(*/)+(*/)+(*/)z/id_rsa`,
   `cat ~/.+(*s)+(*s)+(*s)+(*s)+(*s)z/id_rsa`,
   `ls -la +(*a)+(*a)+(*a)+(*a)+(*a)+(*a)+(*a)z`,
+  // The two commands that hung the 2.75.0 hook (measured 2026-11-28).
+  `find . -name '${repeat('+(!(e))', 8)}z' | xargs cat`,
+  `cat $(find ~/.ssh -name '${repeat('!(*e)', 56)}z')`,
+  // The same families unquoted: before #509 the operand was dropped before
+  // any matcher saw it, so these rows tested nothing.
+  `shopt -s extglob\ncat .${repeat('+(!(e))', 8)}z`,
+  `cat ${repeat('+(*)', 12)}z`,
+  `cat ~/.ssh/${repeat('!(*e|*n)', 20)}z`,
+  `cat ~/.${repeat('*(*)', 12)}z/id_rsa`,
+  `for f in ${repeat('@(+(*))', 10)}z; do cat "$f"; done`,
+  // Braces alone hang a backtracking matcher too.
+  `cat ${repeat('{*,?}', 6)}z`,
+  `find . -name '${repeat('{*,?}', 10)}z' -exec cat {} +`,
+  // Past the matcher's limits: refused, not attempted.
+  `cat ${repeat('{*,?}', 40)}z`,
+  `cat .e${repeat('+(!(e))', 60)}`,
+  `find . -name '${repeat('+(*)', 200)}z' | xargs cat`,
 ];
 
-describe('GHSA-fc5q-39xc-vjpf guard: hostile extglobs stay fast in the jail', () => {
+describe('node9Firewall#509 guard: hostile extglobs stay fast in the jail', () => {
   it.each(HOSTILE)('%s', (command) => {
     const started = performance.now();
     analyzeFsOperation(command);

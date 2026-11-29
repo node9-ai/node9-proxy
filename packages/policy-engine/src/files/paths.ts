@@ -114,8 +114,11 @@ export interface FileAccess {
   copy?: true;
   /** Unquoted shell pattern. Quoted metacharacters are escaped in this value. */
   glob?: string;
-  /** The pattern is find's, not the shell's: `*` also selects dotfiles. */
+  /** The pattern is find's, not the shell's: `*` also selects dotfiles. Also
+   *  set when the command turns `dotglob` on. */
   dotGlob?: boolean;
+  /** The command turns `nocaseglob` on: the pattern ignores case. */
+  nocaseGlob?: boolean;
   followFinal: boolean;
   recursive?: boolean;
   /** A write that adds to the file (`>>`, `tee -a`): its content stays. */

@@ -23,8 +23,15 @@ import {
   isPublicSshMaterial,
   type FileAccess,
 } from '../files/paths';
-import picomatch from 'picomatch';
-import { collectShellFileAccesses } from './file-access';
+import {
+  compileGlob,
+  hasGlobSyntax,
+  braceExpand,
+  mayBeBraceGroup,
+  shellGlobMode,
+  type CompiledGlob,
+} from './glob-match';
+import { collectShellFileAccesses, wordGlobText } from './file-access';
 import { readDotenvCli } from './dotenv-cli';
 import {
   inlineLanguageOf,
@@ -209,6 +216,21 @@ export function parseShared(command: string): any | typeof PARSE_FAIL {
   }
   astCache.set(command, parsed);
   return parsed;
+}
+
+/**
+ * bash with extglob on accepts an EMPTY group (`cat .env@()` reads `.env`);
+ * the parser rejects it, and a command the parser rejects is a command the
+ * jail and the file gate do not read at all: `cat .env@() .env` named `.env`
+ * twice and passed (node9Firewall#509). The command is respelt the way the
+ * parser reads it, `@(|)`, which selects the same names. Only when the text
+ * as written fails to parse, so every other command is untouched.
+ */
+const EMPTY_EXTGLOB_RE = /([@?+*!])\(\)/g;
+export function parseableCommand(command: string): string {
+  if (!command.includes('()') || typeof parseShared(command) !== 'symbol') return command;
+  const respelt = command.replace(EMPTY_EXTGLOB_RE, '$1(|)');
+  return respelt !== command && typeof parseShared(respelt) !== 'symbol' ? respelt : command;
 }
 
 /**
@@ -4492,7 +4514,29 @@ const fsOpCache = new Map<string, FsOpVerdict | null>();
  * stricter verdict wins. Any other directory, the case of every ordinary
  * session, changes nothing; a cwd that is not absolute is not used.
  */
-export function analyzeFsOperation(command: string, cwd?: string): FsOpVerdict | null {
+export function analyzeFsOperation(written: string, cwd?: string): FsOpVerdict | null {
+  const command = parseableCommand(written);
+  // `dotglob` / `nocaseglob` anywhere in the command: every glob it holds is
+  // read that way, in nested payloads too (they are part of this text).
+  const outer = jailGlobMode;
+  const own = shellGlobMode(command);
+  jailGlobMode = { dot: outer.dot || own.dot, nocase: outer.nocase || own.nocase };
+  try {
+    return analyzeFsOperationIn(command, cwd);
+  } finally {
+    jailGlobMode = outer;
+  }
+}
+
+/** How the command being judged reads its globs (shellGlobMode). */
+let jailGlobMode = { dot: false, nocase: false };
+/** The cache key: a verdict holds for the command under one glob mode. */
+const fsOpKey = (command: string): string =>
+  jailGlobMode.dot || jailGlobMode.nocase
+    ? `${jailGlobMode.dot ? 'd' : ''}${jailGlobMode.nocase ? 'n' : ''}\0${command}`
+    : command;
+
+function analyzeFsOperationIn(command: string, cwd?: string): FsOpVerdict | null {
   const own = analyzeCommandFs(command);
   if (own?.verdict === 'block' || !cwd || !isCredentialDir(cwd)) return own;
   const dir = cwd.replace(/\\/g, '/');
@@ -4539,10 +4583,11 @@ function analyzeCommandFs(command: string): FsOpVerdict | null {
     !dotenvCli
   )
     return null;
-  if (fsOpCache.has(command)) {
-    const hit = fsOpCache.get(command) ?? null;
-    fsOpCache.delete(command);
-    fsOpCache.set(command, hit);
+  const cacheKey = fsOpKey(command);
+  if (fsOpCache.has(cacheKey)) {
+    const hit = fsOpCache.get(cacheKey) ?? null;
+    fsOpCache.delete(cacheKey);
+    fsOpCache.set(cacheKey, hit);
     return hit;
   }
   // The walk above reads each reader's operands as written. A name that reaches
@@ -4564,7 +4609,7 @@ function analyzeCommandFs(command: string): FsOpVerdict | null {
     (stdinShell || changesDir) && own?.verdict !== 'block'
       ? stricter(own, structuralJailRead(command))
       : (own ??
-        (INDIRECT_SHAPE_RE.test(command) || namesCredentialDirLate(command)
+        (hasIndirectShape(command) || namesCredentialDirLate(command)
           ? structuralJailRead(command)
           : null));
   const withInline =
@@ -4580,7 +4625,7 @@ function analyzeCommandFs(command: string): FsOpVerdict | null {
     const oldest = fsOpCache.keys().next().value;
     if (oldest !== undefined) fsOpCache.delete(oldest);
   }
-  fsOpCache.set(command, computed);
+  fsOpCache.set(cacheKey, computed);
   return computed;
 }
 
@@ -5459,7 +5504,12 @@ function matchSensitivePath(p: string): FsOpVerdict | null {
  *  branch that did not run sets nothing), where the structural walk merges
  *  every branch. */
 const INDIRECT_SHAPE_RE =
-  /\b(?:for|while|until|find|xargs|set|source)\b|\$\{?PWD\b|[*?[]|(?:^|[;&|(\s])\.\s/;
+  /\b(?:for|while|until|find|xargs|set|source)\b|\$\{?PWD\b|[*?[]|[@+!]\(|(?:^|[;&|(\s])\.\s/;
+/** INDIRECT_SHAPE_RE, or a brace group: `cat .env{,}` and `cat .e@(nv)` name
+ *  the file through an expansion only the structural walk reads
+ *  (node9Firewall#509). */
+const hasIndirectShape = (command: string): boolean =>
+  INDIRECT_SHAPE_RE.test(command) || mayBeBraceGroup(command);
 
 /** A credential directory whose file names come from an expansion: one in
  *  the same word after it (`cat ~/.ssh/$X`), or a listing of it inside a
@@ -5566,7 +5616,7 @@ function sourcedAndPrinted(command: string): FsOpVerdict | null {
     const args: any[] = n.Args ?? [];
     const head = resolveWordLiteral(args[0]);
     if ((head === 'source' || head === '.') && args[1]) {
-      const p = resolveWordLiteral(args[1]) ?? pathWithKnownDirs(args[1]);
+      const p = wordGlobText(args[1]) ?? pathWithKnownDirs(args[1]);
       if (p) sourced.push(p);
       return true;
     }
@@ -5585,7 +5635,8 @@ function sourcedAndPrinted(command: string): FsOpVerdict | null {
   });
   if (!printed) return null;
   for (const p of sourced) {
-    const hit = matchSensitivePath(p);
+    // `source .en?` sources what the glob selects (node9Firewall#509).
+    const hit = judgeEntered(p);
     if (hit) return hit;
   }
   return null;
@@ -5680,16 +5731,13 @@ function findOfJailedNames(stmt: any): FsOpVerdict | null {
   // One pattern aimed at a jailed name is enough: `-o` adds names, it never
   // takes .env away (only -not / -prune do, and those are skipped).
   for (const { pattern, nocase } of findNamePatterns(words.slice(head + 1))) {
-    let m: (n: string) => boolean;
-    try {
-      m = picomatch(shellGlob(pattern), { dot: true, nocase });
-    } catch {
-      continue;
+    for (const m of findNameReadings(pattern, nocase)) {
+      if (m === null) return unreadableGlob(pattern);
+      if (selectsAnyName(m)) continue;
+      const name = JAILED_GLOB_NAMES.find((n) => m.mayMatch(n));
+      const hit = name ? matchSensitivePath(name) : null;
+      if (hit) return hit;
     }
-    if (m('n9-any-name') || m('.n9-any-name')) continue;
-    const name = JAILED_GLOB_NAMES.find((n) => m(n));
-    const hit = name ? matchSensitivePath(name) : null;
-    if (hit) return hit;
   }
   return null;
 }
@@ -5737,14 +5785,11 @@ function credentialDirListing(stmt: any): FsOpVerdict | null {
     const patterns = findNamePatterns(rest);
     const selectsPrivate =
       patterns.length === 0 ||
-      patterns.some(({ pattern, nocase }) => {
-        try {
-          const m = picomatch(shellGlob(pattern), { dot: true, nocase });
-          return PRIVATE_PROBE_NAMES.some((n) => m(n));
-        } catch {
-          return true;
-        }
-      });
+      patterns.some(({ pattern, nocase }) =>
+        findNameReadings(pattern, nocase).some(
+          (m) => m === null || PRIVATE_PROBE_NAMES.some((n) => m.mayMatch(n))
+        )
+      );
     if (!selectsPrivate) return null;
     targets = findStartPoints(words, head).starts;
   } else if (name === 'ls') {
@@ -5758,8 +5803,8 @@ function credentialDirListing(stmt: any): FsOpVerdict | null {
     // `..` folded as for an entered directory: `find ~/.ssh/..` is the home.
     const t = joinEntered(target, '.').replace(/[/\\]+$/, '');
     // A listing of one public file (`ls ~/.ssh/known_hosts`) names only it.
-    if (isPublicSshMaterial(t)) continue;
-    if (GLOB_META.test(t)) {
+    if (isPublicSshGlob(t)) continue;
+    if (hasGlobSyntax(t)) {
       const hit = matchSensitiveGlob(t, name === 'find');
       if (hit?.verdict === 'block') return hit;
       continue;
@@ -5903,14 +5948,9 @@ function listsJailedNames(words: (string | null)[]): boolean {
   const patterns = findNamePatterns(rest);
   if (!patterns.length) return true;
   const names = [...JAILED_GLOB_NAMES, 'id_rsa', 'id_ed25519', 'credentials'];
-  return patterns.some(({ pattern }) => {
-    try {
-      const m = picomatch(shellGlob(pattern), { dot: true, nocase: true });
-      return names.some((n) => m(n));
-    } catch {
-      return true;
-    }
-  });
+  return patterns.some(({ pattern }) =>
+    findNameReadings(pattern, true).some((m) => m === null || names.some((n) => m.mayMatch(n)))
+  );
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -6036,56 +6076,126 @@ const JAILED_GLOB_NAMES = [
 /** Credential directories a glob segment can stand for (`~/.ss?/id_rsa`). */
 const JAILED_DIR_NAMES = ['.ssh', '.aws'];
 
-/** picomatch reads `[!a]` literally; the shell's negated class is `[^a]`. */
-const shellGlob = (p: string): string => p.replace(/\[!/g, '[^');
-const GLOB_META = /(?<!\\)[*?[]/;
+/**
+ * A `find -name` pattern, read both ways. find hands it to fnmatch, where `*`
+ * selects dotfiles and braces and extglob groups are literal characters. But
+ * an UNQUOTED pattern was expanded by the shell before find saw it
+ * (`find . -name @(.env)` runs `find . -name .env`), and the words reaching
+ * this code no longer say which it was. Neither reading contains the other
+ * (`[.{]e[n,][v}]` selects `.env` for fnmatch and not for the shell), so a
+ * pattern aimed at a jailed name in either reading counts.
+ */
+const findNameReadings = (pattern: string, nocase: boolean): Array<CompiledGlob | null> => [
+  compileGlob(pattern, { dot: true, nocase, shell: false }),
+  compileGlob(pattern, { dot: true, nocase }),
+];
+
+/** A pattern that selects any name (`*`, find's `./**` + `/*`) is not a read
+ *  of a jailed file in particular: `cat *` and `find . -exec cat {} +` stay as
+ *  they were (JAIL-11). Asked of the matcher's LOWER bound: only a pattern
+ *  bash surely expands to any name is let through. */
+const selectsAnyName = (m: { surelyMatches(name: string): boolean }): boolean =>
+  m.surelyMatches('n9-any-name') || m.surelyMatches('.n9-any-name');
+
+/** A glob operand past the matcher's limits (glob-match.ts GLOB_LIMITS) is
+ *  read as aimed at the jailed name: the block `cat .e*` gets, under the same
+ *  rule (node9Firewall#509, decision D2). No real command writes one. */
+function unreadableGlob(glob: string): FsOpVerdict | null {
+  const hit = matchSensitivePath(JAILED_GLOB_NAMES[0]);
+  return hit ? { ...hit, path: glob.length > 80 ? `${glob.slice(0, 80)}...` : glob } : null;
+}
+
+/** A glob that can only select public names under `.ssh` (`*.pub`). Not one
+ *  with a negated group: bash lets `id_rsa*!(x).pub` select `id_rsa` (a `*`
+ *  before a negated group, at the end of the name, matches whatever follows). */
+const NEGATED_GROUP_RE = /(?<!\\)!\(/;
+const isPublicSshGlob = (glob: string): boolean =>
+  isPublicSshMaterial(glob) && !NEGATED_GROUP_RE.test(glob);
 
 /** The jail verdict for a glob operand: anything inside a jailed directory
  *  (`~/.ssh/id_*`, `~/.aws/*`), or a last segment that can select a jailed name
- *  (`.e*`, `.en?`). Shell `*` does not select dotfiles; find's does (dotGlob). */
-function matchSensitiveGlob(glob: string, dotGlob: boolean): FsOpVerdict | null {
+ *  (`.e*`, `.en?`, `.e@(nv)`, `.e{n,}v`). Shell `*` does not select dotfiles;
+ *  find's does (dotGlob). */
+function matchSensitiveGlob(glob: string, dotGlob: boolean, pattern = false): FsOpVerdict | null {
+  // Text the walk did not mark as a pattern (a quoted operand: a jq or awk
+  // program, a sed script, a regular expression) is still read as a glob,
+  // because a name can reach a reader through text (`echo .e* | xargs cat`).
+  // Such a name is one word. Text with white space in it is not: it keeps the
+  // reading it always had (`*`, `?`, `[`), without braces, groups or the
+  // limits rule. Measured on 85,558 real commands: the full reading blocked
+  // three `jq '{a: .x, ...}'` calls as reads of .env, and nothing else changed.
+  if (!pattern && /\s/.test(glob)) return sensitiveGlobReading(glob, dotGlob, false, true);
+  // A find pattern is read both ways (findNameReadings).
+  if (!dotGlob) return sensitiveGlobReading(glob, false, true, false);
+  const asFnmatch = sensitiveGlobReading(glob, true, false, false);
+  return asFnmatch?.verdict === 'block'
+    ? asFnmatch
+    : stricter(asFnmatch, sensitiveGlobReading(glob, true, true, false));
+}
+
+/** One reading of a glob operand. `shell`: braces and extglob groups are glob
+ *  syntax (false: fnmatch, where they are plain characters). `text`: the
+ *  operand is quoted text with white space; a segment holding white space is a
+ *  literal name, and a pattern past the limits is not judged. */
+function sensitiveGlobReading(
+  glob: string,
+  dotGlob: boolean,
+  shell: boolean,
+  text: boolean
+): FsOpVerdict | null {
+  const isGlob = (seg: string): boolean => hasGlobSyntax(seg) && !(text && /\s/.test(seg));
+  // Braces are expanded first and as text, the order bash uses, so a group may
+  // span a `/` (`~/{.ssh/id_rsa,x}`). Each word is then judged on its own.
+  if (shell && mayBeBraceGroup(glob)) {
+    const words = braceExpand(glob);
+    if (words === null) return unreadableGlob(glob);
+    if (words.length > 1 || words[0] !== glob) {
+      let review: FsOpVerdict | null = null;
+      for (const word of words) {
+        const hit = sensitiveGlobReading(word, dotGlob, shell, text);
+        if (hit?.verdict === 'block') return { ...hit, path: glob };
+        if (hit) review ??= { ...hit, path: glob };
+      }
+      return review;
+    }
+  }
   // A glob segment in the directory part that can be a credential directory
   // is read as that directory: `~/.ss?/id_rsa` is `~/.ssh/id_rsa`.
   const raw = glob.split('/');
   const parts = raw.map((seg, i) => {
-    if (i === raw.length - 1 || !GLOB_META.test(seg)) return seg;
-    try {
-      // Shell rules: `*` and `**` do not select a dot directory, and a segment
-      // that selects any name is not aimed at a credential directory.
-      const m = picomatch(shellGlob(seg), { dot: false });
-      if (m('n9-any-name') || m('.n9-any-name')) return seg;
-      return JAILED_DIR_NAMES.find((d) => m(d)) ?? seg;
-    } catch {
-      return seg;
-    }
+    if (i === raw.length - 1 || !isGlob(seg)) return seg;
+    // Shell rules: `*` and `**` do not select a dot directory, and a segment
+    // that selects any name is not aimed at a credential directory.
+    const m = compileGlob(seg, { dot: jailGlobMode.dot, nocase: jailGlobMode.nocase, shell });
+    if (m === null) return text ? seg : JAILED_DIR_NAMES[0];
+    if (selectsAnyName(m)) return seg;
+    return JAILED_DIR_NAMES.find((d) => m.mayMatch(d)) ?? seg;
   });
   glob = parts.join('/');
   // `~/.ssh/*.pub`: a last segment that ends in the literal `.pub` can only
   // select public keys (JAIL-16). The predicate is anchored on the name, so
   // `~/.ssh/*` and `~/.ssh/id_*` are not this.
-  if (isPublicSshMaterial(glob)) return null;
-  const first = parts.findIndex((seg) => GLOB_META.test(seg));
+  if (isPublicSshGlob(glob)) return null;
+  const first = parts.findIndex((seg) => isGlob(seg));
   if (first < 0) return matchSensitivePath(glob);
   const prefix = parts.slice(0, first).join('/');
   const inside = prefix ? matchSensitivePath(`${prefix}/x`) : null;
   if (inside) return { ...inside, path: glob };
   const last = parts[parts.length - 1];
-  if (!GLOB_META.test(last)) {
+  if (!isGlob(last)) {
     const hit = matchSensitivePath(last);
     return hit ? { ...hit, path: glob } : null;
   }
-  let selects: (name: string) => boolean;
-  try {
-    selects = picomatch(shellGlob(last), { dot: dotGlob });
-  } catch {
-    return null;
-  }
-  // A pattern that selects any name (`*`, find's `./**/*`) is not a read of a
-  // jailed file in particular: `cat *` and `find . -exec cat {} +` stay as
-  // they were (JAIL-11). Only a pattern aimed at the jailed name counts.
-  if (selects('n9-any-name') || selects('.n9-any-name')) return null;
+  const selects = compileGlob(last, {
+    dot: dotGlob || jailGlobMode.dot,
+    nocase: jailGlobMode.nocase,
+    shell,
+  });
+  if (selects === null) return text ? null : unreadableGlob(glob);
+  // Only a pattern aimed at the jailed name counts (see selectsAnyName).
+  if (selectsAnyName(selects)) return null;
   for (const name of JAILED_GLOB_NAMES) {
-    if (!selects(name)) continue;
+    if (!selects.mayMatch(name)) continue;
     const hit = matchSensitivePath(name);
     if (hit) return { ...hit, path: glob };
   }
@@ -6128,8 +6238,10 @@ function joinEntered(dir: string, name: string): string {
 
 /** The jail verdict for a name joined to an entered directory: a glob when
  *  either part is one (`cd ~/.s* && cat id_rsa`, `cat id_*`). */
-function judgeEntered(path: string, dotGlob = false): FsOpVerdict | null {
-  return GLOB_META.test(path) ? matchSensitiveGlob(path, dotGlob) : matchSensitivePath(path);
+function judgeEntered(path: string, dotGlob = false, pattern = false): FsOpVerdict | null {
+  return hasGlobSyntax(path)
+    ? matchSensitiveGlob(path, dotGlob, pattern)
+    : matchSensitivePath(path);
 }
 
 /** The jail applied to the reads the structural file-access walk resolves.
@@ -6160,16 +6272,24 @@ function structuralJailRead(command: string): FsOpVerdict | null {
       // A source the walk resolved from `$PWD` (`cp "$PWD/id_rsa" /tmp/k`) is
       // whole, but its text never named the file, so the direct walk did not
       // judge it either.
-      const entered = underEnteredDir(a, a.path);
+      // A glob source (`cp .en? /tmp/x`, `cp .e@(nv) /tmp/x`) is not a name
+      // the direct walk can match either (node9Firewall#509).
+      const source = a.glob ?? a.path;
+      const entered = underEnteredDir(a, source);
       const viaDir = !!a.cwd && entered === a.path && a.path.startsWith(`${a.cwd}/`);
-      if (entered !== a.path || viaDir) relativeCopy ??= copyVerdictOf(judgeEntered(entered));
+      if (entered !== a.path || viaDir || hasGlobSyntax(source))
+        relativeCopy ??= copyVerdictOf(judgeEntered(entered, !!a.dotGlob, a.glob !== undefined));
       continue;
     }
     if (a.operation !== 'read' || a.listing || a.recursive) continue;
     // A loop variable keeps an item's text, not its pattern (`for f in .e*`), so
     // a path with glob characters is judged as the glob it was. A directory
     // entered by a glob (`cd ~/.s*`) makes the joined name one too.
-    const hit = judgeEntered(underEnteredDir(a, a.glob ?? a.path), !!a.dotGlob);
+    const hit = judgeEntered(
+      underEnteredDir(a, a.glob ?? a.path),
+      !!a.dotGlob,
+      a.glob !== undefined
+    );
     if (hit?.verdict === 'block') return hit;
     review ??= hit;
   }
@@ -6777,7 +6897,7 @@ export function literalShellPayload(words: (string | null)[], name: string): str
   if (head === 'eval') {
     const rest = words.slice(h + 1);
     if (rest.length === 0 || rest.some((w) => w === null)) return null;
-    return (rest as string[]).join(' ');
+    return parseableCommand((rest as string[]).join(' '));
   }
   if (SHELL_INTERPRETERS.has(head)) {
     // isInlineCodeFlag, not `w === '-c'`: the engine already decodes bundles
@@ -6785,7 +6905,9 @@ export function literalShellPayload(words: (string | null)[], name: string): str
     // answers to "which flag carries the code" would drift.
     const c = words.findIndex((w, i) => i > h && w !== null && isInlineCodeFlag(head, w));
     if (c < 0) return null;
-    return words[c + 1] ?? null;
+    // An empty extglob group in the payload, respelt (parseableCommand).
+    const payload = words[c + 1] ?? null;
+    return payload === null ? null : parseableCommand(payload);
   }
   return null;
 }

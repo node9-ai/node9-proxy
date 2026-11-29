@@ -850,7 +850,14 @@ export const LONG_OUTPUT_THRESHOLD_BYTES = 100 * 1024;
 // are read (`cat $(find ~/.ssh -type f)`, `find ~/.aws | xargs cat`) and
 // `cat ~/.ssh/$X` block, as `cat ~/.ssh/*` does. Histories scanned under v42
 // re-read.
-export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v43';
+// canonical-v44 (2026-11-28, node9Firewall#509): a glob operand spelt with an
+// extglob group (`cat @(.env)`, `cat .e@(nv)`) or with braces (`cat .env{,}`,
+// `cat ~/.s{sh,x}/id_rsa`) is judged as the plain glob it stands for, in every
+// reader shape; `cp` and `source` of a glob too; an empty group (`.env@()`),
+// which the parser rejects, is respelt before parsing. Agent-written patterns
+// are matched by shell/glob-match.ts instead of picomatch. Histories scanned
+// under v43 re-read.
+export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v44';
 
 // 2026-11-08, hash bumped with NO version bump (node9Firewall#451): dlp/index.ts
 // gained the Inline Secret Assignment pattern. argumentsOnly, which scanArgs
@@ -914,7 +921,7 @@ export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v43';
  * files changed, this hash must change too, and you must consciously
  * decide whether to bump CANONICAL_EXTRACTOR_VERSION."
  */
-export const CANONICAL_EXTRACTOR_HASH = '1910de241a212a6f';
+export const CANONICAL_EXTRACTOR_HASH = '9cc82fb4f82ec386';
 
 // Dedupe key length cap — match what scan.ts:502 uses today.
 const DEDUPE_PREVIEW_LEN = 120;

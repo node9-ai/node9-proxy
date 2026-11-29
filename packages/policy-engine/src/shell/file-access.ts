@@ -4,6 +4,7 @@ import { getSyntax, lazy } from './mvdan';
 import { toPlainTree, walk } from './plain-tree';
 import {
   parseShared,
+  parseableCommand,
   resolveWordLiteral,
   unwrapCommandHead,
   findStartPoints,
@@ -18,6 +19,7 @@ import {
   rebindsPositionals,
 } from './index';
 import { type FileAccess, type FileAccessContext } from '../files/paths';
+import { hasGlobSyntax, shellGlobMode } from './glob-match';
 
 interface Word {
   value: string;
@@ -48,6 +50,15 @@ interface State {
   onSuccess?: string[];
   /** How many function calls deep this walk is (node9Firewall#361). */
   callDepth?: number;
+  /**
+   * Loop items that were unquoted patterns, keyed by the loop variable and the
+   * item's text, with the pattern they were (`for f in .e{n,}v`). The shell
+   * expands the item in the loop list, so `cat "$f"` reads what the pattern
+   * selected even though the use is quoted. One map for the whole walk (the
+   * variable keeps its last item after the loop), shared by every copy of the
+   * state.
+   */
+  globItems?: Map<string, string>;
 }
 const MAX_ALTERNATIVES = 64;
 const MAX_CALL_DEPTH = 4;
@@ -63,6 +74,7 @@ const clone = (s: State): State => ({
   cwd: [...s.cwd],
   vars: new Map(s.vars),
   ...(s.callDepth ? { callDepth: s.callDepth } : {}),
+  ...(s.globItems ? { globItems: s.globItems } : {}),
 });
 
 /**
@@ -205,21 +217,71 @@ const ops = lazy(() => ({
       (s) => parseShared(`echo ${s}`).Stmts[0].Cmd.Args[1].Parts[0].Exp.Op
     )
   ),
+  /** The operator character of each extglob group, by the parser's number. */
+  EXTGLOB: new Map<number, string>(
+    ['?', '*', '+', '@', '!'].map((c) => [
+      parseShared(`echo ${c}(x)`).Stmts[0].Cmd.Args[1].Parts[0].Op as number,
+      c,
+    ])
+  ),
 }));
 
+/**
+ * The pattern text of an extglob word part (`@(.env)`, `.e+(n)v`'s `+(n)`), or
+ * null when it is not literal. The parser gives the group as one part with its
+ * body as raw text; before node9Firewall#509 that part was read as dynamic and
+ * the whole operand was dropped, so `cat @(.env)` named no file at all.
+ * Quotes inside the body are dropped and what they held stays a pattern: that
+ * can only make the pattern select more.
+ */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function extGlobText(node: any): string | null {
+  const op = ops().EXTGLOB.get(node?.Op);
+  const body: unknown = node?.Pattern?.Value;
+  if (!op || typeof body !== 'string') return null;
+  // A body with an expansion in it (`.e@($x)`) is not known. It stands for any
+  // stretch, spelt as a negated group: the matcher reads that as "may match
+  // anything, surely matches nothing", which is exactly what is known here.
+  if (/[$`]/.test(body)) return '!()';
+  return `${op}(${body.replace(/['"]/g, '')})`;
+}
+
+/**
+ * A word's text when every part is literal or an extglob group: `.e@(nv)` is
+ * the text `.e@(nv)`, which the jail then reads as the glob it is. Null for a
+ * word with a dynamic part, as resolveWordLiteral.
+ */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export function wordGlobText(word: any): string | null {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const parts: any[] = word?.Parts ?? [];
+  if (!parts.some((part) => part?.kind === 'ExtGlob')) return resolveWordLiteral(word);
+  let out = '';
+  for (const part of parts) {
+    const piece =
+      part.kind === 'ExtGlob' ? extGlobText(part) : resolveWordLiteral({ Parts: [part] });
+    if (piece === null) return null;
+    out += piece;
+  }
+  return out;
+}
+
 function wordValues(word: any, state: State): Word[] {
-  const toWords = (values: string[], quoted: boolean): Word[] =>
-    values.map((value) => ({
-      value,
-      ...(!quoted && /[*?[{]/.test(value) ? { pattern: value } : {}),
-    }));
+  const toWords = (values: string[], quoted: boolean, name: unknown): Word[] =>
+    values.map((value) => {
+      const loopPattern = state.globItems?.get(`${String(name)}\0${value}`);
+      if (loopPattern !== undefined) return { value, pattern: loopPattern };
+      // An unquoted use is expanded again, extglob groups included.
+      const active = !quoted && (/[*?[{]/.test(value) || hasGlobSyntax(value));
+      return { value, ...(active ? { pattern: value } : {}) };
+    });
   // A null result means the part cannot be resolved; the caller keeps the
   // literal prefix gathered so far and marks the word dynamic.
   const paramValues = (node: any, quoted: boolean): Word[] | null => {
     // `${arr[i]}`, `${arr[@]}`: any element the name holds.
     if (node.Index && !node.Excl && !node.Length && !node.Slice && !node.Repl && !node.Exp) {
       const held = state.vars.get(node.Param?.Value);
-      return held && held.length ? toWords(held, quoted) : null;
+      return held && held.length ? toWords(held, quoted, node.Param?.Value) : null;
     }
     if (
       node.Excl ||
@@ -235,11 +297,11 @@ function wordValues(word: any, state: State): Word[] {
     const known = name === 'PWD' ? state.cwd : state.vars.get(name);
     if (node.Exp) {
       if (!ops().DEFAULT_OPS.has(node.Exp.Op)) return null;
-      if (known && known.length) return toWords(known, quoted);
+      if (known && known.length) return toWords(known, quoted, name);
       const fallback = expand(node.Exp.Word?.Parts ?? [], quoted);
       return fallback.dynamic ? null : fallback.out.map(asWord);
     }
-    return known && known.length ? toWords(known, quoted) : null;
+    return known && known.length ? toWords(known, quoted, name) : null;
   };
   const expand = (nodes: any[], quoted: boolean): { out: Piece[]; dynamic: boolean } => {
     let out: Piece[] = [{ value: '', pattern: '', glob: false }];
@@ -268,8 +330,13 @@ function wordValues(word: any, state: State): Word[] {
       } else if (kind === 'Lit') {
         const raw: string = node.Value ?? '';
         const value = quoted ? raw.replace(/\\([$`"\\])/g, '$1') : raw.replace(/\\(.)/g, '$1');
-        const active = !quoted && /(^|[^\\])[*?[{]/.test(raw);
+        // `}` too: a brace group may close in another part of the word
+        // (`{.env,"x y"}`), and an escaped `\}` there would leave it open.
+        const active = !quoted && /(^|[^\\])[*?[{}]/.test(raw);
         pieces = [{ value, ...(active ? { pattern: raw } : {}) }];
+      } else if (kind === 'ExtGlob' && !quoted) {
+        const text = extGlobText(node);
+        pieces = text === null ? null : [{ value: text, pattern: text }];
       } else {
         const value = resolveWordLiteral({ Parts: [node] });
         pieces = value === null ? null : [{ value }];
@@ -369,10 +436,14 @@ export interface FileAccessWalkReport {
 }
 
 export function collectShellFileAccesses(
-  command: string,
+  written: string,
   context: FileAccessContext = {},
   report?: FileAccessWalkReport
 ): FileAccess[] {
+  // An empty extglob group, which the parser rejects, respelt (shell/index.ts).
+  const command = parseableCommand(written);
+  // `shopt -s dotglob`, `nocaseglob`: every pattern of the command is read so.
+  const globMode = shellGlobMode(command);
   const out: FileAccess[] = [];
   let payloads = 256;
   // Functions defined in the script, by name; a call walks every definition
@@ -409,7 +480,8 @@ export function collectShellFileAccesses(
         cwd,
         followFinal: operation !== 'remove',
         ...(word.pattern ? { glob: word.pattern } : {}),
-        ...(word.dot ? { dotGlob: true } : {}),
+        ...(word.dot || (globMode.dot && word.pattern) ? { dotGlob: true } : {}),
+        ...(globMode.nocase && word.pattern ? { nocaseGlob: true } : {}),
         ...extra,
       });
   }
@@ -419,7 +491,7 @@ export function collectShellFileAccesses(
       if (report) report.exhausted = true;
       return;
     }
-    const f = parseShared(payload);
+    const f = parseShared(parseableCommand(payload));
     if (typeof f !== 'symbol') statements(f.Stmts ?? [], state, depth + 1);
   }
   function assignments(items: any[], state: State): void {
@@ -1189,7 +1261,9 @@ export function collectShellFileAccesses(
   function producedText(stmt: any): string | null {
     const cmd = stmt?.Cmd;
     if (!cmd || cmd.kind !== 'CallExpr') return null;
-    const words: (string | null)[] = (cmd.Args ?? []).map((a: any) => resolveWordLiteral(a));
+    // An extglob operand is kept as its pattern text (`echo @(.env) | xargs
+    // cat`): the shell expands it before echo prints it.
+    const words: (string | null)[] = (cmd.Args ?? []).map((a: any) => wordGlobText(a));
     if (words.some((w) => w === null)) return null;
     const head = unwrapCommandHead(words);
     const name = base(words[head]);
@@ -1484,6 +1558,11 @@ export function collectShellFileAccesses(
           local.vars.set(cmd.Loop.Name.Value, state.vars.get('@') ?? null);
         } else if (cmd.Loop?.Name?.Value) {
           const items = (cmd.Loop.Items ?? []).flatMap((w: any) => wordValues(w, state));
+          for (const item of items as Word[]) {
+            if (!item.pattern || item.dynamic) continue;
+            local.globItems = state.globItems ??= new Map();
+            local.globItems.set(`${cmd.Loop.Name.Value}\0${item.value}`, item.pattern);
+          }
           local.vars.set(
             cmd.Loop.Name.Value,
             items.length && !items.some((w: Word) => w.dynamic)
