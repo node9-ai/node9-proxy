@@ -554,7 +554,8 @@ const PRODUCT_CHECKS: readonly CheckDef[] = [
     group: 'behavior',
     owasp: 'ASI08',
     title: 'Runaway loop',
-    catches: 'the same tool call repeated past the threshold inside the window',
+    catches:
+      'the same tool call repeated past the threshold inside the window, with no new call in between',
     values: ['off', 'block'],
     defaultValue: 'block',
     legacy: ['🔄 Loop Detected'],

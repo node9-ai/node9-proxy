@@ -341,8 +341,8 @@ export {
 } from './shields';
 
 // Loop detection — pure sliding-window math; host wraps with persistence.
-export type { ToolCallRecord, LoopWindowEvaluation } from './loop';
-export { LOOP_MAX_RECORDS, computeArgsHash, evaluateLoopWindow } from './loop';
+export type { ToolCallRecord, LoopWindowEvaluation, StuckLoopEvaluation } from './loop';
+export { LOOP_MAX_RECORDS, computeArgsHash, evaluateLoopWindow, evaluateStuckLoop } from './loop';
 
 // Severity classification & risk scoring — single source of truth for
 // "how bad is this?" used by both proxy `scan --narrative` and the SaaS

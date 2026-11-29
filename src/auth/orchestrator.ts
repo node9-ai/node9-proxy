@@ -470,6 +470,9 @@ export async function authorizeHeadless(
      *  routes it to review like a write or network call. Left undefined (the
      *  agent hook), a namespaced `mcp__*` tool is gated: fw#344. */
     sessionTaintGated?: boolean;
+    /** The subagent making the call (the hook payload's `agent_id`). Subagents
+     *  share their parent's session id; the loop window is kept per agent. */
+    subagentId?: string;
   }
 ): Promise<AuthResult> {
   // What every check below reads: safe to walk and to coerce, nothing dropped
@@ -593,6 +596,7 @@ export async function _authorizeHeadlessCore(
     socketActivitySent?: boolean;
     deferReview?: boolean;
     sessionTaintGated?: boolean;
+    subagentId?: string;
   }
 ): Promise<AuthResult> {
   // Thread the working directory into meta so every audit row written below
@@ -2034,12 +2038,27 @@ export async function _authorizeHeadlessCore(
     // not the repetition.
     const ld = config.policy.loopDetection;
     if (ld.enabled && !appPermReview && !taintWarning && !isIgnoredTool(toolName)) {
-      const loopResult = recordAndCheck(toolName, args, ld.threshold, ld.windowSeconds * 1000);
+      // Stuck = the same call repeated by THIS agent with nothing new in
+      // between (engine: evaluateStuckLoop). Counting every recurrence in the
+      // window denied ordinary work: a browser agent's fifth argument-less
+      // `browser_snapshot` in two minutes, between navigations and clicks.
+      // Subagents share their parent's session id and run side by side, so
+      // each gets its own window: a sibling's new calls must not hide a stuck
+      // one, and five siblings running one command once each are not a loop.
+      const loopResult = recordAndCheck(
+        toolName,
+        args,
+        ld.threshold,
+        ld.windowSeconds * 1000,
+        meta?.sessionId,
+        options?.subagentId
+      );
       if (loopResult.looping) {
         const reason =
           `It looks like you've called "${toolName}" ${loopResult.count} times with identical arguments ` +
-          `in the last ${ld.windowSeconds}s. Are you stuck? Step back and reconsider your approach — ` +
-          `what are you actually trying to accomplish, and is there a different way to get there?`;
+          `in the last ${ld.windowSeconds}s, with nothing new in between. Are you stuck? Step back and ` +
+          `reconsider your approach: what are you actually trying to accomplish, and is there a ` +
+          `different way to get there?`;
         // Local row only — the outbox shipper delivers it (the old
         // fire-and-forget POST here died with process.exit, which is why
         // loop counts never reached the dashboard).

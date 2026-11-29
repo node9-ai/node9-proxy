@@ -1587,9 +1587,16 @@ export function registerCheckCommand(program: Command): void {
           const safeCwdForAuth =
             typeof payloadCwd === 'string' && path.isAbsolute(payloadCwd) ? payloadCwd : undefined;
           const askMode = resolveAskMode(agent, opts, config);
+          // A subagent's call carries the parent's session id plus its own
+          // agent_id: the loop window is kept per agent.
+          const subagentId =
+            typeof (payload as { agent_id?: unknown }).agent_id === 'string'
+              ? (payload as { agent_id: string }).agent_id
+              : undefined;
           const result = await authorizeHeadless(toolName, toolInput, meta, {
             cwd: safeCwdForAuth,
             deferReview: askMode,
+            ...(subagentId && { subagentId }),
           });
 
           // A decision by any channel OTHER than an inline defer supersedes any
@@ -1726,6 +1733,7 @@ export function registerCheckCommand(program: Command): void {
             if (daemonReady) {
               const retry = await authorizeHeadless(toolName, toolInput, meta, {
                 cwd: safeCwdForAuth,
+                ...(subagentId && { subagentId }),
               });
               if (retry.approved) {
                 if (retry.checkedBy && process.env.NODE9_DEBUG === '1')

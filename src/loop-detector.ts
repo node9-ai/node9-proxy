@@ -2,11 +2,15 @@
 // Agent Loop / Runaway Detection — host wrapper around @node9/policy-engine's
 // pure window math. This file owns the loop-state file: read on entry, write
 // on exit. Threshold/window math + arg hashing live in the engine.
+//
+// The rule is the engine's evaluateStuckLoop: a call repeated in one session
+// with nothing new in between. The state file holds every session's window,
+// each record tagged with its session.
 
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
-import { evaluateLoopWindow, type ToolCallRecord } from '@node9/policy-engine';
+import { evaluateStuckLoop, type ToolCallRecord } from '@node9/policy-engine';
 import { forecastRun } from './auth/forecast-context';
 
 export { computeArgsHash } from '@node9/policy-engine';
@@ -38,34 +42,53 @@ function writeState(records: ToolCallRecord[]): void {
   fs.renameSync(tmpPath, loopStateFile());
 }
 
+/** Longest scope kept on a record (a session UUID is 36, a subagent id about 20). */
+const SCOPE_MAX = 128;
+
+/**
+ * Whose window a call belongs to: the session, and inside it the subagent.
+ * Both ids come from the agent's hook payload, so anything that is not a
+ * string counts as absent.
+ */
+function loopScope(sessionId: unknown, subagentId: unknown): string {
+  const session = typeof sessionId === 'string' ? sessionId : '';
+  const sub = typeof subagentId === 'string' ? subagentId : '';
+  return (sub ? `${session}/${sub}` : session).slice(0, SCOPE_MAX);
+}
+
 export interface LoopCheckResult {
   looping: boolean;
   count: number;
 }
 
+/**
+ * Record one tool call and say whether its agent is stuck on it: the same
+ * tool + args `threshold` times with no new call in between, inside the window.
+ * The window belongs to the session and, inside it, to the subagent; a call
+ * with neither joins the shared bucket.
+ */
 export function recordAndCheck(
   tool: string,
   args: unknown,
   threshold = 3,
-  windowMs = 120_000
+  windowMs = 120_000,
+  sessionId?: string,
+  subagentId?: string
 ): LoopCheckResult {
   try {
     // A forecast keeps the window in the replayed session, at the call's clock.
     const forecast = forecastRun();
-    if (forecast) {
-      const r = evaluateLoopWindow(
-        forecast.session.loopRecords,
-        tool,
-        args,
-        threshold,
-        windowMs,
-        forecast.now
-      );
-      forecast.session.loopRecords = r.nextRecords;
-      return { looping: r.looping, count: r.count };
-    }
-    const result = evaluateLoopWindow(readState(), tool, args, threshold, windowMs, Date.now());
-    writeState(result.nextRecords);
+    const result = evaluateStuckLoop(
+      forecast ? forecast.session.loopRecords : readState(),
+      tool,
+      args,
+      threshold,
+      windowMs,
+      forecast ? forecast.now : Date.now(),
+      loopScope(sessionId, subagentId)
+    );
+    if (forecast) forecast.session.loopRecords = result.nextRecords;
+    else writeState(result.nextRecords);
     return { looping: result.looping, count: result.count };
   } catch {
     // Fail-open: if we can't read/write loop state (mocked fs, permissions,
