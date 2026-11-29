@@ -11,6 +11,7 @@ import {
   endAnalysisBudget,
   MAX_UNWRAP_DEPTH,
   parseShared,
+  readingsPastLimit,
 } from './index';
 
 const wrapped = (n: number, inner: string) => 'eval '.repeat(n) + inner;
@@ -56,6 +57,12 @@ describe('the readings are bounded by the same limit', () => {
     const readings = commandReadings(wrapped(1500, 'rm -rf ~/'));
     expect(readings.length).toBeLessThanOrEqual(MAX_UNWRAP_DEPTH + 3);
     expect(readings).not.toContain('rm -rf ~/');
+  });
+
+  it('says when the readings stopped with a payload left', () => {
+    expect(readingsPastLimit(wrapped(MAX_UNWRAP_DEPTH - 1, 'ls'))).toBe(false);
+    expect(readingsPastLimit(wrapped(MAX_UNWRAP_DEPTH + 3, 'ls'))).toBe(true);
+    expect(readingsPastLimit('git status')).toBe(false);
   });
 
   it('a payload just inside the limit is still a reading', () => {

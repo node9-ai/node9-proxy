@@ -78,6 +78,7 @@ export {
   beginAnalysisBudget,
   endAnalysisBudget,
   MAX_UNWRAP_DEPTH,
+  readingsPastLimit,
   isProtectedHomePath,
   BASH_TOOL_NAMES,
   isBashTool,

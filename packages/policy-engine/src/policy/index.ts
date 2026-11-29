@@ -20,6 +20,7 @@ import {
   detectDangerousShellExec,
   analyzeShellCommand,
   analyzeFsOperation,
+  readingsPastLimit,
   analyzeUnknownCredentialReads,
   analyzeSqlDestructive,
   analyzeChmod777,
@@ -772,6 +773,20 @@ async function evaluatePolicyCore(
       // `allow` rule cannot silence it.
       if (fsVerdict.verdict === 'block') return astVerdict;
       pendingAstReview = astVerdict;
+    } else if (readingsPastLimit(bashCommand)) {
+      // The smart-rule readings stopped at the nesting limit with a payload
+      // left (node9Firewall#383): the rules did not see all of what runs.
+      pendingAstReview ??= {
+        decision: 'review',
+        blockedByLabel: 'Node9 (AST): review-unanalysable-nesting',
+        reason:
+          'This command nests more wrapped shell payloads than the policy engine will unwrap, so some of what it runs was not read.',
+        tier: 2,
+        ruleName: 'review-unanalysable-nesting',
+        ruleDescription:
+          'This command nests more wrapped shell payloads than the policy engine will unwrap, so some of what it runs was not read.',
+        checkId: 'commands.unanalysable',
+      };
     }
 
     // Names a listing produces at run time (jail-indirect-reads decision b1):

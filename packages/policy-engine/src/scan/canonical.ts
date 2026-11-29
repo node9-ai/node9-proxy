@@ -925,7 +925,7 @@ export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v45';
  * files changed, this hash must change too, and you must consciously
  * decide whether to bump CANONICAL_EXTRACTOR_VERSION."
  */
-export const CANONICAL_EXTRACTOR_HASH = 'a39c7ff9d030529d';
+export const CANONICAL_EXTRACTOR_HASH = 'cd6243eff4834fde';
 
 // Dedupe key length cap — match what scan.ts:502 uses today.
 const DEDUPE_PREVIEW_LEN = 120;

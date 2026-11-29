@@ -12,6 +12,7 @@ import { checkPause } from '../../auth/state';
 import { isDaemonRunning, notifyUserMentions } from '../../auth/daemon';
 import {
   beginAnalysisBudget,
+  endAnalysisBudget,
   extractContentDestinations,
   levelOf,
   catalogSettingsFromConfig,
@@ -1613,6 +1614,8 @@ export function registerCheckCommand(program: Command): void {
             deferReview: askMode,
             ...(subagentId && { subagentId }),
           });
+          // Whatever path the judgement took, nothing after it is analysis.
+          endAnalysisBudget();
 
           // A decision by any channel OTHER than an inline defer supersedes any
           // stale pending-ask marker for this correlation key (/code-review
@@ -1752,6 +1755,7 @@ export function registerCheckCommand(program: Command): void {
                 cwd: safeCwdForAuth,
                 ...(subagentId && { subagentId }),
               });
+              endAnalysisBudget();
               if (retry.approved) {
                 if (retry.checkedBy && process.env.NODE9_DEBUG === '1')
                   process.stderr.write(`✓ node9 [${retry.checkedBy}]: "${toolName}" allowed\n`);

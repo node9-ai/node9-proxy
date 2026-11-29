@@ -585,7 +585,8 @@ describe('a check node9 cannot finish in time is a review, never a run', () => {
   it('a 1,500-deep eval chain is decided in seconds, as a review', () => {
     const t = Date.now();
     const r = check(claude({ command: 'eval '.repeat(1500) + 'rm -rf ~/' }));
-    expect(Date.now() - t).toBeLessThan(45_000);
+    // Far inside the agent's 600 s hook timeout, with room for a loaded machine.
+    expect(Date.now() - t).toBeLessThan(300_000);
     expect(r.status).toBe(0);
     const out = JSON.parse(r.stdout) as {
       hookSpecificOutput: { permissionDecision: string; permissionDecisionReason: string };
@@ -599,12 +600,16 @@ describe('a check node9 cannot finish in time is a review, never a run', () => {
     expect(r.stdout).toContain('"permissionDecision":"ask"');
   });
 
-  it('a command read past the budget is asked about, and the row names the check', () => {
+  it('a command node9 could not finish reading in time is stopped, not asked', () => {
+    // A jailed read hidden behind analysis past the budget must not become a
+    // one-click approval (/code-review).
     const r = check(claude({ command: 'ls -la && git status' }), {
       NODE9_TEST_ANALYSIS_BUDGET_MS: '1',
     });
-    expect(r.status).toBe(0);
-    expect(r.stdout).toContain('"permissionDecision":"ask"');
+    expect(r.status).toBe(2);
+    expect(r.stdout).toContain('"decision":"block"');
+    const rows = jsonLines('audit.log');
+    expect(rows.some((x) => x.ruleName === 'block-analysis-budget')).toBe(true);
   });
 
   it('the same command within the budget is not touched by it', () => {

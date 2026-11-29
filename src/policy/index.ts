@@ -52,7 +52,6 @@ import {
   catalogSettingsFromConfig,
   type PolicyVerdict,
   analysisBudgetSpent,
-  endAnalysisBudget,
 } from '@node9/policy-engine';
 
 export {
@@ -126,27 +125,26 @@ export async function evaluatePolicy(
     }
   );
   // The check ran out of time before it read the whole command (see
-  // beginAnalysisBudget): what it did not read may be anything, so a verdict
-  // short of a block is a review. node9Firewall#383. The policy is decided
-  // here, so the deadline ends: a person's answer and the audit row's facts
-  // that follow are not analysis.
-  endAnalysisBudget();
-  if (analysisBudgetSpent() && verdict.decision !== 'block' && verdict.decision !== 'review') {
-    return ANALYSIS_BUDGET_REVIEW;
-  }
+  // beginAnalysisBudget). What it did not read may be anything, the jail's
+  // block among it, so the call is stopped and no person can wave it through:
+  // a review here would turn a credential read the jail would have blocked
+  // into one click (/code-review). Real commands take milliseconds; a command
+  // that needs more than the budget is split into parts. node9Firewall#383.
+  if (analysisBudgetSpent()) return ANALYSIS_BUDGET_BLOCK;
   return verdict;
 }
 
 /** The verdict for a call whose command node9 did not finish reading. */
-const ANALYSIS_BUDGET_REVIEW: PolicyVerdict = {
-  decision: 'review',
-  blockedByLabel: 'Node9 (AST): review-analysis-budget',
+const ANALYSIS_BUDGET_BLOCK: PolicyVerdict = {
+  decision: 'block',
+  blockedByLabel: 'Node9 (AST): block-analysis-budget',
   reason:
-    'This command took longer to analyse than a check is allowed, so some of what it runs was not read.',
+    'This command took longer to analyse than a check is allowed, so node9 could not read all of what it runs and stopped it. Split it into smaller commands.',
   ruleDescription:
-    'The command took longer to analyse than a check is allowed, so node9 did not read all of it. Approve this call explicitly.',
+    'The command took longer to analyse than a check is allowed, so node9 could not read all of it.',
   tier: 2,
-  ruleName: 'review-analysis-budget',
+  overridable: false,
+  ruleName: 'block-analysis-budget',
   checkId: 'commands.unanalysable',
 };
 

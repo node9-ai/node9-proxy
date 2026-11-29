@@ -469,6 +469,19 @@ export function commandReadings(
   return [...out];
 }
 
+/**
+ * True when the readings above stopped at MAX_UNWRAP_DEPTH with a payload still
+ * to read. The file walk reviews a command nested past the limit by its own
+ * count; this is the same question asked the readings' way, so a payload only
+ * the readings follow is never cut without a word (/code-review). Every string
+ * it parses was parsed by the readings already (both caches hit).
+ */
+export function readingsPastLimit(command: string, depth = 0): boolean {
+  const payloads = literalPayloadsOf(commandReadingsImpl(command).posix, 0);
+  if (depth >= MAX_UNWRAP_DEPTH) return payloads.length > 0;
+  return payloads.some((p) => readingsPastLimit(p, depth + 1));
+}
+
 const MAX_READING_PAYLOADS = 8;
 
 /** Every literal shell payload a command runs, one nesting level per call. */
