@@ -757,6 +757,70 @@ describe('jail: a literal script on a shell standard input (node9Firewall#300, J
   });
 });
 
+describe('jail: glob spellings bash expands (node9Firewall#509)', () => {
+  // Through the built CLI, shipped defaults, no approver, the real hook input
+  // shape. On 2.75.0 each "blocked" command below left the hook with exit 0 and
+  // no deny: an extglob operand was dropped before any rule saw it, a brace
+  // operand was read as a literal file name, and an empty group made the whole
+  // command unparseable.
+  let tmpHome: string;
+  beforeEach(() => {
+    tmpHome = makeTempHome({
+      settings: {
+        mode: 'standard',
+        autoStartDaemon: false,
+        approvers: { native: false, browser: false, cloud: false, terminal: false },
+      },
+    });
+  });
+  afterEach(() => cleanupHome(tmpHome));
+
+  const run = (command: string) =>
+    runCheck(
+      { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command } },
+      { HOME: tmpHome },
+      tmpHome
+    );
+
+  it.each([
+    ['the plain glob (control)', 'cat .en?'],
+    ['braces', 'cat .env{,}'],
+    ['braces in a credential directory', 'cat ~/.s{sh,x}/id_rsa'],
+    ['an extglob group after shopt', 'shopt -s extglob\ncat @(.env)'],
+    ['an extglob group in a nested shell', "bash -O extglob -c 'cat .e@(nv)'"],
+    ['an empty group, which the parser rejects', 'shopt -s extglob\ncat .env@() .env'],
+    ['a wildcard under dotglob', 'shopt -s dotglob; cat ?env'],
+  ])('%s → blocked by the credential jail', (_name, command) => {
+    const r = run(command);
+    expect(r.status, 'spawn failed').not.toBeNull();
+    expect(r.status).not.toBe(0);
+    const parsed = JSON.parse(r.stdout.trim());
+    expect(parsed.hookSpecificOutput.permissionDecision).toBe('deny');
+    expect(parsed.hookSpecificOutput.permissionDecisionReason).toMatch(/protected file/);
+  });
+
+  it.each([
+    ['braces on source files', 'cat src/{a,b}.ts'],
+    ['an extglob group on ordinary names', 'ls @(src|test)'],
+    ['the open example file', 'cat .env.{example,sample}'],
+  ])('%s → not blocked', (_name, command) => {
+    const r = run(command);
+    expect(r.status, 'spawn failed').not.toBeNull();
+    const decision = r.stdout.trim()
+      ? JSON.parse(r.stdout.trim()).hookSpecificOutput?.permissionDecision
+      : 'allow';
+    expect(decision).not.toBe('deny');
+  });
+
+  it('a pattern that hung the 2.75.0 hook returns at once', () => {
+    const started = Date.now();
+    const r = run(`find . -name '${'+(!(e))'.repeat(8)}z' | xargs cat`);
+    expect(r.status, 'spawn failed').not.toBeNull();
+    // 2.75.0 did not return in 150 s. The bound leaves room for process start.
+    expect(Date.now() - started).toBeLessThan(20_000);
+  });
+});
+
 describe('jail: the dotenv command-line tools and Ruby dotenv (node9Firewall#443)', () => {
   // Through the built CLI, shipped defaults, no approver, the real hook input
   // shape. These reached `.env` with no reader word the jail knew and were

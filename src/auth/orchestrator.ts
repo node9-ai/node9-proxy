@@ -46,6 +46,7 @@ import {
   extractToolDestinations,
   evaluateEgress,
 } from '@node9/policy-engine';
+import { analysisBudgetSpent, endAnalysisBudget } from '@node9/policy-engine';
 import { appendHookDebug, appendLocalAudit, appendToLog, HOOK_DEBUG_LOG } from '../audit';
 import {
   extractArgDestinations,
@@ -470,6 +471,14 @@ export async function authorizeHeadless(
      *  routes it to review like a write or network call. Left undefined (the
      *  agent hook), a namespaced `mcp__*` tool is gated: fw#344. */
     sessionTaintGated?: boolean;
+    /** The subagent making the call (the hook payload's `agent_id`). Subagents
+     *  share their parent's session id; the loop window is kept per agent. */
+    subagentId?: string;
+    /** A second judgement of a call this process already judged (the caller
+     *  started the approval daemon and asks again). The first one put the call
+     *  in the loop window and found no loop; counting it again made one call
+     *  two repeats. */
+    rejudged?: boolean;
   }
 ): Promise<AuthResult> {
   // What every check below reads: safe to walk and to coerce, nothing dropped
@@ -593,6 +602,8 @@ export async function _authorizeHeadlessCore(
     socketActivitySent?: boolean;
     deferReview?: boolean;
     sessionTaintGated?: boolean;
+    subagentId?: string;
+    rejudged?: boolean;
   }
 ): Promise<AuthResult> {
   // Thread the working directory into meta so every audit row written below
@@ -718,7 +729,7 @@ export async function _authorizeHeadlessCore(
   } catch (error) {
     // The hook's outer catch fails open. An operand this analysis cannot
     // evaluate is held for approval instead; legacy path DLP stays in force.
-    // The message never carries the operand (picomatch reports only lengths).
+    // The message never carries the operand.
     try {
       appendToLog(HOOK_DEBUG_LOG, {
         ts: new Date().toISOString(),
@@ -1919,6 +1930,9 @@ export async function _authorizeHeadlessCore(
   const callSpecificReview = (): boolean =>
     fileReview ||
     shellReview ||
+    // The check ran out of time (node9 check's analysis budget): no standing
+    // trust or saved decision answers a call node9 did not finish reading.
+    analysisBudgetSpent() ||
     dlpReviewFlagged ||
     !!appPermReview ||
     !!taintWarning ||
@@ -2033,13 +2047,34 @@ export async function _authorizeHeadlessCore(
     // allow, allow, allow, allow, deny, deny). Egress judges the destination,
     // not the repetition.
     const ld = config.policy.loopDetection;
-    if (ld.enabled && !appPermReview && !taintWarning && !isIgnoredTool(toolName)) {
-      const loopResult = recordAndCheck(toolName, args, ld.threshold, ld.windowSeconds * 1000);
+    if (
+      ld.enabled &&
+      !appPermReview &&
+      !taintWarning &&
+      !isIgnoredTool(toolName) &&
+      !options?.rejudged
+    ) {
+      // Stuck = the same call repeated by THIS agent with nothing new in
+      // between (engine: evaluateStuckLoop). Counting every recurrence in the
+      // window denied ordinary work: a browser agent's fifth argument-less
+      // `browser_snapshot` in two minutes, between navigations and clicks.
+      // Subagents share their parent's session id and run side by side, so
+      // each gets its own window: a sibling's new calls must not hide a stuck
+      // one, and five siblings running one command once each are not a loop.
+      const loopResult = recordAndCheck(
+        toolName,
+        args,
+        ld.threshold,
+        ld.windowSeconds * 1000,
+        meta?.sessionId,
+        options?.subagentId
+      );
       if (loopResult.looping) {
         const reason =
           `It looks like you've called "${toolName}" ${loopResult.count} times with identical arguments ` +
-          `in the last ${ld.windowSeconds}s. Are you stuck? Step back and reconsider your approach — ` +
-          `what are you actually trying to accomplish, and is there a different way to get there?`;
+          `in the last ${ld.windowSeconds}s, with nothing new in between. Are you stuck? Step back and ` +
+          `reconsider your approach: what are you actually trying to accomplish, and is there a ` +
+          `different way to get there?`;
         // Local row only — the outbox shipper delivers it (the old
         // fire-and-forget POST here died with process.exit, which is why
         // loop counts never reached the dashboard).
@@ -2781,6 +2816,8 @@ export async function _authorizeHeadlessCore(
   }
 
   // ── THE MULTI-CHANNEL RACE ENGINE ──────────────────────────────────────────
+  // What follows waits for a person: never part of the analysis budget.
+  endAnalysisBudget();
   const abortController = new AbortController();
   const { signal } = abortController;
   const racePromises: Promise<AuthResult>[] = [];

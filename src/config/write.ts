@@ -16,6 +16,7 @@ import fs from 'fs';
 import path from 'path';
 import os from 'os';
 import { atomicWriteSync } from '../utils/atomic-write';
+import { withFileLock } from '../utils/file-lock';
 import { isV2File, v2ToLegacy, legacyToV2, type LegacyFile } from './v2';
 import type { Verdict } from '@node9/policy-engine';
 import { _resetConfigCache } from './index';
@@ -78,45 +79,10 @@ export function readConfigFileLegacy(filePath: string = globalConfigPath()): Leg
 const LOCK_WAIT_MS = 2000;
 const LOCK_STALE_MS = 10_000;
 
-function sleepSync(ms: number): void {
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-}
-
 /** Take `<file>.lock` (O_EXCL), waiting up to two seconds; a lock older than
  *  ten seconds belongs to a process that died and is taken over. */
 function withLock<T>(filePath: string, fn: () => T): T {
-  const lockPath = `${filePath}.lock`;
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  const deadline = Date.now() + LOCK_WAIT_MS;
-  for (;;) {
-    try {
-      const fd = fs.openSync(lockPath, 'wx');
-      fs.closeSync(fd);
-      break;
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
-      try {
-        if (Date.now() - fs.statSync(lockPath).mtimeMs > LOCK_STALE_MS) {
-          fs.unlinkSync(lockPath);
-          continue;
-        }
-      } catch {
-        continue; // the holder released it between our two calls
-      }
-      if (Date.now() > deadline)
-        throw new Error(`${filePath} is locked by another node9 process; try again.`);
-      sleepSync(20);
-    }
-  }
-  try {
-    return fn();
-  } finally {
-    try {
-      fs.unlinkSync(lockPath);
-    } catch {
-      /* best effort */
-    }
-  }
+  return withFileLock(filePath, fn, { waitMs: LOCK_WAIT_MS, staleMs: LOCK_STALE_MS });
 }
 
 // ── Write ────────────────────────────────────────────────────────────────────

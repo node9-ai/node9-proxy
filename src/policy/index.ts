@@ -51,6 +51,7 @@ import {
   evaluateProtectedFileAccess,
   catalogSettingsFromConfig,
   type PolicyVerdict,
+  analysisBudgetSpent,
 } from '@node9/policy-engine';
 
 export {
@@ -95,7 +96,7 @@ export async function evaluatePolicy(
   const prepared =
     opts?.fileAccess ?? prepareFileAccesses(toolName, args, cwd, inspectionLayers(config.policy));
   const activeEnvironment = getActiveEnvironment(config) ?? undefined;
-  return engineEvaluatePolicy(
+  const verdict = await engineEvaluatePolicy(
     config,
     toolName,
     args,
@@ -123,7 +124,29 @@ export async function evaluatePolicy(
       daemonPid: daemonPidFromFile,
     }
   );
+  // The check ran out of time before it read the whole command (see
+  // beginAnalysisBudget). What it did not read may be anything, the jail's
+  // block among it, so the call is stopped and no person can wave it through:
+  // a review here would turn a credential read the jail would have blocked
+  // into one click (/code-review). Real commands take milliseconds; a command
+  // that needs more than the budget is split into parts. node9Firewall#383.
+  if (analysisBudgetSpent()) return ANALYSIS_BUDGET_BLOCK;
+  return verdict;
 }
+
+/** The verdict for a call whose command node9 did not finish reading. */
+const ANALYSIS_BUDGET_BLOCK: PolicyVerdict = {
+  decision: 'block',
+  blockedByLabel: 'Node9 (AST): block-analysis-budget',
+  reason:
+    'This command took longer to analyse than a check is allowed, so node9 could not read all of what it runs and stopped it. Split it into smaller commands.',
+  ruleDescription:
+    'The command took longer to analyse than a check is allowed, so node9 could not read all of it.',
+  tier: 2,
+  overridable: false,
+  ruleName: 'block-analysis-budget',
+  checkId: 'commands.unanalysable',
+};
 
 /**
  * The pid ~/.node9/daemon.pid names, for commands.node9-disarm: a `kill` of

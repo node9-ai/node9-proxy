@@ -579,3 +579,42 @@ describe('phase 3: a call whose before-run hook never finished', () => {
     expect(r.stdout).toContain('hook-error:no-verdict');
   });
 });
+
+// node9Firewall#383 follow-up: a deeply wrapped command, and the check's time.
+describe('a check node9 cannot finish in time is a review, never a run', () => {
+  it('a 1,500-deep eval chain is decided in seconds, as a review', () => {
+    const t = Date.now();
+    const r = check(claude({ command: 'eval '.repeat(1500) + 'rm -rf ~/' }));
+    // Far inside the agent's 600 s hook timeout, with room for a loaded machine.
+    expect(Date.now() - t).toBeLessThan(300_000);
+    expect(r.status).toBe(0);
+    const out = JSON.parse(r.stdout) as {
+      hookSpecificOutput: { permissionDecision: string; permissionDecisionReason: string };
+    };
+    expect(out.hookSpecificOutput.permissionDecision).toBe('ask');
+  });
+
+  it('a jailed read nested past the limit is asked about, not allowed', () => {
+    const r = check(claude({ command: 'eval '.repeat(30) + 'cat ~/.ssh/id_rsa' }));
+    expect(r.status).toBe(0);
+    expect(r.stdout).toContain('"permissionDecision":"ask"');
+  });
+
+  it('a command node9 could not finish reading in time is stopped, not asked', () => {
+    // A jailed read hidden behind analysis past the budget must not become a
+    // one-click approval (/code-review).
+    const r = check(claude({ command: 'ls -la && git status' }), {
+      NODE9_TEST_ANALYSIS_BUDGET_MS: '1',
+    });
+    expect(r.status).toBe(2);
+    expect(r.stdout).toContain('"decision":"block"');
+    const rows = jsonLines('audit.log');
+    expect(rows.some((x) => x.ruleName === 'block-analysis-budget')).toBe(true);
+  });
+
+  it('the same command within the budget is not touched by it', () => {
+    const r = check(claude({ command: 'ls -la && git status' }));
+    expect(r.status).toBe(0);
+    expect(r.stdout).not.toContain('"permissionDecision":"ask"');
+  });
+});

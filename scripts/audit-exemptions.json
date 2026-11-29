@@ -1,10 +1,10 @@
 {
   "exemptions": [
     {
-      "advisory": "GHSA-fc5q-39xc-vjpf",
+      "advisory": "GHSA-xf29-59h2-f9gj",
       "package": "picomatch",
-      "expires": "2026-12-17",
-      "reason": "ReDoS on repeated extglobs; no patched picomatch exists (all versions <= 4.0.7). node9 compiles agent-controlled patterns but matches them only against its own fixed names and absolute protected paths: no blow-up measured on 2026-11-17. Guarded by packages/policy-engine/src/policy/jail-glob-redos.spec.ts. Remove as soon as picomatch ships a fix."
+      "expires": "2027-02-28",
+      "reason": "CVE-2026-138148: picomatch <= 4.0.7 compiles `**` without dotAll, so a globstar never crosses a line terminator. The fix (micromatch/picomatch#202) is merged upstream but unreleased; 4.0.7 is the latest version. Not reachable in node9: smart-rule globs (matchesGlob / notMatchesGlob) see the argument after every whitespace run is collapsed to one space, measured end to end on 2026-11-28. Every other picomatch call either matches node9's own fixed names, or a miss there is the stricter verdict; the one exception, a rule's `notServer`, is affected only by the bare pattern `**` against a server label holding a line terminator. Guarded by packages/policy-engine/src/rules/glob-line-terminators.spec.ts and src/__tests__/glob-line-terminators.integration.test.ts. Remove when picomatch ships a fixed release and the dependency is bumped."
     }
   ]
 }

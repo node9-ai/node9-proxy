@@ -147,6 +147,97 @@ describe('loop detection — default config (threshold=5, window=120s)', () => {
   });
 });
 
+describe('loop detection: a repeat between new calls (real hook, session id on the payload)', () => {
+  let tmpHome: string;
+
+  beforeEach(() => {
+    tmpHome = makeTempHome({
+      settings: { mode: 'standard', autoStartDaemon: false },
+    });
+  });
+  afterEach(() => cleanupHome(tmpHome));
+
+  const SESSION = '5d022304-0000-4000-8000-000000000001';
+  const call = (tool_name: string, tool_input: object, session_id = SESSION) =>
+    runCheck({ tool_name, tool_input, session_id }, { HOME: tmpHome }, tmpHome);
+
+  it('does not deny a browser agent its snapshots between navigations and clicks', () => {
+    // REGRESSION (2026-11-27, an outside user): nine "Loop Detected" denials
+    // on mcp__playwright__browser_snapshot in one ordinary browsing session.
+    // The snapshot takes no arguments; the fifth in two minutes was denied.
+    const snapshots: RunResult[] = [];
+    for (let i = 0; i < 3; i++) {
+      const nav = call('mcp__playwright__browser_navigate', {
+        url: `https://shop.example/page/${i}`,
+      });
+      snapshots.push(call('mcp__playwright__browser_snapshot', {}));
+      const click = call('mcp__playwright__browser_click', {
+        element: `Result ${i}`,
+        ref: `e${i}`,
+      });
+      snapshots.push(call('mcp__playwright__browser_snapshot', {}));
+      // The calls in between must reach the gate too, or they prove nothing.
+      expect(nav.status).toBe(0);
+      expect(click.status).toBe(0);
+    }
+    expect(snapshots).toHaveLength(6);
+    for (const r of snapshots) {
+      expect(r.stdout).not.toContain('Loop Detected');
+      expect(r.status).toBe(0);
+    }
+  });
+
+  it('still blocks the same snapshot five times with nothing in between', () => {
+    for (let i = 0; i < 4; i++) {
+      expect(call('mcp__playwright__browser_snapshot', {}).status).toBe(0);
+    }
+    const r5 = call('mcp__playwright__browser_snapshot', {});
+    expect(r5.status).toBe(2);
+    const parsed = JSON.parse(r5.stdout.trim());
+    expect(parsed.decision).toBe('block');
+    expect(parsed.reason).toContain('Loop Detected');
+    expect(parsed.reason).toContain('with nothing new in between');
+  });
+
+  it('counts subagents of one session separately (payload agent_id)', () => {
+    // Claude Code subagents send the parent's session_id plus their own
+    // agent_id. Five of them running one command once each are not a loop.
+    const payload = { tool_name: 'bash', tool_input: { command: 'git status' } };
+    for (let i = 0; i < 6; i++) {
+      const r = runCheck(
+        { ...payload, session_id: SESSION, agent_id: `agent-${i}` },
+        { HOME: tmpHome },
+        tmpHome
+      );
+      expect(r.stdout).not.toContain('Loop Detected');
+      expect(r.status).toBe(0);
+    }
+    // One subagent on its own still trips the threshold.
+    let last: RunResult | undefined;
+    for (let i = 0; i < 4; i++) {
+      last = runCheck(
+        { ...payload, session_id: SESSION, agent_id: 'agent-0' },
+        { HOME: tmpHome },
+        tmpHome
+      );
+    }
+    expect(last!.status).toBe(2);
+    expect(JSON.parse(last!.stdout.trim()).reason).toContain('Loop Detected');
+  });
+
+  it('counts two sessions running the same command separately', () => {
+    const payload = { command: 'echo same-in-both' };
+    for (let i = 0; i < 4; i++) {
+      expect(call('bash', payload, 'session-a').status).toBe(0);
+      expect(call('bash', payload, 'session-b').status).toBe(0);
+    }
+    // Eight identical calls on the machine, four in each session.
+    const fifthA = call('bash', payload, 'session-a');
+    expect(fifthA.status).toBe(2);
+    expect(JSON.parse(fifthA.stdout.trim()).reason).toContain('Loop Detected');
+  });
+});
+
 describe('loop detection — disabled via config', () => {
   let tmpHome: string;
 

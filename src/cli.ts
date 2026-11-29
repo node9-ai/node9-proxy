@@ -876,7 +876,10 @@ program
       ) {
         console.error(chalk.cyan('\n🛡️  Node9: Starting approval daemon automatically...'));
         const daemonReady = await autoStartDaemonAndWait();
-        if (daemonReady) result = await authorizeHeadless('shell', { command: fullCommand });
+        if (daemonReady)
+          result = await authorizeHeadless('shell', { command: fullCommand }, undefined, {
+            rejudged: true,
+          });
       }
 
       // Fallback: inline Y/N prompt when no approval channel is available

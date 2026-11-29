@@ -356,7 +356,7 @@ const PRODUCT_CHECKS: readonly CheckDef[] = [
     catches: 'wrappers nested past the depth the shell parser follows',
     values: ALL,
     defaultValue: 'review',
-    legacy: ['review-unanalysable-nesting'],
+    legacy: ['review-unanalysable-nesting', 'block-analysis-budget'],
   },
   {
     id: 'commands.unknown',
@@ -554,7 +554,8 @@ const PRODUCT_CHECKS: readonly CheckDef[] = [
     group: 'behavior',
     owasp: 'ASI08',
     title: 'Runaway loop',
-    catches: 'the same tool call repeated past the threshold inside the window',
+    catches:
+      'the same tool call repeated past the threshold inside the window, with no new call in between',
     values: ['off', 'block'],
     defaultValue: 'block',
     legacy: ['🔄 Loop Detected'],

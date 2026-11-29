@@ -1,5 +1,5 @@
 import type { InspectionInput } from '../shell/tool-input';
-import picomatch from 'picomatch';
+import { braceExpand, compileGlob, compilePathGlob, hasGlobSyntax } from '../shell/glob-match';
 import { checkValue, type CatalogSettings } from '../catalog';
 import { resolveShellInput } from '../shell/tool-input';
 import { collectShellFileAccesses } from '../shell/file-access';
@@ -96,6 +96,31 @@ export function collectFileAccesses(
   return out;
 }
 
+/** An agent-written pattern past the matcher's limits. Caught where the
+ *  verdict is built: an operand that cannot be read is not harmless. */
+class UnreadableGlob extends Error {}
+
+/** Whole-path matcher for an agent-written pattern (the matcher's upper
+ *  bound: true whenever the shell may select the path). */
+function pathMatcher(pattern: string, access: FileAccess): (path: string) => boolean {
+  const dot = access.dotGlob === true;
+  const nocase = access.nocaseGlob === true;
+  const match = compilePathGlob(pattern, { dot, nocase });
+  if (match === null) throw new UnreadableGlob();
+  if (!dot) return match;
+  // find's own pattern: fnmatch reads braces and groups as plain characters,
+  // unless the shell expanded an unquoted one first. Either reading counts
+  // (shell/index.ts findNameReadings).
+  const asFnmatch = compilePathGlob(pattern, { dot, nocase, shell: false });
+  if (asFnmatch === null) throw new UnreadableGlob();
+  return (path) => match(path) || asFnmatch(path);
+}
+
+/** Where the pattern's first glob syntax starts, or -1. */
+function firstMagic(pattern: string): number {
+  return pattern.search(/[*?[{]|[@+!]\(/);
+}
+
 function within(path: string, root: string): boolean {
   return path === root || path.startsWith(root === '/' ? '/' : root + '/');
 }
@@ -118,12 +143,11 @@ function hits(
   if (access.glob) {
     // A shell `*` never selects a dotfile; find's does. A pattern that itself
     // starts a segment with `.` still matches dotfiles either way.
-    const options = { dot: access.dotGlob === true, nonegate: true };
     const pattern = normalizeFilePath(access.glob, access.cwd ?? context.cwd, home);
     // A pattern that is still relative has no working directory to anchor it
     // and cannot select an absolute protected path.
     if (!pattern.startsWith('/') && !pattern.startsWith('~')) return false;
-    const match = picomatch(pattern, options);
+    const match = pathMatcher(pattern, access);
     if ([...paths, ...directories].some((p) => match(p))) return true;
     if (
       access.recursive &&
@@ -140,7 +164,7 @@ function hits(
       const count = root.split('/').length;
       if (
         components.length > count &&
-        picomatch(components.slice(0, count).join('/'), options)(root)
+        pathMatcher(components.slice(0, count).join('/'), access)(root)
       )
         return true;
     }
@@ -155,6 +179,34 @@ function hits(
  * search of the whole home for another name (`find ~ -name node_modules
  * -exec rm -rf {} +`) is not aimed at node9.
  */
+/**
+ * The pattern's leading components name `dir` itself and more follows:
+ * literally (`~/.node9/*`), or by a glob aimed at that name (`~/.node{9,x}/c`,
+ * `~/.@(node9)/c`). A component that selects any name (`~/*` + `/c`, `**`) is
+ * a search, not a pattern aimed at the directory.
+ */
+function patternEnters(pattern: string, dir: string, access: FileAccess): boolean {
+  const options = { dot: access.dotGlob === true, nocase: access.nocaseGlob === true };
+  const words = braceExpand(pattern);
+  if (words === null) throw new UnreadableGlob();
+  const target = dir.split('/');
+  return words.some((word) => {
+    // A pattern with nothing to expand that names the directory itself.
+    if (word === dir) return true;
+    const components = word.split('/');
+    if (components.length <= target.length) return false;
+    return target.every((name, i) => {
+      const component = components[i];
+      if (component === name) return true;
+      if (component === '**' || !hasGlobSyntax(component)) return false;
+      const m = compileGlob(component, options);
+      if (m === null) throw new UnreadableGlob();
+      if (m.surelyMatches('n9-any-name') || m.surelyMatches('.n9-any-name')) return false;
+      return m.mayMatch(name);
+    });
+  });
+}
+
 function hitsNode9Dir(
   access: FileAccess,
   dirs: readonly string[],
@@ -163,9 +215,7 @@ function hitsNode9Dir(
   const home = context.homeDirs?.[0] ?? '~';
   if (access.glob) {
     const pattern = normalizeFilePath(access.glob, access.cwd ?? context.cwd, home);
-    const magic = pattern.search(/[*?[{]/);
-    const literal = magic < 0 ? pattern : pattern.slice(0, pattern.lastIndexOf('/', magic));
-    return dirs.some((d) => within(literal, d));
+    return dirs.some((d) => patternEnters(pattern, d, access));
   }
   const candidates = access.candidates ?? [
     normalizeFilePath(access.path, access.cwd ?? context.cwd, home),
@@ -202,20 +252,22 @@ function hitsSystemDir(
   }
   if (!access.glob) return false;
   const pattern = normalizeFilePath(access.glob, access.cwd ?? context.cwd, home);
-  const magic = pattern.search(/[*?[{]/);
+  const magic = firstMagic(pattern);
   const literal = magic < 0 ? pattern : pattern.slice(0, pattern.lastIndexOf('/', magic) + 1);
   if (literal && exempt(literal.replace(/\/$/, '') || '/')) return false;
   // Inside a system directory: the pattern's leading components select the
   // directory and more follow (`/usr/*/x`, `/**/*.log`). The directory entry
   // itself counts only for a recursive operation (`rm -rf /*`): a file moved
   // into `/` is not a write under /usr.
-  const options = { dot: access.dotGlob === true, nonegate: true };
   const components = pattern.split('/');
   for (const root of dirs) {
     const count = root.split('/').length;
-    if (components.length > count && picomatch(components.slice(0, count).join('/'), options)(root))
+    if (
+      components.length > count &&
+      pathMatcher(components.slice(0, count).join('/'), access)(root)
+    )
       return true;
-    if (access.recursive && picomatch(pattern, options)(root)) return true;
+    if (access.recursive && pathMatcher(pattern, access)(root)) return true;
   }
   return false;
 }
@@ -305,7 +357,7 @@ export function evaluateProtectedFileAccess(
                         ]
                       : null;
     } catch {
-      // picomatch refuses patterns beyond its input limit. An operand the
+      // A pattern past the matcher's limits (UnreadableGlob). An operand the
       // matcher cannot evaluate is not evidence that the target is harmless.
       consider(incompleteFileVerdict(access.operation));
       continue;
