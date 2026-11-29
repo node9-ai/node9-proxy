@@ -474,6 +474,11 @@ export async function authorizeHeadless(
     /** The subagent making the call (the hook payload's `agent_id`). Subagents
      *  share their parent's session id; the loop window is kept per agent. */
     subagentId?: string;
+    /** A second judgement of a call this process already judged (the caller
+     *  started the approval daemon and asks again). The first one put the call
+     *  in the loop window and found no loop; counting it again made one call
+     *  two repeats. */
+    rejudged?: boolean;
   }
 ): Promise<AuthResult> {
   // What every check below reads: safe to walk and to coerce, nothing dropped
@@ -598,6 +603,7 @@ export async function _authorizeHeadlessCore(
     deferReview?: boolean;
     sessionTaintGated?: boolean;
     subagentId?: string;
+    rejudged?: boolean;
   }
 ): Promise<AuthResult> {
   // Thread the working directory into meta so every audit row written below
@@ -2041,7 +2047,13 @@ export async function _authorizeHeadlessCore(
     // allow, allow, allow, allow, deny, deny). Egress judges the destination,
     // not the repetition.
     const ld = config.policy.loopDetection;
-    if (ld.enabled && !appPermReview && !taintWarning && !isIgnoredTool(toolName)) {
+    if (
+      ld.enabled &&
+      !appPermReview &&
+      !taintWarning &&
+      !isIgnoredTool(toolName) &&
+      !options?.rejudged
+    ) {
       // Stuck = the same call repeated by THIS agent with nothing new in
       // between (engine: evaluateStuckLoop). Counting every recurrence in the
       // window denied ordinary work: a browser agent's fifth argument-less

@@ -12,6 +12,8 @@ import path from 'path';
 import os from 'os';
 import { evaluateStuckLoop, type ToolCallRecord } from '@node9/policy-engine';
 import { forecastRun } from './auth/forecast-context';
+import { atomicWriteSync } from './utils/atomic-write';
+import { withFileLock } from './utils/file-lock';
 
 export { computeArgsHash } from '@node9/policy-engine';
 
@@ -20,13 +22,30 @@ function loopStateFile(): string {
   return path.join(os.homedir(), '.node9', 'loop-state.json');
 }
 
+/** A record as the evaluator needs it: anything else in the file is dropped. */
+function isRecord(r: unknown): r is ToolCallRecord {
+  if (!r || typeof r !== 'object') return false;
+  const { t, h, ts, s, n } = r as Record<string, unknown>;
+  return (
+    typeof t === 'string' &&
+    typeof h === 'string' &&
+    typeof ts === 'number' &&
+    Number.isFinite(ts) &&
+    (s === undefined || typeof s === 'string') &&
+    (n === undefined || n === true)
+  );
+}
+
 function readState(): ToolCallRecord[] {
   try {
     if (!fs.existsSync(loopStateFile())) return [];
     const raw = fs.readFileSync(loopStateFile(), 'utf-8');
     const parsed: unknown = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
-    return parsed as ToolCallRecord[];
+    // Entry by entry: one bad entry (`null`, a string) used to make the
+    // evaluator throw on every call, and the fail-open catch below never
+    // rewrote the file, so loop detection stayed off until someone deleted it.
+    return parsed.filter(isRecord);
   } catch {
     // Corrupt file — start fresh (lesson from PR #81)
     return [];
@@ -34,13 +53,18 @@ function readState(): ToolCallRecord[] {
 }
 
 function writeState(records: ToolCallRecord[]): void {
-  const dir = path.dirname(loopStateFile());
-  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-  // Atomic write: write to tmp, rename (pattern from auth/state.ts)
-  const tmpPath = `${loopStateFile()}.${os.hostname()}.${process.pid}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(records));
-  fs.renameSync(tmpPath, loopStateFile());
+  atomicWriteSync(loopStateFile(), JSON.stringify(records));
 }
+
+// Every hook on the machine reads, extends and rewrites the one state file.
+// Unserialised, two hooks finishing in the same instant each wrote back what
+// they had read and one call's record was lost: a missing repeat hides a
+// loop, a missing new call brings another agent one step closer to a block.
+// The section is about a millisecond, so the wait is short; a hook that still
+// cannot get the lock runs without it rather than hold up the agent.
+const LOCK_WAIT_MS = 250;
+const LOCK_STALE_MS = 2_000;
+const LOCK_POLL_MS = 2;
 
 /** Longest scope kept on a record (a session UUID is 36, a subagent id about 20). */
 const SCOPE_MAX = 128;
@@ -76,20 +100,39 @@ export function recordAndCheck(
   subagentId?: string
 ): LoopCheckResult {
   try {
+    const scope = loopScope(sessionId, subagentId);
     // A forecast keeps the window in the replayed session, at the call's clock.
     const forecast = forecastRun();
-    const result = evaluateStuckLoop(
-      forecast ? forecast.session.loopRecords : readState(),
-      tool,
-      args,
-      threshold,
-      windowMs,
-      forecast ? forecast.now : Date.now(),
-      loopScope(sessionId, subagentId)
+    if (forecast) {
+      const r = evaluateStuckLoop(
+        forecast.session.loopRecords,
+        tool,
+        args,
+        threshold,
+        windowMs,
+        forecast.now,
+        scope
+      );
+      forecast.session.loopRecords = r.nextRecords;
+      return { looping: r.looping, count: r.count };
+    }
+    return withFileLock(
+      loopStateFile(),
+      () => {
+        const r = evaluateStuckLoop(
+          readState(),
+          tool,
+          args,
+          threshold,
+          windowMs,
+          Date.now(),
+          scope
+        );
+        writeState(r.nextRecords);
+        return { looping: r.looping, count: r.count };
+      },
+      { waitMs: LOCK_WAIT_MS, staleMs: LOCK_STALE_MS, pollMs: LOCK_POLL_MS, whenBusy: 'run' }
     );
-    if (forecast) forecast.session.loopRecords = result.nextRecords;
-    else writeState(result.nextRecords);
-    return { looping: result.looping, count: result.count };
   } catch {
     // Fail-open: if we can't read/write loop state (mocked fs, permissions,
     // missing directory), skip loop detection rather than blocking the tool call.

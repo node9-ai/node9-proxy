@@ -123,6 +123,49 @@ describe('recordAndCheck', () => {
   });
 });
 
+describe('recordAndCheck: a state file with entries that are not records', () => {
+  const stateFile = () => path.join(tmpHome, '.node9', 'loop-state.json');
+  const validRepeats = (n: number) => {
+    const h = computeArgsHash({ command: 'npm test' });
+    return Array.from({ length: n }, (_, i) => ({ t: 'Bash', h, ts: Date.now() - 1000 + i }));
+  };
+
+  it('keeps counting when the file holds a null entry', () => {
+    // REGRESSION: `[null]` made the evaluator throw on every call. The
+    // fail-open catch returned "no loop" and never rewrote the file, so loop
+    // detection was off on that machine until someone deleted it.
+    fs.writeFileSync(stateFile(), JSON.stringify([null, ...validRepeats(4)]));
+    expect(recordAndCheck('Bash', { command: 'npm test' }, 5, 120_000)).toEqual({
+      looping: true,
+      count: 5,
+    });
+  });
+
+  it('drops every entry that is not a record and rewrites the file without them', () => {
+    const junk = [
+      null,
+      'text',
+      42,
+      [],
+      { t: 'Bash' },
+      { t: 'Bash', h: 'abc', ts: 'yesterday' },
+      { t: 'Bash', h: 'abc', ts: Number.NaN },
+      { t: 7, h: 'abc', ts: Date.now() },
+      { t: 'Bash', h: 'abc', ts: Date.now(), s: { not: 'a string' } },
+    ];
+    fs.writeFileSync(stateFile(), JSON.stringify([...junk, ...validRepeats(2)]));
+    expect(recordAndCheck('Bash', { command: 'npm test' }, 5, 120_000).count).toBe(3);
+    const after = JSON.parse(fs.readFileSync(stateFile(), 'utf-8')) as unknown[];
+    expect(after).toHaveLength(3);
+    for (const r of after) expect(r).toMatchObject({ t: 'Bash', h: expect.any(String) });
+  });
+
+  it('leaves no lock or temp file behind', () => {
+    recordAndCheck('Bash', { command: 'echo hello' }, 5, 120_000);
+    expect(fs.readdirSync(path.join(tmpHome, '.node9'))).toEqual(['loop-state.json']);
+  });
+});
+
 describe('recordAndCheck: a repeat between new calls is not a loop', () => {
   const SESSION = '5d022304-0000-4000-8000-000000000001';
   const check = (tool: string, args: unknown, session = SESSION) =>

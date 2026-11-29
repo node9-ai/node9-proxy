@@ -1754,6 +1754,7 @@ export function registerCheckCommand(program: Command): void {
               const retry = await authorizeHeadless(toolName, toolInput, meta, {
                 cwd: safeCwdForAuth,
                 ...(subagentId && { subagentId }),
+                rejudged: true,
               });
               endAnalysisBudget();
               if (retry.approved) {
