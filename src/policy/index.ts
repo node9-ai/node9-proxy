@@ -51,6 +51,8 @@ import {
   evaluateProtectedFileAccess,
   catalogSettingsFromConfig,
   type PolicyVerdict,
+  analysisBudgetSpent,
+  endAnalysisBudget,
 } from '@node9/policy-engine';
 
 export {
@@ -95,7 +97,7 @@ export async function evaluatePolicy(
   const prepared =
     opts?.fileAccess ?? prepareFileAccesses(toolName, args, cwd, inspectionLayers(config.policy));
   const activeEnvironment = getActiveEnvironment(config) ?? undefined;
-  return engineEvaluatePolicy(
+  const verdict = await engineEvaluatePolicy(
     config,
     toolName,
     args,
@@ -123,7 +125,30 @@ export async function evaluatePolicy(
       daemonPid: daemonPidFromFile,
     }
   );
+  // The check ran out of time before it read the whole command (see
+  // beginAnalysisBudget): what it did not read may be anything, so a verdict
+  // short of a block is a review. node9Firewall#383. The policy is decided
+  // here, so the deadline ends: a person's answer and the audit row's facts
+  // that follow are not analysis.
+  endAnalysisBudget();
+  if (analysisBudgetSpent() && verdict.decision !== 'block' && verdict.decision !== 'review') {
+    return ANALYSIS_BUDGET_REVIEW;
+  }
+  return verdict;
 }
+
+/** The verdict for a call whose command node9 did not finish reading. */
+const ANALYSIS_BUDGET_REVIEW: PolicyVerdict = {
+  decision: 'review',
+  blockedByLabel: 'Node9 (AST): review-analysis-budget',
+  reason:
+    'This command took longer to analyse than a check is allowed, so some of what it runs was not read.',
+  ruleDescription:
+    'The command took longer to analyse than a check is allowed, so node9 did not read all of it. Approve this call explicitly.',
+  tier: 2,
+  ruleName: 'review-analysis-budget',
+  checkId: 'commands.unanalysable',
+};
 
 /**
  * The pid ~/.node9/daemon.pid names, for commands.node9-disarm: a `kill` of

@@ -189,11 +189,45 @@ const AST_CACHE_MAX = 256;
 const astCache = new Map<string, any>();
 const PARSE_FAIL = Symbol('parse-fail');
 
+// The analysis budget of one judged call (node9Firewall#383). The engine is
+// synchronous, so no timer can stop it; every parse checks the deadline
+// instead. Past it a command is not parsed (and the miss is not cached), every
+// later step finishes at once, and the budget is marked spent, which the host
+// turns into a review: a call node9 did not finish reading is asked about,
+// never allowed. Only a caller that judges one call at a time sets a budget
+// (`node9 check`); without one, nothing changes.
+let analysisDeadline: number | null = null;
+let analysisSpent = false;
+
+/** Start the budget for one call: `ms` from now, or none (`null`). */
+export function beginAnalysisBudget(ms: number | null): void {
+  analysisDeadline = ms === null ? null : Date.now() + ms;
+  analysisSpent = false;
+}
+
+/** End the budget's deadline once the call's policy is decided, keeping
+ *  whether it was spent: what runs after (a person's answer, the audit row's
+ *  facts) is not analysis, and must not be cut short by it. */
+export function endAnalysisBudget(): void {
+  analysisDeadline = null;
+}
+
+/** True when a parse was skipped because the budget ran out. */
+export function analysisBudgetSpent(): boolean {
+  return analysisSpent;
+}
+
 // Exported for the sibling detectors (package-install.ts) so they share the
 // cache; the result is a read-only AST or the PARSE_FAIL symbol.
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export function parseShared(command: string): any | typeof PARSE_FAIL {
+  // Checked before the cache too: the budget is the call's whole analysis, and
+  // the walks over a cached tree are part of it.
+  if (analysisDeadline !== null && Date.now() > analysisDeadline) {
+    analysisSpent = true;
+    return PARSE_FAIL;
+  }
   const cached = astCache.get(command);
   if (cached !== undefined) {
     astCache.delete(command);
@@ -411,7 +445,11 @@ function fileAccessViewImpl(command: string): string {
  * rule passes it (node9Firewall#414): a path in a Python string is not shell
  * text, but it is a file the program will open, so the jail must still meet it.
  */
-export function commandReadings(command: string, opts: { codeBodies?: boolean } = {}): string[] {
+export function commandReadings(
+  command: string,
+  opts: { codeBodies?: boolean } = {},
+  depth = 0
+): string[] {
   const r = commandReadingsImpl(command, opts.codeBodies === true);
   const out = new Set([r.posix, r.separator, r.folded]);
   // What a shell's literal `-c` payload (or `eval "..."`) runs is a command of
@@ -420,8 +458,13 @@ export function commandReadings(command: string, opts: { codeBodies?: boolean } 
   // `bash -c 'git push --force'` would otherwise pass review-force-push. The
   // payloads are read from the POSIX reading, after the message-flag strip,
   // so a payload quoted inside a commit message is not resurrected.
-  for (const payload of literalPayloadsOf(r.posix, 0)) {
-    for (const reading of commandReadings(payload, opts)) out.add(reading);
+  // Bounded by MAX_UNWRAP_DEPTH: every level re-parses the rest of the
+  // command. A command nested past it is reviewed by the file walk, which
+  // meets the same wrappers.
+  if (depth < MAX_UNWRAP_DEPTH) {
+    for (const payload of literalPayloadsOf(r.posix, 0)) {
+      for (const reading of commandReadings(payload, opts, depth + 1)) out.add(reading);
+    }
   }
   return [...out];
 }
@@ -3581,6 +3624,16 @@ let currentStmtOffset = Number.MAX_SAFE_INTEGER;
  * payload string, so the memo alone collapses it.
  */
 const PAYLOAD_BUDGET = 256;
+
+/**
+ * How many wrappers deep (`eval`, `sh -c`, `find -exec sh -c`) a command is
+ * unwrapped. One limit for every reader of the nesting: past it the payload is
+ * not read and the walk says so (UNANALYSABLE_NESTING), never nothing. It
+ * also bounds the smart-rule readings, which re-parse the rest of the command
+ * at every level: unbounded, a 1,500-deep chain took longer than the agent's
+ * hook timeout, and the agent then ran it unchecked (node9Firewall#383).
+ */
+export const MAX_UNWRAP_DEPTH = 24;
 let payloadBudget = 0;
 let seenPayloads: Set<string> | null = null;
 
@@ -4915,11 +4968,16 @@ function analyzeFsOperationImpl(command: string, depth = 0): FsOpVerdict | null 
       // "cat KEY" \;` was ALLOW while the same `sh -c` alone blocked
       // (/code-review, stage 6). Each action's payload is re-parsed the same way
       // the command's own payload is, just below.
-      if (depth < 24 && name === 'find') {
+      if (name === 'find') {
         for (const action of findActions(words, 0)) {
           const h = unwrapCommandHead(action);
           const inner = literalShellPayload(action.slice(h), baseWord(action[h]));
           if (inner === null) continue;
+          // Past the limit the action is not read: say so, as for the budget.
+          if (depth >= MAX_UNWRAP_DEPTH) {
+            result = stricter(result, UNANALYSABLE_NESTING);
+            continue;
+          }
           const claim = claimPayload(inner);
           if (claim === 'exhausted') {
             result = stricter(result, UNANALYSABLE_NESTING);
@@ -4932,13 +4990,20 @@ function analyzeFsOperationImpl(command: string, depth = 0): FsOpVerdict | null 
         }
       }
 
-      if (depth < 24) {
+      {
         // No length test here. `payload.length < command.length` looked like a
         // termination proof, but expansion can GROW the payload
         // (`K=KEY; sh -c "cat $K $K"`) and the wrapper then went unread. `depth`
-        // is the bound; the parse cache keys on the command string.
+        // is the bound; the parse cache keys on the command string. A payload
+        // past the bound is not read, and that is a verdict, not silence:
+        // `eval` x25 + `cat ~/.ssh/id_rsa` was ALLOW (node9Firewall#383).
         const payload = literalShellPayload(words, name);
-        const claim = payload === null ? 'seen' : claimPayload(payload);
+        const claim =
+          payload === null
+            ? 'seen'
+            : depth >= MAX_UNWRAP_DEPTH
+              ? 'exhausted'
+              : claimPayload(payload);
         if (claim === 'exhausted') {
           // Keep walking: a block found elsewhere in the same command must still
           // win over this review.

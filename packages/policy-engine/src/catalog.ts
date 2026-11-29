@@ -356,7 +356,7 @@ const PRODUCT_CHECKS: readonly CheckDef[] = [
     catches: 'wrappers nested past the depth the shell parser follows',
     values: ALL,
     defaultValue: 'review',
-    legacy: ['review-unanalysable-nesting'],
+    legacy: ['review-unanalysable-nesting', 'review-analysis-budget'],
   },
   {
     id: 'commands.unknown',

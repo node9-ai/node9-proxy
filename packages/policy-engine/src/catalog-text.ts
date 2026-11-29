@@ -193,7 +193,8 @@ export const CHECK_TEXT: Readonly<Record<string, CheckText>> = {
       'Add words that are dangerous in your environment to the dangerousWords list in the config file.',
   },
   'commands.unanalysable': {
-    plain: 'The command is wrapped so many times that node9 cannot read what it really runs.',
+    plain:
+      'The command is wrapped so many times, or is so long, that node9 cannot read what it really runs in the time a check has.',
     example: 'bash -c "sh -c \\"bash -c ...\\""',
     advice:
       'Fixed at Review for now: a command node9 cannot read is asked about, never allowed silently.',

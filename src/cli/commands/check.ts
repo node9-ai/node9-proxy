@@ -11,6 +11,7 @@ import { authorizeHeadless } from '../../auth/orchestrator';
 import { checkPause } from '../../auth/state';
 import { isDaemonRunning, notifyUserMentions } from '../../auth/daemon';
 import {
+  beginAnalysisBudget,
   extractContentDestinations,
   levelOf,
   catalogSettingsFromConfig,
@@ -529,6 +530,18 @@ function deliverPromptBlock(agent: string, message: string): never {
 
 /** Set once failHook has started: the exit code it decided on (see failHook). */
 let failHookExit: number | null = null;
+
+/**
+ * How long the policy engine may read one call before it stops and asks
+ * (node9Firewall#383). The agent's host gives the whole hook 600 s, and that
+ * time must also cover a person's answer; real commands take milliseconds
+ * (fw#410: 13 ms on average). `NODE9_TEST_ANALYSIS_BUDGET_MS` sets it in tests.
+ */
+const ANALYSIS_BUDGET_MS = 20_000;
+function analysisBudgetMs(): number {
+  const raw = isTestingMode() ? Number(process.env.NODE9_TEST_ANALYSIS_BUDGET_MS) : NaN;
+  return Number.isFinite(raw) && raw > 0 ? raw : ANALYSIS_BUDGET_MS;
+}
 
 /** The call this process is checking, for the last-resort handlers below. */
 let currentCheck: { raw: string; payload: CheckPayload; agentOverride?: string } | null = null;
@@ -1593,6 +1606,8 @@ export function registerCheckCommand(program: Command): void {
             typeof (payload as { agent_id?: unknown }).agent_id === 'string'
               ? (payload as { agent_id: string }).agent_id
               : undefined;
+          // One budget per judged call: this process judges one call.
+          beginAnalysisBudget(analysisBudgetMs());
           const result = await authorizeHeadless(toolName, toolInput, meta, {
             cwd: safeCwdForAuth,
             deferReview: askMode,
@@ -1731,6 +1746,8 @@ export function registerCheckCommand(program: Command): void {
             }
             const daemonReady = await autoStartDaemonAndWait();
             if (daemonReady) {
+              // A fresh budget: the first judgement's included the wait.
+              beginAnalysisBudget(analysisBudgetMs());
               const retry = await authorizeHeadless(toolName, toolInput, meta, {
                 cwd: safeCwdForAuth,
                 ...(subagentId && { subagentId }),

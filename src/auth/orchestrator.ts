@@ -46,6 +46,7 @@ import {
   extractToolDestinations,
   evaluateEgress,
 } from '@node9/policy-engine';
+import { analysisBudgetSpent, endAnalysisBudget } from '@node9/policy-engine';
 import { appendHookDebug, appendLocalAudit, appendToLog, HOOK_DEBUG_LOG } from '../audit';
 import {
   extractArgDestinations,
@@ -1923,6 +1924,9 @@ export async function _authorizeHeadlessCore(
   const callSpecificReview = (): boolean =>
     fileReview ||
     shellReview ||
+    // The check ran out of time (node9 check's analysis budget): no standing
+    // trust or saved decision answers a call node9 did not finish reading.
+    analysisBudgetSpent() ||
     dlpReviewFlagged ||
     !!appPermReview ||
     !!taintWarning ||
@@ -2800,6 +2804,8 @@ export async function _authorizeHeadlessCore(
   }
 
   // ── THE MULTI-CHANNEL RACE ENGINE ──────────────────────────────────────────
+  // What follows waits for a person: never part of the analysis budget.
+  endAnalysisBudget();
   const abortController = new AbortController();
   const { signal } = abortController;
   const racePromises: Promise<AuthResult>[] = [];

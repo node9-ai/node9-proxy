@@ -857,7 +857,11 @@ export const LONG_OUTPUT_THRESHOLD_BYTES = 100 * 1024;
 // which the parser rejects, is respelt before parsing. Agent-written patterns
 // are matched by shell/glob-match.ts instead of picomatch. Histories scanned
 // under v43 re-read.
-export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v44';
+// canonical-v45 (2026-11-29, node9Firewall#383): a command wrapped past 24
+// levels (`eval` x25 + `cat ~/.ssh/id_rsa`) is a review
+// (`review-unanalysable-nesting`), where the walk used to stop reading and
+// report nothing. Histories scanned under v44 re-read.
+export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v45';
 
 // 2026-11-08, hash bumped with NO version bump (node9Firewall#451): dlp/index.ts
 // gained the Inline Secret Assignment pattern. argumentsOnly, which scanArgs
@@ -921,7 +925,7 @@ export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v44';
  * files changed, this hash must change too, and you must consciously
  * decide whether to bump CANONICAL_EXTRACTOR_VERSION."
  */
-export const CANONICAL_EXTRACTOR_HASH = '9cc82fb4f82ec386';
+export const CANONICAL_EXTRACTOR_HASH = 'a39c7ff9d030529d';
 
 // Dedupe key length cap — match what scan.ts:502 uses today.
 const DEDUPE_PREVIEW_LEN = 120;
