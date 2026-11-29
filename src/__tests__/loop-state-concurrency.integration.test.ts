@@ -38,9 +38,15 @@ function runWriter(id: number, startAt: number): Promise<number | null> {
     driver,
     `import { recordAndCheck } from ${JSON.stringify(path.resolve('src/loop-detector.ts'))};
      while (Date.now() < ${startAt}) { /* every writer starts on the same tick */ }
+     // recordAndCheck answers count 0 only when it failed open (a read or
+     // write threw): say how many in the exit code, so a lost record names
+     // its path in the failure.
+     let failedOpen = 0;
      for (let i = 0; i < ${CALLS}; i++) {
-       recordAndCheck('Bash', { command: 'writer ${id} call ' + i }, 5, 600_000, 'session-${id}');
+       const r = recordAndCheck('Bash', { command: 'writer ${id} call ' + i }, 5, 600_000, 'session-${id}');
+       if (r.count === 0) failedOpen++;
      }
+     process.exitCode = failedOpen === 0 ? 0 : 100 + Math.min(failedOpen, 100);
     `
   );
   return new Promise((resolve) => {
@@ -60,6 +66,7 @@ describe('loop-state.json under concurrent hooks', () => {
     const codes = await Promise.all(
       Array.from({ length: WRITERS }, (_, id) => runWriter(id, startAt))
     );
+    // 0 = every call recorded; 100 + n = n calls failed open (a write threw).
     expect(codes).toEqual(Array(WRITERS).fill(0));
 
     const stateFile = path.join(home, '.node9', 'loop-state.json');
