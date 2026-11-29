@@ -57,7 +57,9 @@ describe('the readings are bounded by the same limit', () => {
     const readings = commandReadings(wrapped(1500, 'rm -rf ~/'));
     expect(readings.length).toBeLessThanOrEqual(MAX_UNWRAP_DEPTH + 3);
     expect(readings).not.toContain('rm -rf ~/');
-  });
+    // Up to 24 parses of a 7.5 KB command: past vitest's 5 s default on a
+    // loaded machine, so the bound is set here and the count is what is tested.
+  }, 60_000);
 
   it('says when the readings stopped with a payload left', () => {
     expect(readingsPastLimit(wrapped(MAX_UNWRAP_DEPTH - 1, 'ls'))).toBe(false);

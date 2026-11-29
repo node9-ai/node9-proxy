@@ -10,7 +10,7 @@
 
 import { describe, it, expect } from 'vitest';
 import { evaluatePolicy, type PolicyConfig } from './index';
-import { analyzeFsOperation } from '../shell/index';
+import { analyzeFsOperation, mayChangeDir } from '../shell/index';
 import { collectShellFileAccesses } from '../shell/file-access';
 import projectJail from '../shields/builtin/project-jail.json';
 import type { SmartRule } from '../types';
@@ -362,5 +362,29 @@ describe('names a listing of a credential directory produces', () => {
     const v = await evaluatePolicy(config, 'Bash', { command }, { agent: 'claude' }, {});
     expect(v.decision).toBe('allow');
     expect(v.ruleName).toBe('review-read-unknown-names');
+  });
+});
+
+// CodeQL js/polynomial-redos on the release PR (2026-11-29): the prescreen that
+// asks whether a command changes directory, and the trailing-slash trim of the
+// cwd, were quadratic. A 192 KB command took 13 s in the first alone, and the
+// analysis budget does not cover a regular expression.
+describe('long input stays linear', () => {
+  it('a command that repeats `env ` many times', () => {
+    const command = 'cat README.md; env ' + '\tenv %'.repeat(32_000);
+    const t = Date.now();
+    expect(mayChangeDir(command)).toBe(false);
+    expect(Date.now() - t).toBeLessThan(500);
+  });
+
+  it('a cwd with a long run of slashes', async () => {
+    const t = Date.now();
+    await G('cat README.md', '/' + '/'.repeat(192_000) + 'x');
+    expect(Date.now() - t).toBeLessThan(3_000);
+  });
+
+  it('env -C is still read after the split', async () => {
+    expect(await G('env FOO=1 -C ~/.ssh cat id_rsa')).toBe('block');
+    expect(await G('env\t--chdir=/home/u/.ssh cat id_rsa')).toBe('block');
   });
 });

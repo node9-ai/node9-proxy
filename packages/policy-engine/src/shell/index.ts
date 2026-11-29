@@ -4612,7 +4612,7 @@ function analyzeFsOperationIn(command: string, cwd?: string): FsOpVerdict | null
 /** An absolute directory every file in which the jail holds (`~/.ssh`, `~/.aws`). */
 function isCredentialDir(cwd: string): boolean {
   if (!/^(?:\/|[A-Za-z]:[/\\])/.test(cwd)) return false;
-  return matchSensitivePath(`${cwd.replace(/\\/g, '/').replace(/\/+$/, '')}/n9-any-name`) !== null;
+  return matchSensitivePath(`${trimTrailingSlashes(cwd.replace(/\\/g, '/'))}/n9-any-name`) !== null;
 }
 
 function analyzeCommandFs(command: string): FsOpVerdict | null {
@@ -4669,7 +4669,7 @@ function analyzeCommandFs(command: string): FsOpVerdict | null {
   // not hide a block inside the script.
   // A command that changes directory is read by that walk too: `cd ~/.ssh &&
   // cat id_rsa` names the key relative to a directory only the walk tracks.
-  const changesDir = CHANGES_DIR_RE.test(command) || CHANGES_DIR_RE.test(normalized);
+  const changesDir = mayChangeDir(command) || mayChangeDir(normalized);
   const own = analyzeFsOperationImpl(command);
   const direct =
     (stdinShell || changesDir) && own?.verdict !== 'block'
@@ -5637,7 +5637,17 @@ const feedsShellStdin = (command: string): boolean =>
  * directory each read happens in. A quote or a backtick before the word
  * counts: `sh -c 'cd ~/.ssh && cat id_rsa'` opens its payload with it.
  */
-const CHANGES_DIR_RE = /(?:^|[\s;&|({'"`])(?:(?:cd|pushd)\s|env\s(?:[^;&|\n]*?\s)?(?:-C|--chdir))/;
+const CD_WORD_RE = /(?:^|[\s;&|({'"`])(?:cd|pushd)\s/;
+// `env -C DIR` / `env --chdir`: the word and the flag are tested apart. One
+// pattern spanning both (`env\s[^;&|\n]*?\s-C`) is quadratic on a command
+// that repeats `env ` many times (CodeQL js/polynomial-redos: 192 KB took
+// 13 s, outside the analysis budget). Apart they over-approximate, which only
+// sends more commands to the structural walk.
+const ENV_WORD_RE = /(?:^|[\s;&|({'"`])env\s/;
+const CHDIR_FLAG_RE = /\s(?:-C|--chdir)/;
+export function mayChangeDir(command: string): boolean {
+  return CD_WORD_RE.test(command) || (ENV_WORD_RE.test(command) && CHDIR_FLAG_RE.test(command));
+}
 
 /** `source FILE` / `. FILE`: no reader word, so the prescreen needs this. */
 const SOURCES_FILE_RE = /(?:^|[;&|(\s])(?:source|\.)\s/;
