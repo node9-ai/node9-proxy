@@ -4,10 +4,16 @@
 // a missing new call leaves another agent's count one step closer to a block.
 //
 // Real processes, because the failure only exists between processes. Four
-// writers start on the same clock tick and record 60 distinct calls each; every
-// one of the 240 must be in the file afterwards. On the code before the lock
-// this loses records on every run (measured three times: the first writer kept
-// 11, 25 and 36 of its 60).
+// writers start on the same clock tick and record 60 distinct calls each.
+// What must hold: every call a writer reports as recorded is in the file
+// afterwards. On the code before the lock this lost records on every run
+// (measured three times: the first writer kept 11, 25 and 36 of its 60).
+//
+// A writer that cannot get the lock in time judges its call and writes nothing
+// (recorded: false); it must never write without the lock. Writing anyway is
+// what lost a record on Windows CI: there a sleeping waiter wakes on a ~15 ms
+// timer, the holder takes the lock again first, and a writer that gave up
+// waiting overwrote the holder's records (1 and 2 of 60 lost, 2026-11-29).
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { spawn } from 'child_process';
@@ -32,21 +38,31 @@ afterEach(() => {
 const WRITERS = 4;
 const CALLS = 60;
 
-function runWriter(id: number, startAt: number): Promise<number | null> {
+interface WriterStats {
+  recorded: number;
+  skipped: number;
+  failedOpen: number;
+}
+
+function runWriter(
+  id: number,
+  startAt: number
+): Promise<{ code: number | null; stats?: WriterStats }> {
   const driver = path.join(home, `driver-${id}.ts`);
+  const statsFile = path.join(home, `stats-${id}.json`);
   fs.writeFileSync(
     driver,
-    `import { recordAndCheck } from ${JSON.stringify(path.resolve('src/loop-detector.ts'))};
+    `import fs from 'fs';
+     import { recordAndCheck } from ${JSON.stringify(path.resolve('src/loop-detector.ts'))};
      while (Date.now() < ${startAt}) { /* every writer starts on the same tick */ }
-     // recordAndCheck answers count 0 only when it failed open (a read or
-     // write threw): say how many in the exit code, so a lost record names
-     // its path in the failure.
-     let failedOpen = 0;
+     const stats = { recorded: 0, skipped: 0, failedOpen: 0 };
      for (let i = 0; i < ${CALLS}; i++) {
        const r = recordAndCheck('Bash', { command: 'writer ${id} call ' + i }, 5, 600_000, 'session-${id}');
-       if (r.count === 0) failedOpen++;
+       if (r.recorded) stats.recorded++;
+       else if (r.count === 0) stats.failedOpen++; // a read or write threw
+       else stats.skipped++; // lock not taken in time: judged, not written
      }
-     process.exitCode = failedOpen === 0 ? 0 : 100 + Math.min(failedOpen, 100);
+     fs.writeFileSync(${JSON.stringify(statsFile)}, JSON.stringify(stats));
     `
   );
   return new Promise((resolve) => {
@@ -54,27 +70,47 @@ function runWriter(id: number, startAt: number): Promise<number | null> {
       env: { ...process.env, HOME: home, USERPROFILE: home },
       stdio: 'ignore',
     });
-    child.on('exit', (code) => resolve(code));
-    child.on('error', () => resolve(null));
+    const done = (code: number | null) => {
+      let stats: WriterStats | undefined;
+      try {
+        stats = JSON.parse(fs.readFileSync(statsFile, 'utf-8')) as WriterStats;
+      } catch {
+        /* the writer died before it wrote them */
+      }
+      resolve({ code, stats });
+    };
+    child.on('exit', done);
+    child.on('error', () => done(null));
   });
 }
 
 describe('loop-state.json under concurrent hooks', () => {
-  it('keeps every record when four processes write at once', async () => {
+  it('keeps every record a writer recorded when four processes write at once', async () => {
     // Late enough for every tsx child to be loaded and waiting.
     const startAt = Date.now() + 6000;
-    const codes = await Promise.all(
+    const results = await Promise.all(
       Array.from({ length: WRITERS }, (_, id) => runWriter(id, startAt))
     );
-    // 0 = every call recorded; 100 + n = n calls failed open (a write threw).
-    expect(codes).toEqual(Array(WRITERS).fill(0));
+    expect(results.map((r) => r.code)).toEqual(Array(WRITERS).fill(0));
+    const stats = results.map((r) => r.stats!);
+    for (const s of stats) {
+      expect(s).toBeDefined();
+      expect(s.recorded + s.skipped + s.failedOpen).toBe(CALLS);
+    }
+    // No call failed open (a read or write that threw).
+    expect(stats.map((s) => s.failedOpen)).toEqual(Array(WRITERS).fill(0));
 
     const stateFile = path.join(home, '.node9', 'loop-state.json');
     const records = JSON.parse(fs.readFileSync(stateFile, 'utf-8')) as Array<{ s?: string }>;
-    for (let id = 0; id < WRITERS; id++) {
-      expect(records.filter((r) => r.s === `session-${id}`)).toHaveLength(CALLS);
-    }
-    expect(records).toHaveLength(WRITERS * CALLS);
+    // The property: a recorded call is never lost to another writer.
+    const inFile = Array.from(
+      { length: WRITERS },
+      (_, id) => records.filter((r) => r.s === `session-${id}`).length
+    );
+    expect(inFile).toEqual(stats.map((s) => s.recorded));
+    expect(records).toHaveLength(stats.reduce((n, s) => n + s.recorded, 0));
+    // The lock is not just refusing everyone: most calls get through it.
+    expect(stats.reduce((n, s) => n + s.recorded, 0)).toBeGreaterThanOrEqual(CALLS);
     // Nothing left behind: no lock, no temp file.
     expect(fs.readdirSync(path.join(home, '.node9'))).toEqual(['loop-state.json']);
   }, 60_000);

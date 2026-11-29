@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
@@ -138,6 +138,7 @@ describe('recordAndCheck: a state file with entries that are not records', () =>
     expect(recordAndCheck('Bash', { command: 'npm test' }, 5, 120_000)).toEqual({
       looping: true,
       count: 5,
+      recorded: true,
     });
   });
 
@@ -163,6 +164,50 @@ describe('recordAndCheck: a state file with entries that are not records', () =>
   it('leaves no lock or temp file behind', () => {
     recordAndCheck('Bash', { command: 'echo hello' }, 5, 120_000);
     expect(fs.readdirSync(path.join(tmpHome, '.node9'))).toEqual(['loop-state.json']);
+  });
+});
+
+describe('recordAndCheck: never writes without the lock', () => {
+  const stateFile = () => path.join(tmpHome, '.node9', 'loop-state.json');
+
+  it('judges on the file as it stands and leaves it alone when another hook holds the lock', () => {
+    const h = computeArgsHash({ command: 'npm test' });
+    const others = Array.from({ length: 4 }, (_, i) => ({
+      t: 'Bash',
+      h,
+      ts: Date.now() - 1000 + i,
+      s: 'other-agent',
+    }));
+    fs.writeFileSync(stateFile(), JSON.stringify(others));
+    fs.writeFileSync(`${stateFile()}.lock`, ''); // held by another hook
+    const before = fs.readFileSync(stateFile(), 'utf-8');
+    const r = recordAndCheck('Bash', { command: 'npm test' }, 5, 120_000, 'other-agent');
+    // Judged with the file's four repeats plus this call: a loop, not written.
+    expect(r).toEqual({ looping: true, count: 5, recorded: false });
+    expect(fs.readFileSync(stateFile(), 'utf-8')).toBe(before);
+  }, 10_000);
+
+  it('does not replace the file when it exists but cannot be read', () => {
+    // Read as empty, the write after it would keep only this one call.
+    fs.writeFileSync(stateFile(), JSON.stringify([{ t: 'Bash', h: 'x', ts: Date.now() }]));
+    const realRead = fs.readFileSync;
+    const spy = vi.spyOn(fs, 'readFileSync').mockImplementation(((
+      ...a: Parameters<typeof fs.readFileSync>
+    ) => {
+      if (String(a[0]) === stateFile())
+        throw Object.assign(new Error('EIO: i/o error'), { code: 'EIO' });
+      return realRead(...a);
+    }) as typeof fs.readFileSync);
+    try {
+      expect(recordAndCheck('Bash', { command: 'echo hello' }, 5, 120_000)).toEqual({
+        looping: false,
+        count: 0,
+        recorded: false,
+      });
+    } finally {
+      spy.mockRestore();
+    }
+    expect(JSON.parse(fs.readFileSync(stateFile(), 'utf-8'))).toHaveLength(1);
   });
 });
 
@@ -213,21 +258,22 @@ describe('recordAndCheck: a repeat between new calls is not a loop', () => {
       last = check('Bash', { command: 'npm test' }, 'stuck');
       check('Bash', { command: `work ${i}` }, 'busy');
     }
-    expect(last).toEqual({ looping: true, count: 5 });
+    expect(last).toEqual({ looping: true, count: 5, recorded: true });
   });
 
   it('counts each subagent of a session on its own', () => {
     const run = (subagent?: string) =>
       recordAndCheck('Bash', { command: 'git status' }, 5, 120_000, SESSION, subagent);
     // Five siblings, one call each, plus the parent: nobody is stuck.
-    for (let i = 0; i < 5; i++) expect(run(`agent-${i}`)).toEqual({ looping: false, count: 1 });
-    expect(run()).toEqual({ looping: false, count: 1 });
+    for (let i = 0; i < 5; i++)
+      expect(run(`agent-${i}`)).toEqual({ looping: false, count: 1, recorded: true });
+    expect(run()).toEqual({ looping: false, count: 1, recorded: true });
     // A sibling's new call does not reset another subagent's count.
     for (let i = 0; i < 3; i++) {
       run('agent-0');
       recordAndCheck('Bash', { command: `work ${i}` }, 5, 120_000, SESSION, 'agent-1');
     }
-    expect(run('agent-0')).toEqual({ looping: true, count: 5 });
+    expect(run('agent-0')).toEqual({ looping: true, count: 5, recorded: true });
   });
 
   it('ignores an id that is not a string', () => {
@@ -237,6 +283,7 @@ describe('recordAndCheck: a repeat between new calls is not a loop', () => {
     expect(recordAndCheck('Bash', { command: 'x' }, 5, 120_000)).toEqual({
       looping: true,
       count: 5,
+      recorded: true,
     });
   });
 
@@ -257,6 +304,7 @@ describe('recordAndCheck: a repeat between new calls is not a loop', () => {
     expect(recordAndCheck('Bash', { command: 'npm test' }, 5, 120_000)).toEqual({
       looping: true,
       count: 5,
+      recorded: true,
     });
   });
 });

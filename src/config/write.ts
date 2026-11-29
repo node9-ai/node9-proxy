@@ -82,11 +82,7 @@ const LOCK_STALE_MS = 10_000;
 /** Take `<file>.lock` (O_EXCL), waiting up to two seconds; a lock older than
  *  ten seconds belongs to a process that died and is taken over. */
 function withLock<T>(filePath: string, fn: () => T): T {
-  return withFileLock(filePath, fn, {
-    waitMs: LOCK_WAIT_MS,
-    staleMs: LOCK_STALE_MS,
-    whenBusy: 'throw',
-  });
+  return withFileLock(filePath, fn, { waitMs: LOCK_WAIT_MS, staleMs: LOCK_STALE_MS });
 }
 
 // ── Write ────────────────────────────────────────────────────────────────────

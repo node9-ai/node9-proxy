@@ -8,11 +8,6 @@ export interface FileLockOptions {
   staleMs: number;
   /** Pause between attempts. */
   pollMs?: number;
-  /**
-   * When the lock cannot be taken in time: `throw` (a writer that must not run
-   * unserialised) or `run` (a hot path that would rather race than wait).
-   */
-  whenBusy: 'throw' | 'run';
 }
 
 function sleepSync(ms: number): void {
@@ -36,41 +31,46 @@ export function isTransientWindowsLockError(err: unknown): boolean {
 /** How long the release keeps retrying a lock Windows will not delete yet. */
 const RELEASE_RETRY_MS = 250;
 
+/** What `tryWithFileLock` reports: the function's value, or why it did not run. */
+export type FileLockOutcome<T> =
+  { taken: true; value: T } | { taken: false; reason: 'busy' | 'error'; error?: unknown };
+
 /**
  * Run `fn` holding `<file>.lock` (O_EXCL), so a read-modify-write of `file`
  * is serialised across processes. The lock is a file because the writers are
  * separate short-lived processes (hooks, CLI commands) with nothing else in
  * common.
+ *
+ * `fn` runs ONLY with the lock held. When the lock cannot be taken (another
+ * process holds it past `waitMs`, or it cannot be created at all) the outcome
+ * says so and `fn` does not run: running it anyway, as this helper once could,
+ * let a writer overwrite the holder's records (seen on Windows CI, where the
+ * holder re-took the lock before a sleeping waiter woke). An error thrown by
+ * `fn` itself propagates.
  */
-export function withFileLock<T>(filePath: string, fn: () => T, options: FileLockOptions): T {
+export function tryWithFileLock<T>(
+  filePath: string,
+  fn: () => T,
+  options: FileLockOptions
+): FileLockOutcome<T> {
   const lockPath = `${filePath}.lock`;
   const deadline = Date.now() + options.waitMs;
-  // Not taken: run without it, or refuse. Every way out of the loop below
-  // goes through here or holds the lock, so the wait is bounded by `waitMs`.
-  const notTaken = (err: unknown): boolean => {
-    if (options.whenBusy === 'run') return false;
-    throw err;
-  };
   try {
     fs.mkdirSync(path.dirname(filePath), { recursive: true });
   } catch {
     /* the open below reports it */
   }
-  let held = false;
   for (;;) {
     try {
       fs.closeSync(fs.openSync(lockPath, 'wx'));
-      held = true;
       break;
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code;
       if (code !== 'EEXIST' && !isTransientWindowsLockError(err)) {
-        held = notTaken(err);
-        break;
+        return { taken: false, reason: 'error', error: err };
       }
       // A lock being released (Windows: still delete pending) is a lock
-      // somebody holds: wait for it. Running without it here let two
-      // processes into the section at once on Windows (2 of 60 records lost).
+      // somebody holds: wait for it.
       let stale = false;
       try {
         stale = Date.now() - fs.statSync(lockPath).mtimeMs > options.staleMs;
@@ -85,18 +85,26 @@ export function withFileLock<T>(filePath: string, fn: () => T, options: FileLock
           /* another waiter took it over first */
         }
       }
-      if (Date.now() > deadline) {
-        held = notTaken(new Error(`${filePath} is locked by another node9 process; try again.`));
-        break;
-      }
+      if (Date.now() > deadline) return { taken: false, reason: 'busy' };
       sleepSync(options.pollMs ?? 20);
     }
   }
   try {
-    return fn();
+    return { taken: true, value: fn() };
   } finally {
-    if (held) releaseLock(lockPath);
+    releaseLock(lockPath);
   }
+}
+
+/**
+ * `tryWithFileLock` for a writer that must not run unserialised: a lock that
+ * cannot be taken is an error.
+ */
+export function withFileLock<T>(filePath: string, fn: () => T, options: FileLockOptions): T {
+  const outcome = tryWithFileLock(filePath, fn, options);
+  if (outcome.taken) return outcome.value;
+  if (outcome.reason === 'error') throw outcome.error;
+  throw new Error(`${filePath} is locked by another node9 process; try again.`);
 }
 
 /**
