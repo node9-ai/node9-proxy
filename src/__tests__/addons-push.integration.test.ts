@@ -47,6 +47,10 @@ function run(home: string, apiUrl: string): Promise<{ code: number | null; out: 
     ...(process.env as Record<string, string>),
     HOME: home,
     USERPROFILE: home,
+    // Windows: the AI tools scan reads the profile folders under these, so
+    // they point into the temp home, not the runner's own.
+    LOCALAPPDATA: path.join(home, 'AppData', 'Local'),
+    APPDATA: path.join(home, 'AppData', 'Roaming'),
     NODE9_API_KEY: 'n9_test_key',
     NODE9_API_URL: apiUrl,
     NODE9_NO_AUTO_DAEMON: '1',

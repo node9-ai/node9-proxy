@@ -82,6 +82,12 @@ function chromeExt(
 
 const id32 = (c: string) => c.repeat(32);
 
+/** Tests that act out a POSIX machine with this host's paths: on a Windows
+ *  host the paths hold a drive colon (the POSIX PATH separator), the mode
+ *  bits do not exist and O_NOFOLLOW is not available. The Windows layout has
+ *  its own tests. */
+const onPosix = process.platform === 'win32' ? it.skip : it;
+
 describe('collectAiTools: desktop apps', () => {
   it('finds a Linux launcher, also a snap one and a flatpak one, once', () => {
     const h = home();
@@ -142,7 +148,7 @@ describe('collectAiTools: desktop apps', () => {
 });
 
 describe('collectAiTools: command-line tools and local models', () => {
-  it('finds a binary in a PATH folder and in ~/.local/bin, which a service PATH lacks', () => {
+  onPosix('finds a binary in a PATH folder and in ~/.local/bin, which a service PATH lacks', () => {
     const h = home();
     const bin = path.join(h, 'tools');
     exe(path.join(bin, 'coder-ai'));
@@ -158,7 +164,7 @@ describe('collectAiTools: command-line tools and local models', () => {
     ).toEqual(['coder-cli']);
   });
 
-  it('does not take a folder or a file that cannot run for a command', () => {
+  onPosix('does not take a folder or a file that cannot run for a command', () => {
     const h = home();
     const bin = path.join(h, 'tools');
     fs.mkdirSync(path.join(bin, 'coder-ai'), { recursive: true });
@@ -287,7 +293,7 @@ describe('collectAiTools: editor extensions', () => {
     expect(collectAiTools(h, {}, 'linux', opts(h)).tools).toEqual([]);
   });
 
-  it('does not follow a manifest that is a symlink', () => {
+  onPosix('does not follow a manifest that is a symlink', () => {
     const h = home();
     const target = path.join(h, 'elsewhere.json');
     write(target, JSON.stringify({ name: 'Linked', host_permissions: ['https://claude.ai/*'] }));
@@ -587,7 +593,7 @@ describe('the add-ons report', () => {
     const { report } = await collectAddonsAndMcpIndex(
       h,
       { PATH: '' },
-      { lookupsAllowed: false, aiTools: { root: h, catalog: CATALOG } }
+      { lookupsAllowed: false, aiTools: { root: h, catalog: CATALOG, platform: 'linux' } }
     );
     expect(report.tools).toEqual([
       { id: 'coder-cli', kind: 'agent', name: 'Coder CLI', where: ['path'] },
