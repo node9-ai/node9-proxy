@@ -461,3 +461,93 @@ describe('S6 review: cost', () => {
     expect(performance.now() - t0).toBeLessThan(1500);
   });
 });
+
+// A second independent review, of the released-to-dev version (2026-11-30).
+describe('second review', () => {
+  const gate = (...script: string[]) => signals(mentionWorkflow([...LOAD_LIST, ...script]));
+
+  it('a reusable workflow: the merged test is not a gate (the caller may be a review)', () => {
+    const wf = mergedWorkflow('github.event.pull_request.merged == true').replace(
+      /on:\n[\s\S]*?permissions:/,
+      'on:\n  workflow_call:\npermissions:'
+    );
+    const gated = mergedWorkflow('github.event.pull_request.merged == true');
+    expect(worst(wf)).toBeGreaterThan(worst(gated));
+  });
+
+  it('a scalar `types: edited` is read as that type', () => {
+    expect(
+      worst(mergedWorkflow('github.event.pull_request.merged == true', 'edited'))
+    ).toBeGreaterThanOrEqual(SEVERITY_RANK.high);
+  });
+
+  it('a list split from the comment body is the stranger’s', () => {
+    expect(
+      signals(
+        mentionWorkflow([
+          "const allowed = context.payload.comment.body.split(' ');",
+          'const who = context.payload.comment.user.login;',
+          'return { qualifiedMention: allowed.includes(who) };',
+        ])
+      )
+    ).toMatch(NO_GATE);
+  });
+
+  it('`if (list.includes(who)) core.setFailed(…)` is a block list, whatever the name', () => {
+    expect(
+      gate(
+        'const who = context.payload.comment.user.login;',
+        "if (allowedUsers.includes(who)) core.setFailed('bots skip');",
+        'return { qualifiedMention: true };'
+      )
+    ).toMatch(NO_GATE);
+  });
+
+  it('a returned verdict that is a hard-coded yes', () => {
+    expect(
+      gate(
+        'const who = context.payload.comment.user.login;',
+        'const ok = allowedUsers.includes(who);',
+        'return { qualifiedMention: true, note: ok };'
+      )
+    ).toMatch(NO_GATE);
+  });
+
+  it('a prototype name in place of the item does not throw away the file', () => {
+    const r = scan(
+      mentionWorkflow([
+        ...LOAD_LIST,
+        "if (context.eventName === 'issues') {",
+        '  return { qualifiedMention: allowedUsers.includes(x.constructor.user.login) };',
+        '}',
+      ])
+    );
+    expect(r.notes.join(' ')).not.toMatch(/degraded|INCOMPLETE/i);
+    expect(r.findings.length).toBeGreaterThan(0);
+  });
+
+  it("an issues-only workflow that checks the issue's author is gated", () => {
+    const wf = mentionWorkflow([
+      ...LOAD_LIST,
+      "if (!allowedUsers.includes(context.payload.issue.user.login)) core.setFailed('no');",
+      'return { qualifiedMention: true };',
+    ]).replace(
+      '  issues:\n    types: [opened, edited]\n  issue_comment:\n    types: [created, edited]',
+      '  issues:\n    types: [opened]'
+    );
+    expect(signals(wf)).not.toMatch(NO_GATE);
+  });
+
+  it('many alias calls after a long run of `return` lines stay fast', () => {
+    const script = [
+      "const allowed = ['a'];",
+      'const who = context.payload.comment.user.login;',
+      ...Array.from({ length: 1000 }, () => 'return a'),
+      ';',
+      ...Array.from({ length: 300 }, () => 'const ok = allowed.includes(who)'),
+    ];
+    const t0 = performance.now();
+    scan(mentionWorkflow(script));
+    expect(performance.now() - t0).toBeLessThan(1500);
+  });
+});

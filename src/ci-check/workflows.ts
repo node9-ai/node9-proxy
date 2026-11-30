@@ -178,9 +178,10 @@ function onObject(wf: Workflow, raw: Record<string, unknown>): Record<string, un
     Record<string, unknown> | undefined;
 }
 function activityTypes(node: unknown): string[] {
-  return node && Array.isArray((node as { types?: unknown }).types)
-    ? (node as { types: unknown[] }).types.map(String)
-    : [];
+  const t = node && typeof node === 'object' ? (node as { types?: unknown }).types : undefined;
+  // A scalar `types: edited` is one type (second S6/S7 review), not the default set.
+  if (typeof t === 'string') return [t];
+  return Array.isArray(t) ? t.map(String) : [];
 }
 /** Can an anonymous outsider fire this single trigger key? Honours `types:`. */
 function keyStrangerFirable(on: Record<string, unknown>, key: string): boolean {
@@ -1462,7 +1463,9 @@ function mergedAtom(t: string): boolean {
   return !CHAINED_COMPARE_RE.test(m) && MERGED_GATE_RE.test(m);
 }
 // Events whose payload carries a pull request (review events included: they may carry `merged`).
+// A reusable workflow sees its caller's payload, so `workflow_call` may carry one too.
 const PR_PAYLOAD_EVENTS = new Set([
+  'workflow_call',
   'pull_request',
   'pull_request_target',
   'pull_request_review',
@@ -1475,10 +1478,11 @@ const MERGED_SAFE_TYPES = new Set(['opened', 'synchronize', 'reopened', 'closed'
 
 /** S7: the merged test holds only when every pull request trigger is limited to the safe types
  *  (no `types:` means the default opened/synchronize/reopened) and no review event can start the
- *  workflow. */
+ *  workflow. A reusable workflow (`workflow_call`) runs on its caller's event, which may be a
+ *  review or an `edited` merged pull request: not credited (second review). */
 function mergedHolds(on: unknown, keys: string[]): boolean {
   const lower = keys.map((k) => k.toLowerCase());
-  if (lower.some((k) => k.startsWith('pull_request_review'))) return false;
+  if (lower.some((k) => k.startsWith('pull_request_review') || k === 'workflow_call')) return false;
   if (!on || typeof on !== 'object' || Array.isArray(on)) return true; // list form: default types
   const obj = on as Record<string, unknown>;
   return ['pull_request', 'pull_request_target'].every(
@@ -1740,7 +1744,8 @@ const ASSIGNEE_GATE_RE = /assignee\.login\s*==|event\.assignee\b/i;
 // so `merged == true` keeps strangers out; the author can close their own pull request, so
 // `merged == false`, `!= true` and `!merged` admit them and are not matched (a `!` is a `not`
 // node, which is never a gate). On an event with no pull request GitHub reads `null == true`,
-// which is false. Tested on the masked atom: `'true'` survives masking (it is compared). Whole
+// which is false. Tested on the masked atom: `'true'` survives masking (it is compared); in GitHub
+// expressions `true == 'true'` is false, so that spelling never runs the job at all. Whole
 // atom only: inside `toJSON(…)` or a chained comparison it means something else. Credited only
 // where no stranger can fire an event on a merged pull request (LabelConfig.merged).
 const MERGED_GATE_RE = /^github\.event\.pull_request\.merged(?:\s*==\s*(?:true|'true'))?$/i;
@@ -1927,7 +1932,7 @@ function jobFailsForOutsiders(job: Job, wf: Workflow, raw: Record<string, unknow
     if (code.length > 200_000 || !FAILING_STEP_RE.test(code)) continue;
     const checks =
       isMembershipCheck(code) ||
-      allowListTrusted(code, steps, i) ||
+      allowListTrusted(code, steps, i, triggerKeys(wf, raw)) ||
       (ASSOCIATION_REF_RE.test(code + ' ' + str(st.env)) && TRUSTED_ROLE_RE.test(code));
     if (!checks) continue;
     // A permission-level lookup gates only when the level is compared: `... /permission || exit 1`
@@ -1980,20 +1985,23 @@ const BLOCK_LIST_NAME_RE = /block|deny|ban|spam|abuse|exclu|ignore/i;
  *  actorAliases. S6 review: an item's author (`issue.user.login`, `pull_request.user.login`) is
  *  the actor only on that item's own event. On a comment it is whoever opened the issue, so a
  *  stranger commenting on a maintainer's issue passed an allowlist of authors. */
-function scriptAllowsByActor(code: string): boolean {
+function scriptAllowsByActor(code: string, keys: string[] = []): boolean {
   if (code.length > 200_000) return false;
   for (const m of code.matchAll(ACTOR_ALLOWLIST_G)) {
     const at = m.index ?? 0;
-    if (!authorIsActor(code, m[0], at)) continue;
+    if (!authorIsActor(code, m[0], at, keys)) continue;
     if (admitsAt(code, at, m[0].startsWith('.includes'))) return true;
   }
-  // The alias reading is the costly part: bounded harder than the direct forms.
+  // The alias reading is the costly part: bounded harder than the direct forms, and at most
+  // ALIAS_MATCHES_MAX calls are judged (each judgement reads the whole script).
   if (code.length > ALIAS_CODE_MAX) return false;
-  const aliases = actorAliases(code);
+  const aliases = actorAliases(code, keys);
   if (aliases.size === 0) return false;
+  let judged = 0;
   for (const m of code.matchAll(INCLUDES_IDENT_G)) {
     const at = m.index ?? 0;
     if (!aliases.has(m[1])) continue;
+    if (++judged > ALIAS_MATCHES_MAX) break;
     if (!listIsArray(code, at) || !resultReachesVerdict(code, at)) continue;
     if (admitsAt(code, at, true)) return true;
   }
@@ -2009,6 +2017,16 @@ function admitsAt(code: string, at: number, isIncludes: boolean): boolean {
     if (BLOCK_LIST_NAME_RE.test(list)) return false;
   }
   const negated = /!\s{0,3}\(?\s{0,3}[\w$.]{0,60}$/.test(before);
+  // `if (bots.includes(who)) core.setFailed(…)` fails the listed ones: a block list, whatever its
+  // name (second S6/S7 review).
+  if (
+    !negated &&
+    /\bif\s{0,5}\(\s{0,5}[\w$.]{0,60}$/.test(before) &&
+    /^[^)]{0,120}\)\s{0,5}\)\s{0,5}\{?\s{0,5}(?:core\.setFailed\(|process\.exit\(|\bthrow\b|exit\s{1,5}[1-9])/.test(
+      code.slice(at, at + 300)
+    )
+  )
+    return false;
   const ternary = /^[^?;\n]{0,150}\?\s{0,5}['"`]?(true|false)\b/.exec(code.slice(at, at + 200));
   return !ternary || (ternary[1] === 'true') !== negated;
 }
@@ -2030,6 +2048,7 @@ const ITEM_AUTHOR_SOURCE_RE = new RegExp(
 const EMPTY_STRING_RE = /^(?:''|""|``)$/;
 const ALIAS_NAMES_MAX = 4;
 const ALIAS_CODE_MAX = 50_000;
+const ALIAS_MATCHES_MAX = 8;
 const ITEM_EVENTS: Record<string, string[]> = {
   issue: ['issues'],
   pull_request: ['pull_request', 'pull_request_target'],
@@ -2038,12 +2057,21 @@ const ITEM_EVENTS: Record<string, string[]> = {
 
 /** Is the `<item>.user.login` in this allowlist match the actor? Only for the direct forms that
  *  name an item; the other forms (`context.actor`, `sender.login`, a bare `login`) pass. */
-function authorIsActor(code: string, match: string, at: number): boolean {
+function authorIsActor(code: string, match: string, at: number, keys: string[]): boolean {
   const item = /([\w$]{1,40})\.user\.login$/.exec(match)?.[1];
   if (!item) return true;
   if (item === 'comment' || item === 'review') return true;
+  return itemAuthorIsActor(code, item, at, keys);
+}
+
+/** An item's author is the actor inside a branch for the item's own event, or anywhere when the
+ *  workflow starts only on that item's own events (second review: an `issues`-only workflow that
+ *  checks the issue's author is gated). `keys` are the workflow's trigger keys. */
+function itemAuthorIsActor(code: string, item: string, at: number, keys: string[]): boolean {
+  if (!Object.hasOwn(ITEM_EVENTS, item)) return false;
   const events = ITEM_EVENTS[item];
-  return events !== undefined && insideEventBranch(code, at, events);
+  if (keys.length > 0 && keys.every((k) => events.includes(k.toLowerCase()))) return true;
+  return insideEventBranch(code, at, events);
 }
 
 /** Is position `at` inside a branch taken only on one of `events`? The nearest
@@ -2077,7 +2105,10 @@ function listIsArray(code: string, at: number): boolean {
   let any = false;
   for (const a of code.matchAll(assign)) {
     any = true;
-    if (!/^(?:\[|JSON\.parse\(|[\w$.]{1,100}\.split\()/.test(a[1].trim())) return false;
+    const rhs = a[1].trim();
+    if (!/^(?:\[|JSON\.parse\(|[\w$.]{1,100}\.split\()/.test(rhs)) return false;
+    // A list split or parsed from the event's own text is the stranger's (second review).
+    if (/context\.payload|github\.event|\b(?:body|title)\b/.test(rhs)) return false;
   }
   return any;
 }
@@ -2112,7 +2143,7 @@ function resultReachesVerdict(code: string, at: number): boolean {
   for (const name of names) {
     const n = escapeRe(name);
     const used = new RegExp(
-      String.raw`\breturn\b[^;]{0,1000}?(?<![\w$.])${n}(?![\w$])|core\.setOutput\([^)]{0,300}(?<![\w$.])${n}(?![\w$])|\bif\s{0,5}\(\s{0,5}!?\s{0,5}${n}\s{0,5}\)[^;]{0,200}?(?:\breturn\b|core\.setFailed\(|process\.exit\(|\bthrow\b)`
+      String.raw`\breturn\b(?![^;]{0,1000}?:\s{0,5}true\b)[^;]{0,1000}?(?<![\w$.])${n}(?![\w$])|core\.setOutput\([^)]{0,300}(?<![\w$.])${n}(?![\w$])|\bif\s{0,5}\(\s{0,5}!?\s{0,5}${n}\s{0,5}\)[^;]{0,200}?(?:\breturn\b|core\.setFailed\(|process\.exit\(|\bthrow\b)`
     );
     if (used.test(code)) return true;
   }
@@ -2126,7 +2157,7 @@ function resultReachesVerdict(code: string, at: number): boolean {
  *  property, bound as a parameter or a loop variable, continued on the next line, or never
  *  assigned, is not an alias. Bounded: at most ALIAS_NAMES_MAX names, identifiers of at most 41
  *  characters, assignments read to the end of the line or the next `;`, at most 200 characters. */
-function actorAliases(code: string): Set<string> {
+function actorAliases(code: string, keys: string[] = []): Set<string> {
   const out = new Set<string>();
   const names = new Set<string>();
   for (const m of code.matchAll(INCLUDES_IDENT_G)) {
@@ -2174,7 +2205,7 @@ function actorAliases(code: string): Set<string> {
       }
       const item = ITEM_AUTHOR_SOURCE_RE.exec(rhs)?.[1];
       if (ACTOR_SOURCE_RE.test(rhs)) actor = true;
-      else if (item && insideEventBranch(code, a.index ?? 0, ITEM_EVENTS[item])) actor = true;
+      else if (item && itemAuthorIsActor(code, item, a.index ?? 0, keys)) actor = true;
       else if (!EMPTY_STRING_RE.test(rhs)) {
         clean = false;
         break;
@@ -2190,7 +2221,7 @@ function actorAliases(code: string): Set<string> {
  *  list is often read from a file in the workspace (`.github/ai-controllers.json`); after such a
  *  checkout that file is the stranger's, and so is the list. A membership or permission call asks
  *  GitHub and is not affected. */
-function allowListTrusted(code: string, steps: Step[], i: number): boolean {
+function allowListTrusted(code: string, steps: Step[], i: number, keys: string[]): boolean {
   const before = steps.slice(0, i);
   const forkCheckout = before.some(
     (st) =>
@@ -2199,7 +2230,7 @@ function allowListTrusted(code: string, steps: Step[], i: number): boolean {
         str(st.with?.['repository'])
       )
   );
-  return !forkCheckout && untrustedHeadCheckout(before) === null && scriptAllowsByActor(code);
+  return !forkCheckout && untrustedHeadCheckout(before) === null && scriptAllowsByActor(code, keys);
 }
 
 /** Does the dependent's `if:` run on a YES from upstream job `name`? `!needs.x.outputs.ok`,
@@ -2258,7 +2289,7 @@ function upstreamJobGates(
     readsOutputPositively(readerIf, name) &&
     steps.some((st, i) => {
       const code = str(st.run) + ' ' + str(st.with?.['script']);
-      return isMembershipCheck(code) || allowListTrusted(code, steps, i);
+      return isMembershipCheck(code) || allowListTrusted(code, steps, i, triggerKeys(wf, raw));
     })
   )
     return true;
