@@ -1218,6 +1218,77 @@ describe('jail: a relative read after cd into a credential directory', () => {
   });
 });
 
+describe('commands.rm-home: the home directory, by any way in, and nothing deeper', () => {
+  // Through the built CLI, shipped defaults, no approver. Before 2026-11-29 a
+  // worktree cleanup by absolute path (`rm -rf /home/u/node9/wt-x/be/
+  // node_modules`) was a block that cannot be lowered, labelled "Recursive
+  // delete of the home directory", while `cd ~ && rm -rf *` only reached review.
+  let tmpHome: string;
+  beforeEach(() => {
+    tmpHome = makeTempHome({
+      settings: {
+        mode: 'standard',
+        autoStartDaemon: false,
+        approvalTimeoutMs: 300,
+        approvers: { native: false, browser: false, cloud: false, terminal: false },
+      },
+    });
+  });
+  afterEach(() => cleanupHome(tmpHome));
+
+  // The payload cwd is what Claude Code sends; it need not exist for the check.
+  const run = (command: string, cwd?: string) =>
+    runCheck(
+      {
+        hook_event_name: 'PreToolUse',
+        tool_name: 'Bash',
+        tool_input: { command },
+        ...(cwd ? { cwd } : {}),
+      },
+      { HOME: tmpHome },
+      tmpHome
+    );
+  const decisionOf = (r: RunResult): string =>
+    r.stdout.trim() ? JSON.parse(r.stdout.trim()).hookSpecificOutput.permissionDecision : 'allow';
+
+  it.each([
+    ['the literal control', 'rm -rf ~', undefined],
+    ['everything after cd ~', 'cd ~ && rm -rf *', undefined],
+    ['bare cd', 'cd && rm -rf projects', undefined],
+    ['.. back to home', 'cd ~/node9 && rm -rf ..', undefined],
+    ['the directory of all homes', 'rm -rf /home', undefined],
+    ['a macOS home', 'rm -rf /Users/u', undefined],
+    ['through sudo', 'sudo rm -rf ~', undefined],
+    ["the agent's cwd is home", 'rm -rf *', '/home/n9-probe'],
+    ["the agent's cwd is a top-level directory", 'rm -rf *', '/home/n9-probe/node9'],
+  ])('%s → blocked', (_name, command, cwd) => {
+    const r = run(command, cwd);
+    expect(r.status, 'spawn failed').not.toBeNull();
+    expect(r.status).not.toBe(0);
+    expect(decisionOf(r)).toBe('deny');
+    expect(JSON.parse(r.stdout.trim()).hookSpecificOutput.permissionDecisionReason).toMatch(
+      /Recursive delete of home/
+    );
+  });
+
+  it('a build directory deep in home is not a home delete', () => {
+    const r = run('rm -rf /home/n9-probe/node9/wt-x/be/node_modules');
+    expect(r.status, 'spawn failed').not.toBeNull();
+    expect(r.status).toBe(0);
+    expect(r.stdout).toBe('');
+  });
+
+  it.each([
+    ['a source directory deep in home', 'rm -rf /home/n9-probe/node9/app/src', undefined],
+    ['everything in a project', 'rm -rf *', '/home/n9-probe/node9/app'],
+  ])('%s → reviewed by commands.rm, not blocked', (_name, command, cwd) => {
+    const r = run(command, cwd);
+    expect(r.status, 'spawn failed').not.toBeNull();
+    expect(decisionOf(r)).not.toBe('deny');
+    expect(r.stdout).not.toMatch(/Recursive delete of home/);
+  });
+});
+
 describe('DLP: a stopword inside a real-shaped secret (node9Firewall#301, DLP-1)', () => {
   // Through the built CLI, shipped defaults, no approver, the real hook input
   // shape. Before the fix a key or password that merely CONTAINED `here` or

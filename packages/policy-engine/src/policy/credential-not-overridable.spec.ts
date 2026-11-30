@@ -77,7 +77,9 @@ describe('credential-file blocks cannot be overridden', () => {
 
 describe('other verdicts keep their override path', () => {
   it('rm -rf in home stays overridable', async () => {
-    const v = await verdict('Bash', { command: 'rm -rf ~/projects/old-app' });
+    // A directory directly in home: commands.rm-home (a deeper path is
+    // commands.rm's since 2026-11-29).
+    const v = await verdict('Bash', { command: 'rm -rf ~/projects' });
     expect(v.decision).toBe('block');
     expect(v.overridable).not.toBe(false);
   });
