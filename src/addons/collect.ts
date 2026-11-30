@@ -35,6 +35,7 @@ import { toolServerName } from './resolve';
 import { readDefinitionScans } from './definitions-file';
 import { skillHosts, type SkillHost } from './skill-hosts';
 import { lookupDomainsRound } from './host-lookup';
+import { collectAiTools, type AddonTool, type AiToolsOptions } from './ai-tools';
 import {
   MAX_SKILLS,
   SKILL_SEARCH_DEPTH,
@@ -115,6 +116,9 @@ export interface AddonsReport {
   skills: AddonSkill[];
   plugins: AddonPlugin[];
   mcp: AddonMcp[];
+  /** AI tools that are not agents node9 hooks (ai-tools.ts). Only in the
+   *  snapshot's report: the scan of browser folders is not for every caller. */
+  tools?: AddonTool[];
   /** True when a cap cut the list short. */
   capped?: boolean;
 }
@@ -573,16 +577,36 @@ export async function collectAddonsAndMcpIndex(
   opts: {
     lookupsAllowed?: boolean;
     lookup?: typeof lookupDomainsRound;
+    /** For tests: the platform, system root and catalog of the AI tools scan. */
+    aiTools?: AiToolsOptions & { platform?: NodeJS.Platform };
   } = {}
 ): Promise<{ report: AddonsReport; mcpIndex: AddonMcp[] }> {
   const detail = collectAddonsDetail(home, env);
   const { mcpIndex } = detail;
-  if (opts.lookupsAllowed === false) return { report: detail.report, mcpIndex };
+  const withTools = (report: AddonsReport): AddonsReport => {
+    try {
+      // Not `capped`: the dashboard reads that flag as a cut skills list.
+      const { tools } = collectAiTools(
+        home,
+        env,
+        opts.aiTools?.platform ?? process.platform,
+        opts.aiTools
+      );
+      if (tools.length === 0) return report;
+      return { ...report, tools };
+    } catch {
+      return report;
+    }
+  };
+  if (opts.lookupsAllowed === false) return { report: withTools(detail.report), mcpIndex };
   try {
     const domains = [...new Set([...detail.hosts.values()].flat().map((h) => h.domain))];
     const round = await (opts.lookup ?? lookupDomainsRound)(domains, home);
-    return { report: round.ok ? withHostFindings(detail, round.answers) : detail.report, mcpIndex };
+    return {
+      report: withTools(round.ok ? withHostFindings(detail, round.answers) : detail.report),
+      mcpIndex,
+    };
   } catch {
-    return { report: detail.report, mcpIndex };
+    return { report: withTools(detail.report), mcpIndex };
   }
 }
