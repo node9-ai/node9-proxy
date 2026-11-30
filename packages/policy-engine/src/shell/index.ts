@@ -3160,8 +3160,14 @@ export function analyzeChmod777(
   };
 }
 
-/** A last path segment that only selects names (`*`, `.*`, `?*`): `DIR/*` empties DIR. */
-const SELECT_ALL_SEGMENT = /^[.*?]*[*?][.*?]*$/;
+/**
+ * A last path segment that only selects names (`*`, `.*`, `?*`): `DIR/*` empties
+ * DIR. Two linear tests, not one pattern with two overlapping `[.*?]*` runs
+ * (CodeQL js/polynomial-redos on a long run of `*`).
+ */
+function isSelectAllSegment(s: string): boolean {
+  return /^[.*?]+$/.test(s) && /[*?]/.test(s);
+}
 
 /**
  * True when a recursive delete of `rawPath` deletes a home directory, or a
@@ -3204,8 +3210,7 @@ export function isProtectedHomePath(rawPath: string): boolean {
     } else segments.push(s);
   }
   // `DIR/*` deletes everything in DIR: judged as DIR.
-  while (segments.length > 0 && SELECT_ALL_SEGMENT.test(segments[segments.length - 1]))
-    segments.pop();
+  while (segments.length > 0 && isSelectAllSegment(segments[segments.length - 1])) segments.pop();
   if (segments.length === 0) return true;
   if (segments.length > 1) return false;
   // A directory directly in home, unless a tool-managed cache.

@@ -176,6 +176,13 @@ describe('isProtectedHomePath', () => {
   ])('%s -> %s', (p, expected) => {
     expect(isProtectedHomePath(p)).toBe(expected);
   });
+
+  it('a long run of * stays linear (CodeQL js/polynomial-redos on the release PR)', () => {
+    const t = Date.now();
+    expect(isProtectedHomePath('~/' + '*'.repeat(200_000) + 'x')).toBe(true);
+    expect(isProtectedHomePath('~/a/' + '*'.repeat(200_000))).toBe(true);
+    expect(Date.now() - t).toBeLessThan(500);
+  });
 });
 
 describe('analyzeFsOperation keeps its contract', () => {
