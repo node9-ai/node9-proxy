@@ -36,6 +36,7 @@ import { readDefinitionScans } from './definitions-file';
 import { skillHosts, type SkillHost } from './skill-hosts';
 import { lookupDomainsRound } from './host-lookup';
 import { collectAiTools, type AddonTool, type AiToolsOptions } from './ai-tools';
+import { collectAgents, type AddonAgent } from './agents';
 import {
   MAX_SKILLS,
   SKILL_SEARCH_DEPTH,
@@ -119,6 +120,9 @@ export interface AddonsReport {
   /** AI tools that are not agents node9 hooks (ai-tools.ts). Only in the
    *  snapshot's report: the scan of browser folders is not for every caller. */
   tools?: AddonTool[];
+  /** The agents on the machine and whether node9 checks them (agents.ts).
+   *  Only in the snapshot's report, like `tools`. */
+  agents?: AddonAgent[];
   /** True when a cap cut the list short. */
   capped?: boolean;
 }
@@ -583,6 +587,14 @@ export async function collectAddonsAndMcpIndex(
 ): Promise<{ report: AddonsReport; mcpIndex: AddonMcp[] }> {
   const detail = collectAddonsDetail(home, env);
   const { mcpIndex } = detail;
+  const withAgents = (report: AddonsReport): AddonsReport => {
+    try {
+      const agents = collectAgents(home);
+      return agents.length === 0 ? report : { ...report, agents };
+    } catch {
+      return report;
+    }
+  };
   const withTools = (report: AddonsReport): AddonsReport => {
     try {
       // Not `capped`: the dashboard reads that flag as a cut skills list.
@@ -592,10 +604,10 @@ export async function collectAddonsAndMcpIndex(
         opts.aiTools?.platform ?? process.platform,
         opts.aiTools
       );
-      if (tools.length === 0) return report;
-      return { ...report, tools };
+      if (tools.length === 0) return withAgents(report);
+      return withAgents({ ...report, tools });
     } catch {
-      return report;
+      return withAgents(report);
     }
   };
   if (opts.lookupsAllowed === false) return { report: withTools(detail.report), mcpIndex };

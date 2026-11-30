@@ -89,19 +89,11 @@ function readTomlSafe(filePath: string): CodexConfigToml | null {
   }
 }
 
-/**
- * Newest `ts` among audit rows whose agent is Codex. Reads the whole log but
- * parses only lines that mention Codex — the file is a few hundred to a few
- * thousand rows on a busy machine, not the transcript corpus.
- */
-export function lastCodexAuditTs(auditLogPath: string): string | null {
-  let text: string;
-  try {
-    text = fs.readFileSync(auditLogPath, 'utf-8');
-  } catch {
-    return null;
-  }
-  let newest: string | null = null;
+/** Read size and the most the scan reads from the end of the log. */
+const AUDIT_CHUNK = 1 << 20;
+const AUDIT_TAIL_MAX = 64 * AUDIT_CHUNK;
+
+function newestCodexTs(text: string, newest: string | null): string | null {
   for (const line of text.split('\n')) {
     if (!line.includes('"Codex"')) continue;
     try {
@@ -113,6 +105,56 @@ export function lastCodexAuditTs(auditLogPath: string): string | null {
     }
   }
   return newest;
+}
+
+/**
+ * Newest `ts` among audit rows whose agent is Codex. Rows are appended in
+ * time order, so the scan reads the log backwards in 1 MB chunks and stops at
+ * the first chunk with a Codex row. It reads at most the last 64 MB: the log
+ * reaches hundreds of MB on a busy machine, and the daemon runs this with
+ * every policy snapshot. Codex activity older than that reads as none, which
+ * the assessment already treats like "not used since the hooks were written".
+ */
+export function lastCodexAuditTs(auditLogPath: string): string | null {
+  let fd: number;
+  try {
+    fd = fs.openSync(auditLogPath, 'r');
+  } catch {
+    return null;
+  }
+  try {
+    const size = fs.fstatSync(fd).size;
+    let pos = size;
+    // The start of the earliest chunk read so far: a line cut by the chunk
+    // edge, completed by the next (earlier) chunk.
+    let carry = Buffer.alloc(0);
+    let newest: string | null = null;
+    while (pos > 0 && size - pos < AUDIT_TAIL_MAX) {
+      const len = Math.min(AUDIT_CHUNK, pos);
+      pos -= len;
+      const chunk = Buffer.alloc(len);
+      fs.readSync(fd, chunk, 0, len, pos);
+      let buf = Buffer.concat([chunk, carry]);
+      if (pos > 0) {
+        const nl = buf.indexOf(0x0a);
+        if (nl < 0) {
+          carry = buf;
+          continue;
+        }
+        carry = buf.subarray(0, nl);
+        buf = buf.subarray(nl + 1);
+      } else {
+        carry = Buffer.alloc(0);
+      }
+      newest = newestCodexTs(buf.toString('utf-8'), newest);
+      if (newest !== null) break;
+    }
+    return newest;
+  } catch {
+    return null;
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 
 /**

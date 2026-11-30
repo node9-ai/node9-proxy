@@ -11,7 +11,8 @@ import { CURRENT_BUILD, buildIdString, describeBuildDrift } from '../../daemon/b
 import { readRefreshStamp } from '../../daemon/refresh-stamp';
 import { getConfig } from '../../config';
 import { getAgentWiring } from '../../agent-wiring';
-import { assessCodexTrust, codexTrustInstruction } from '../../codex-trust';
+import { agentVerdict } from '../../agent-verdict';
+import { codexTrustInstruction } from '../../codex-trust';
 import { deadClaudeNode9Hooks } from '../../setup';
 import { readSyncHealth, isPolicyStale } from '../../daemon/sync';
 import {
@@ -206,15 +207,17 @@ export function registerDoctorCommand(program: Command, version: string): void {
       const notConfigured: string[] = [];
       const wiring = getAgentWiring(homeDir);
       for (const a of wiring) {
-        const anyHookWired = a.hooks.some((h) => h.wired);
-        if (a.isProtected && a.id === 'codex' && anyHookWired) {
+        // The verdict is shared with the add-ons report (agent-verdict.ts), so
+        // the dashboard and this list cannot disagree; the words stay here.
+        const v = agentVerdict(a, homeDir);
+        if (v.codexTrust) {
           // A wired hook is not a running hook. Codex runs a hook only after
           // the user trusts it, trust is keyed to the file's content, and node9
           // rewrites that file on every init/add/self-heal. So "hook active"
           // used to be printed on machines where Codex was skipping every hook
           // — dogfound 2026-09-22 across two Windows boxes. Report what can be
           // observed, and never a tick for what cannot (codex-trust.ts).
-          const t = assessCodexTrust(homeDir);
+          const t = v.codexTrust;
           const wrote = t.hooksWrittenAt ? agoLabel(t.hooksWrittenAt) : 'unknown';
           if (t.state === 'observed') {
             pass(
@@ -239,7 +242,7 @@ export function registerDoctorCommand(program: Command, version: string): void {
                 codexTrustInstruction()
             );
           }
-        } else if (a.id === 'opencode' && !anyHookWired && fs.existsSync(a.settingsPath)) {
+        } else if (v.reason === 'opencode-plugin-outdated') {
           // The file existing is not the plugin loading. A shim written before
           // #480 has only the OpenCode 1.x shape, and OpenCode 2.x refuses to
           // load it, so OpenCode 2 ran with no node9 checks while this line
@@ -249,13 +252,13 @@ export function registerDoctorCommand(program: Command, version: string): void {
             `${a.label}: node9 plugin is outdated. OpenCode 2.x refuses to load it (OpenCode 1.x still runs it)`,
             `Run: ${a.setupCommand}`
           );
-        } else if (a.isProtected) {
+        } else if (v.protection === 'protected') {
           // Protected via hooks OR an MCP proxy entry — name which so an
           // MCP-only agent (Cursor) reads correctly instead of "not configured".
-          pass(`${a.label} — ${anyHookWired ? `${a.hookLabel} active` : 'MCP proxy active'}`);
-        } else if (a.wireState === 'invalid') {
+          pass(`${a.label} — ${v.anyHookWired ? `${a.hookLabel} active` : 'MCP proxy active'}`);
+        } else if (v.reason === 'settings-invalid') {
           fail(`${a.label} — settings file is invalid JSON`, a.settingsPath);
-        } else if (a.wireState === 'unwired') {
+        } else if (v.reason === 'hook-missing') {
           // Hook file exists but the node9 hook is missing — a real gap.
           fail(`${a.label} — settings found but node9 hook missing`, `Run: ${a.setupCommand}`);
         } else {

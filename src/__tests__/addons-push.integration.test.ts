@@ -167,6 +167,35 @@ describe('node9 policy push ships add-ons (integration)', () => {
     }
   });
 
+  it('sends the agents on the machine with the verdict doctor gives, and no path', async () => {
+    const home = seededHome();
+    const json = (rel: string, obj: unknown) => {
+      fs.mkdirSync(path.dirname(path.join(home, rel)), { recursive: true });
+      fs.writeFileSync(path.join(home, rel), JSON.stringify(obj));
+    };
+    // Claude wired; Codex wired but never trusted (Codex skips its hooks).
+    const hook = { matcher: '*', hooks: [{ command: 'node9 check' }] };
+    json('.claude/settings.json', { hooks: { PreToolUse: [hook] } });
+    json('.codex/hooks.json', { hooks: { PreToolUse: [hook] } });
+    fs.writeFileSync(path.join(home, '.codex', 'config.toml'), 'model = "x"\n');
+    const srv = await listener(() => 200);
+    try {
+      const r = await run(home, srv.url);
+      expect(r.code, r.out).toBe(0);
+      const addons = srv.bodies[0].addons as { agents?: Array<Record<string, unknown>> };
+      expect(addons.agents).toContainEqual({ id: 'claude', protection: 'protected', via: 'hooks' });
+      expect(addons.agents).toContainEqual({
+        id: 'codex',
+        protection: 'not-protected',
+        reason: 'codex-never-trusted',
+        via: 'hooks',
+      });
+      expect(JSON.stringify(addons.agents)).not.toContain(home);
+    } finally {
+      srv.close();
+    }
+  });
+
   it('retries without the field when an older dashboard rejects it', async () => {
     const home = seededHome();
     const srv = await listener((b) => ('addons' in b ? 400 : 200));
