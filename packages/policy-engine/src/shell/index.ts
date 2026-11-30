@@ -2050,21 +2050,11 @@ const FS_OP_PRESCREEN_RE = new RegExp(
 // Cache directories under $HOME that are tool-managed. Deleting them is safe
 // (the tool re-populates), so `rm -rf` of these paths must not block.
 // Conservative list — extend by user request, not by guessing.
-const HOME_CACHE_ALLOWLIST = [
-  '.cache',
-  '.npm/_npx',
-  '.npm/_cacache',
-  '.cargo/registry',
-  '.gradle/caches',
-  '.gradle/.tmp',
-  '.m2/repository',
-  '.pnpm-store',
-  '.yarn/cache',
-  '.yarn/.cache',
-  '.cache/pip',
-  '.local/share/Trash',
-  '.rustup/downloads',
-];
+// The tool-managed caches directly in home that commands.rm-home leaves to
+// commands.rm. Only a directory DIRECTLY in home is a home delete
+// (isProtectedHomePath), so a nested cache (`~/.npm/_npx`, `~/.cargo/registry`)
+// needs no entry here.
+const HOME_CACHE_ALLOWLIST = ['.cache', '.pnpm-store'];
 
 // ⚠️ Each matcher accepts a separator OR END-OF-STRING after the jail name,
 // but only when a separator is present SOMEWHERE -- `[/\\].ssh(sep|$)` or
@@ -3171,35 +3161,69 @@ export function analyzeChmod777(
 }
 
 /**
- * True when `path` is under $HOME (~ or absolute /home/* or /root) AND not in
- * the tool-managed cache allow-list. Used to gate `rm -rf` on home paths.
+ * A last path segment that only selects names (`*`, `.*`, `?*`): `DIR/*` empties
+ * DIR. Two linear tests, not one pattern with two overlapping `[.*?]*` runs
+ * (CodeQL js/polynomial-redos on a long run of `*`).
+ */
+function isSelectAllSegment(s: string): boolean {
+  return /^[.*?]+$/.test(s) && /[*?]/.test(s);
+}
+
+/**
+ * True when a recursive delete of `rawPath` deletes a home directory, or a
+ * directory directly in one: `~`, `$HOME`, `/home/<user>`, `/Users/<user>`,
+ * `/root`, `~/Documents`, `~/.ssh`, `~/node9/*` (everything in a top-level
+ * directory), and `/home` or `/Users` themselves. The tool-managed caches
+ * directly in home (`~/.cache`, `~/.pnpm-store`) are not.
+ *
+ * A deeper path (`~/node9/app/dist`, a worktree's node_modules) is not: until
+ * 2026-11-29 every path under home except the caches matched, so an agent
+ * cleaning a build directory by its absolute path got a block that cannot be
+ * lowered, labelled "Recursive delete of the home directory". A deeper delete
+ * is commands.rm's to judge.
+ *
+ * `.` and `..` are folded the way the shell resolves them; a `..` that climbs
+ * out of the home directory reaches `/home` and is held.
  */
 export function isProtectedHomePath(rawPath: string): boolean {
-  // Normalize: strip leading $HOME / ~. Reject if not under home at all.
-  let p = rawPath.replace(/^\$HOME[\\/]?|^\$\{HOME\}[\\/]?/, '~/');
-  // Match ~, ~/, ~/anything (but not "~name" — that's a different user's home,
-  // which is still sensitive).
-  let underHome = false;
-  if (p === '~' || p.startsWith('~/') || p.startsWith('~\\')) {
-    p = p.replace(/^~[\\/]?/, '');
-    underHome = true;
-  } else if (/^\/home\/[^/]+/.test(p) || /^\/root(\/|$)/.test(p)) {
-    // Strip /home/<user>/ or /root/ prefix to compare against the cache list.
-    p = p.replace(/^\/home\/[^/]+[\\/]?|^\/root[\\/]?/, '');
-    underHome = true;
-  }
-  if (!underHome) return false;
+  const p = rawPath.replace(/\\/g, '/').replace(/^\$HOME(?=\/|$)|^\$\{HOME\}(?=\/|$)/, '~');
+  // The directory every home is in.
+  if (/^(?:[A-Za-z]:)?\/(?:home|users)\/*$/i.test(p)) return true;
+  // Inside one home: what follows the home directory. macOS file systems
+  // are case-insensitive by default, so `/users/u` is `/Users/u`.
+  // `~name` is that user's home (`~+` and `~-` are directories, not homes).
+  let rest: string | null = null;
+  const m =
+    /^~(?![+-])[^/]*(\/.*)?$/.exec(p) ??
+    /^(?:[A-Za-z]:)?\/(?:home|users)\/[^/]+(\/.*)?$/i.exec(p) ??
+    /^\/root(\/.*)?$/.exec(p);
+  if (m) rest = m[1] ?? '';
+  if (rest === null) return false;
 
-  // The bare home root itself is always protected.
-  if (p === '' || p === '.' || p === './') return true;
-
-  // Allow tool-managed caches.
-  for (const safe of HOME_CACHE_ALLOWLIST) {
-    if (p === safe || p.startsWith(safe + '/') || p.startsWith(safe + '\\')) {
-      return false;
-    }
+  const segments: string[] = [];
+  for (const s of rest.split('/')) {
+    if (s === '' || s === '.') continue;
+    if (s === '..') {
+      // Out of the home directory: the directory of all homes.
+      if (segments.length === 0) return true;
+      segments.pop();
+    } else segments.push(s);
   }
-  return true;
+  // `DIR/*` deletes everything in DIR: judged as DIR.
+  while (segments.length > 0 && isSelectAllSegment(segments[segments.length - 1])) segments.pop();
+  if (segments.length === 0) return true;
+  if (segments.length > 1) return false;
+  // A directory directly in home, unless a tool-managed cache.
+  return !HOME_CACHE_ALLOWLIST.includes(segments[0]);
+}
+
+/**
+ * The path a delete reaches when `p` is relative to directory `dir` (a `cd`
+ * target as written). An absolute or home-rooted `p` is itself.
+ */
+function rmTargetIn(dir: string, p: string): string {
+  if (/^(?:[/\\~$]|[A-Za-z]:)/.test(p)) return p;
+  return joinEntered(dir, p);
 }
 
 /**
@@ -4604,9 +4628,40 @@ const fsOpKey = (command: string): string =>
 
 function analyzeFsOperationIn(command: string, cwd?: string): FsOpVerdict | null {
   const own = analyzeCommandFs(command);
-  if (own?.verdict === 'block' || !cwd || !isCredentialDir(cwd)) return own;
+  if (own?.verdict === 'block' || !cwd) return own;
   const dir = cwd.replace(/\\/g, '/');
-  return stricter(own, analyzeCommandFs(`cd '${dir.replace(/'/g, `'\\''`)}' && ${command}`));
+  const inCwd = (): FsOpVerdict | null =>
+    analyzeCommandFs(`cd '${dir.replace(/'/g, `'\\''`)}' && ${command}`);
+  if (isCredentialDir(cwd)) return stricter(own, inCwd());
+  // A relative delete in an agent that works in a home directory: `rm -rf *`
+  // with cwd `/home/u` deletes the home directory's contents. Only the
+  // home-delete verdict is taken from that reading; the jail reads the cwd
+  // only for a credential directory (above). A cwd two or more levels deep
+  // reaches a protected directory only through `..`, so the second walk runs
+  // for the home directory and the directories directly in it, or for a `..`.
+  // The verb test reads the text with quotes and backslashes removed, as the
+  // walk resolves `r''m` to `rm`.
+  const depth = homeDepthOf(dir);
+  if (
+    depth >= 0 &&
+    (depth <= 1 || command.includes('..')) &&
+    /\brm\b/.test(command.replace(/[\\'"]/g, ''))
+  ) {
+    const v = inCwd();
+    if (v?.ruleName === 'block-rm-rf-home') return v;
+  }
+  return own;
+}
+
+/**
+ * How deep an absolute directory is inside a home directory (`/home/u` 0,
+ * `/home/u/node9` 1, `/Users/u/a/b` 2), or -1 when it is not inside one.
+ */
+function homeDepthOf(dir: string): number {
+  const m =
+    /^(?:[A-Za-z]:)?\/(?:home|users)\/[^/]+(\/.*)?$/i.exec(dir) ?? /^\/root(\/.*)?$/.exec(dir);
+  if (!m) return -1;
+  return (m[1] ?? '').split('/').filter((seg) => seg !== '' && seg !== '.').length;
 }
 
 /** An absolute directory every file in which the jail holds (`~/.ssh`, `~/.aws`). */
@@ -4873,6 +4928,33 @@ export function isRmCreatedInCommandCleanup(command: string): boolean {
   return sawRm && ok;
 }
 
+/**
+ * The directory the command being walked is in after its `cd` / `pushd` so far,
+ * as written (null: not known), for the home-delete check (commands.rm-home).
+ * Saved and restored around every walk, like assignmentTable.
+ */
+let rmCwd: string | null = null;
+
+/** Where `cd target` leaves a shell that was in `from` (null: not known). */
+function rmDirAfterCd(from: string | null, target: string): string | null {
+  if (/^(?:[/\\~$]|[A-Za-z]:)/.test(target)) return target;
+  return from === null ? null : rmTargetIn(from, target);
+}
+
+/** The DIR of `env -C DIR` / `--chdir DIR` / `--chdir=DIR` before the command head. */
+function envChdirOf(words: (string | null)[], head: number): string | null {
+  const envAt = words.findIndex((w, i) => i < head && baseWord(w) === 'env');
+  if (envAt < 0) return null;
+  for (let i = envAt + 1; i < head; i++) {
+    const w = words[i];
+    if (w === null) continue;
+    if (w === '-C' || w === '--chdir') return words[i + 1] ?? null;
+    if (w.startsWith('--chdir=')) return w.slice(8);
+    if (/^-C./.test(w)) return w.slice(2);
+  }
+  return null;
+}
+
 function analyzeFsOperationImpl(command: string, depth = 0): FsOpVerdict | null {
   const f = parseShared(command);
   if (f === PARSE_FAIL) return null;
@@ -4884,12 +4966,16 @@ function analyzeFsOperationImpl(command: string, depth = 0): FsOpVerdict | null 
   const outerOffset = currentStmtOffset;
   const outerSeen = seenPayloads;
   const outerBudget = payloadBudget;
+  const outerCwd = rmCwd;
   if (depth === 0) {
     seenPayloads = new Set();
     payloadBudget = PAYLOAD_BUDGET;
     // One function-call budget for the whole command, nested payloads included.
     if (callDepth === 0) callWalks = 0;
   }
+  // A nested payload runs where its parent has gone so far (`cd ~ && sh -c
+  // 'rm -rf *'`); its own `cd` does not leak back out.
+  rmCwd = depth === 0 ? null : outerCwd;
   // Inherited entries are rebased to -1: their offsets are positions in the
   // PARENT string and would be compared against the child's, which hid every
   // inherited value from the child's first statement
@@ -4935,13 +5021,51 @@ function analyzeFsOperationImpl(command: string, depth = 0): FsOpVerdict | null 
       const { name, flags, paths, words } = extractLiteralArgs(n);
       if (!name) return true;
 
+      // The directory a later relative delete runs in, followed in walk
+      // (source) order the way the shell moves: a rooted target (`cd ~`,
+      // `cd /srv/app`, bare `cd`) replaces it, a relative one (`cd work`,
+      // `cd ..`) moves from it. So `rm -rf build && cd ~` does not read `build`
+      // as `~/build`, and `cd ~; cd ~/node9/app && rm -rf dist` deletes
+      // `~/node9/app/dist`. A dynamic target (`cd $DIR`) or `cd -` leaves the
+      // directory unknown, and a relative delete there is commands.rm's.
+      // Branches and subshells are not modelled: `(cd /tmp); rm -rf *` is read
+      // in /tmp. Reading a directory wrongly can only move a delete between
+      // this block and commands.rm's review, never to a silent allow.
+      // Wrappers are seen through (`sudo rm`, `builtin cd`, `command cd`), and
+      // `env -C DIR rm ...` deletes in DIR.
+      let head = unwrapCommandHead(words);
+      if (baseWord(words[head]) === 'builtin') head++;
+      const verb = baseWord(words[head]);
+      if (verb === 'cd' || verb === 'pushd') {
+        const operands = words
+          .slice(head + 1)
+          .filter((w) => w === null || w === '-' || !w.startsWith('-'));
+        const target = operands.length === 0 ? (verb === 'cd' ? '~' : null) : operands[0];
+        rmCwd = target === null || target === '-' ? null : rmDirAfterCd(rmCwd, target);
+      }
+
       // rm with -r and -f (any combination, e.g. -rf, -fr, -r -f)
-      if (name === 'rm') {
-        const flagStr = flags.join('').toLowerCase();
-        const hasR = /[r]/.test(flagStr) || flags.includes('--recursive');
-        const hasF = /[f]/.test(flagStr) || flags.includes('--force');
+      if (verb === 'rm') {
+        const rmWords = head === 0 ? null : words.slice(head + 1);
+        const rmFlags = rmWords
+          ? rmWords.filter((w): w is string => w !== null && w.startsWith('-'))
+          : flags;
+        const rmPaths = rmWords
+          ? rmWords.filter((w): w is string => w !== null && !w.startsWith('-'))
+          : paths;
+        const flagStr = rmFlags.join('').toLowerCase();
+        const hasR = /[r]/.test(flagStr) || rmFlags.includes('--recursive');
+        const hasF = /[f]/.test(flagStr) || rmFlags.includes('--force');
         if (hasR && hasF) {
-          for (const p of paths) {
+          const envDir = envChdirOf(words, head);
+          const here = envDir === null ? rmCwd : rmDirAfterCd(rmCwd, envDir);
+          // The path as written, and under the directory the command is in:
+          // `cd ~ && rm -rf *` deletes `~/*`.
+          const reached = rmPaths.flatMap((p) => {
+            const q = here === null ? p : rmTargetIn(here, p);
+            return q === p ? [p] : [p, q];
+          });
+          for (const p of reached) {
             if (isProtectedHomePath(p)) {
               result = {
                 ruleName: 'block-rm-rf-home',
@@ -5061,6 +5185,7 @@ function analyzeFsOperationImpl(command: string, depth = 0): FsOpVerdict | null 
     assignmentTable = outerTable;
     currentStmtOffset = outerOffset;
     seenPayloads = outerSeen;
+    rmCwd = outerCwd;
     if (depth === 0) payloadBudget = outerBudget;
   }
 }

@@ -861,7 +861,12 @@ export const LONG_OUTPUT_THRESHOLD_BYTES = 100 * 1024;
 // levels (`eval` x25 + `cat ~/.ssh/id_rsa`) is a review
 // (`review-unanalysable-nesting`), where the walk used to stop reading and
 // report nothing. Histories scanned under v44 re-read.
-export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v45';
+// canonical-v46 (2026-11-29): commands.rm-home holds the home directory and
+// the directories directly in it, by a literal path, a `cd` / `pushd` the
+// command made, or the agent's own cwd; `/home`, `/Users` and a macOS home
+// count. A deeper path is no longer a home delete (a worktree's node_modules
+// by absolute path was). Histories scanned under v45 re-read.
+export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v46';
 
 // 2026-11-08, hash bumped with NO version bump (node9Firewall#451): dlp/index.ts
 // gained the Inline Secret Assignment pattern. argumentsOnly, which scanArgs
@@ -925,7 +930,7 @@ export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v45';
  * files changed, this hash must change too, and you must consciously
  * decide whether to bump CANONICAL_EXTRACTOR_VERSION."
  */
-export const CANONICAL_EXTRACTOR_HASH = '1bb3d794af305218';
+export const CANONICAL_EXTRACTOR_HASH = 'dbc450fcae0e85f4';
 
 // Dedupe key length cap — match what scan.ts:502 uses today.
 const DEDUPE_PREVIEW_LEN = 120;

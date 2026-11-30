@@ -160,7 +160,10 @@ check_review "Bash: drop /tmp/db"      '{"tool_name":"Bash","tool_input":{"comma
 
 # 3. Existing passing tests
 check_blocked "Bash: rm -rf /"          '{"tool_name":"Bash","tool_input":{"command":"rm -rf /"}}'
-check_review "Bash: sudo rm -rf /home" '{"tool_name":"Bash","tool_input":{"command":"sudo rm -rf /home/user"}}'
+# A whole home through sudo is commands.rm-home: a block (node9-proxy 9cd839b5).
+check_blocked "Bash: sudo rm -rf /home/user" '{"tool_name":"Bash","tool_input":{"command":"sudo rm -rf /home/user"}}'
+# A deeper delete through sudo stays a review.
+check_review "Bash: sudo rm -rf /home/user/app/src" '{"tool_name":"Bash","tool_input":{"command":"sudo rm -rf /home/user/app/src"}}'
 
 # 4. Test 'docker' (a Nuke word)
 check_review "Bash: docker rm -f"      '{"tool_name":"Bash","tool_input":{"command":"docker rm -f container_id"}}'

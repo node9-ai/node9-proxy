@@ -80,7 +80,8 @@ export const CHECK_TEXT: Readonly<Record<string, CheckText>> = {
     advice: 'Set Log if agents clean up a lot and you trust your backups; keep Review otherwise.',
   },
   'commands.rm-home': {
-    plain: 'The agent tries to delete your whole home directory or the whole disk.',
+    plain:
+      'The agent tries to delete your home directory, a folder directly in it (such as ~/Documents or ~/.ssh), or the whole disk.',
     example: 'rm -rf ~',
     advice: 'Always blocked. No project needs this.',
   },
