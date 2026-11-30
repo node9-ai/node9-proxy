@@ -1450,6 +1450,40 @@ function idAllowListGate(masked: string): boolean {
 interface LabelConfig {
   pr: boolean;
   issues: boolean;
+  /** S7: a merged pull request admits no stranger's event here (see mergedHolds). */
+  merged: boolean;
+}
+
+/** S7: is this one `if:` atom a positive merged test? Not when chained into another comparison
+ *  (`merged == true == false` is true on every event without a pull request). */
+function mergedAtom(t: string): boolean {
+  if (t.length > 2_000) return false;
+  const m = maskLiterals(t).trim();
+  return !CHAINED_COMPARE_RE.test(m) && MERGED_GATE_RE.test(m);
+}
+// Events whose payload carries a pull request (review events included: they may carry `merged`).
+const PR_PAYLOAD_EVENTS = new Set([
+  'pull_request',
+  'pull_request_target',
+  'pull_request_review',
+  'pull_request_review_comment',
+  'pull_request_review_thread',
+]);
+// Activity types that cannot fire on a merged pull request by a stranger. `edited` can (the
+// author edits the title or body of their merged pull request), and so can a review.
+const MERGED_SAFE_TYPES = new Set(['opened', 'synchronize', 'reopened', 'closed']);
+
+/** S7: the merged test holds only when every pull request trigger is limited to the safe types
+ *  (no `types:` means the default opened/synchronize/reopened) and no review event can start the
+ *  workflow. */
+function mergedHolds(on: unknown, keys: string[]): boolean {
+  const lower = keys.map((k) => k.toLowerCase());
+  if (lower.some((k) => k.startsWith('pull_request_review'))) return false;
+  if (!on || typeof on !== 'object' || Array.isArray(on)) return true; // list form: default types
+  const obj = on as Record<string, unknown>;
+  return ['pull_request', 'pull_request_target'].every(
+    (key) => !(key in obj) || activityTypes(obj[key]).every((t) => MERGED_SAFE_TYPES.has(t))
+  );
 }
 function labelTypeConfigured(wf: Workflow, raw: Record<string, unknown>): LabelConfig {
   const on = (wf.on ?? raw['on'] ?? raw[true as unknown as string]) as
@@ -1467,7 +1501,8 @@ function labelTypeConfigured(wf: Workflow, raw: Record<string, unknown>): LabelC
     typeof on === 'object' &&
     'issues' in on &&
     triggerKeys(wf, raw).every((k) => /^issues$/i.test(k) || !keyStrangerFirable(onObj, k));
-  return { pr, issues };
+  const merged = mergedHolds(on, triggerKeys(wf, raw));
+  return { pr, issues, merged };
 }
 
 // The label of a `labeled` event, tested positively. `label.name != 'skip-ai'` admits every
@@ -1701,6 +1736,14 @@ function parseIf(src: string): IfExpr | null {
 const TRUSTED_EVENT_ATOM_RE =
   /^github\.event_name\s*==\s*'(workflow_dispatch|schedule|push|workflow_call|repository_dispatch)'$/i;
 const ASSIGNEE_GATE_RE = /assignee\.login\s*==|event\.assignee\b/i;
+// fw#481 S7 (2026-11-30): the pull request was merged. Only a person with write access merges,
+// so `merged == true` keeps strangers out; the author can close their own pull request, so
+// `merged == false`, `!= true` and `!merged` admit them and are not matched (a `!` is a `not`
+// node, which is never a gate). On an event with no pull request GitHub reads `null == true`,
+// which is false. Tested on the masked atom: `'true'` survives masking (it is compared). Whole
+// atom only: inside `toJSON(…)` or a chained comparison it means something else. Credited only
+// where no stranger can fire an event on a merged pull request (LabelConfig.merged).
+const MERGED_GATE_RE = /^github\.event\.pull_request\.merged(?:\s*==\s*(?:true|'true'))?$/i;
 
 /** The steps' `if:`s joined for the gate search, or '' when longer than IF_MAX_LEN: no real gate
  *  is that long, and the gate regexes must never run super-linearly on scanned text (second
@@ -1731,7 +1774,8 @@ function gatedText(ifs: string, labelConfigured: LabelConfig): boolean {
   return (
     ifsAreGated(ifs, labelConfigured) ||
     ASSIGNEE_GATE_RE.test(masked) ||
-    PERMISSION_OUTPUT_GATE_RE.test(masked) // [2] job-scoped permission-check-output gate
+    PERMISSION_OUTPUT_GATE_RE.test(masked) || // [2] job-scoped permission-check-output gate
+    (labelConfigured.merged && mergedAtom(ifs)) // S7
   );
 }
 
@@ -1757,11 +1801,13 @@ function jobIfGated(jobIf: string, labelConfigured: LabelConfig): boolean {
   return x !== null && exprGated(x, labelConfigured);
 }
 
-/** Can this expression be true for event `ev`? Only `github.event_name ==/!= '<x>'` atoms decide;
- *  anything else, `!` included, might be true. */
+/** Can this expression be true for event `ev`? Only `github.event_name ==/!= '<x>'` atoms and a
+ *  positive merged test (S7) decide; anything else, `!` included, might be true. */
 function exprAllowsEvent(x: IfExpr, ev: string): boolean {
   switch (x.k) {
     case 'atom': {
+      // S7: a positive merged test is false on any event without a pull request payload.
+      if (mergedAtom(x.t)) return PR_PAYLOAD_EVENTS.has(ev);
       const m = /^github\.event_name\s*(==|!=)\s*'([\w-]+)'$/i.exec(x.t);
       if (!m) return true;
       return (m[2].toLowerCase() === ev) === (m[1] === '==');
@@ -1881,7 +1927,7 @@ function jobFailsForOutsiders(job: Job, wf: Workflow, raw: Record<string, unknow
     if (code.length > 200_000 || !FAILING_STEP_RE.test(code)) continue;
     const checks =
       isMembershipCheck(code) ||
-      scriptAllowsByActor(code) ||
+      allowListTrusted(code, steps, i) ||
       (ASSOCIATION_REF_RE.test(code + ' ' + str(st.env)) && TRUSTED_ROLE_RE.test(code));
     if (!checks) continue;
     // A permission-level lookup gates only when the level is compared: `... /permission || exit 1`
@@ -1928,21 +1974,232 @@ const BLOCK_LIST_NAME_RE = /block|deny|ban|spam|abuse|exclu|ignore/i;
 
 /** Does an upstream script ADMIT by the actor? Read for polarity (review, round 2): a block list
  *  (`blocked.includes(context.actor) ? 'false' : 'true'`) admits everyone it does not name.
- *  Without a ternary (`if (!allowed.includes(actor)) core.setFailed(…)`) the test is credited. */
+ *  Without a ternary (`if (!allowed.includes(actor)) core.setFailed(…)`) the test is credited.
+ *  S6 (2026-11-30): the actor may first be copied into a local variable
+ *  (`userLogin = context.payload.comment.user.login; … allowed.includes(userLogin)`); see
+ *  actorAliases. S6 review: an item's author (`issue.user.login`, `pull_request.user.login`) is
+ *  the actor only on that item's own event. On a comment it is whoever opened the issue, so a
+ *  stranger commenting on a maintainer's issue passed an allowlist of authors. */
 function scriptAllowsByActor(code: string): boolean {
   if (code.length > 200_000) return false;
   for (const m of code.matchAll(ACTOR_ALLOWLIST_G)) {
     const at = m.index ?? 0;
-    const before = code.slice(Math.max(0, at - 80), at);
-    if (m[0].startsWith('.includes')) {
-      const list = /([\w$.]{1,60})$/.exec(before)?.[1] ?? '';
-      if (BLOCK_LIST_NAME_RE.test(list)) continue;
-    }
-    const negated = /!\s{0,3}\(?\s{0,3}[\w$.]{0,60}$/.test(before);
-    const ternary = /^[^?;\n]{0,150}\?\s{0,5}['"`]?(true|false)\b/.exec(code.slice(at, at + 200));
-    if (!ternary || (ternary[1] === 'true') !== negated) return true;
+    if (!authorIsActor(code, m[0], at)) continue;
+    if (admitsAt(code, at, m[0].startsWith('.includes'))) return true;
+  }
+  // The alias reading is the costly part: bounded harder than the direct forms.
+  if (code.length > ALIAS_CODE_MAX) return false;
+  const aliases = actorAliases(code);
+  if (aliases.size === 0) return false;
+  for (const m of code.matchAll(INCLUDES_IDENT_G)) {
+    const at = m.index ?? 0;
+    if (!aliases.has(m[1])) continue;
+    if (!listIsArray(code, at) || !resultReachesVerdict(code, at)) continue;
+    if (admitsAt(code, at, true)) return true;
   }
   return false;
+}
+
+/** The polarity test of one allowlist match at `at`: not a block list, and either no ternary or
+ *  a ternary whose `true` side is the admitted one. */
+function admitsAt(code: string, at: number, isIncludes: boolean): boolean {
+  const before = code.slice(Math.max(0, at - 80), at);
+  if (isIncludes) {
+    const list = /([\w$.]{1,60})$/.exec(before)?.[1] ?? '';
+    if (BLOCK_LIST_NAME_RE.test(list)) return false;
+  }
+  const negated = /!\s{0,3}\(?\s{0,3}[\w$.]{0,60}$/.test(before);
+  const ternary = /^[^?;\n]{0,150}\?\s{0,5}['"`]?(true|false)\b/.exec(code.slice(at, at + 200));
+  return !ternary || (ternary[1] === 'true') !== negated;
+}
+
+// S6: `.includes(<identifier>)`, the identifier read separately.
+const INCLUDES_IDENT_G = /\.includes\(\s{0,10}([A-Za-z_$][\w$]{0,40})\s{0,10}\)/g;
+// The actor itself, on every event, optionally with an empty-string fallback (`?? ''`).
+// Optional chaining is read as `.`.
+const FALLBACK = String.raw`(?:\s{0,5}(?:\|\||\?\?)\s{0,5}(?:''|""|\`\`))?`;
+const ACTOR_SOURCE_RE = new RegExp(
+  String.raw`^(?:context\.actor|github\.actor|context\.payload\.sender\.login|context\.payload\.(?:comment|review)\.user\.login|(['"\`])\$\{\{\s{0,5}github\.(?:actor|triggering_actor)\s{0,5}\}\}\1)` +
+    FALLBACK +
+    '$'
+);
+// An item's author: the actor only inside a branch for that item's own event (itemAuthorEvents).
+const ITEM_AUTHOR_SOURCE_RE = new RegExp(
+  String.raw`^context\.payload\.(issue|pull_request|discussion)\.user\.login` + FALLBACK + '$'
+);
+const EMPTY_STRING_RE = /^(?:''|""|``)$/;
+const ALIAS_NAMES_MAX = 4;
+const ALIAS_CODE_MAX = 50_000;
+const ITEM_EVENTS: Record<string, string[]> = {
+  issue: ['issues'],
+  pull_request: ['pull_request', 'pull_request_target'],
+  discussion: ['discussion'],
+};
+
+/** Is the `<item>.user.login` in this allowlist match the actor? Only for the direct forms that
+ *  name an item; the other forms (`context.actor`, `sender.login`, a bare `login`) pass. */
+function authorIsActor(code: string, match: string, at: number): boolean {
+  const item = /([\w$]{1,40})\.user\.login$/.exec(match)?.[1];
+  if (!item) return true;
+  if (item === 'comment' || item === 'review') return true;
+  const events = ITEM_EVENTS[item];
+  return events !== undefined && insideEventBranch(code, at, events);
+}
+
+/** Is position `at` inside a branch taken only on one of `events`? The nearest
+ *  `context.eventName === '<x>'` test above it, within 600 characters, must name one of them and
+ *  end its condition, and no `}` may close that branch before `at`. Anything else (a test of
+ *  several events, a ternary, no test) is not credited. */
+function insideEventBranch(code: string, at: number, events: string[]): boolean {
+  const before = code.slice(Math.max(0, at - 600), at);
+  let last: RegExpExecArray | null = null;
+  for (const m of before.matchAll(/context\.eventName\s{0,5}===?\s{0,5}['"]([\w-]{1,60})['"]/g))
+    last = m as RegExpExecArray;
+  if (!last) return false;
+  const after = before.slice((last.index ?? 0) + last[0].length);
+  // The test ends the condition (`if (context.eventName === 'issues') {`, not `… || x)`), and
+  // its branch is still open at `at`.
+  return /^\s{0,5}\)\s{0,5}\{/.test(after) && !after.includes('}') && events.includes(last[1]);
+}
+
+/** S6 review: the list an alias is looked up in must be an array. `'alice,bob'.includes(login)`
+ *  is a substring test any login inside the string passes. Credited: an inline array literal, or
+ *  a plain variable whose every assignment is an array literal, `JSON.parse(…)` or a `.split(…)`. */
+function listIsArray(code: string, at: number): boolean {
+  const before = code.slice(Math.max(0, at - 80), at);
+  if (/\]\s{0,5}$/.test(before)) return true;
+  const list = /(?<![\w$.])([A-Za-z_$][\w$]{0,40})\s{0,5}$/.exec(before)?.[1];
+  if (!list) return false;
+  const assign = new RegExp(
+    String.raw`(?<![\w$.])${escapeRe(list)}\s{0,10}=(?![=>])\s{0,10}([^;\n]{0,200})`,
+    'g'
+  );
+  let any = false;
+  for (const a of code.matchAll(assign)) {
+    any = true;
+    if (!/^(?:\[|JSON\.parse\(|[\w$.]{1,100}\.split\()/.test(a[1].trim())) return false;
+  }
+  return any;
+}
+
+/** S6 review: the allowlist result must decide something. The statement holding the call
+ *  returns, sets an output or fails; or it assigns a variable that, through at most four
+ *  assignments, is returned, set as an output, or tested by an `if` that fails, exits or returns.
+ *  `const ok = list.includes(login); if (!ok) core.warning(…)` decides nothing. */
+function resultReachesVerdict(code: string, at: number): boolean {
+  const VERDICT = /\breturn\b|core\.setOutput\(|core\.setFailed\(|process\.exit\(|\bthrow\b/;
+  const start = Math.max(code.lastIndexOf(';', at), code.lastIndexOf('\n', at)) + 1;
+  const endSemi = code.indexOf(';', at);
+  const endLine = code.indexOf('\n', at);
+  const end = [endSemi, endLine].filter((x) => x >= 0).reduce((a, b) => Math.min(a, b), at + 300);
+  const stmt = code.slice(start, Math.min(end, at + 300));
+  if (VERDICT.test(stmt)) return true;
+  const first =
+    /^\s{0,20}(?:(?:const|let|var)\s{1,10})?([A-Za-z_$][\w$]{0,40})\s{0,10}=(?![=>])/.exec(stmt);
+  if (!first) return false;
+  const names = new Set([first[1]]);
+  for (let hop = 0; hop < 4; hop++) {
+    const size = names.size;
+    for (const name of [...names]) {
+      const g = new RegExp(
+        String.raw`(?:const|let|var)\s{1,10}([A-Za-z_$][\w$]{0,40})\s{0,10}=(?![=>])[^;\n]{0,300}(?<![\w$.])${escapeRe(name)}(?![\w$])`,
+        'g'
+      );
+      for (const m of code.matchAll(g)) names.add(m[1]);
+    }
+    if (names.size === size || names.size > 8) break;
+  }
+  for (const name of names) {
+    const n = escapeRe(name);
+    const used = new RegExp(
+      String.raw`\breturn\b[^;]{0,1000}?(?<![\w$.])${n}(?![\w$])|core\.setOutput\([^)]{0,300}(?<![\w$.])${n}(?![\w$])|\bif\s{0,5}\(\s{0,5}!?\s{0,5}${n}\s{0,5}\)[^;]{0,200}?(?:\breturn\b|core\.setFailed\(|process\.exit\(|\bthrow\b)`
+    );
+    if (used.test(code)) return true;
+  }
+  return false;
+}
+
+/** S6: the local variables of a script that only ever hold the actor (or an empty string).
+ *  Every assignment must be one of those, and at least one must be the actor. A variable that is
+ *  also assigned anything else (a body, an input, the environment, a call, an item's author
+ *  outside that item's event branch), changed with a compound operator, destructured, set as a
+ *  property, bound as a parameter or a loop variable, continued on the next line, or never
+ *  assigned, is not an alias. Bounded: at most ALIAS_NAMES_MAX names, identifiers of at most 41
+ *  characters, assignments read to the end of the line or the next `;`, at most 200 characters. */
+function actorAliases(code: string): Set<string> {
+  const out = new Set<string>();
+  const names = new Set<string>();
+  for (const m of code.matchAll(INCLUDES_IDENT_G)) {
+    names.add(m[1]);
+    if (names.size >= ALIAS_NAMES_MAX) break; // each name is a few passes over the script
+  }
+  for (const name of names) {
+    if (name === 'login') continue; // the direct forms already read a bare `login`
+    const n = escapeRe(name);
+    // Bindings that are not plain assignments: compound operators, destructuring or shorthand
+    // (`${name}` in a template literal is a read, not a binding), a property of that name,
+    // parameters (function, method shorthand, arrow), catch bindings, loop variables, increments.
+    const other = new RegExp(
+      [
+        String.raw`(?<![\w$.])${n}\s{0,10}(?:[-+*/%&|^]|\*\*|<<|>>>?|&&|\|\||\?\?)=`,
+        String.raw`(?:(?<!\$)\{|,)\s{0,10}${n}\s{0,10}[,}]`,
+        String.raw`:\s{0,10}${n}\s{0,10}(?:,[^;={}]{0,300})?\}\s{0,10}\)?\s{0,10}=(?![=>])`,
+        String.raw`\[\s{0,10}${n}\s{0,10}[,\]]`,
+        String.raw`\.\s{0,10}${n}\s{0,10}=(?![=>])`,
+        String.raw`for\s{0,10}\(\s{0,10}(?:(?:const|let|var)\s{1,10})?${n}\s{1,10}(?:of|in)\b`,
+        String.raw`function\b[^(]{0,60}\([^)]{0,300}(?<![\w$.])${n}(?![\w$])`,
+        String.raw`(?<!\b(?:if|while|for|switch|with|catch|return|typeof|await|in|of)\s{0,10})(?<![\w$.])[A-Za-z_$][\w$]{0,60}\s{0,10}\([^()]{0,300}(?<![\w$.])${n}(?![\w$])[^()]{0,300}\)\s{0,10}\{`,
+        String.raw`catch\s{0,10}\(\s{0,10}${n}\s{0,10}\)`,
+        String.raw`(?<![\w$.])${n}\s{0,10}[,=)][^;{}]{0,300}\)\s{0,10}=>`,
+        String.raw`(?<![\w$.])${n}\s{0,10}=>`,
+        String.raw`(?<![\w$.])${n}\s{0,10}(?:\+\+|--)|(?:\+\+|--)\s{0,10}${n}(?![\w$])`,
+      ].join('|')
+    );
+    if (other.test(code)) continue;
+    const assign = new RegExp(
+      String.raw`(?<![\w$.])${n}\s{0,10}=(?![=>])\s{0,10}([^;\n]{0,200})`,
+      'g'
+    );
+    let actor = false;
+    let clean = true;
+    for (const a of code.matchAll(assign)) {
+      const rhs = a[1].replace(/\?\./g, '.').trim();
+      const next = code.slice((a.index ?? 0) + a[0].length, (a.index ?? 0) + a[0].length + 200);
+      // `x = actor\n  && body`: the expression goes on past the line end.
+      if (
+        /^[ \t]{0,50}(?:\/\/[^\n]{0,200})?\n\s{0,50}(?:&&|\|\||\?\?|[?:.+\-*/%,(\[`])/.test(next)
+      ) {
+        clean = false;
+        break;
+      }
+      const item = ITEM_AUTHOR_SOURCE_RE.exec(rhs)?.[1];
+      if (ACTOR_SOURCE_RE.test(rhs)) actor = true;
+      else if (item && insideEventBranch(code, a.index ?? 0, ITEM_EVENTS[item])) actor = true;
+      else if (!EMPTY_STRING_RE.test(rhs)) {
+        clean = false;
+        break;
+      }
+    }
+    if (actor && clean) out.add(name);
+  }
+  return out;
+}
+
+/** S6 (one addition, founder 2026-11-30): an allowlist script at step `i` admits by the actor,
+ *  and no earlier step of its job checked out the untrusted pull request head or the fork. The
+ *  list is often read from a file in the workspace (`.github/ai-controllers.json`); after such a
+ *  checkout that file is the stranger's, and so is the list. A membership or permission call asks
+ *  GitHub and is not affected. */
+function allowListTrusted(code: string, steps: Step[], i: number): boolean {
+  const before = steps.slice(0, i);
+  const forkCheckout = before.some(
+    (st) =>
+      /actions\/checkout/.test(str(st.uses)) &&
+      /pull_request\.head\.repo|head_repository|head\.repo\.full_name/i.test(
+        str(st.with?.['repository'])
+      )
+  );
+  return !forkCheckout && untrustedHeadCheckout(before) === null && scriptAllowsByActor(code);
 }
 
 /** Does the dependent's `if:` run on a YES from upstream job `name`? `!needs.x.outputs.ok`,
@@ -1999,9 +2256,9 @@ function upstreamJobGates(
   if (
     readerIf !== null &&
     readsOutputPositively(readerIf, name) &&
-    steps.some((st) => {
+    steps.some((st, i) => {
       const code = str(st.run) + ' ' + str(st.with?.['script']);
-      return isMembershipCheck(code) || scriptAllowsByActor(code);
+      return isMembershipCheck(code) || allowListTrusted(code, steps, i);
     })
   )
     return true;
