@@ -120,6 +120,49 @@ describe('node9 policy push ships add-ons (integration)', () => {
     }
   });
 
+  it('sends an AI chat extension by its id and sites, and nothing about the other extensions', async () => {
+    const home = seededHome();
+    // Where Chrome keeps a profile's extensions on this platform.
+    const chrome =
+      process.platform === 'win32'
+        ? path.join(home, 'AppData', 'Local', 'Google', 'Chrome', 'User Data')
+        : process.platform === 'darwin'
+          ? path.join(home, 'Library', 'Application Support', 'Google', 'Chrome')
+          : path.join(home, '.config', 'google-chrome');
+    const ext = (id: string, manifest: Record<string, unknown>) => {
+      const dir = path.join(chrome, 'Profile 3', 'Extensions', id, '2.0.1_0');
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify(manifest));
+    };
+    ext('k'.repeat(32), {
+      name: 'Prompt Keeper',
+      host_permissions: ['https://claude.ai/*', 'https://intranet.example/*'],
+    });
+    ext('m'.repeat(32), { name: 'Tab Sorter', host_permissions: ['<all_urls>'] });
+    const srv = await listener(() => 200);
+    try {
+      const r = await run(home, srv.url);
+      expect(r.code, r.out).toBe(0);
+      const addons = srv.bodies[0].addons as { tools?: Array<Record<string, unknown>> };
+      expect(addons.tools).toContainEqual({
+        id: `ext:${'k'.repeat(32)}`,
+        kind: 'extension',
+        name: 'Prompt Keeper',
+        version: '2.0.1',
+        where: ['chrome'],
+        aiHosts: ['claude.ai'],
+      });
+      const wire = JSON.stringify(srv.bodies[0]);
+      expect(wire).not.toContain('Tab Sorter');
+      expect(wire).not.toContain('m'.repeat(32));
+      expect(wire).not.toContain('intranet.example');
+      expect(wire).not.toContain('Profile 3');
+      expect(wire).not.toContain(home);
+    } finally {
+      srv.close();
+    }
+  });
+
   it('retries without the field when an older dashboard rejects it', async () => {
     const home = seededHome();
     const srv = await listener((b) => ('addons' in b ? 400 : 200));
