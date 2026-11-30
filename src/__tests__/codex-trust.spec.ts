@@ -144,6 +144,43 @@ describe('lastCodexAuditTs', () => {
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
+  it('stops at rows older than the hook write: a Codex row before it cannot count', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'node9-trust-'));
+    const log = path.join(dir, 'audit.log');
+    const row = (ts: string, agent: string) =>
+      JSON.stringify({ ts, agent, tool: 'Bash', pad: 'x'.repeat(200) });
+    // Codex ran on the 1st; the hooks were rewritten on the 10th; since then
+    // about 6 MB of Claude Code rows and no Codex.
+    const lines = [row('2026-11-01T00:00:00.000Z', 'Codex')];
+    for (let i = 0; i < 30_000; i++)
+      lines.push(row(`2026-11-${i < 15_000 ? '05' : '20'}T00:00:00.000Z`, 'Claude Code'));
+    fs.writeFileSync(log, lines.join('\n') + '\n');
+    const reads = vi.spyOn(fs, 'readSync');
+    try {
+      expect(lastCodexAuditTs(log, '2026-11-10T00:00:00.000Z')).toBeNull();
+      const bytes = reads.mock.calls.reduce((n, c) => n + Number((c as unknown[])[3] ?? 0), 0);
+      // It stopped once it reached the 5th, not at the start of the file.
+      expect(bytes).toBeLessThan(fs.statSync(log).size - (1 << 20));
+    } finally {
+      reads.mockRestore();
+    }
+    // Without the hook time the same log still finds that Codex row.
+    expect(lastCodexAuditTs(log)).toBe('2026-11-01T00:00:00.000Z');
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('finds a Codex row after the hook write however many chunks back it is', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'node9-trust-'));
+    const log = path.join(dir, 'audit.log');
+    const row = (ts: string, agent: string) =>
+      JSON.stringify({ ts, agent, tool: 'Bash', pad: 'x'.repeat(200) });
+    const lines = [row('2026-11-12T00:00:00.000Z', 'Codex')];
+    for (let i = 0; i < 30_000; i++) lines.push(row('2026-11-20T00:00:00.000Z', 'Claude Code'));
+    fs.writeFileSync(log, lines.join('\n') + '\n');
+    expect(lastCodexAuditTs(log, '2026-11-10T00:00:00.000Z')).toBe('2026-11-12T00:00:00.000Z');
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
   it('returns null for a missing log', () => {
     expect(lastCodexAuditTs('/nonexistent/audit.log')).toBeNull();
   });

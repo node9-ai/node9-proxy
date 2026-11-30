@@ -604,21 +604,24 @@ export async function collectAddonsAndMcpIndex(
         opts.aiTools?.platform ?? process.platform,
         opts.aiTools
       );
-      if (tools.length === 0) return withAgents(report);
-      return withAgents({ ...report, tools });
+      if (tools.length === 0) return report;
+      return { ...report, tools };
     } catch {
-      return withAgents(report);
+      return report;
     }
   };
-  if (opts.lookupsAllowed === false) return { report: withTools(detail.report), mcpIndex };
+  // The machine's own lists, each collector on its own: one failing never
+  // drops the other.
+  const withMachine = (report: AddonsReport): AddonsReport => withAgents(withTools(report));
+  if (opts.lookupsAllowed === false) return { report: withMachine(detail.report), mcpIndex };
   try {
     const domains = [...new Set([...detail.hosts.values()].flat().map((h) => h.domain))];
     const round = await (opts.lookup ?? lookupDomainsRound)(domains, home);
     return {
-      report: withTools(round.ok ? withHostFindings(detail, round.answers) : detail.report),
+      report: withMachine(round.ok ? withHostFindings(detail, round.answers) : detail.report),
       mcpIndex,
     };
   } catch {
-    return { report: withTools(detail.report), mcpIndex };
+    return { report: withMachine(detail.report), mcpIndex };
   }
 }
