@@ -578,13 +578,15 @@ describe('setupGemini', () => {
 describe('setupCursor', () => {
   const mcpPath = path.join(os.homedir(), '.cursor', 'mcp.json');
 
-  it('does not write hooks.json — Cursor does not support native hooks', async () => {
+  it('writes the native hooks to ~/.cursor/hooks.json without asking', async () => {
     const confirm = await getConfirm();
     await setupCursor();
 
     expect(confirm).not.toHaveBeenCalled();
-    // hooks.json must never be written
-    expect(writtenTo(path.join(os.homedir(), '.cursor', 'hooks.json'))).toBeNull();
+    const hooks = writtenTo(path.join(os.homedir(), '.cursor', 'hooks.json'));
+    expect(hooks.hooks.preToolUse[0].command).toBe('node9 check --agent cursor');
+    expect(hooks.hooks.beforeSubmitPrompt[0].command).toBe('node9 check --agent cursor');
+    expect(hooks.hooks.postToolUse[0].command).toBe('node9 log --agent cursor');
   });
 
   it('prompts before wrapping existing MCP servers', async () => {

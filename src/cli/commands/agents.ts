@@ -118,8 +118,9 @@ export function registerAgentsCommand(program: Command): void {
 
       if (!anyInstalled) {
         console.log(
-          chalk.gray('  No AI agents detected. Install Claude Code, Gemini CLI, Cursor,\n') +
-            chalk.gray('  Windsurf, VSCode, or Codex then run: node9 agents list\n')
+          chalk.gray(
+            '  No AI agents detected. Install Claude Code, Gemini CLI, Grok Build (Cursor),\n'
+          ) + chalk.gray('  Windsurf, VSCode, or Codex then run: node9 agents list\n')
         );
         return;
       }

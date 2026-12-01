@@ -25,7 +25,6 @@ import {
   shimBody,
   ensureShim,
   ensureShims,
-  isShimTargetStale,
   pinsNode,
   pinnedNode,
   runsOnNode,
@@ -34,6 +33,14 @@ import {
   mcpLauncherArgv,
   toForwardSlashes,
 } from './node9-shim';
+import {
+  SHIM_COMMAND_PATH,
+  isNode9Hook,
+  isStaleHookCommand,
+  node9HookSubcommand,
+} from './hook-command';
+import { isNode9CursorHookCommand } from './cursor-hooks';
+import { readHookErrorPolicy } from './hook-error';
 import { codexTrustInstruction } from './codex-trust';
 import { establishCodexTrust } from './codex-app-server';
 import * as yaml from 'yaml';
@@ -411,6 +418,7 @@ export function fullPathCommand(
 // reasoning. The hook names stay exported from here: callers and tests import
 // them from setup.
 export { pinsNode, pinnedNode };
+export { isNode9Hook, isStaleHookCommand, node9HookSubcommand };
 
 export function hookShimPath(home: string = os.homedir()): string {
   return shimPath('hook', home);
@@ -426,8 +434,6 @@ export function ensureHookShim(home: string, nodeExec: string, cliScript: string
   return ensureShim('hook', home, nodeExec, cliScript);
 }
 
-const SHIM_COMMAND_PATH = /[/\\]\.node9[/\\]bin[/\\]hook$/;
-
 /**
  * True if `command` is a node9 HUD statusLine command — across install shapes
  * (`node9 hud`, a global binary path, dev `node cli.js hud`, or a stale path).
@@ -439,39 +445,6 @@ export function isNode9StatusLine(command: string | undefined): boolean {
   if (!command) return false;
   const c = String(command).trim();
   return c.includes('node9') && /(^|\s)hud$/.test(c);
-}
-
-/**
- * A previously-installed Node9 hook command can outlive the install that
- * wrote it — `npm uninstall -g node9-ai` deletes the cli.js but leaves the
- * stored command in `~/.claude/settings.json` pointing at a vanished path.
- * Claude Code then crashes every tool call with `node:internal/modules/cjs/loader`.
- *
- * Returns true when the command references at least one absolute path that
- * no longer exists on disk. Bare commands like `node9 check` (no `/`)
- * resolve via $PATH at runtime and are never considered stale here.
- */
-export function isStaleHookCommand(command: string): boolean {
-  if (!command) return false;
-  // Pre-fix hook commands were unquoted (`/path/to/node /path/to/cli.js
-  // check`) so a whitespace split produced clean tokens. The post-fix
-  // form is quoted (`"/path/.../node" "/path/.../cli.js" check`) where
-  // a whitespace-split would chop a single quoted token in two if the
-  // path itself contained a space. Match both forms by walking quoted
-  // and bare runs in one pass.
-  const tokens: string[] = [];
-  const re = /"([^"]*)"|(\S+)/g;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(command)) !== null) tokens.push(m[1] ?? m[2] ?? '');
-  for (const tok of tokens) {
-    // Absolute path on POSIX (`/...`) or Windows (`C:/...` after the
-    // forward-slash normalisation done by fullPathCommand). Other tokens
-    // (subcommand names like `check`, `log`) are skipped.
-    if (!tok.startsWith('/') && !/^[A-Za-z]:\//.test(tok)) continue;
-    if (!fs.existsSync(tok)) return true;
-    if (SHIM_COMMAND_PATH.test(tok) && isShimTargetStale(tok)) return true;
-  }
-  return false;
 }
 
 // A node9 hook command authored by pre-#185 code on Windows always
@@ -641,39 +614,6 @@ export function isCodexAppManagedServer(
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
-
-// Matches hook commands written by node9 in any of these forms:
-//   node9 check                       (global install, NODE9_TESTING)
-//   /path/to/node9 check              (global install, unquoted)
-//   "/path/to/node9" check            (global install, post-#185 quoted)
-//   /path/to/node /path/to/cli.js check       (npm link / local, pre-fix)
-//   "/path/to/node" "/path/to/cli.js" check   (npm link / local, quoted)
-// The optional `"?` after the binary/script name is the key: fullPathCommand
-// quotes paths (since #185, to survive spaces in $HOME), so a global binary
-// install emits `"/path/node9" check`. Without matching that, a freshly
-// wired install reads back as "not wired" — and setup, whose dedup check
-// uses this same predicate, appends duplicate hooks on every re-run.
-// The word-boundary prefix (?:^|[\s/\\"]) still blocks false matches on
-// binaries that merely contain "node9" (e.g. mynode9).
-export function isNode9Hook(cmd: string | undefined): boolean {
-  if (!cmd) return false;
-  return (
-    /(?:^|[\s/\\"])node9"? (?:check|log)/.test(cmd) ||
-    /(?:^|[\s/\\])cli\.js"? (?:check|log)/.test(cmd) ||
-    // The shim form: "<home>/.node9/bin/hook" check. Without this alternative a
-    // freshly wired install reads back as "not wired" and setup appends
-    // duplicate hooks on every re-run — the same trap the quoted-binary form
-    // fell into after #185.
-    /[/\\]\.node9[/\\]bin[/\\]hook"? (?:check|log)/.test(cmd)
-  );
-}
-
-/** The subcommand of a node9 hook command ('check' | 'log'), or null when the command is not node9's. */
-export function node9HookSubcommand(cmd: string | undefined): 'check' | 'log' | null {
-  if (!cmd || !isNode9Hook(cmd)) return null;
-  const m = /(?:node9|cli\.js|[/\\]hook)"? (check|log)\b/.exec(cmd);
-  return m ? (m[1] as 'check' | 'log') : null;
-}
 
 // ── Teardown ──────────────────────────────────────────────────────────────────
 
@@ -847,6 +787,10 @@ export function teardownGemini(): void {
 export function teardownCursor(): void {
   const homeDir = os.homedir();
   const mcpPath = path.join(homeDir, '.cursor', 'mcp.json');
+
+  if (unwireCursorHooks(homeDir)) {
+    console.log(chalk.green('  ✅ Removed Node9 hooks from ~/.cursor/hooks.json'));
+  }
 
   const mcpConfig = readJson<CursorMcpConfig>(mcpPath);
   if (!mcpConfig?.mcpServers) {
@@ -1930,6 +1874,159 @@ export function detectAgents(homeDir: string = os.homedir()): {
   };
 }
 
+// ── Grok Build (formerly Cursor): native hooks ───────────────────────────────
+
+/** One entry in ~/.cursor/hooks.json (Grok Build hooks docs). */
+interface CursorHookEntry {
+  command?: string;
+  type?: string;
+  /** Seconds. */
+  timeout?: number;
+  failClosed?: boolean;
+  matcher?: string;
+  [key: string]: unknown;
+}
+
+interface CursorHooksFile {
+  version?: number;
+  hooks?: Record<string, CursorHookEntry[] | unknown>;
+  [key: string]: unknown;
+}
+
+/**
+ * The events node9 wires, the same three it wires for Claude Code. The app's
+ * preToolUse covers every tool (shell, file reads and writes with their
+ * content, MCP, subagents), so its per-kind events (beforeShellExecution,
+ * beforeReadFile, ...) would only check the same call twice.
+ */
+const CURSOR_NODE9_EVENTS = [
+  ['preToolUse', 'check --agent cursor'],
+  ['beforeSubmitPrompt', 'check --agent cursor'],
+  ['postToolUse', 'log --agent cursor'],
+] as const;
+
+/** Seconds: room for a person to answer a review, as for every other agent. */
+const CURSOR_HOOK_TIMEOUT_S = 600;
+
+function cursorHooksPath(homeDir: string): string {
+  return path.join(homeDir, '.cursor', 'hooks.json');
+}
+
+/**
+ * Write node9's entries into ~/.cursor/hooks.json, next to whatever else is
+ * there: entries that are not node9's are kept as they are; a node9 entry
+ * whose node9 is gone is rewritten; a second copy of a node9 entry is removed.
+ * A file that does not parse is left alone (it holds the user's own hooks).
+ * `failClosed` follows the machine's onHookError: a hook that crashes or times
+ * out stops the call only where the machine asked for that.
+ *
+ * Returns whether the file changed, or 'unreadable'.
+ */
+export function wireCursorHooks(homeDir: string = os.homedir()): boolean | 'unreadable' {
+  const hooksPath = cursorHooksPath(homeDir);
+  let file: CursorHooksFile = { version: 1 };
+  if (fs.existsSync(hooksPath)) {
+    try {
+      const parsed: unknown = JSON.parse(fs.readFileSync(hooksPath, 'utf-8'));
+      if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return 'unreadable';
+      }
+      file = parsed as CursorHooksFile;
+    } catch {
+      return 'unreadable';
+    }
+  }
+  if (file.version === undefined) file.version = 1;
+  if (file.hooks === undefined) file.hooks = {};
+  if (!file.hooks || typeof file.hooks !== 'object' || Array.isArray(file.hooks)) {
+    return 'unreadable';
+  }
+  const hooks = file.hooks as Record<string, unknown>;
+  // An event that holds something other than a list is the user's own shape:
+  // left alone, like a file that does not parse.
+  for (const [event] of CURSOR_NODE9_EVENTS) {
+    if (hooks[event] !== undefined && !Array.isArray(hooks[event])) return 'unreadable';
+  }
+  const failClosed = readHookErrorPolicy(homeDir).policy === 'block';
+
+  let changed = false;
+  for (const [event, subcommand] of CURSOR_NODE9_EVENTS) {
+    const current = Array.isArray(hooks[event]) ? (hooks[event] as CursorHookEntry[]) : [];
+    const kept: CursorHookEntry[] = [];
+    let own: CursorHookEntry | undefined;
+    for (const entry of current) {
+      if (entry && isNode9Hook(entry.command)) {
+        if (own) {
+          changed = true; // a second node9 entry: dropped
+          continue;
+        }
+        own = entry;
+      }
+      kept.push(entry);
+    }
+    if (!own) {
+      own = { command: fullPathCommand(subcommand) };
+      kept.push(own);
+      changed = true;
+      console.log(chalk.green(`  ✅ ${event} hook added → node9 ${subcommand.split(' ')[0]}`));
+    } else if (
+      !isNode9CursorHookCommand(own.command) ||
+      node9HookSubcommand(own.command) !== subcommand.split(' ')[0] ||
+      needsRewrite(own.command!)
+    ) {
+      own.command = fullPathCommand(subcommand);
+      changed = true;
+      console.log(chalk.yellow(`  🔧 ${event} hook repaired → current node9`));
+    }
+    if (own.timeout !== CURSOR_HOOK_TIMEOUT_S) {
+      own.timeout = CURSOR_HOOK_TIMEOUT_S;
+      changed = true;
+    }
+    if ((own.failClosed === true) !== failClosed) {
+      if (failClosed) own.failClosed = true;
+      else delete own.failClosed;
+      changed = true;
+    }
+    if (kept.length !== current.length) changed = true;
+    hooks[event] = kept;
+  }
+  if (changed) writeJson(hooksPath, file);
+  return changed;
+}
+
+/** Remove node9's entries from ~/.cursor/hooks.json; delete the file when
+ *  nothing else is left in it. Returns whether anything was removed. */
+export function unwireCursorHooks(homeDir: string = os.homedir()): boolean {
+  const hooksPath = cursorHooksPath(homeDir);
+  const file = readJson<CursorHooksFile>(hooksPath);
+  if (!file?.hooks || typeof file.hooks !== 'object') return false;
+  const hooks = file.hooks as Record<string, unknown>;
+  let removed = false;
+  for (const event of Object.keys(hooks)) {
+    const entries = hooks[event];
+    if (!Array.isArray(entries)) continue;
+    const kept = entries.filter((e) => !(e && isNode9Hook((e as CursorHookEntry).command)));
+    if (kept.length === entries.length) continue;
+    removed = true;
+    if (kept.length === 0) delete hooks[event];
+    else hooks[event] = kept;
+  }
+  if (!removed) return false;
+  const onlyVersionLeft =
+    Object.keys(hooks).length === 0 &&
+    Object.keys(file).every((k) => k === 'version' || k === 'hooks');
+  if (onlyVersionLeft) {
+    try {
+      fs.unlinkSync(hooksPath);
+      return true;
+    } catch {
+      /* fall through: write what is left */
+    }
+  }
+  writeJson(hooksPath, file);
+  return true;
+}
+
 export async function setupCursor(): Promise<void> {
   seedMcpPinsIfMissing(); // #179
   const homeDir = os.homedir();
@@ -1940,9 +2037,19 @@ export async function setupCursor(): Promise<void> {
 
   let anythingChanged = false;
 
-  // Note: Cursor does not yet support a pre-execution hooks file.
-  // Native hook mode is pending Cursor shipping that capability.
-  // MCP proxy wrapping is the supported protection method for now.
+  // Native hooks (~/.cursor/hooks.json): every tool call, every prompt, and
+  // the record of each call that ran. The MCP wrap below stays: it also
+  // scans what a tool returns.
+  const wired = wireCursorHooks(homeDir);
+  if (wired === 'unreadable') {
+    console.log(
+      chalk.yellow(
+        '  ⚠️  ~/.cursor/hooks.json could not be read as JSON, so node9 left it alone: no hook added.'
+      )
+    );
+  } else if (wired) {
+    anythingChanged = true;
+  }
 
   // Add the node9 MCP server entry if not already present (pure addition — no prompt)
   // Also repair any wrap left behind with the invalid `mcp` subcommand. The
@@ -2002,29 +2109,15 @@ export async function setupCursor(): Promise<void> {
   }
 
   // ── Summary ───────────────────────────────────────────────────────────────
-  console.log(
-    chalk.yellow(
-      '  ⚠️  Note: Cursor does not yet support native pre-execution hooks.\n' +
-        '     MCP proxy wrapping is the only supported protection mode for Cursor.'
-    )
-  );
-  console.log('');
-
-  if (!anythingChanged && serversToWrap.length === 0) {
-    console.log(
-      chalk.blue(
-        'ℹ️  No MCP servers found to wrap. Add MCP servers to ~/.cursor/mcp.json and re-run.'
-      )
-    );
+  if (!anythingChanged) {
+    console.log(chalk.blue('ℹ️  Node9 is already fully configured for Grok Build (Cursor).'));
     printDaemonTip();
     return;
   }
 
-  if (anythingChanged) {
-    console.log(chalk.green.bold('🛡️  Node9 is now protecting Cursor via MCP proxy!'));
-    console.log(chalk.gray('    Restart Cursor for changes to take effect.'));
-    printDaemonTip();
-  }
+  console.log(chalk.green.bold('🛡️  Node9 is now protecting Grok Build (Cursor)!'));
+  console.log(chalk.gray('    Restart Grok Build for changes to take effect.'));
+  printDaemonTip();
 }
 
 // ── Codex ─────────────────────────────────────────────────────────────────────

@@ -75,6 +75,8 @@ import {
   agentLabelFromFlag,
   inspectablePayload,
 } from '../../utils/hook-payload';
+import { CURSOR_AGENT, isCursorPayload, normalizeCursorPayload } from '../../utils/cursor-payload';
+import { cursorImportRouteYields } from '../../cursor-hooks';
 import { stripControlChars } from '../../utils/safe-text';
 
 // Patterns for common test runners
@@ -222,7 +224,7 @@ export function registerLogCommand(program: Command): void {
           }
           // The same safe copy `check` inspects (hook-payload.ts), so both
           // hooks derive the same keys for one call.
-          const payload = inspectablePayload(parsed) as {
+          let payload = inspectablePayload(parsed) as {
             tool_name?: string;
             name?: string;
             tool_input?: unknown;
@@ -249,6 +251,30 @@ export function registerLogCommand(program: Command): void {
           // audit. Without this guard every model turn writes a junk
           // `unknown` row to audit.log.
           if (payload.toolCall === null) process.exit(0);
+
+          // Grok Build (formerly Cursor): read in node9's vocabulary
+          // (cursor-payload.ts). Only a postToolUse is a call that ran; every
+          // other event the app sends here (stop, a failed call, its
+          // per-kind after-events) has no row to write.
+          let cursorToolName: string | undefined;
+          if (
+            agentOverride === CURSOR_AGENT ||
+            isCursorPayload(payload as Record<string, unknown>)
+          ) {
+            const cursor = normalizeCursorPayload(payload as Record<string, unknown>, process.env);
+            if (cursor.kind !== 'after') process.exit(0);
+            // One row per call: the imported Claude Code hook steps aside when
+            // node9's native postToolUse entry is wired (cursor-hooks.ts).
+            if (
+              agentOverride !== CURSOR_AGENT &&
+              cursorImportRouteYields(cursor.event, payload.session_id)
+            ) {
+              process.exit(0);
+            }
+            if (typeof payload.tool_name === 'string')
+              cursorToolName = stripControlChars(payload.tool_name);
+            payload = cursor.payload as typeof payload;
+          }
 
           const rawToolName = stripControlChars(extractToolName(payload, 'unknown'));
           const tool = canonicalToolName(rawToolName);
@@ -288,29 +314,31 @@ export function registerLogCommand(program: Command): void {
               ? agentOverride
               : metaTag !== undefined
                 ? metaTag
-                : payload.turn_id !== undefined
-                  ? 'Codex'
-                  : payload.toolCall !== undefined || payload.conversationId !== undefined
-                    ? 'Antigravity'
-                    : payload.hook_event_name === 'pre_tool_call' ||
-                        payload.hook_event_name === 'post_tool_call'
-                      ? 'Hermes'
-                      : payload.hook_event_name === 'PreToolUse' ||
-                          payload.hook_event_name === 'PostToolUse' ||
-                          payload.tool_use_id !== undefined ||
-                          payload.permission_mode !== undefined
-                        ? 'Claude Code'
-                        : payload.hook_event_name === 'BeforeTool' ||
-                            payload.hook_event_name === 'AfterTool' ||
-                            payload.timestamp !== undefined
-                          ? 'Gemini CLI'
-                          : process.env.HERMES_SESSION_ID ||
-                              process.env.HERMES_HOME ||
-                              process.env.HERMES_INTERACTIVE
-                            ? 'Hermes'
-                            : process.env.ANTIGRAVITY_CONVERSATION_ID
-                              ? 'Antigravity'
-                              : undefined;
+                : isCursorPayload(payload as Record<string, unknown>)
+                  ? CURSOR_AGENT
+                  : payload.turn_id !== undefined
+                    ? 'Codex'
+                    : payload.toolCall !== undefined || payload.conversationId !== undefined
+                      ? 'Antigravity'
+                      : payload.hook_event_name === 'pre_tool_call' ||
+                          payload.hook_event_name === 'post_tool_call'
+                        ? 'Hermes'
+                        : payload.hook_event_name === 'PreToolUse' ||
+                            payload.hook_event_name === 'PostToolUse' ||
+                            payload.tool_use_id !== undefined ||
+                            payload.permission_mode !== undefined
+                          ? 'Claude Code'
+                          : payload.hook_event_name === 'BeforeTool' ||
+                              payload.hook_event_name === 'AfterTool' ||
+                              payload.timestamp !== undefined
+                            ? 'Gemini CLI'
+                            : process.env.HERMES_SESSION_ID ||
+                                process.env.HERMES_HOME ||
+                                process.env.HERMES_INTERACTIVE
+                              ? 'Hermes'
+                              : process.env.ANTIGRAVITY_CONVERSATION_ID
+                                ? 'Antigravity'
+                                : undefined;
 
           // Phase 4: if this execution resolves a deferred inline-ask review, the
           // user APPROVED it. Best-effort — must never skip/abort the audit write.
@@ -341,7 +369,8 @@ export function registerLogCommand(program: Command): void {
           // grep audit.log for the name they actually see in their
           // agent's UI without losing the canonical for shield/report
           // aggregation.
-          if (rawToolName !== tool) entry.agentToolName = rawToolName;
+          const agentToolName = cursorToolName ?? rawToolName;
+          if (agentToolName !== tool) entry.agentToolName = agentToolName;
           // Antigravity alias: conversationId ≙ session_id.
           const payloadSessionId = payload.session_id ?? payload.conversationId;
           if (payloadSessionId) entry.sessionId = payloadSessionId;

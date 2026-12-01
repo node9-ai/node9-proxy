@@ -1,5 +1,6 @@
 // src/auth/orchestrator.ts
 // The multi-channel race engine: coordinates cloud, native, browser, and terminal approval channels.
+import { nativePopupCanShow } from '../ui/popup-display';
 import type { AddonVerdict } from '../addons/policy';
 import { randomUUID } from 'crypto';
 import { resolveLinkedServer } from '../apps/state';
@@ -408,7 +409,10 @@ export async function hasReachableHumanApprover(opts: {
   approvers: { native?: boolean; terminal?: boolean };
   calledFromDaemon?: boolean;
 }): Promise<boolean> {
-  const hasDisplay = !!(process.env.DISPLAY || process.env.WAYLAND_DISPLAY);
+  // A display alone is not a popup: on Linux it also takes zenity, the same
+  // test the approval race applies (popup-display.ts). macOS and Windows keep
+  // their old answer here: no DISPLAY variable, so no popup is counted.
+  const hasDisplay = !!(process.env.DISPLAY || process.env.WAYLAND_DISPLAY) && nativePopupCanShow();
   const nativeReachable = !opts.calledFromDaemon && opts.approvers.native !== false && hasDisplay;
   // Short-circuit: only pay the daemon round-trip when native can't reach a human.
   if (nativeReachable) return true;
@@ -2849,12 +2853,7 @@ export async function _authorizeHeadlessCore(
       'monitor',
       // Only when the popup can show: a card listing a channel nobody can
       // use is never abandoned when node9 tail closes, and waits unanswered.
-      ...(approvers.native &&
-      !isManual &&
-      !options?.calledFromDaemon &&
-      (process.platform === 'darwin' ||
-        process.platform === 'win32' ||
-        !!(process.env.DISPLAY || process.env.WAYLAND_DISPLAY))
+      ...(approvers.native && !isManual && !options?.calledFromDaemon && nativePopupCanShow()
         ? ['native']
         : []),
       ...(cloudEnforced && cloudRequestId && cloudMayVote ? ['cloud'] : []),
@@ -2988,7 +2987,11 @@ export async function _authorizeHeadlessCore(
   // explicit user click (approve/deny), it never auto-resolves. Cloud is skipped
   // when localSmartRuleMatched to prevent SaaS auto-allow from bypassing human review,
   // but the native popup is a valid human approval channel even for smart rule matches.
-  if (approvers.native && !isManual && !options?.calledFromDaemon) {
+  // Only where the popup can show (popup-display.ts): on a box with no display
+  // or no zenity the dialog fails at once, that failure reads as Block, and as
+  // the first racer to finish it denied the call before node9 tail or the
+  // cloud could answer, saying a person clicked Block.
+  if (approvers.native && !isManual && !options?.calledFromDaemon && nativePopupCanShow()) {
     racePromises.push(
       (async () => {
         const decision = await askNativePopup(

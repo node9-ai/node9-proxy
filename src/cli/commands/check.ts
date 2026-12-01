@@ -16,6 +16,7 @@ import {
   endAnalysisBudget,
   extractContentDestinations,
   levelOf,
+  isRecordOnly,
   catalogSettingsFromConfig,
   checkValue,
 } from '@node9/policy-engine';
@@ -82,6 +83,14 @@ import {
   inspectablePayload,
 } from '../../utils/hook-payload';
 import { stripControlChars } from '../../utils/safe-text';
+import {
+  CURSOR_AGENT,
+  CURSOR_PERMISSION_EVENTS,
+  isCursorPayload,
+  normalizeCursorPayload,
+  type CursorKind,
+} from '../../utils/cursor-payload';
+import { cursorImportRouteYields, noteNativeCursorSession } from '../../cursor-hooks';
 import { atomicWriteSync } from '../../utils/atomic-write';
 import {
   ensureOwnDir,
@@ -134,6 +143,13 @@ export function detectAiAgent(payload: Record<string, unknown>): string {
     const tagged = (meta as { agent?: unknown }).agent;
     if (typeof tagged === 'string' && tagged.length > 0) return tagged;
   }
+
+  // Grok Build (formerly Cursor): every payload carries `cursor_version`, and
+  // its preToolUse also carries `tool_use_id`, so this precedes the Claude
+  // branch below. The app sends this dialect to the Claude Code hooks it
+  // imports as well, so a Cursor call through ~/.claude/settings.json is
+  // still a Cursor call.
+  if (isCursorPayload(payload)) return CURSOR_AGENT;
 
   // Layer 1: payload fingerprint (existing, most reliable).
   // Codex's payload is Claude-compatible (same hook_event_name, tool_use_id,
@@ -198,8 +214,9 @@ export function detectAiAgent(payload: Record<string, unknown>): string {
   if (process.env.GEMINI_CLI_VERSION || process.env.GEMINI_API_KEY) {
     return 'Gemini CLI';
   }
-  if (process.env.CURSOR_TRACE_ID || process.env.CURSOR_SESSION_ID) {
-    return 'Cursor';
+  // Grok Build sets CURSOR_VERSION for every hook it runs (verified 3.32.24).
+  if (process.env.CURSOR_VERSION || process.env.CURSOR_TRACE_ID || process.env.CURSOR_SESSION_ID) {
+    return CURSOR_AGENT;
   }
   if (process.env.AIDER_VERSION) {
     return 'Aider';
@@ -232,18 +249,58 @@ function agentSupportsAsk(agent: string): boolean {
 // asynchronous on macOS), in a loop because a pipe write can be partial.
 function exitCodexBlock(reason: string): never {
   try {
-    const buf = Buffer.from(reason + '\n', 'utf-8');
-    let off = 0;
-    while (off < buf.length) {
-      const n = fs.writeSync(2, buf, off, buf.length - off);
-      if (n <= 0) break;
-      off += n;
-    }
+    writeFdSync(2, reason + '\n');
   } catch {
     // Exit 2 regardless: an unread reason makes Codex mark the hook failed, but
     // node9 must never turn its own block into an allow.
   }
   process.exit(2);
+}
+
+/** Write all of `text` to a file descriptor before the process exits:
+ *  synchronous, in a loop because a pipe write can be partial. */
+function writeFdSync(fd: number, text: string): void {
+  const buf = Buffer.from(text, 'utf-8');
+  let off = 0;
+  while (off < buf.length) {
+    const n = fs.writeSync(fd, buf, off, buf.length - off);
+    if (n <= 0) break;
+    off += n;
+  }
+}
+
+function writeStdoutSync(text: string): void {
+  writeFdSync(1, text);
+}
+
+/**
+ * Grok Build (formerly Cursor): set when the call came through node9's own
+ * entry in ~/.cursor/hooks.json (`--agent cursor`), which speaks the app's
+ * native output. Unset for the Claude Code hooks the app imports from
+ * ~/.claude/settings.json: those answer in Claude's shape, which the app maps.
+ */
+let cursorNativeRoute = false;
+/** The Cursor event of the call being checked, before normalisation. */
+let currentCursorEvent: string | undefined;
+
+/**
+ * Let a Cursor call or prompt through and exit. On a native permission event
+ * the app reads no output as a malformed answer, which blocks, so the allow is
+ * said out loud. Through the import route nothing is printed: Claude's allow.
+ */
+function exitCursorAllow(event: string | undefined): never {
+  if (cursorNativeRoute) {
+    let out = '{}';
+    if (event === 'beforeSubmitPrompt') out = JSON.stringify({ continue: true });
+    else if (event && CURSOR_PERMISSION_EVENTS.has(event))
+      out = JSON.stringify({ permission: 'allow' });
+    try {
+      writeStdoutSync(out + '\n');
+    } catch {
+      /* a lost allow reads as a block on a permission event, never the reverse */
+    }
+  }
+  process.exit(0);
 }
 
 /**
@@ -282,6 +339,22 @@ function deliverBlock(agent: string, message: string): never {
   }
   // Codex: the reason on stderr, exit 2, nothing on stdout (#473).
   if (agent === 'Codex') exitCodexBlock(message);
+  if (agent === CURSOR_AGENT && cursorNativeRoute) {
+    // Grok Build's native permission answer (hooks docs). Exit 0: the app
+    // reads the JSON then, and on a permission event an answer it cannot read
+    // blocks too, so nothing here can turn into an allow. The person sees
+    // node9's own line; the model gets the whole reason.
+    writeStdoutSync(
+      JSON.stringify({
+        permission: 'deny',
+        user_message: userLineOf(message) ?? message,
+        agent_message: message,
+      }) + '\n'
+    );
+    process.exit(0);
+  }
+  // Through the import route the Claude shape below is mapped by the app
+  // (permissionDecision -> permission) and exit 2 blocks on its own.
   // fw#420: the CLI shows systemMessage to the user directly, so a
   // Claude Code user sees node9's own line even if the agent does not
   // quote it. Claude Code only: other agents' schemas are unverified,
@@ -350,7 +423,11 @@ type CheckPayload = {
 function failHook(
   stage: HookErrorStage,
   err: unknown,
-  ctx: { raw: string; payload: CheckPayload; agentOverride?: string }
+  ctx: { raw: string; payload: CheckPayload; agentOverride?: string },
+  // The call is let through whatever the fail policy says: the machine is in
+  // Audit mode, which promises that nothing is blocked (the payload node9
+  // could not read is still recorded as not checked).
+  opts: { neverStop?: boolean } = {}
 ): never {
   // A second failure while the first is being handled (this function threw,
   // and a last-resort handler called it again): no second record, and the
@@ -371,8 +448,12 @@ function failHook(
   } catch {
     /* an unknown agent gets the default block shape below */
   }
-  const isPrompt = event === 'UserPromptSubmit';
-  const isToolCall = !isPrompt && event !== 'SessionStart';
+  const isPrompt = event === 'UserPromptSubmit' || event === 'beforeSubmitPrompt';
+  // A Grok Build event other than preToolUse carries no call node9 gates
+  // (session start, stop, the app's own per-kind events): never stopped.
+  const cursorNonCall =
+    agent === CURSOR_AGENT && !isPrompt && event !== 'PreToolUse' && event !== 'preToolUse';
+  const isToolCall = !isPrompt && event !== 'SessionStart' && !cursorNonCall;
   const reading = readHookErrorPolicy();
   // A paused node9 checks nothing, so it has nothing to stop either.
   let paused = process.env.NODE9_PAUSED === '1';
@@ -381,7 +462,7 @@ function failHook(
   } catch {
     /* an unreadable pause file is not a pause */
   }
-  const stop = reading.policy === 'block' && (isToolCall || isPrompt) && !paused;
+  const stop = !opts.neverStop && reading.policy === 'block' && (isToolCall || isPrompt) && !paused;
   if (stop) failHookExit = 2;
   // A payload that did not parse still names its call in its text: noting it
   // says this hook finished, so the after-run hook does not report the same
@@ -402,7 +483,14 @@ function failHook(
     agent,
     tool,
     decision,
-    policySource: !isToolCall && !isPrompt ? 'session-start' : paused ? 'paused' : reading.source,
+    policySource:
+      !isToolCall && !isPrompt
+        ? 'session-start'
+        : paused
+          ? 'paused'
+          : opts.neverStop
+            ? 'audit-mode'
+            : reading.source,
   });
 
   // The row is shipped, so it names the stage and the error's class only: a
@@ -503,6 +591,8 @@ function failHook(
     }
     process.exit(2);
   }
+  if (agent === CURSOR_AGENT)
+    exitCursorAllow(currentCursorEvent ?? (typeof event === 'string' ? event : undefined));
   process.exit(0);
 }
 
@@ -514,6 +604,7 @@ function failHook(
  */
 function deliverPromptBlock(agent: string, message: string): never {
   if (agent === 'Codex') exitCodexBlock(message);
+  if (agent === CURSOR_AGENT && cursorNativeRoute) exitCursorPromptBlock(message);
   const userLine = userLineOf(message) ?? message;
   process.stdout.write(
     JSON.stringify({
@@ -527,6 +618,22 @@ function deliverPromptBlock(agent: string, message: string): never {
       },
     }) + '\n'
   );
+  process.exit(2);
+}
+
+/**
+ * Stop a Grok Build prompt through node9's native entry: `continue: false`
+ * with the reason for the person. The prompt hook is not a permission hook,
+ * so an unreadable answer would let the prompt go: exit 2 stops it anyway.
+ */
+function exitCursorPromptBlock(message: string): never {
+  try {
+    writeStdoutSync(
+      JSON.stringify({ continue: false, user_message: userLineOf(message) ?? message }) + '\n'
+    );
+  } catch {
+    /* exit 2 still stops the prompt */
+  }
   process.exit(2);
 }
 
@@ -625,6 +732,7 @@ export function registerCheckCommand(program: Command): void {
     .option('--no-ask', 'Force node9’s own approver for review verdicts (override default-on)')
     .action(async (data, opts: { agent?: string; ask?: boolean }) => {
       const agentOverride = agentLabelFromFlag(opts?.agent);
+      cursorNativeRoute = agentOverride === CURSOR_AGENT;
       const processPayload = async (raw: string) => {
         // Outside the try: the error path names the agent and the tool from it.
         let payload: CheckPayload = {};
@@ -644,6 +752,48 @@ export function registerCheckCommand(program: Command): void {
           // with nothing dropped (hook-payload.ts).
           payload = inspectablePayload(parsed) as CheckPayload;
           currentCheck = { raw, payload, agentOverride };
+
+          // Grok Build (formerly Cursor): its dialect read in node9's own
+          // vocabulary before anything else looks at it (cursor-payload.ts).
+          let cursorKind: CursorKind | undefined;
+          if (agentOverride === CURSOR_AGENT || isCursorPayload(payload)) {
+            const cursor = normalizeCursorPayload(payload, process.env);
+            payload = cursor.payload as CheckPayload;
+            cursorKind = cursor.kind;
+            currentCursorEvent = cursor.event;
+            currentCheck = { raw, payload, agentOverride: CURSOR_AGENT };
+            // One verdict per call. The app runs node9's native entry AND the
+            // Claude Code hooks it imports, and lets any deny win: when a
+            // working native entry covers this event, the imported call steps
+            // aside (no row, no second approval prompt). Only once the native
+            // hook has run in this session (cursor-hooks.ts): an entry the app
+            // has not loaded yet, or a stale one, never leaves a call unchecked.
+            if (cursorNativeRoute) {
+              noteNativeCursorSession(payload.session_id);
+            } else if (
+              cursorKind !== 'pass' &&
+              cursorImportRouteYields(cursor.event, payload.session_id)
+            ) {
+              process.exit(0);
+            }
+            // An event node9 neither checks nor records here (session start,
+            // stop, the app's per-kind duplicates of preToolUse, a postToolUse
+            // sent to `check`): let it through, never as "unrecognised".
+            if (cursorKind === 'pass' || cursorKind === 'after') {
+              if (process.env.NODE9_DEBUG === '1') {
+                try {
+                  appendToLog(HOOK_DEBUG_LOG, {
+                    ts: new Date().toISOString(),
+                    event: 'cursor-event-passed',
+                    cursorEvent: stripControlChars(cursor.event).slice(0, 40),
+                  });
+                } catch {
+                  /* debug only */
+                }
+              }
+              exitCursorAllow(cursor.event);
+            }
+          }
           noteThisCallOnExit(payload, agentOverride ?? detectAiAgent(payload));
 
           // Test seam, honoured only under NODE9_TESTING: fail where a real
@@ -747,7 +897,10 @@ export function registerCheckCommand(program: Command): void {
             // already in the conversation), never on a blocked prompt, which
             // the agent does not see.
             const allowPrompt = (): never => {
+              // Cursor never gets a notice to close (the notice is Claude Code's
+              // and Codex's), and its answer must be one JSON object.
               if (
+                !cursorKind &&
                 sessionNoticeEnabled() &&
                 closeSessionNotice(
                   typeof payload.session_id === 'string' ? payload.session_id : undefined,
@@ -760,6 +913,7 @@ export function registerCheckCommand(program: Command): void {
                   /* UX only */
                 }
               }
+              if (cursorKind) exitCursorAllow(currentCursorEvent);
               process.exit(0);
             };
 
@@ -936,6 +1090,7 @@ export function registerCheckCommand(program: Command): void {
             // Codex ignores stdout on exit 2 and reads the reason from stderr
             // only; the prompt is not submitted (#473).
             if (agent === 'Codex') exitCodexBlock(reason);
+            if (agent === CURSOR_AGENT && cursorNativeRoute) exitCursorPromptBlock(reason);
             process.stdout.write(
               JSON.stringify({
                 decision: 'block',
@@ -1389,6 +1544,25 @@ export function registerCheckCommand(program: Command): void {
             process.exit(0);
           };
           if (!toolName) {
+            // A payload node9 cannot read is a call it cannot check. Audit
+            // mode promises that nothing is blocked, and a paused node9 checks
+            // nothing: there it is recorded as not checked and let through
+            // (the hook's own fail path, without its stop). Every other level
+            // stops it, as before.
+            let paused = process.env.NODE9_PAUSED === '1';
+            try {
+              paused ||= checkPause().paused;
+            } catch {
+              /* an unreadable pause file is not a pause */
+            }
+            if (isRecordOnly(config.settings.mode) || paused) {
+              failHook(
+                'parse',
+                new Error('unrecognised hook payload: tool name missing'),
+                { raw, payload, agentOverride: agent },
+                { neverStop: true }
+              );
+            }
             sendBlock('Node9: unrecognised hook payload — tool name missing.');
             return;
           }
@@ -1710,6 +1884,7 @@ export function registerCheckCommand(program: Command): void {
                 /* UX only */
               }
             }
+            if (agent === CURSOR_AGENT) exitCursorAllow(currentCursorEvent);
             process.exit(0);
           };
 

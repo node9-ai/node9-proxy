@@ -28,6 +28,10 @@ vi.mock('../ui/native', () => ({
   askNativePopup: vi.fn().mockResolvedValue('deny'),
   sendDesktopNotification: vi.fn(),
 }));
+// The popup's own display check (popup-display.ts) says yes here, so the
+// race tests run the same with or without a display (CI has none). One test
+// below turns it off.
+vi.mock('../ui/popup-display', () => ({ nativePopupCanShow: vi.fn().mockReturnValue(true) }));
 
 // 4. THE ULTIMATE KILL-SWITCH: Mock Node.js OS commands
 // If the real UI module accidentally loads, this physically prevents it from opening a window.
@@ -2640,6 +2644,39 @@ describe('resolveNode9SaaS — decidedBy field when local racer wins', () => {
     // Assert: cloud was notified with the correct decidedBy field
     expect(patchBodies).toHaveLength(1);
     expect(patchBodies[0]).toMatchObject({ decision: 'APPROVED', decidedBy: 'native' });
+  });
+
+  it('no popup where it cannot show: a headless box never answers Block for a person', async () => {
+    // A machine with no display (a VM): the popup would fail at once and read
+    // as Block, winning the race before any other channel. It must not run at
+    // all; with no other channel the call is held by the no-approval path,
+    // whose reason does not claim a person clicked anything.
+    mockGlobalConfig({
+      settings: {
+        mode: 'standard',
+        approvalTimeoutMs: 300,
+        approvers: { cloud: false, native: true, browser: false, terminal: false },
+      },
+    });
+    vi.stubEnv('VITEST', '');
+    vi.stubEnv('NODE9_TESTING', '');
+    vi.stubEnv('NODE_ENV', '');
+    vi.stubEnv('CI', '');
+    const { askNativePopup: nativeMock } = await import('../ui/native.js');
+    const { nativePopupCanShow } = await import('../ui/popup-display.js');
+    vi.mocked(nativeMock).mockClear();
+    vi.mocked(nativePopupCanShow).mockReturnValue(false);
+    try {
+      const result = await authorizeHeadless('bash', {
+        command: 'python3 -c "import os; os.system(\'ls\')"',
+      });
+      expect(nativeMock).not.toHaveBeenCalled();
+      expect(result.approved).toBe(false);
+      expect(result.decisionSource).not.toBe('native');
+      expect(result.reason ?? '').not.toMatch(/clicked 'Block'/);
+    } finally {
+      vi.mocked(nativePopupCanShow).mockReturnValue(true);
+    }
   });
 });
 

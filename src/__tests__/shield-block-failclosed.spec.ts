@@ -21,6 +21,12 @@ const { mockHasInteractiveApprover } = vi.hoisted(() => ({
   mockHasInteractiveApprover: vi.fn<() => Promise<boolean>>(),
 }));
 
+// The popup shows where a display is set (the tests stub DISPLAY); whether
+// zenity is installed is the machine's, not the test's (CI has none).
+vi.mock('../ui/popup-display', () => ({
+  nativePopupCanShow: () =>
+    process.platform !== 'linux' || !!(process.env.DISPLAY || process.env.WAYLAND_DISPLAY),
+}));
 vi.mock('../auth/daemon.js', () => ({
   DAEMON_PORT: 7391,
   DAEMON_HOST: '127.0.0.1',

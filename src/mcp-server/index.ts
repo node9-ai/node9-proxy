@@ -445,7 +445,7 @@ function handleStatus(): string {
   // `node9 status` reads (fw#421 item 5).
   lines.push('Agent hooks:');
   // `isProtected`, as posture reads it: any hook event wired, or node9 on the
-  // agent's MCP servers (Cursor has no hook file at all).
+  // agent's MCP servers (Windsurf has no hook file at all).
   for (const a of getAgentWiring()) {
     const hooked = a.hooks.some((h) => h.wired);
     const state = !a.installed

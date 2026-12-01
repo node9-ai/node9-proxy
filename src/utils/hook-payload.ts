@@ -275,6 +275,11 @@ export function agentLabelFromFlag(flag: unknown): string | undefined {
       return 'GitHub Copilot';
     case 'codex':
       return 'Codex';
+    // Grok Build (formerly Cursor): node9's native ~/.cursor/hooks.json
+    // entries. The label stays 'Cursor' (utils/cursor-payload.ts).
+    case 'cursor':
+    case 'grok-build':
+      return 'Cursor';
     default:
       return undefined;
   }

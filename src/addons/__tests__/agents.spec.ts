@@ -60,7 +60,8 @@ describe('collectAgents', () => {
       id: 'cursor',
       protection: 'not-protected',
       reason: 'not-set-up',
-      via: 'mcp',
+      // Grok Build (Cursor) is protected through its hooks file since G1.
+      via: 'hooks',
     });
     // Absent: no folder of its own. (Agents found as a binary in /usr/local/bin,
     // like gemini, depend on the machine running the test.)
