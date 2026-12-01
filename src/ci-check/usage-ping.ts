@@ -34,7 +34,7 @@ export interface ScanRepoPing {
 
 /** Shown on stderr after a terminal run, so nobody learns about the ping from a packet capture. */
 export const SCAN_REPO_TELEMETRY_NOTICE =
-  'node9 sends an anonymous usage count (no repo name, no code). Turn off: NODE9_NO_TELEMETRY=1';
+  'node9 sends an anonymous usage count (no repo name, no code). Turn off: node9 telemetry off, or NODE9_NO_TELEMETRY=1';
 
 const TRUTHY = /^(1|true|yes)$/i;
 

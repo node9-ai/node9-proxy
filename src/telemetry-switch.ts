@@ -100,6 +100,8 @@ export function maybeSendDailyActive(
     const child = spawn(process.execPath, [script, 'telemetry', 'ping'], {
       detached: true,
       stdio: 'ignore',
+      // Without it Windows opens a console window for the detached child.
+      windowsHide: true,
       env: childEnv,
       cwd: os.homedir(),
     });

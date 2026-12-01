@@ -232,7 +232,7 @@ describe('maybeSendDailyActive', () => {
     expect(spawnMock).toHaveBeenCalledTimes(1);
     const [, args, opts] = spawnMock.mock.calls[0];
     expect(args).toEqual(['/opt/node9/dist/cli.js', 'telemetry', 'ping']);
-    expect(opts).toMatchObject({ detached: true, stdio: 'ignore' });
+    expect(opts).toMatchObject({ detached: true, stdio: 'ignore', windowsHide: true });
     expect(fs.readFileSync(stamp(), 'utf8').trim()).toBe('2026-12-01');
   });
   it('starts another on the next UTC day', () => {
