@@ -184,6 +184,7 @@ export function callIdsFromRawPayload(
  *  only its dialect has. Undefined when the text names none. */
 export function agentFromRawPayload(raw: string): string | undefined {
   // The same fingerprints, in the same order, as check.ts detectAiAgent.
+  if (/"cursor_version"\s*:\s*"[^"]/.test(raw)) return 'Cursor';
   if (/"turn_id"\s*:/.test(raw)) return 'Codex';
   if (/"(toolCall|conversationId)"\s*:/.test(raw)) return 'Antigravity';
   if (

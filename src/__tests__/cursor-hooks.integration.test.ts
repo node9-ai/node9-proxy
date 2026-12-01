@@ -1,0 +1,278 @@
+/**
+ * Grok Build (formerly Cursor) through the real hook binary (`dist/cli.js`).
+ *
+ * The app reaches node9 two ways, with the same native payloads:
+ *  - the import route: the Claude Code hooks it imports from
+ *    ~/.claude/settings.json ("Third-Party Imports", on by default), no flag;
+ *  - the native route: node9's own ~/.cursor/hooks.json entries, `--agent cursor`.
+ *
+ * Before the fix every Cursor prompt was blocked as an "unrecognised hook
+ * payload" (even in Audit mode), and Cursor tool calls were recorded as
+ * Claude Code. Payloads come from a capture of Grok Build 3.32.24
+ * (fixtures/cursor-payloads.ts). Requires `npm run build`.
+ */
+import { describe, it, expect, beforeAll, beforeEach, afterEach } from 'vitest';
+import { spawnSync } from 'child_process';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+import { FAKE_GH_TOKEN } from './helpers/github-token';
+import {
+  cursorBeforeShell,
+  cursorPostToolShell,
+  cursorPreToolRead,
+  cursorPreToolShell,
+  cursorPreToolWrite,
+  cursorPrompt,
+  cursorSessionStart,
+  cursorStop,
+} from './fixtures/cursor-payloads';
+
+const CLI = path.resolve(__dirname, '../../dist/cli.js');
+
+interface RunResult {
+  status: number | null;
+  stdout: string;
+  stderr: string;
+}
+
+function run(
+  sub: 'check' | 'log',
+  payload: Record<string, unknown>,
+  home: string,
+  args: string[] = []
+): RunResult {
+  const env = { ...process.env };
+  delete env.NODE9_API_KEY;
+  delete env.NODE9_API_URL;
+  const r = spawnSync(process.execPath, [CLI, sub, ...args], {
+    input: JSON.stringify(payload),
+    encoding: 'utf-8',
+    timeout: 60000,
+    // The app runs user hooks from ~/.cursor, never from the project.
+    cwd: home,
+    env: {
+      ...env,
+      HOME: home,
+      USERPROFILE: home,
+      NODE9_NO_AUTO_DAEMON: '1',
+      NODE9_TESTING: '1',
+      NODE9_NO_TELEMETRY: '1',
+    },
+  });
+  expect(r.error).toBeUndefined();
+  return { status: r.status, stdout: r.stdout ?? '', stderr: r.stderr ?? '' };
+}
+
+function auditRows(home: string): Array<Record<string, unknown>> {
+  const file = path.join(home, '.node9', 'audit.log');
+  if (!fs.existsSync(file)) return [];
+  return fs
+    .readFileSync(file, 'utf-8')
+    .trim()
+    .split('\n')
+    .filter(Boolean)
+    .map((l) => JSON.parse(l) as Record<string, unknown>);
+}
+
+let home: string;
+let workspace: string;
+
+function makeHome(settings: Record<string, unknown> = {}): void {
+  home = fs.mkdtempSync(path.join(os.tmpdir(), 'node9-cursor-'));
+  fs.mkdirSync(path.join(home, '.node9'), { recursive: true });
+  fs.writeFileSync(path.join(home, '.node9', 'config.json'), JSON.stringify({ settings }));
+  workspace = path.join(home, 'grok-test');
+  fs.mkdirSync(workspace);
+  fs.writeFileSync(path.join(workspace, '.env'), 'FAKE_API_KEY=not-a-real-key\n');
+}
+
+/** A capture fixture pointed at this test's workspace. */
+function inWorkspace(p: Record<string, unknown>): Record<string, unknown> {
+  return { ...p, workspace_roots: [workspace] };
+}
+
+beforeAll(() => {
+  if (!fs.existsSync(CLI)) throw new Error('dist/cli.js not found. Run "npm run build".');
+});
+
+afterEach(() => {
+  fs.rmSync(home, { recursive: true, force: true });
+});
+
+describe('Cursor through the imported Claude Code hooks (no flag)', () => {
+  beforeEach(() => makeHome());
+
+  it('a prompt is let through, not blocked as an unrecognised payload', () => {
+    const r = run('check', inWorkspace(cursorPrompt('Run ls -la')), home);
+    expect(r.status).toBe(0);
+    expect(r.stdout).toBe('');
+  });
+
+  it('a prompt is let through in Audit mode too (the reported bug)', () => {
+    fs.rmSync(home, { recursive: true, force: true });
+    makeHome({ mode: 'audit' });
+    const r = run('check', inWorkspace(cursorPrompt('hello')), home);
+    expect(r.status).toBe(0);
+  });
+
+  it('a prompt carrying a credential is still stopped', () => {
+    const r = run('check', inWorkspace(cursorPrompt(`deploy with ${FAKE_GH_TOKEN}`)), home);
+    expect(r.status).toBe(2);
+    expect(r.stdout).not.toContain(FAKE_GH_TOKEN);
+  });
+
+  it('rm -rf of home is blocked in the Claude shape the app maps, as agent Cursor', () => {
+    const r = run('check', inWorkspace(cursorPreToolShell('rm -rf ~')), home);
+    expect(r.status).toBe(2);
+    const body = JSON.parse(r.stdout) as Record<string, unknown> & {
+      hookSpecificOutput: { permissionDecision: string };
+    };
+    expect(body.hookSpecificOutput.permissionDecision).toBe('deny');
+    // Claude Code's own field; the app's preToolUse schema has no such field.
+    expect(body.systemMessage).toBeUndefined();
+    const row = auditRows(home).at(-1)!;
+    expect(row.agent).toBe('Cursor');
+    expect(row.tool).toBe('Bash');
+    expect(row.decision).toBe('deny');
+  });
+
+  it('reading the workspace .env is blocked', () => {
+    const r = run('check', inWorkspace(cursorPreToolRead(path.join(workspace, '.env'))), home);
+    expect(r.status).toBe(2);
+  });
+
+  it('a plain write is allowed with no output, and checked against the workspace', () => {
+    const r = run(
+      'check',
+      inWorkspace(cursorPreToolWrite(path.join(workspace, 'hello.txt'), 'hi\n')),
+      home
+    );
+    expect(r.status).toBe(0);
+    expect(r.stdout).toBe('');
+    const row = auditRows(home).at(-1)!;
+    expect(row.agent).toBe('Cursor');
+    expect(row.workingDir).toBe(workspace);
+  });
+
+  it('events node9 does not gate pass silently', () => {
+    for (const p of [cursorBeforeShell('ls'), cursorStop, cursorSessionStart]) {
+      const r = run('check', inWorkspace(p), home);
+      expect(r.status).toBe(0);
+      expect(r.stdout).toBe('');
+    }
+  });
+
+  it('steps aside when node9 native entry for the event is wired: one verdict per call', () => {
+    fs.mkdirSync(path.join(home, '.cursor'));
+    fs.writeFileSync(
+      path.join(home, '.cursor', 'hooks.json'),
+      JSON.stringify({
+        version: 1,
+        hooks: { preToolUse: [{ command: 'node9 check --agent cursor' }] },
+      })
+    );
+    const before = auditRows(home).length;
+    const r = run('check', inWorkspace(cursorPreToolShell('rm -rf ~')), home);
+    expect(r.status).toBe(0);
+    expect(r.stdout).toBe('');
+    expect(auditRows(home).length).toBe(before);
+    // The native call itself still blocks.
+    const native = run('check', inWorkspace(cursorPreToolShell('rm -rf ~')), home, [
+      '--agent',
+      'cursor',
+    ]);
+    expect(JSON.parse(native.stdout).permission).toBe('deny');
+  });
+
+  it('a stale native entry does not count: the imported call still checks', () => {
+    fs.mkdirSync(path.join(home, '.cursor'));
+    fs.writeFileSync(
+      path.join(home, '.cursor', 'hooks.json'),
+      JSON.stringify({
+        version: 1,
+        hooks: {
+          preToolUse: [{ command: '"/gone/node" "/gone/dist/cli.js" check --agent cursor' }],
+        },
+      })
+    );
+    const r = run('check', inWorkspace(cursorPreToolShell('rm -rf ~')), home);
+    expect(r.status).toBe(2);
+  });
+});
+
+describe('Cursor through node9 native entries (--agent cursor)', () => {
+  beforeEach(() => makeHome());
+  const native = ['--agent', 'cursor'];
+
+  it('an allowed call says allow: no output would read as a malformed answer', () => {
+    const r = run('check', inWorkspace(cursorPreToolShell('ls -la')), home, native);
+    expect(r.status).toBe(0);
+    expect(JSON.parse(r.stdout)).toEqual({ permission: 'allow' });
+  });
+
+  it('a block is a native deny with exit 0, a line for the person and the reason for the model', () => {
+    const r = run('check', inWorkspace(cursorPreToolShell('rm -rf ~')), home, native);
+    expect(r.status).toBe(0);
+    const body = JSON.parse(r.stdout) as Record<string, string>;
+    expect(body.permission).toBe('deny');
+    expect(body.user_message).toMatch(/Node9 blocked/);
+    expect(body.agent_message).toContain(body.user_message);
+  });
+
+  it('a clean prompt continues; a prompt with a credential stops with exit 2', () => {
+    const ok = run('check', inWorkspace(cursorPrompt('hello')), home, native);
+    expect(ok.status).toBe(0);
+    expect(JSON.parse(ok.stdout)).toEqual({ continue: true });
+    const stop = run('check', inWorkspace(cursorPrompt(`token ${FAKE_GH_TOKEN}`)), home, native);
+    expect(stop.status).toBe(2);
+    const body = JSON.parse(stop.stdout) as Record<string, unknown>;
+    expect(body.continue).toBe(false);
+    expect(String(body.user_message)).not.toContain(FAKE_GH_TOKEN);
+  });
+
+  it('events node9 does not gate get the allow their schema expects', () => {
+    expect(
+      JSON.parse(run('check', inWorkspace(cursorBeforeShell('ls')), home, native).stdout)
+    ).toEqual({ permission: 'allow' });
+    expect(JSON.parse(run('check', inWorkspace(cursorStop), home, native).stdout)).toEqual({});
+  });
+});
+
+describe('Audit mode and payloads node9 cannot read (D1)', () => {
+  const unknown = { session_id: 's1', hook_event_name: 'Mystery' };
+
+  it('Audit mode: let through, recorded as not checked', () => {
+    makeHome({ mode: 'audit' });
+    const r = run('check', unknown, home);
+    expect(r.status).toBe(0);
+    const row = auditRows(home).at(-1)!;
+    expect(row.checkedBy).toBe('hook-error');
+    expect(row.decision).toBe('allow');
+  });
+
+  it('Standard: still stopped', () => {
+    makeHome({ mode: 'standard' });
+    const r = run('check', unknown, home);
+    expect(r.status).toBe(2);
+  });
+});
+
+describe('node9 log for Cursor', () => {
+  beforeEach(() => makeHome());
+
+  it('a postToolUse is one row: agent Cursor, tool Bash, the app name kept', () => {
+    const r = run('log', inWorkspace(cursorPostToolShell('ls -la', 'a\n')), home);
+    expect(r.status).toBe(0);
+    const row = auditRows(home).at(-1)!;
+    expect(row.agent).toBe('Cursor');
+    expect(row.tool).toBe('Bash');
+    expect(row.agentToolName).toBe('Shell');
+  });
+
+  it('a stop event writes no row', () => {
+    const r = run('log', inWorkspace(cursorStop), home);
+    expect(r.status).toBe(0);
+    expect(auditRows(home)).toEqual([]);
+  });
+});
