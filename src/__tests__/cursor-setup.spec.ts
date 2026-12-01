@@ -92,6 +92,14 @@ describe('wireCursorHooks', () => {
     expect(read().hooks.preToolUse[0].failClosed).toBe(true);
   });
 
+  it("leaves an event alone when it holds the user's own non-list value", () => {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const odd = JSON.stringify({ version: 1, hooks: { preToolUse: { command: 'mine' } } });
+    fs.writeFileSync(file, odd);
+    expect(wireCursorHooks(home)).toBe('unreadable');
+    expect(fs.readFileSync(file, 'utf-8')).toBe(odd);
+  });
+
   it('leaves a file that does not parse alone', () => {
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, '{ "hooks": ');

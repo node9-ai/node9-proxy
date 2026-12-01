@@ -90,7 +90,7 @@ import {
   normalizeCursorPayload,
   type CursorKind,
 } from '../../utils/cursor-payload';
-import { nativeCursorHookWired } from '../../cursor-hooks';
+import { cursorImportRouteYields, noteNativeCursorSession } from '../../cursor-hooks';
 import { atomicWriteSync } from '../../utils/atomic-write';
 import {
   ensureOwnDir,
@@ -249,13 +249,7 @@ function agentSupportsAsk(agent: string): boolean {
 // asynchronous on macOS), in a loop because a pipe write can be partial.
 function exitCodexBlock(reason: string): never {
   try {
-    const buf = Buffer.from(reason + '\n', 'utf-8');
-    let off = 0;
-    while (off < buf.length) {
-      const n = fs.writeSync(2, buf, off, buf.length - off);
-      if (n <= 0) break;
-      off += n;
-    }
+    writeFdSync(2, reason + '\n');
   } catch {
     // Exit 2 regardless: an unread reason makes Codex mark the hook failed, but
     // node9 must never turn its own block into an allow.
@@ -263,16 +257,20 @@ function exitCodexBlock(reason: string): never {
   process.exit(2);
 }
 
-/** Write all of `text` to stdout before the process exits: synchronous, in a
- *  loop because a pipe write can be partial. */
-function writeStdoutSync(text: string): void {
+/** Write all of `text` to a file descriptor before the process exits:
+ *  synchronous, in a loop because a pipe write can be partial. */
+function writeFdSync(fd: number, text: string): void {
   const buf = Buffer.from(text, 'utf-8');
   let off = 0;
   while (off < buf.length) {
-    const n = fs.writeSync(1, buf, off, buf.length - off);
+    const n = fs.writeSync(fd, buf, off, buf.length - off);
     if (n <= 0) break;
     off += n;
   }
+}
+
+function writeStdoutSync(text: string): void {
+  writeFdSync(1, text);
 }
 
 /**
@@ -767,12 +765,14 @@ export function registerCheckCommand(program: Command): void {
             // One verdict per call. The app runs node9's native entry AND the
             // Claude Code hooks it imports, and lets any deny win: when a
             // working native entry covers this event, the imported call steps
-            // aside (no row, no second approval prompt). A stale native entry
-            // does not count, so a call is never left with no check.
-            if (
-              !cursorNativeRoute &&
+            // aside (no row, no second approval prompt). Only once the native
+            // hook has run in this session (cursor-hooks.ts): an entry the app
+            // has not loaded yet, or a stale one, never leaves a call unchecked.
+            if (cursorNativeRoute) {
+              noteNativeCursorSession(payload.session_id);
+            } else if (
               cursorKind !== 'pass' &&
-              nativeCursorHookWired(cursor.event)
+              cursorImportRouteYields(cursor.event, payload.session_id)
             ) {
               process.exit(0);
             }

@@ -12,7 +12,12 @@ import {
 import { detectAiAgent } from '../cli/commands/check';
 import { agentFromRawPayload } from '../hook-error';
 import { agentLabelFromFlag } from '../utils/hook-payload';
-import { isNode9CursorHookCommand, nativeCursorHookWired } from '../cursor-hooks';
+import {
+  cursorImportRouteYields,
+  isNode9CursorHookCommand,
+  nativeCursorHookWired,
+  noteNativeCursorSession,
+} from '../cursor-hooks';
 import {
   CURSOR_WORKSPACE,
   cursorBeforeShell,
@@ -182,6 +187,44 @@ describe('native Cursor hook entries', () => {
       expect(nativeCursorHookWired('postToolUse', home, 'linux')).toBe(false);
       fs.writeFileSync(file, '{ not json');
       expect(nativeCursorHookWired('preToolUse', home, 'linux')).toBe(false);
+      // A node9 entry narrowed by a matcher does not see every call.
+      fs.writeFileSync(
+        file,
+        JSON.stringify({
+          hooks: { preToolUse: [{ command: 'node9 check --agent cursor', matcher: 'Shell' }] },
+        })
+      );
+      expect(nativeCursorHookWired('preToolUse', home, 'linux')).toBe(false);
+      fs.writeFileSync(
+        file,
+        JSON.stringify({
+          hooks: { preToolUse: [{ command: 'node9 check --agent cursor', matcher: '.*' }] },
+        })
+      );
+      expect(nativeCursorHookWired('preToolUse', home, 'linux')).toBe(true);
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('cursorImportRouteYields', () => {
+  it('only once the native hook has run in this session, not on the file alone', () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'n9-cursor-yield-'));
+    try {
+      fs.mkdirSync(path.join(home, '.cursor'));
+      fs.writeFileSync(
+        path.join(home, '.cursor', 'hooks.json'),
+        JSON.stringify({ hooks: { preToolUse: [{ command: 'node9 check --agent cursor' }] } })
+      );
+      // The entry is there, but the app has not run it yet (no restart since).
+      expect(cursorImportRouteYields('preToolUse', 's1', home, 'linux')).toBe(false);
+      noteNativeCursorSession('s1', home);
+      expect(cursorImportRouteYields('preToolUse', 's1', home, 'linux')).toBe(true);
+      // Another session, or an event with no native entry: the import route checks.
+      expect(cursorImportRouteYields('preToolUse', 's2', home, 'linux')).toBe(false);
+      expect(cursorImportRouteYields('postToolUse', 's1', home, 'linux')).toBe(false);
+      expect(cursorImportRouteYields('preToolUse', undefined, home, 'linux')).toBe(false);
     } finally {
       fs.rmSync(home, { recursive: true, force: true });
     }

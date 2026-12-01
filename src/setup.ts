@@ -1937,8 +1937,16 @@ export function wireCursorHooks(homeDir: string = os.homedir()): boolean | 'unre
     }
   }
   if (file.version === undefined) file.version = 1;
-  if (!file.hooks || typeof file.hooks !== 'object' || Array.isArray(file.hooks)) file.hooks = {};
+  if (file.hooks === undefined) file.hooks = {};
+  if (!file.hooks || typeof file.hooks !== 'object' || Array.isArray(file.hooks)) {
+    return 'unreadable';
+  }
   const hooks = file.hooks as Record<string, unknown>;
+  // An event that holds something other than a list is the user's own shape:
+  // left alone, like a file that does not parse.
+  for (const [event] of CURSOR_NODE9_EVENTS) {
+    if (hooks[event] !== undefined && !Array.isArray(hooks[event])) return 'unreadable';
+  }
   const failClosed = readHookErrorPolicy(homeDir).policy === 'block';
 
   let changed = false;
@@ -1979,7 +1987,7 @@ export function wireCursorHooks(homeDir: string = os.homedir()): boolean | 'unre
       else delete own.failClosed;
       changed = true;
     }
-    if (!Array.isArray(hooks[event]) || kept.length !== current.length) changed = true;
+    if (kept.length !== current.length) changed = true;
     hooks[event] = kept;
   }
   if (changed) writeJson(hooksPath, file);

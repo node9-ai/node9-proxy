@@ -172,6 +172,13 @@ describe('Cursor through the imported Claude Code hooks (no flag)', () => {
         hooks: { preToolUse: [{ command: 'node9 check --agent cursor' }] },
       })
     );
+    // The entry alone is not enough: the app may not have loaded it yet (it
+    // reads its hook files when it starts), so the imported call still checks.
+    const unseen = run('check', inWorkspace(cursorPreToolShell('rm -rf ~')), home);
+    expect(unseen.status).toBe(2);
+    // Once the native hook has run in this session (its prompt hook runs
+    // before any tool call), the imported call steps aside.
+    run('check', inWorkspace(cursorPrompt('hello')), home, ['--agent', 'cursor']);
     const before = auditRows(home).length;
     const r = run('check', inWorkspace(cursorPreToolShell('rm -rf ~')), home);
     expect(r.status).toBe(0);
@@ -268,6 +275,26 @@ describe('node9 log for Cursor', () => {
     expect(row.agent).toBe('Cursor');
     expect(row.tool).toBe('Bash');
     expect(row.agentToolName).toBe('Shell');
+  });
+
+  it('the imported after-run hook steps aside once the native one runs in the session', () => {
+    fs.mkdirSync(path.join(home, '.cursor'));
+    fs.writeFileSync(
+      path.join(home, '.cursor', 'hooks.json'),
+      JSON.stringify({
+        version: 1,
+        hooks: {
+          beforeSubmitPrompt: [{ command: 'node9 check --agent cursor' }],
+          postToolUse: [{ command: 'node9 log --agent cursor' }],
+        },
+      })
+    );
+    run('check', inWorkspace(cursorPrompt('hello')), home, ['--agent', 'cursor']);
+    const post = inWorkspace(cursorPostToolShell('ls', 'a\n'));
+    expect(run('log', post, home).status).toBe(0);
+    expect(auditRows(home).filter((r) => r.source === 'post-hook')).toHaveLength(0);
+    expect(run('log', post, home, ['--agent', 'cursor']).status).toBe(0);
+    expect(auditRows(home).filter((r) => r.source === 'post-hook')).toHaveLength(1);
   });
 
   it('a stop event writes no row', () => {

@@ -76,7 +76,7 @@ import {
   inspectablePayload,
 } from '../../utils/hook-payload';
 import { CURSOR_AGENT, isCursorPayload, normalizeCursorPayload } from '../../utils/cursor-payload';
-import { nativeCursorHookWired } from '../../cursor-hooks';
+import { cursorImportRouteYields } from '../../cursor-hooks';
 import { stripControlChars } from '../../utils/safe-text';
 
 // Patterns for common test runners
@@ -265,10 +265,14 @@ export function registerLogCommand(program: Command): void {
             if (cursor.kind !== 'after') process.exit(0);
             // One row per call: the imported Claude Code hook steps aside when
             // node9's native postToolUse entry is wired (cursor-hooks.ts).
-            if (agentOverride !== CURSOR_AGENT && nativeCursorHookWired(cursor.event)) {
+            if (
+              agentOverride !== CURSOR_AGENT &&
+              cursorImportRouteYields(cursor.event, payload.session_id)
+            ) {
               process.exit(0);
             }
-            if (typeof payload.tool_name === 'string') cursorToolName = payload.tool_name;
+            if (typeof payload.tool_name === 'string')
+              cursorToolName = stripControlChars(payload.tool_name);
             payload = cursor.payload as typeof payload;
           }
 
