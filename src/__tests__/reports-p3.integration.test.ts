@@ -182,14 +182,16 @@ describe('blast folds into posture', () => {
 });
 
 describe('one wiring registry', () => {
-  it('agents list shows all twelve agents and Cursor as wired through MCP', () => {
+  it('agents list shows all twelve agents; Cursor protected, its kind now hooks', () => {
     const r = run(['agents', 'list']);
     expect(r.status).toBe(0);
     for (const label of ['Claude Code', 'Cursor', 'Windsurf', 'VSCode', 'Claude Desktop', 'Pi']) {
       expect(r.stdout).toContain(label);
     }
     const cursor = r.stdout.split('\n').find((l) => l.includes('Cursor')) ?? '';
-    expect(cursor).toMatch(/✓.*✓.*mcp/);
+    // Installed and protected (here by the MCP wrap); Grok Build (Cursor) is
+    // a hooks agent since node9 writes ~/.cursor/hooks.json.
+    expect(cursor).toMatch(/✓.*✓.*hooks/);
   });
 
   it('claudeDesktopConfigPath resolves under the given home (APPDATA on Windows)', () => {

@@ -252,13 +252,20 @@ describe('agent-wiring registry', () => {
     expect(again.wireState).toBe('wired');
   });
 
-  it('treats Cursor as MCP-only — no hook file, protection comes from MCP', () => {
-    // Even if a stray hooks.json exists, Cursor is not hook-wired by node9.
+  it('reads Grok Build (Cursor) hooks from ~/.cursor/hooks.json', () => {
+    // node9 wires preToolUse, beforeSubmitPrompt and postToolUse there.
     writeJson('.cursor/hooks.json', { hooks: { preToolUse: [NODE9_HOOK] } });
     const cursor = getAgentWiring(home).find((a) => a.id === 'cursor');
-    expect(cursor?.wireState).toBe('absent'); // hooks ignored
-    expect(cursor?.hooks).toEqual([]);
-    expect(cursor?.isProtected).toBe(false); // no node9 MCP server present
+    expect(cursor?.wireState).toBe('wired');
+    expect(cursor?.hooks.map((h) => h.wired)).toEqual([true, false, false]);
+    expect(cursor?.isProtected).toBe(true);
+  });
+
+  it('a Cursor hooks file with no node9 entry is unwired', () => {
+    writeJson('.cursor/hooks.json', { hooks: { preToolUse: [{ command: 'mine' }] } });
+    const cursor = getAgentWiring(home).find((a) => a.id === 'cursor');
+    expect(cursor?.wireState).toBe('unwired');
+    expect(cursor?.isProtected).toBe(false);
   });
 
   it('reports unwired when the settings file exists but has no node9 hook', () => {

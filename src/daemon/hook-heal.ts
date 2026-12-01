@@ -44,7 +44,7 @@ export function runHookHeal(home?: string): void {
   for (const a of wiring) {
     const governed = !!baseline[a.id]; // node9 intends to govern it
     const wired = a.wireState === 'wired';
-    // A restorable hook/shim surface. Excludes MCP-only agents (Cursor): they
+    // A restorable hook/shim surface. Excludes MCP-only agents (Windsurf): they
     // have no hooks, so wireState is never 'wired' — without this they'd be a
     // perpetual false candidate.
     const hookSurface = a.hooks.length > 0;

@@ -172,7 +172,7 @@ interface AgentSpec {
   id: keyof ReturnType<typeof detectAgents>;
   label: string;
   setupCommand: string;
-  // Absent for MCP-only agents (Cursor) that node9 protects via MCP, not hooks.
+  // Absent for MCP-only agents (Windsurf) that node9 protects via MCP, not hooks.
   hookFile?: (home: string) => string;
   hookFormat: HookFormat;
   hookEvents: HookEvent[];
@@ -218,12 +218,9 @@ const hookLabelOf = (ev: HookEvent, pad: number): string =>
   `${ev.key.padEnd(pad)} (node9 ${ev.kind})`;
 
 // All twelve supported agents (the `AgentName` set). Most are hook-wired;
-// Cursor, Windsurf, VSCode and Claude Desktop are MCP-only; OpenCode and Pi
+// Windsurf, VSCode and Claude Desktop are MCP-only; OpenCode and Pi
 // are plugin-shim agents (wired = a node9-authored file exists).
 //
-// Cursor is MCP-ONLY: node9 does NOT wire it via hooks (setup.ts:1334 —
-// "Cursor does not yet support a pre-execution hooks file"); its protection is
-// the MCP surface. It has no hookFile, so `isProtected` comes from MCP alone.
 export const AGENT_SPECS: AgentSpec[] = [
   {
     id: 'claude',
@@ -290,11 +287,15 @@ export const AGENT_SPECS: AgentSpec[] = [
     id: 'cursor',
     label: 'Cursor',
     setupCommand: 'node9 agents add cursor',
-    // MCP-only — no hook file (see note above).
+    // Grok Build (formerly Cursor): native hooks in ~/.cursor/hooks.json,
+    // the same three events node9 wires for Claude Code (setup.ts
+    // wireCursorHooks), plus the MCP wrap.
+    hookFile: (h) => path.join(h, '.cursor', 'hooks.json'),
     hookFormat: 'flat',
-    hookEvents: [],
+    hookEvents: [ck('preToolUse'), ck('beforeSubmitPrompt'), lg('postToolUse')],
+    labelPad: 18, // width of 'beforeSubmitPrompt'
     mcpFile: (h) => path.join(h, '.cursor', 'mcp.json'),
-    present: (h) => exists(path.join(h, '.cursor', 'mcp.json')),
+    present: (h) => exists(path.join(h, '.cursor')),
   },
   // The three MCP-only agents below came over from `getAgentsStatus` (fw#421
   // P3), so one registry answers every "is it wired" question.

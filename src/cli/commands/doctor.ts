@@ -254,7 +254,7 @@ export function registerDoctorCommand(program: Command, version: string): void {
           );
         } else if (v.protection === 'protected') {
           // Protected via hooks OR an MCP proxy entry — name which so an
-          // MCP-only agent (Cursor) reads correctly instead of "not configured".
+          // MCP-only agent (Windsurf) reads correctly instead of "not configured".
           pass(`${a.label} — ${v.anyHookWired ? `${a.hookLabel} active` : 'MCP proxy active'}`);
         } else if (v.reason === 'settings-invalid') {
           fail(`${a.label} — settings file is invalid JSON`, a.settingsPath);

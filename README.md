@@ -15,7 +15,7 @@
 **Credential jail** · **secrets and PII** · **destructive git, SQL and shell held for review** ·
 **MCP tool pinning** · **network egress allowlist** · **loop breaker** · **one record across twelve agents**
 
-Works with **Claude Code · Codex CLI · Antigravity (agy) · GitHub Copilot CLI · Gemini CLI · Cursor · Windsurf · VSCode · Claude Desktop · Opencode · Pi · Hermes Agent · any MCP server**.
+Works with **Claude Code · Codex CLI · Antigravity (agy) · GitHub Copilot CLI · Gemini CLI · Grok Build (Cursor) · Windsurf · VSCode · Claude Desktop · Opencode · Pi · Hermes Agent · any MCP server**.
 
 ## Three ways in
 

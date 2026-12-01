@@ -39,6 +39,8 @@ import {
   isStaleHookCommand,
   node9HookSubcommand,
 } from './hook-command';
+import { isNode9CursorHookCommand } from './cursor-hooks';
+import { readHookErrorPolicy } from './hook-error';
 import { codexTrustInstruction } from './codex-trust';
 import { establishCodexTrust } from './codex-app-server';
 import * as yaml from 'yaml';
@@ -785,6 +787,10 @@ export function teardownGemini(): void {
 export function teardownCursor(): void {
   const homeDir = os.homedir();
   const mcpPath = path.join(homeDir, '.cursor', 'mcp.json');
+
+  if (unwireCursorHooks(homeDir)) {
+    console.log(chalk.green('  ✅ Removed Node9 hooks from ~/.cursor/hooks.json'));
+  }
 
   const mcpConfig = readJson<CursorMcpConfig>(mcpPath);
   if (!mcpConfig?.mcpServers) {
@@ -1868,6 +1874,151 @@ export function detectAgents(homeDir: string = os.homedir()): {
   };
 }
 
+// ── Grok Build (formerly Cursor): native hooks ───────────────────────────────
+
+/** One entry in ~/.cursor/hooks.json (Grok Build hooks docs). */
+interface CursorHookEntry {
+  command?: string;
+  type?: string;
+  /** Seconds. */
+  timeout?: number;
+  failClosed?: boolean;
+  matcher?: string;
+  [key: string]: unknown;
+}
+
+interface CursorHooksFile {
+  version?: number;
+  hooks?: Record<string, CursorHookEntry[] | unknown>;
+  [key: string]: unknown;
+}
+
+/**
+ * The events node9 wires, the same three it wires for Claude Code. The app's
+ * preToolUse covers every tool (shell, file reads and writes with their
+ * content, MCP, subagents), so its per-kind events (beforeShellExecution,
+ * beforeReadFile, ...) would only check the same call twice.
+ */
+const CURSOR_NODE9_EVENTS = [
+  ['preToolUse', 'check --agent cursor'],
+  ['beforeSubmitPrompt', 'check --agent cursor'],
+  ['postToolUse', 'log --agent cursor'],
+] as const;
+
+/** Seconds: room for a person to answer a review, as for every other agent. */
+const CURSOR_HOOK_TIMEOUT_S = 600;
+
+function cursorHooksPath(homeDir: string): string {
+  return path.join(homeDir, '.cursor', 'hooks.json');
+}
+
+/**
+ * Write node9's entries into ~/.cursor/hooks.json, next to whatever else is
+ * there: entries that are not node9's are kept as they are; a node9 entry
+ * whose node9 is gone is rewritten; a second copy of a node9 entry is removed.
+ * A file that does not parse is left alone (it holds the user's own hooks).
+ * `failClosed` follows the machine's onHookError: a hook that crashes or times
+ * out stops the call only where the machine asked for that.
+ *
+ * Returns whether the file changed, or 'unreadable'.
+ */
+export function wireCursorHooks(homeDir: string = os.homedir()): boolean | 'unreadable' {
+  const hooksPath = cursorHooksPath(homeDir);
+  let file: CursorHooksFile = { version: 1 };
+  if (fs.existsSync(hooksPath)) {
+    try {
+      const parsed: unknown = JSON.parse(fs.readFileSync(hooksPath, 'utf-8'));
+      if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return 'unreadable';
+      }
+      file = parsed as CursorHooksFile;
+    } catch {
+      return 'unreadable';
+    }
+  }
+  if (file.version === undefined) file.version = 1;
+  if (!file.hooks || typeof file.hooks !== 'object' || Array.isArray(file.hooks)) file.hooks = {};
+  const hooks = file.hooks as Record<string, unknown>;
+  const failClosed = readHookErrorPolicy(homeDir).policy === 'block';
+
+  let changed = false;
+  for (const [event, subcommand] of CURSOR_NODE9_EVENTS) {
+    const current = Array.isArray(hooks[event]) ? (hooks[event] as CursorHookEntry[]) : [];
+    const kept: CursorHookEntry[] = [];
+    let own: CursorHookEntry | undefined;
+    for (const entry of current) {
+      if (entry && isNode9Hook(entry.command)) {
+        if (own) {
+          changed = true; // a second node9 entry: dropped
+          continue;
+        }
+        own = entry;
+      }
+      kept.push(entry);
+    }
+    if (!own) {
+      own = { command: fullPathCommand(subcommand) };
+      kept.push(own);
+      changed = true;
+      console.log(chalk.green(`  ✅ ${event} hook added → node9 ${subcommand.split(' ')[0]}`));
+    } else if (
+      !isNode9CursorHookCommand(own.command) ||
+      node9HookSubcommand(own.command) !== subcommand.split(' ')[0] ||
+      needsRewrite(own.command!)
+    ) {
+      own.command = fullPathCommand(subcommand);
+      changed = true;
+      console.log(chalk.yellow(`  🔧 ${event} hook repaired → current node9`));
+    }
+    if (own.timeout !== CURSOR_HOOK_TIMEOUT_S) {
+      own.timeout = CURSOR_HOOK_TIMEOUT_S;
+      changed = true;
+    }
+    if ((own.failClosed === true) !== failClosed) {
+      if (failClosed) own.failClosed = true;
+      else delete own.failClosed;
+      changed = true;
+    }
+    if (!Array.isArray(hooks[event]) || kept.length !== current.length) changed = true;
+    hooks[event] = kept;
+  }
+  if (changed) writeJson(hooksPath, file);
+  return changed;
+}
+
+/** Remove node9's entries from ~/.cursor/hooks.json; delete the file when
+ *  nothing else is left in it. Returns whether anything was removed. */
+export function unwireCursorHooks(homeDir: string = os.homedir()): boolean {
+  const hooksPath = cursorHooksPath(homeDir);
+  const file = readJson<CursorHooksFile>(hooksPath);
+  if (!file?.hooks || typeof file.hooks !== 'object') return false;
+  const hooks = file.hooks as Record<string, unknown>;
+  let removed = false;
+  for (const event of Object.keys(hooks)) {
+    const entries = hooks[event];
+    if (!Array.isArray(entries)) continue;
+    const kept = entries.filter((e) => !(e && isNode9Hook((e as CursorHookEntry).command)));
+    if (kept.length === entries.length) continue;
+    removed = true;
+    if (kept.length === 0) delete hooks[event];
+    else hooks[event] = kept;
+  }
+  if (!removed) return false;
+  const onlyVersionLeft =
+    Object.keys(hooks).length === 0 &&
+    Object.keys(file).every((k) => k === 'version' || k === 'hooks');
+  if (onlyVersionLeft) {
+    try {
+      fs.unlinkSync(hooksPath);
+      return true;
+    } catch {
+      /* fall through: write what is left */
+    }
+  }
+  writeJson(hooksPath, file);
+  return true;
+}
+
 export async function setupCursor(): Promise<void> {
   seedMcpPinsIfMissing(); // #179
   const homeDir = os.homedir();
@@ -1878,9 +2029,19 @@ export async function setupCursor(): Promise<void> {
 
   let anythingChanged = false;
 
-  // Note: Cursor does not yet support a pre-execution hooks file.
-  // Native hook mode is pending Cursor shipping that capability.
-  // MCP proxy wrapping is the supported protection method for now.
+  // Native hooks (~/.cursor/hooks.json): every tool call, every prompt, and
+  // the record of each call that ran. The MCP wrap below stays: it also
+  // scans what a tool returns.
+  const wired = wireCursorHooks(homeDir);
+  if (wired === 'unreadable') {
+    console.log(
+      chalk.yellow(
+        '  ⚠️  ~/.cursor/hooks.json could not be read as JSON, so node9 left it alone: no hook added.'
+      )
+    );
+  } else if (wired) {
+    anythingChanged = true;
+  }
 
   // Add the node9 MCP server entry if not already present (pure addition — no prompt)
   // Also repair any wrap left behind with the invalid `mcp` subcommand. The
@@ -1940,29 +2101,15 @@ export async function setupCursor(): Promise<void> {
   }
 
   // ── Summary ───────────────────────────────────────────────────────────────
-  console.log(
-    chalk.yellow(
-      '  ⚠️  Note: Cursor does not yet support native pre-execution hooks.\n' +
-        '     MCP proxy wrapping is the only supported protection mode for Cursor.'
-    )
-  );
-  console.log('');
-
-  if (!anythingChanged && serversToWrap.length === 0) {
-    console.log(
-      chalk.blue(
-        'ℹ️  No MCP servers found to wrap. Add MCP servers to ~/.cursor/mcp.json and re-run.'
-      )
-    );
+  if (!anythingChanged) {
+    console.log(chalk.blue('ℹ️  Node9 is already fully configured for Grok Build (Cursor).'));
     printDaemonTip();
     return;
   }
 
-  if (anythingChanged) {
-    console.log(chalk.green.bold('🛡️  Node9 is now protecting Cursor via MCP proxy!'));
-    console.log(chalk.gray('    Restart Cursor for changes to take effect.'));
-    printDaemonTip();
-  }
+  console.log(chalk.green.bold('🛡️  Node9 is now protecting Grok Build (Cursor)!'));
+  console.log(chalk.gray('    Restart Grok Build for changes to take effect.'));
+  printDaemonTip();
 }
 
 // ── Codex ─────────────────────────────────────────────────────────────────────
