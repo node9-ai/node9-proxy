@@ -763,7 +763,8 @@ Outputs up to 3 lines to stdout, then exits:
   Line 3 — Environment counts (shown when non-zero):
     2 CLAUDE.md | 5 rules | 4 MCPs | 3 hooks
     Counts CLAUDE.md files, rules/, MCP servers, and hook entries across user + project scope.
-    Disable with: { "settings": { "hud": { "showEnvironmentCounts": false } } } in node9.config.json
+    Disable with: { "device": { "hud": { "showEnvironmentCounts": false } } } in a v2
+    config file ("version": "2"), or under "settings" in a legacy one.
 
 Claude Code spawns this command every ~300ms and writes a JSON payload to stdin.
 Run "node9 addto claude" to register it as the statusLine.`

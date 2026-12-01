@@ -38,7 +38,7 @@ export type LegacyFile = z.infer<typeof ConfigFileSchema>;
 type LegacySettings = NonNullable<LegacyFile['settings']>;
 type LegacyPolicy = NonNullable<LegacyFile['policy']>;
 
-export const CONFIG_FILE_VERSION_2 = '2';
+export { CONFIG_FILE_VERSION_2, isV2File } from './v2-format';
 
 export interface ConfigFileV2 {
   version: '2';
@@ -63,17 +63,6 @@ export interface ConfigFileV2 {
   /** Operational settings that are not policy: daemon, sync, shipper, debug. */
   device?: Record<string, unknown>;
   environments?: LegacyFile['environments'];
-}
-
-export function isV2File(raw: unknown): raw is Record<string, unknown> & { version: '2' } {
-  return (
-    !!raw &&
-    typeof raw === 'object' &&
-    !Array.isArray(raw) &&
-    // "2" or 2: a hand-written file may use either, and a v2 file mistaken for
-    // legacy would fail the loader's major-version check and drop everything.
-    String((raw as Record<string, unknown>).version) === CONFIG_FILE_VERSION_2
-  );
 }
 
 // ── Settings keys that are not policy ────────────────────────────────────────
