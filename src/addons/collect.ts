@@ -36,6 +36,7 @@ import { readDefinitionScans } from './definitions-file';
 import { skillHosts, type SkillHost } from './skill-hosts';
 import { lookupDomainsRound } from './host-lookup';
 import { collectAiTools, type AddonTool, type AiToolsOptions } from './ai-tools';
+import { collectAgents, type AddonAgent } from './agents';
 import {
   MAX_SKILLS,
   SKILL_SEARCH_DEPTH,
@@ -119,6 +120,9 @@ export interface AddonsReport {
   /** AI tools that are not agents node9 hooks (ai-tools.ts). Only in the
    *  snapshot's report: the scan of browser folders is not for every caller. */
   tools?: AddonTool[];
+  /** The agents on the machine and whether node9 checks them (agents.ts).
+   *  Only in the snapshot's report, like `tools`. */
+  agents?: AddonAgent[];
   /** True when a cap cut the list short. */
   capped?: boolean;
 }
@@ -583,6 +587,14 @@ export async function collectAddonsAndMcpIndex(
 ): Promise<{ report: AddonsReport; mcpIndex: AddonMcp[] }> {
   const detail = collectAddonsDetail(home, env);
   const { mcpIndex } = detail;
+  const withAgents = (report: AddonsReport): AddonsReport => {
+    try {
+      const agents = collectAgents(home);
+      return agents.length === 0 ? report : { ...report, agents };
+    } catch {
+      return report;
+    }
+  };
   const withTools = (report: AddonsReport): AddonsReport => {
     try {
       // Not `capped`: the dashboard reads that flag as a cut skills list.
@@ -598,15 +610,18 @@ export async function collectAddonsAndMcpIndex(
       return report;
     }
   };
-  if (opts.lookupsAllowed === false) return { report: withTools(detail.report), mcpIndex };
+  // The machine's own lists, each collector on its own: one failing never
+  // drops the other.
+  const withMachine = (report: AddonsReport): AddonsReport => withAgents(withTools(report));
+  if (opts.lookupsAllowed === false) return { report: withMachine(detail.report), mcpIndex };
   try {
     const domains = [...new Set([...detail.hosts.values()].flat().map((h) => h.domain))];
     const round = await (opts.lookup ?? lookupDomainsRound)(domains, home);
     return {
-      report: withTools(round.ok ? withHostFindings(detail, round.answers) : detail.report),
+      report: withMachine(round.ok ? withHostFindings(detail, round.answers) : detail.report),
       mcpIndex,
     };
   } catch {
-    return { report: withTools(detail.report), mcpIndex };
+    return { report: withMachine(detail.report), mcpIndex };
   }
 }

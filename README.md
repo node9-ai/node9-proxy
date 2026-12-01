@@ -139,6 +139,13 @@ Deleting files waits for your approval, right in the chat.
   <img src="https://github.com/user-attachments/assets/be4e7037-3cbb-41d8-9f1a-985067914c1f" width="760" alt="node9 in a Claude Code session: node9 is on, a .env read is blocked, a force push waits for approval" />
 </p>
 
+### Measured in the open
+
+node9 has the highest balanced score on [AgentVerdict](https://node9.ai/ai-agent-security-benchmark),
+an open benchmark for AI agent guards: 81.9% on 7,928 cases labelled by outside sources, with
+1.4% of safe actions stopped (node9 2.65.6, corpus 8.0.0). Every case, every run and
+[the code](https://github.com/node9-ai/agentverdict) are public, so you can run it on any guard yourself.
+
 ### Install
 
 ```bash
@@ -284,7 +291,8 @@ Background reading, written to stand on its own. Each page says what node9 does 
 
 ## Compare
 
-- **[node9 against the alternatives](https://node9.ai/compare)**: a matrix, including the rows where node9 scores worse
+- **[node9 against the alternatives](https://node9.ai/compare)**: what each tool covers, side by side
+- **[AgentVerdict](https://node9.ai/ai-agent-security-benchmark)**: every guard measured on the same open benchmark
 - **[Per-agent coverage](https://node9.ai/agents)**: what is governed on each of the twelve supported agents
 
 ## Related projects

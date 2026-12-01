@@ -7,7 +7,7 @@
 // hook. The fix is not to compute the trust hash (undocumented, changes
 // underneath integrators — openai/codex#21615) but to report the outcome
 // honestly: observed, never trusted, or unverified.
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -105,6 +105,79 @@ describe('lastCodexAuditTs', () => {
       ].join('\n')
     );
     expect(lastCodexAuditTs(log)).toBe('2026-09-22T12:00:00.000Z');
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('finds the newest Codex row from the end of a large log, across a chunk edge', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'node9-trust-'));
+    const log = path.join(dir, 'audit.log');
+    const claude = (ts: string, pad: number) =>
+      JSON.stringify({ ts, agent: 'Claude Code', tool: 'Bash', pad: 'x'.repeat(pad) });
+    const older = Array.from({ length: 3000 }, (_, i) =>
+      JSON.stringify({
+        ts: `2026-09-20T00:00:${String(i % 60).padStart(2, '0')}.000Z`,
+        agent: 'Codex',
+      })
+    );
+    const newest = JSON.stringify({ ts: '2026-09-22T12:00:00.000Z', agent: 'Codex', tool: 'Bash' });
+    // After the newest Codex row: one line that ends the file 20 bytes short
+    // of 1 MB, so the Codex row is cut by the edge of the last 1 MB chunk.
+    const head =
+      [...older, claude('2026-09-21T00:00:00.000Z', 3_000_000), newest].join('\n') + '\n';
+    const tailLen = (1 << 20) - 20;
+    const filler = claude('2026-09-22T13:00:00.000Z', 0);
+    const tail = claude('2026-09-22T13:00:00.000Z', tailLen - filler.length);
+    fs.writeFileSync(log, head + tail);
+    expect(Buffer.byteLength(tail)).toBe(tailLen);
+    // It reads the last two chunks only, never the whole ~4 MB file.
+    const whole = vi.spyOn(fs, 'readFileSync');
+    const reads = vi.spyOn(fs, 'readSync');
+    try {
+      expect(lastCodexAuditTs(log)).toBe('2026-09-22T12:00:00.000Z');
+      expect(whole.mock.calls.some((c) => c[0] === log)).toBe(false);
+      const bytes = reads.mock.calls.reduce((n, c) => n + Number((c as unknown[])[3] ?? 0), 0);
+      expect(bytes).toBeLessThanOrEqual(2 * (1 << 20));
+    } finally {
+      whole.mockRestore();
+      reads.mockRestore();
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('stops at rows older than the hook write: a Codex row before it cannot count', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'node9-trust-'));
+    const log = path.join(dir, 'audit.log');
+    const row = (ts: string, agent: string) =>
+      JSON.stringify({ ts, agent, tool: 'Bash', pad: 'x'.repeat(200) });
+    // Codex ran on the 1st; the hooks were rewritten on the 10th; since then
+    // about 6 MB of Claude Code rows and no Codex.
+    const lines = [row('2026-11-01T00:00:00.000Z', 'Codex')];
+    for (let i = 0; i < 30_000; i++)
+      lines.push(row(`2026-11-${i < 15_000 ? '05' : '20'}T00:00:00.000Z`, 'Claude Code'));
+    fs.writeFileSync(log, lines.join('\n') + '\n');
+    const reads = vi.spyOn(fs, 'readSync');
+    try {
+      expect(lastCodexAuditTs(log, '2026-11-10T00:00:00.000Z')).toBeNull();
+      const bytes = reads.mock.calls.reduce((n, c) => n + Number((c as unknown[])[3] ?? 0), 0);
+      // It stopped once it reached the 5th, not at the start of the file.
+      expect(bytes).toBeLessThan(fs.statSync(log).size - (1 << 20));
+    } finally {
+      reads.mockRestore();
+    }
+    // Without the hook time the same log still finds that Codex row.
+    expect(lastCodexAuditTs(log)).toBe('2026-11-01T00:00:00.000Z');
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('finds a Codex row after the hook write however many chunks back it is', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'node9-trust-'));
+    const log = path.join(dir, 'audit.log');
+    const row = (ts: string, agent: string) =>
+      JSON.stringify({ ts, agent, tool: 'Bash', pad: 'x'.repeat(200) });
+    const lines = [row('2026-11-12T00:00:00.000Z', 'Codex')];
+    for (let i = 0; i < 30_000; i++) lines.push(row('2026-11-20T00:00:00.000Z', 'Claude Code'));
+    fs.writeFileSync(log, lines.join('\n') + '\n');
+    expect(lastCodexAuditTs(log, '2026-11-10T00:00:00.000Z')).toBe('2026-11-12T00:00:00.000Z');
     fs.rmSync(dir, { recursive: true, force: true });
   });
 

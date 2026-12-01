@@ -89,30 +89,78 @@ function readTomlSafe(filePath: string): CodexConfigToml | null {
   }
 }
 
-/**
- * Newest `ts` among audit rows whose agent is Codex. Reads the whole log but
- * parses only lines that mention Codex — the file is a few hundred to a few
- * thousand rows on a busy machine, not the transcript corpus.
- */
-export function lastCodexAuditTs(auditLogPath: string): string | null {
-  let text: string;
-  try {
-    text = fs.readFileSync(auditLogPath, 'utf-8');
-  } catch {
-    return null;
-  }
-  let newest: string | null = null;
+/** Read size, and a safety cap on how far back the scan goes. */
+const AUDIT_CHUNK = 1 << 20;
+const AUDIT_TAIL_MAX = 512 * AUDIT_CHUNK;
+
+/** The newest Codex `ts` in the text, and the oldest `ts` of any row. */
+function scanRows(text: string): { codex: string | null; oldest: string | null } {
+  let codex: string | null = null;
+  let oldest: string | null = null;
   for (const line of text.split('\n')) {
+    const m = /"ts":"([^"]{10,40})"/.exec(line);
+    if (m && (oldest === null || m[1] < oldest)) oldest = m[1];
     if (!line.includes('"Codex"')) continue;
     try {
       const row = JSON.parse(line) as { agent?: string; ts?: string };
       if (row.agent !== 'Codex' || typeof row.ts !== 'string') continue;
-      if (newest === null || row.ts > newest) newest = row.ts;
+      if (codex === null || row.ts > codex) codex = row.ts;
     } catch {
       // A torn line at the tail is normal while the daemon writes.
     }
   }
-  return newest;
+  return { codex, oldest };
+}
+
+/**
+ * Newest `ts` among audit rows whose agent is Codex. Rows are appended in
+ * time order, so the scan reads the log backwards in 1 MB chunks and stops at
+ * the first chunk with a Codex row, or, given `since` (when the hooks were
+ * written), at the first chunk that reaches rows older than it: a Codex row
+ * further back cannot count. The log reaches hundreds of MB on a busy
+ * machine and the daemon runs this with every policy snapshot, so memory
+ * stays at one chunk; 512 MB is a safety cap on time.
+ */
+export function lastCodexAuditTs(auditLogPath: string, since: string | null = null): string | null {
+  let fd: number;
+  try {
+    fd = fs.openSync(auditLogPath, 'r');
+  } catch {
+    return null;
+  }
+  try {
+    const size = fs.fstatSync(fd).size;
+    let pos = size;
+    // The start of the earliest chunk read so far: a line cut by the chunk
+    // edge, completed by the next (earlier) chunk.
+    let carry = Buffer.alloc(0);
+    while (pos > 0 && size - pos < AUDIT_TAIL_MAX) {
+      const len = Math.min(AUDIT_CHUNK, pos);
+      pos -= len;
+      const chunk = Buffer.alloc(len);
+      fs.readSync(fd, chunk, 0, len, pos);
+      let buf = Buffer.concat([chunk, carry]);
+      if (pos > 0) {
+        const nl = buf.indexOf(0x0a);
+        if (nl < 0) {
+          carry = buf;
+          continue;
+        }
+        carry = buf.subarray(0, nl);
+        buf = buf.subarray(nl + 1);
+      } else {
+        carry = Buffer.alloc(0);
+      }
+      const { codex, oldest } = scanRows(buf.toString('utf-8'));
+      if (codex !== null) return codex;
+      if (since !== null && oldest !== null && oldest < since) return null;
+    }
+    return null;
+  } catch {
+    return null;
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 
 /**
@@ -157,7 +205,7 @@ export function assessCodexTrust(
     hooksDisabled,
     trustEntries,
     hooksWrittenAt,
-    lastCodexActivityAt: lastCodexAuditTs(auditLogPath),
+    lastCodexActivityAt: lastCodexAuditTs(auditLogPath, hooksWrittenAt),
   });
 }
 

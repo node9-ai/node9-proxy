@@ -1,0 +1,191 @@
+// The agents in the add-ons report (docs roadmap/active/agents-on-machines-
+// design.md): the files each agent really has, and the same verdict
+// `node9 doctor` prints.
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+import { spawnSync } from 'child_process';
+import { collectAgents } from '../agents';
+import { collectAddonsAndMcpIndex } from '../collect';
+import { claudeDesktopConfigPath } from '../../setup';
+
+const NODE9_HOOK = { command: 'node9 check' };
+const matcher = { matcher: '*', hooks: [NODE9_HOOK] };
+
+let home: string;
+let savedPath: string | undefined;
+const write = (rel: string, text: string) => {
+  const p = path.join(home, rel);
+  fs.mkdirSync(path.dirname(p), { recursive: true });
+  fs.writeFileSync(p, text);
+};
+const writeJson = (rel: string, obj: unknown) => write(rel, JSON.stringify(obj));
+const byId = () => Object.fromEntries(collectAgents(home).map((a) => [a.id, a]));
+
+/** Codex with node9's hooks wired, and its config.toml as given. */
+function codexWired(configToml: string) {
+  writeJson('.codex/hooks.json', { hooks: { PreToolUse: [matcher] } });
+  write('.codex/config.toml', configToml);
+}
+const TRUSTED =
+  '[hooks.state."/h/.codex/hooks.json:pre_tool_use:0:0"]\ntrusted_hash = "sha256:a"\n';
+
+describe('collectAgents', () => {
+  beforeEach(() => {
+    home = fs.mkdtempSync(path.join(os.tmpdir(), 'n9-agents-'));
+    delete process.env.HERMES_HOME;
+    delete process.env.XDG_CONFIG_HOME;
+    // Agents found on PATH (gemini, agy, copilot, opencode) must come from
+    // the temp HOME only, not from the machine running the tests.
+    savedPath = process.env.PATH;
+    process.env.PATH = path.join(home, 'no-bin');
+  });
+  afterEach(() => {
+    process.env.PATH = savedPath;
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+
+  it('reports the agents on the machine with their verdict, and nothing for absent ones', () => {
+    writeJson('.claude/settings.json', { hooks: { PreToolUse: [matcher] } });
+    writeJson('.cursor/mcp.json', { mcpServers: { github: { command: 'npx' } } });
+    const agents = byId();
+    expect(agents.claude).toEqual({ id: 'claude', protection: 'protected', via: 'hooks' });
+    expect(agents.cursor).toEqual({
+      id: 'cursor',
+      protection: 'not-protected',
+      reason: 'not-set-up',
+      via: 'mcp',
+    });
+    // Absent: no folder of its own. (Agents found as a binary in /usr/local/bin,
+    // like gemini, depend on the machine running the test.)
+    expect(agents.windsurf).toBeUndefined();
+    expect(agents.hermes).toBeUndefined();
+    // Sorted by id, so two reports of the same machine compare equal.
+    const ids = collectAgents(home).map((a) => a.id);
+    expect(ids).toEqual([...ids].sort());
+  });
+
+  it('a settings file with no node9 hook is a missing hook', () => {
+    writeJson('.claude/settings.json', { hooks: { PreToolUse: [] } });
+    expect(byId().claude).toMatchObject({ protection: 'not-protected', reason: 'hook-missing' });
+  });
+
+  it('an invalid settings file is reported as such', () => {
+    write('.claude/settings.json', '{ not json');
+    expect(byId().claude).toMatchObject({
+      protection: 'not-protected',
+      reason: 'settings-invalid',
+    });
+  });
+
+  it('Codex with wired hooks it never trusted is not protected', () => {
+    codexWired('model = "x"\n');
+    expect(byId().codex).toMatchObject({
+      protection: 'not-protected',
+      reason: 'codex-never-trusted',
+    });
+  });
+
+  it('Codex with hooks turned off is not protected', () => {
+    codexWired('[features]\nhooks = false\n' + TRUSTED);
+    expect(byId().codex).toMatchObject({
+      protection: 'not-protected',
+      reason: 'codex-hooks-disabled',
+    });
+  });
+
+  it('Codex trusted but not seen since its hooks were written is partly protected', () => {
+    codexWired(TRUSTED);
+    expect(byId().codex).toMatchObject({
+      protection: 'partly',
+      reason: 'codex-trust-unconfirmed',
+    });
+  });
+
+  it('Codex seen in the audit log after its hooks were written is protected', () => {
+    codexWired(TRUSTED);
+    const later = new Date(Date.now() + 60_000).toISOString();
+    write('.node9/audit.log', JSON.stringify({ agent: 'Codex', ts: later }) + '\n');
+    expect(byId().codex).toEqual({ id: 'codex', protection: 'protected', via: 'hooks' });
+  });
+
+  it('Codex protected through its MCP entry alone is MCP calls only', () => {
+    write('.codex/config.toml', '[mcp_servers.node9]\ncommand = "node9"\nargs = ["mcp-server"]\n');
+    expect(byId().codex).toEqual({ id: 'codex', protection: 'protected', via: 'mcp' });
+  });
+
+  it('an OpenCode plugin from before OpenCode 2 is partly protected', () => {
+    write(
+      '.config/opencode/plugins/node9.js',
+      'module.exports = { id: "node9", server: async () => ({}) };\n'
+    );
+    expect(byId().opencode).toMatchObject({
+      protection: 'partly',
+      reason: 'opencode-plugin-outdated',
+    });
+  });
+
+  it('Claude Desktop with the node9 MCP entry is protected at MCP calls', () => {
+    const desktop = claudeDesktopConfigPath(home);
+    if (!desktop) return; // no Claude Desktop path on this platform
+    fs.mkdirSync(path.dirname(desktop), { recursive: true });
+    fs.writeFileSync(
+      desktop,
+      JSON.stringify({ mcpServers: { node9: { command: 'node9', args: ['mcp-server'] } } })
+    );
+    expect(byId().claudeDesktop).toEqual({
+      id: 'claudeDesktop',
+      protection: 'protected',
+      via: 'mcp',
+    });
+  });
+
+  it('sends no path, no file content and no MCP server name', async () => {
+    writeJson('.claude/settings.json', { hooks: { PreToolUse: [matcher] } });
+    writeJson('.cursor/mcp.json', { mcpServers: { 'secret-server-name': { command: 'npx' } } });
+    codexWired('model = "x"\n');
+    const { report } = await collectAddonsAndMcpIndex(home, {}, { lookupsAllowed: false });
+    expect(report.agents?.map((a) => a.id)).toEqual(
+      expect.arrayContaining(['claude', 'codex', 'cursor'])
+    );
+    const text = JSON.stringify(report.agents);
+    expect(text).not.toContain(home);
+    expect(text).not.toContain('secret-server-name');
+    expect(text).not.toContain('settings.json');
+    expect(text).not.toContain(os.userInfo().username);
+  });
+
+  it('says what `node9 doctor` says, on the same files', () => {
+    // A protected Claude, a Codex it never trusted, a Cursor with no node9.
+    writeJson('.claude/settings.json', { hooks: { PreToolUse: [matcher] } });
+    codexWired('model = "x"\n');
+    writeJson('.cursor/mcp.json', { mcpServers: {} });
+    const r = spawnSync(
+      process.execPath,
+      [path.resolve(__dirname, '../../../dist/cli.js'), 'doctor'],
+      {
+        env: {
+          ...process.env,
+          HOME: home,
+          USERPROFILE: home,
+          NODE9_TESTING: '1',
+          XDG_CONFIG_HOME: '',
+        },
+        cwd: home,
+        encoding: 'utf-8',
+        timeout: 15000,
+      }
+    );
+    expect(r.error).toBeUndefined();
+    const out = (r.stdout ?? '') + (r.stderr ?? '');
+    const line = (label: string) => out.split('\n').find((l) => l.includes(`${label} —`)) ?? '';
+    const agents = byId();
+    expect(agents.claude.protection).toBe('protected');
+    expect(line('Claude Code')).toMatch(/active/);
+    expect(agents.codex.protection).toBe('not-protected');
+    expect(line('Codex')).toMatch(/never trusted/);
+    expect(agents.cursor.protection).toBe('not-protected');
+    expect(out).toMatch(/Not configured:[^\n]*Cursor/);
+  });
+});
