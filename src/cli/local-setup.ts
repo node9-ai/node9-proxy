@@ -3,6 +3,7 @@ import os from 'os';
 import path from 'path';
 import { getConfig, getCredentials, _resetConfigCache } from '../config';
 import { patchConfig } from '../config/patch';
+import { writeLocalSetting } from '../config/write';
 import { isKeyedForPolicy } from '../config/keyed-guard';
 import { readActiveShields, writeActiveShields, migrateRenamedRuleKeys } from '../shields';
 import { setEgress } from '../auth/egress-config';
@@ -14,7 +15,6 @@ import {
   isDaemonServiceInstalled,
   isDaemonServiceEnabled,
 } from '../daemon/service';
-import { atomicWriteSync } from '../utils/atomic-write';
 import { safeMessage } from '../utils/safe-text';
 import { autoStartDaemonAndWait, isTestingMode } from './daemon-starter';
 import { sendInstallPing, ensureConfig, wireDetectedAgents } from './commands/init';
@@ -137,12 +137,11 @@ export function diffChoices(
     return from === (to ? 'on' : 'off') ? [] : [{ key: item.key, from, to }];
   });
 }
+/** Through the one config writer: a v2 file keeps its shape (the value lands
+ *  in `device.autoStartDaemon`), where a raw `settings` key would be rejected
+ *  with a warning on every later command and the choice silently ignored. */
 function setAutostart(enabled: boolean): void {
-  const file = configPath();
-  const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
-  if (raw.settings?.autoStartDaemon === enabled) return;
-  raw.settings = { ...raw.settings, autoStartDaemon: enabled };
-  atomicWriteSync(file, JSON.stringify(raw, null, 2) + '\n', { mode: 0o600 });
+  writeLocalSetting('autoStartDaemon', enabled);
 }
 export async function applyChanges(changes: LocalChange[]): Promise<AppliedChange[]> {
   const applied: AppliedChange[] = [];
