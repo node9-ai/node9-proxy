@@ -34,18 +34,13 @@ export interface ScanRepoPing {
 
 /** Shown on stderr after a terminal run, so nobody learns about the ping from a packet capture. */
 export const SCAN_REPO_TELEMETRY_NOTICE =
-  'node9 sends an anonymous usage count (no repo name, no code). Turn off: NODE9_NO_TELEMETRY=1';
+  'node9 sends an anonymous usage count (no repo name, no code). Turn off: node9 telemetry off, or NODE9_NO_TELEMETRY=1';
 
 const TRUTHY = /^(1|true|yes)$/i;
 
-export function telemetryDisabled(env: NodeJS.ProcessEnv = process.env): boolean {
-  return (
-    TRUTHY.test(env.NODE9_NO_TELEMETRY ?? '') ||
-    TRUTHY.test(env.DO_NOT_TRACK ?? '') ||
-    // Same rule as isTestingMode(), read from `env` so a test can pass its own.
-    TRUTHY.test(env.NODE9_TESTING ?? '')
-  );
-}
+// One switch for every ping node9 sends (fw#503); kept exported from here for
+// the scan-repo call sites.
+export { telemetryDisabled } from '../telemetry-env';
 
 /** Where this run comes from. Our action.yml says so explicitly; any other CI is `ci`. */
 export function usageSource(env: NodeJS.ProcessEnv = process.env): UsageSource {
@@ -99,7 +94,7 @@ const PRODUCTION: PingTarget = { hostname: 'api.node9.ai', protocol: 'https' };
  * whatever the network does, so a blocked or slow endpoint costs the run at most that.
  */
 export function sendScanRepoPing(
-  ping: ScanRepoPing,
+  ping: ScanRepoPing | object,
   timeoutMs = 1500,
   target: PingTarget = PRODUCTION
 ): Promise<void> {

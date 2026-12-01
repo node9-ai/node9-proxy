@@ -9,6 +9,7 @@ import { disconnectMachine } from './commands/logout';
 import { runLocalSetup, renderSummary } from './local-setup';
 import { isCI, isInteractive, isPromptCancellation, SetupError } from './interactive';
 import { safeMessage } from '../utils/safe-text';
+import { sendTelemetry, showTelemetryNoticeOnce } from '../telemetry';
 
 export interface FirstRunEnv {
   stdinTTY: boolean;
@@ -44,6 +45,12 @@ export async function runSetupWizard(opts: { version: string }): Promise<void> {
     return;
   }
   try {
+    // Read before anything below writes a config or a credential: only a
+    // machine that had neither is fresh, and only a fresh machine turns the
+    // usage ping on (by showing the notice). An existing install keeps its
+    // choice, which is off when it never saw the notice.
+    const first = readFirstRunEnv();
+    showTelemetryNoticeOnce(!first.hasConfig && !first.hasCredentials);
     const { select, confirm } = await import('@inquirer/prompts');
     const choice = await select({
       message: 'How would you like to set up Node9?',
@@ -60,6 +67,9 @@ export async function runSetupWizard(opts: { version: string }): Promise<void> {
         },
       ],
     });
+    // Not awaited: the wizard goes on while it is sent, and it is capped at
+    // 1.5 s, so it never holds the process open longer than that.
+    void sendTelemetry('wizard_started', choice === 'dashboard' ? 'dashboard' : 'local');
     if (choice === 'dashboard') {
       // Device onboarding writes the default profile. Env keys and named profiles
       // would make sync operate under a different identity than the browser login.

@@ -13,6 +13,7 @@ import http from 'http';
 import { DAEMON_PORT, DAEMON_HOST } from '../auth/daemon.js';
 import type { HudStatus } from '../daemon/session-counters.js';
 import { isRecordOnly } from '@node9/policy-engine';
+import { isV2File } from '../config/v2-format.js';
 
 // ── stdin JSON from Claude Code ───────────────────────────────────────────────
 
@@ -482,20 +483,24 @@ export async function main(): Promise<void> {
     }
 
     // Line 3: environment counts — CLAUDE.md / rules / MCPs / hooks
-    // Controlled by settings.hud.showEnvironmentCounts (default: true).
+    // Controlled by hud.showEnvironmentCounts (default: true): under `device`
+    // in a v2 file, under `settings` in a legacy one.
     // Read directly from config files to avoid pulling getConfig into the module
     // graph (which breaks the http mock in hud tests).
+    // The statusline payload's cwd is used only when it is an absolute path.
+    const cwd = stdin.cwd && path.isAbsolute(stdin.cwd) ? stdin.cwd : undefined;
     const showEnvCounts = (() => {
       try {
-        const cwd = stdin.cwd ?? process.cwd();
+        const base = cwd ?? process.cwd();
         for (const configPath of [
-          path.join(cwd, 'node9.config.json'),
+          path.join(base, 'node9.config.json'),
           path.join(os.homedir(), '.node9', 'config.json'),
         ]) {
           if (!fs.existsSync(configPath)) continue;
           const cfg = JSON.parse(fs.readFileSync(configPath, 'utf-8')) as Record<string, unknown>;
-          const hud = (cfg.settings as Record<string, unknown> | undefined)?.hud as
+          const block = (isV2File(cfg) ? cfg.device : cfg.settings) as
             Record<string, unknown> | undefined;
+          const hud = block?.hud as Record<string, unknown> | undefined;
           if (hud && 'showEnvironmentCounts' in hud) return hud.showEnvironmentCounts !== false;
         }
       } catch {
@@ -504,7 +509,7 @@ export async function main(): Promise<void> {
       return true; // default: show
     })();
     if (showEnvCounts) {
-      const envLine = renderEnvironmentLine(countConfigs(stdin.cwd));
+      const envLine = renderEnvironmentLine(countConfigs(cwd));
       if (envLine) {
         process.stdout.write(envLine + '\n');
       }

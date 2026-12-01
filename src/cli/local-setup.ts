@@ -3,6 +3,7 @@ import os from 'os';
 import path from 'path';
 import { getConfig, getCredentials, _resetConfigCache } from '../config';
 import { patchConfig } from '../config/patch';
+import { writeLocalSetting } from '../config/write';
 import { isKeyedForPolicy } from '../config/keyed-guard';
 import { readActiveShields, writeActiveShields, migrateRenamedRuleKeys } from '../shields';
 import { setEgress } from '../auth/egress-config';
@@ -14,10 +15,10 @@ import {
   isDaemonServiceInstalled,
   isDaemonServiceEnabled,
 } from '../daemon/service';
-import { atomicWriteSync } from '../utils/atomic-write';
 import { safeMessage } from '../utils/safe-text';
 import { autoStartDaemonAndWait, isTestingMode } from './daemon-starter';
-import { askTelemetry, ensureConfig, wireDetectedAgents } from './commands/init';
+import { sendInstallPing, ensureConfig, wireDetectedAgents } from './commands/init';
+import { showTelemetryNoticeOnce } from '../telemetry';
 import { invalidConfig, isCI, isInteractive, mayChangeService, SetupError } from './interactive';
 import { isModeValue } from '@node9/policy-engine';
 
@@ -136,12 +137,11 @@ export function diffChoices(
     return from === (to ? 'on' : 'off') ? [] : [{ key: item.key, from, to }];
   });
 }
+/** Through the one config writer: a v2 file keeps its shape (the value lands
+ *  in `device.autoStartDaemon`), where a raw `settings` key would be rejected
+ *  with a warning on every later command and the choice silently ignored. */
 function setAutostart(enabled: boolean): void {
-  const file = configPath();
-  const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
-  if (raw.settings?.autoStartDaemon === enabled) return;
-  raw.settings = { ...raw.settings, autoStartDaemon: enabled };
-  atomicWriteSync(file, JSON.stringify(raw, null, 2) + '\n', { mode: 0o600 });
+  writeLocalSetting('autoStartDaemon', enabled);
 }
 export async function applyChanges(changes: LocalChange[]): Promise<AppliedChange[]> {
   const applied: AppliedChange[] = [];
@@ -247,6 +247,10 @@ export async function runLocalSetup(opts: {
     throw new SetupError('Mode must be audit, soft, standard, strict, or block-all.');
   }
   const firstInstall = state.fresh;
+  // Read before setup runs. A stored login means this machine was set up
+  // before, through the dashboard path, even when it has no config.json.
+  const hadCredentials =
+    !!getCredentials() || fs.existsSync(path.join(os.homedir(), '.node9', 'credentials.json'));
   const items = buildChecklist(state).filter((i) => !opts.skipSetup || i.key !== 'service');
   let selected = items.filter((i) => i.checked).map((i) => i.key);
   const partial: Partial<Record<ChecklistKey, boolean>> = {};
@@ -323,6 +327,12 @@ export async function runLocalSetup(opts: {
     }
   }
   if (applied.some((a) => !a.ok)) process.exitCode = 1;
-  if (interactive && !state.managed && !opts.skipSetup) await askTelemetry(agents, firstInstall);
+  // A fresh machine sees the usage notice once (the wizard may already have
+  // shown it; it is printed at most once per machine). The old stats question
+  // is gone: the ping follows the telemetry switch (fw#503).
+  // Fresh means no config AND no stored login, the same rule as the wizard:
+  // a dashboard install from before the notice keeps the ping off.
+  if (firstInstall && !state.managed) showTelemetryNoticeOnce(!hadCredentials);
+  if (interactive && !state.managed && !opts.skipSetup) void sendInstallPing(agents, firstInstall);
   return collectSummary(applied);
 }

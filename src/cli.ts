@@ -58,6 +58,7 @@ import { registerReportCommand } from './cli/commands/report';
 import { registerDaemonCommand } from './cli/commands/daemon-cmd';
 import { registerStatusCommand } from './cli/commands/status';
 import { registerInitCommand } from './cli/commands/init';
+import { registerTelemetryCommand } from './cli/commands/telemetry';
 import { registerHealCommand } from './cli/commands/heal';
 import { registerConnectCommand } from './cli/commands/connect';
 import { registerUndoCommand } from './cli/commands/undo';
@@ -671,6 +672,7 @@ program
 
 // 3. INIT
 registerInitCommand(program);
+registerTelemetryCommand(program);
 registerHealCommand(program);
 registerConnectCommand(program);
 registerLogoutCommand(program);
@@ -761,7 +763,8 @@ Outputs up to 3 lines to stdout, then exits:
   Line 3 — Environment counts (shown when non-zero):
     2 CLAUDE.md | 5 rules | 4 MCPs | 3 hooks
     Counts CLAUDE.md files, rules/, MCP servers, and hook entries across user + project scope.
-    Disable with: { "settings": { "hud": { "showEnvironmentCounts": false } } } in node9.config.json
+    Disable with: { "device": { "hud": { "showEnvironmentCounts": false } } } in a v2
+    config file ("version": "2"), or under "settings" in a legacy one.
 
 Claude Code spawns this command every ~300ms and writes a JSON payload to stdin.
 Run "node9 addto claude" to register it as the statusLine.`
@@ -997,6 +1000,9 @@ if (firstArg && firstArg !== '--' && !firstArg.startsWith('-') && !knownSubcomma
 program.hook('preAction', (_thisCommand, actionCommand) => {
   const name = actionCommand.name();
   if (name === 'check' || name === 'log') return;
+  // `node9 telemetry ping` is started by the hook (fw#503) and runs beside
+  // other hooks: the same rule applies.
+  if (name === 'ping' && actionCommand.parent?.name() === 'telemetry') return;
   autoMigrateLocalConfig();
 });
 

@@ -1,7 +1,7 @@
 // The agents in the add-ons report (docs roadmap/active/agents-on-machines-
 // design.md): the files each agent really has, and the same verdict
 // `node9 doctor` prints.
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -40,8 +40,13 @@ describe('collectAgents', () => {
     // the temp HOME only, not from the machine running the tests.
     savedPath = process.env.PATH;
     process.env.PATH = path.join(home, 'no-bin');
+    // On Windows Claude Desktop's config lives under %APPDATA%, not under the
+    // home passed in: without this the tests read and write the real user's
+    // claude_desktop_config.json and leak into each other.
+    vi.stubEnv('APPDATA', path.join(home, 'AppData', 'Roaming'));
   });
   afterEach(() => {
+    vi.unstubAllEnvs();
     process.env.PATH = savedPath;
     fs.rmSync(home, { recursive: true, force: true });
   });
@@ -124,6 +129,36 @@ describe('collectAgents', () => {
       protection: 'partly',
       reason: 'opencode-plugin-outdated',
     });
+  });
+
+  it('Claude Desktop with no MCP server set up has nothing for node9 to check', () => {
+    const desktop = claudeDesktopConfigPath(home);
+    if (!desktop) return; // no Claude Desktop path on this platform
+    // The app's folder, as the founder's machine has it: no config file yet.
+    fs.mkdirSync(path.dirname(desktop), { recursive: true });
+    expect(byId().claudeDesktop).toEqual({
+      id: 'claudeDesktop',
+      protection: 'nothing-to-check',
+      reason: 'no-mcp-servers',
+      via: 'mcp',
+    });
+    // A config with an empty list: the same.
+    fs.writeFileSync(desktop, JSON.stringify({ mcpServers: {} }));
+    expect(byId().claudeDesktop?.protection).toBe('nothing-to-check');
+  });
+
+  it('Claude Desktop with an MCP server node9 does not wrap is not protected', () => {
+    const desktop = claudeDesktopConfigPath(home);
+    if (!desktop) return;
+    fs.mkdirSync(path.dirname(desktop), { recursive: true });
+    fs.writeFileSync(desktop, JSON.stringify({ mcpServers: { github: { command: 'npx' } } }));
+    expect(byId().claudeDesktop).toMatchObject({
+      protection: 'not-protected',
+      reason: 'not-set-up',
+    });
+    // A config that cannot be read assumes nothing.
+    fs.writeFileSync(desktop, '{ broken');
+    expect(byId().claudeDesktop?.protection).toBe('not-protected');
   });
 
   it('Claude Desktop with the node9 MCP entry is protected at MCP calls', () => {
