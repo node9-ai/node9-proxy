@@ -1,7 +1,7 @@
 // The agents in the add-ons report (docs roadmap/active/agents-on-machines-
 // design.md): the files each agent really has, and the same verdict
 // `node9 doctor` prints.
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -40,8 +40,13 @@ describe('collectAgents', () => {
     // the temp HOME only, not from the machine running the tests.
     savedPath = process.env.PATH;
     process.env.PATH = path.join(home, 'no-bin');
+    // On Windows Claude Desktop's config lives under %APPDATA%, not under the
+    // home passed in: without this the tests read and write the real user's
+    // claude_desktop_config.json and leak into each other.
+    vi.stubEnv('APPDATA', path.join(home, 'AppData', 'Roaming'));
   });
   afterEach(() => {
+    vi.unstubAllEnvs();
     process.env.PATH = savedPath;
     fs.rmSync(home, { recursive: true, force: true });
   });
