@@ -9,7 +9,9 @@ import fs from 'fs';
 import type { AgentWiringRow } from './agent-wiring';
 import { assessCodexTrust, type CodexTrustAssessment } from './codex-trust';
 
-export type AgentProtection = 'protected' | 'partly' | 'not-protected';
+/** `nothing-to-check`: a chat app with no MCP server set up. node9 checks
+ *  only the MCP tools such an app is given, and it has none: not a gap. */
+export type AgentProtection = 'protected' | 'partly' | 'not-protected' | 'nothing-to-check';
 
 /** Why an agent is not plainly protected. Fixed codes; the page words them. */
 export type AgentGapReason =
@@ -19,7 +21,8 @@ export type AgentGapReason =
   | 'opencode-plugin-outdated'
   | 'settings-invalid'
   | 'hook-missing'
-  | 'not-set-up';
+  | 'not-set-up'
+  | 'no-mcp-servers';
 
 export interface AgentVerdict {
   protection: AgentProtection;
@@ -50,9 +53,40 @@ export function agentVerdict(row: AgentWiringRow, home: string): AgentVerdict {
     return { anyHookWired, protection: 'partly', reason: 'opencode-plugin-outdated' };
   }
   if (row.isProtected) return { anyHookWired, protection: 'protected' };
+  if (
+    row.id === 'claudeDesktop' &&
+    (row.installed || row.present) &&
+    mcpServerCount(row.settingsPath) === 0
+  ) {
+    // The Claude desktop chat runs no commands of its own; node9 can check
+    // only the MCP servers it is given, and none is set up.
+    return { anyHookWired, protection: 'nothing-to-check', reason: 'no-mcp-servers' };
+  }
   if (row.wireState === 'invalid')
     return { anyHookWired, protection: 'not-protected', reason: 'settings-invalid' };
   if (row.wireState === 'unwired')
     return { anyHookWired, protection: 'not-protected', reason: 'hook-missing' };
   return { anyHookWired, protection: 'not-protected', reason: 'not-set-up' };
+}
+
+/** How many MCP servers a JSON config names (`mcpServers`); 0 when the file
+ *  is absent, null when it cannot be read or parsed (then nothing is assumed). */
+function mcpServerCount(file: string): number | null {
+  if (!file) return null;
+  let text: string;
+  try {
+    text = fs.readFileSync(file, 'utf-8');
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'ENOENT' ? 0 : null;
+  }
+  try {
+    const parsed = JSON.parse(text) as { mcpServers?: unknown };
+    const servers = parsed?.mcpServers;
+    if (servers === undefined || servers === null) return 0;
+    return typeof servers === 'object' && !Array.isArray(servers)
+      ? Object.keys(servers).length
+      : null;
+  } catch {
+    return null;
+  }
 }
