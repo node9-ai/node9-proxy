@@ -165,13 +165,18 @@ Requires Node.js 22+.
 
 On a new interactive terminal, `node9` guides you through setup. Local protection
 needs no account. The checklist shows recommended shields, DLP/PII, optional
-network egress review, and the background service. Usage statistics are sent
-only if you accept the separate prompt. The summary lists configured agents
-and any setup steps that need attention.
+network egress review, and the background service. The summary lists configured
+agents and any setup steps that need attention.
+
+On a new machine the first run prints one line about the anonymous usage count:
+a random install ID, the OS, the node9 version and the detected agents, sent when
+setup starts and once a day node9 runs. No code, commands or paths. Turn it off
+with `node9 telemetry off`, `NODE9_NO_TELEMETRY=1` or `DO_NOT_TRACK=1`; it is
+never sent in CI. `node9 telemetry status` shows what this machine does.
 
 Run `node9 setup` to revisit setup, or `node9 setup <target>` to configure one agent.
 Once configured, bare `node9` shows help. `node9 init` remains available; for
-scripts use `node9 init --recommended` (no questions and no telemetry opt-in).
+scripts use `node9 init --recommended` (no questions).
 `--skip-setup` leaves agent wiring and service installation alone. Explicit
 `--mode` takes precedence over the checklist's standard-mode recommendation.
 Existing settings are preserved unless selected changes or explicit flags request
