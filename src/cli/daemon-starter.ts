@@ -90,7 +90,7 @@ export function logCheckSkippedThrottled(check: string, error: string): void {
 }
 
 /** Variables that can inject code into a spawned Node process. */
-const INJECTING_ENV = [
+export const INJECTING_ENV = [
   'NODE_OPTIONS',
   'LD_PRELOAD',
   'LD_LIBRARY_PATH',
@@ -103,7 +103,7 @@ const INJECTING_ENV = [
  *  was not started through it. A hook only ever re-runs node9's own entry
  *  point: anything else in argv[1] (a wrapper script, a test runner) is not
  *  given a `daemon refresh` argument. */
-function ownLauncher(): string | null {
+export function ownLauncher(): string | null {
   const script = process.argv[1];
   if (typeof script !== 'string' || !path.isAbsolute(script)) return null;
   try {

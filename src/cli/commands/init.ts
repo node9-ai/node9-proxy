@@ -5,12 +5,10 @@ import { writeConfigFile } from '../../config/write';
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
-import https from 'https';
 import { DEFAULT_CONFIG, _resetConfigCache } from '../../config';
 import { setupAgent, detectAgents, node9Version } from '../../setup';
 import { getMachineId } from '../../machine-id';
 import { atomicWriteSync } from '../../utils/atomic-write';
-import { isTestingMode } from '../daemon-starter';
 import { invalidConfig, isInteractive, isPromptCancellation, SetupError } from '../interactive';
 
 export interface TelemetryPayload {
@@ -52,44 +50,15 @@ export function buildTelemetryPayload(agents: string[], firstInstall: boolean): 
   };
 }
 
-function fireTelemetryPing(agents: string[], firstInstall: boolean): void {
-  // A test run (NODE9_TESTING) is not an install: never count it.
-  if (isTestingMode()) return;
-  try {
-    const body = JSON.stringify(buildTelemetryPayload(agents, firstInstall));
-    const req = https.request(
-      {
-        hostname: 'api.node9.ai',
-        path: '/api/v1/telemetry',
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) },
-        timeout: 3000,
-      },
-      (res) => {
-        res.resume();
-      }
-    );
-    req.on('error', () => {
-      /* best-effort, never crash */
-    });
-    req.on('timeout', () => {
-      req.destroy();
-    });
-    req.end(body);
-  } catch {
-    /* ignore */
-  }
-}
-
-export const TELEMETRY_PROMPT =
-  'Send usage stats to help improve node9? (a random install ID, detected agents, OS and version. No code, no args.)';
-
-export async function askTelemetry(agents: string[], firstInstall: boolean): Promise<void> {
-  if (!isInteractive()) return;
-  const { confirm } = await import('@inquirer/prompts');
-  if (await confirm({ message: TELEMETRY_PROMPT, default: true })) {
-    fireTelemetryPing(agents, firstInstall);
-  }
+/**
+ * The `init_completed` ping after local setup. It used to wait for a yes to a
+ * stats question; it now follows the one telemetry switch (fw#503): on after
+ * the first-run notice, off with `node9 telemetry off`, NODE9_NO_TELEMETRY,
+ * DO_NOT_TRACK, in CI and in tests.
+ */
+export async function sendInstallPing(agents: string[], firstInstall: boolean): Promise<void> {
+  const { postTelemetry } = await import('../../telemetry.js');
+  await postTelemetry(buildTelemetryPayload(agents, firstInstall));
 }
 
 export function ensureConfig(mode?: string, force = false): { firstInstall: boolean } {

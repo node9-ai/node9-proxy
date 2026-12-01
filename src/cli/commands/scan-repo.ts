@@ -7,6 +7,8 @@
 // Read-only / classification-only, like `node9 posture`.
 
 import type { Command } from 'commander';
+import { readTelemetryChoice } from '../../telemetry-switch';
+import { telemetryTarget } from '../../telemetry-env';
 import chalk from 'chalk';
 import {
   addPackageFindings,
@@ -184,8 +186,10 @@ export function registerScanRepoCommand(program: Command): void {
         // fw#388: the anonymous usage count, after the output so it can never delay or
         // change it. `res` is the result as the user saw it. The notice goes to stderr
         // in terminal mode only, so --json, --markdown and redirected output stay clean.
-        if (!telemetryDisabled()) {
-          await sendScanRepoPing(buildScanRepoPing(res, target));
+        // `node9 telemetry off` (fw#503) stops this count too; CI has no choice
+        // file, so the env switches stay the way to turn it off there.
+        if (!telemetryDisabled() && readTelemetryChoice() !== 'off') {
+          await sendScanRepoPing(buildScanRepoPing(res, target), undefined, telemetryTarget());
           if (!opts.json && !opts.markdown && process.stderr.isTTY) {
             process.stderr.write(chalk.dim(SCAN_REPO_TELEMETRY_NOTICE) + '\n');
           }

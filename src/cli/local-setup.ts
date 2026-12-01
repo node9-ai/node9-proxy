@@ -17,7 +17,8 @@ import {
 import { atomicWriteSync } from '../utils/atomic-write';
 import { safeMessage } from '../utils/safe-text';
 import { autoStartDaemonAndWait, isTestingMode } from './daemon-starter';
-import { askTelemetry, ensureConfig, wireDetectedAgents } from './commands/init';
+import { sendInstallPing, ensureConfig, wireDetectedAgents } from './commands/init';
+import { showTelemetryNoticeOnce } from '../telemetry';
 import { invalidConfig, isCI, isInteractive, mayChangeService, SetupError } from './interactive';
 import { isModeValue } from '@node9/policy-engine';
 
@@ -247,6 +248,10 @@ export async function runLocalSetup(opts: {
     throw new SetupError('Mode must be audit, soft, standard, strict, or block-all.');
   }
   const firstInstall = state.fresh;
+  // Read before setup runs. A stored login means this machine was set up
+  // before, through the dashboard path, even when it has no config.json.
+  const hadCredentials =
+    !!getCredentials() || fs.existsSync(path.join(os.homedir(), '.node9', 'credentials.json'));
   const items = buildChecklist(state).filter((i) => !opts.skipSetup || i.key !== 'service');
   let selected = items.filter((i) => i.checked).map((i) => i.key);
   const partial: Partial<Record<ChecklistKey, boolean>> = {};
@@ -323,6 +328,12 @@ export async function runLocalSetup(opts: {
     }
   }
   if (applied.some((a) => !a.ok)) process.exitCode = 1;
-  if (interactive && !state.managed && !opts.skipSetup) await askTelemetry(agents, firstInstall);
+  // A fresh machine sees the usage notice once (the wizard may already have
+  // shown it; it is printed at most once per machine). The old stats question
+  // is gone: the ping follows the telemetry switch (fw#503).
+  // Fresh means no config AND no stored login, the same rule as the wizard:
+  // a dashboard install from before the notice keeps the ping off.
+  if (firstInstall && !state.managed) showTelemetryNoticeOnce(!hadCredentials);
+  if (interactive && !state.managed && !opts.skipSetup) void sendInstallPing(agents, firstInstall);
   return collectSummary(applied);
 }

@@ -58,6 +58,7 @@ import { registerReportCommand } from './cli/commands/report';
 import { registerDaemonCommand } from './cli/commands/daemon-cmd';
 import { registerStatusCommand } from './cli/commands/status';
 import { registerInitCommand } from './cli/commands/init';
+import { registerTelemetryCommand } from './cli/commands/telemetry';
 import { registerHealCommand } from './cli/commands/heal';
 import { registerConnectCommand } from './cli/commands/connect';
 import { registerUndoCommand } from './cli/commands/undo';
@@ -671,6 +672,7 @@ program
 
 // 3. INIT
 registerInitCommand(program);
+registerTelemetryCommand(program);
 registerHealCommand(program);
 registerConnectCommand(program);
 registerLogoutCommand(program);
@@ -997,6 +999,9 @@ if (firstArg && firstArg !== '--' && !firstArg.startsWith('-') && !knownSubcomma
 program.hook('preAction', (_thisCommand, actionCommand) => {
   const name = actionCommand.name();
   if (name === 'check' || name === 'log') return;
+  // `node9 telemetry ping` is started by the hook (fw#503) and runs beside
+  // other hooks: the same rule applies.
+  if (name === 'ping' && actionCommand.parent?.name() === 'telemetry') return;
   autoMigrateLocalConfig();
 });
 

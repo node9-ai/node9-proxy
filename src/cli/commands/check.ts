@@ -9,6 +9,7 @@ import path from 'path';
 import os from 'os';
 import { authorizeHeadless } from '../../auth/orchestrator';
 import { checkPause } from '../../auth/state';
+import { maybeSendDailyActive } from '../../telemetry-switch';
 import { isDaemonRunning, notifyUserMentions } from '../../auth/daemon';
 import {
   beginAnalysisBudget,
@@ -1115,6 +1116,12 @@ export function registerCheckCommand(program: Command): void {
                   : null
             );
           }
+
+          // The anonymous once-a-day usage ping (fw#503). One read of a day
+          // stamp; on a new day a detached `node9 telemetry ping`, never
+          // waited for, with no output. Off with NODE9_NO_TELEMETRY,
+          // DO_NOT_TRACK, `node9 telemetry off`, in CI and in tests.
+          maybeSendDailyActive();
 
           // Debug logging — controlled by Env Var OR new Settings config
           if (process.env.NODE9_DEBUG === '1' || config.settings.enableHookLogDebug) {
