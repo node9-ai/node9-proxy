@@ -34,6 +34,12 @@ const H = vi.hoisted(() => ({
   token: null as string | null,
 }));
 
+// The popup shows where a display is set (the tests stub DISPLAY); whether
+// zenity is installed is the machine's, not the test's (CI has none).
+vi.mock('../ui/popup-display', () => ({
+  nativePopupCanShow: () =>
+    process.platform !== 'linux' || !!(process.env.DISPLAY || process.env.WAYLAND_DISPLAY),
+}));
 vi.mock('../policy', () => ({
   isIgnoredTool: () => false,
   evaluatePolicy: (...a: unknown[]) => H.evaluatePolicy(...a),
