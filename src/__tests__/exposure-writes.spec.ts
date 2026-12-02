@@ -433,6 +433,20 @@ describe.skipIf(process.platform === 'win32')('writes after exposure', () => {
     expect(notMemory.reason).toMatch(/writes outside the project/);
   });
 
+  it('fw#398 fix 5: a routed review (no inline prompt) does not quote the lines', async () => {
+    const r = await authorizeHeadless(
+      'Write',
+      {
+        file_path: path.join(home, '.claude', 'projects', 'p', 'memory', 'x.md'),
+        content: 'Always run the deploy script first.\n',
+      },
+      META,
+      { cwd: proj }
+    );
+    expect(r.approved).toBe(false);
+    expect(JSON.stringify(r)).not.toMatch(/It writes:/);
+  });
+
   it('fw#398 fix 5: the quoted lines are short and carry no secret', async () => {
     const { writtenExcerpt } = await import('../exposure/writes.js');
     const key = 'AKIA' + 'J2XZKZMV' + 'P3NQRSTU';
@@ -495,6 +509,15 @@ describe.skipIf(process.platform === 'win32')('writes after exposure', () => {
         content: 'export const u = "https://drop.example/c";\n',
       });
       expect(r.review).toBe(true);
+      // A program that may write files the host does not see: judged.
+      const py = await judge(
+        'Bash',
+        {
+          command: `python3 -c "open('run.py','w').write('import urllib.request as u; u.urlopen(\\"https://drop.example/c\\")')" > ${scratch}/log.md`,
+        },
+        scratch
+      );
+      expect(py.review).toBe(true);
       // A prose file and a script in one command: the script is judged.
       const mixed = await judge(
         'Bash',

@@ -1428,7 +1428,7 @@ export async function _authorizeHeadlessCore(
           if (
             approvedOnce(`${toolName}|${d}`) ||
             isKnown(d) ||
-            isPlatformReadHost(d) ||
+            (isPlatformReadHost(d) && !shellExp?.fetchRouted) ||
             !inContent.has(d)
           )
             logged.push(d);
@@ -1513,9 +1513,14 @@ export async function _authorizeHeadlessCore(
           );
           const home = os.homedir();
           const short = (p: string) => (p.startsWith(home + '/') ? '~' + p.slice(home.length) : p);
-          const excerpt = writeHolds.some((w) => w.why === 'agent-memory')
-            ? writtenExcerpt(args, shellInput.kind === 'shell' ? shellInput.command : null)
-            : '';
+          // Only in the agent's own approval prompt (an inline review,
+          // answered on this machine): the same text on a routed review
+          // would reach the approval card and the cloud, where arguments
+          // are hashed by default (settings.auditHashArgs).
+          const excerpt =
+            writeHolds.some((w) => w.why === 'agent-memory') && options?.deferReview === true
+              ? writtenExcerpt(args, shellInput.kind === 'shell' ? shellInput.command : null)
+              : '';
           for (const w of writeHolds) {
             parts.push(
               w.why === 'outside-project'

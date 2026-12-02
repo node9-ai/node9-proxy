@@ -284,7 +284,7 @@ export {
   maskPersonalValue,
 } from './exposure/mask';
 export type { ShellExposure, ShellCall } from './exposure/shell';
-export { classifyShellExposure, classifyShellCalls } from './exposure/shell';
+export { classifyShellExposure, classifyShellCalls, onlyTextWriters } from './exposure/shell';
 export type {
   CallFacts,
   CallFactsOptions,

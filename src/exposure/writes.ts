@@ -18,6 +18,7 @@ import {
   isAgentMemoryPath,
   isInside,
   normalizeFilePath,
+  onlyTextWriters,
   redactText,
   type FileAccess,
 } from '@node9/policy-engine';
@@ -289,8 +290,12 @@ export function judgeWritesAfterExposure(opts: {
   // and the send that follows is judged on its own. Instruction files and
   // memory are held above by path, whatever their extension.
   const targets = [...seen].filter((p) => p !== '/dev' && !p.startsWith('/dev/'));
+  // A shell command counts only when every program in it just writes the
+  // text it was given: `python3 -c ... > notes.md` may also write a script
+  // the host does not see.
   const onlyProse =
     targets.length > 0 &&
+    (opts.shellCommand === null || onlyTextWriters(opts.shellCommand)) &&
     targets.every((p) => (scratch !== null && isInside(scratch, p)) || isProse(p, root));
   const texts = opts.shellCommand !== null ? [opts.shellCommand] : writtenContent(opts.args);
   if (texts.length > 0 && opts.inContent.size > 0 && !onlyProse) {

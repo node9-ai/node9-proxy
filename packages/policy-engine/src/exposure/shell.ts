@@ -71,6 +71,14 @@ export interface ShellExposure {
    * variable, `pushd`, or a `cd` followed by `;`.
    */
   cdDir?: string;
+  /**
+   * A fetch whose request may not go where its URL says (fw#398 fix 2): a
+   * proxy, a forced address or a disabled certificate check (`curl -x`,
+   * `--resolve`, `--connect-to`, `-k`), a proxy or host variable set for the
+   * call (`HTTPS_PROXY=`, `GH_HOST=`), or a git url rewrite (`-c
+   * url.X.insteadOf=`). The platform-read exemption does not apply to it.
+   */
+  fetchRouted?: boolean;
 }
 
 const EMPTY: ShellExposure = {
@@ -438,6 +446,11 @@ function classifyCall(
       // GH_REPO and GH_HOST point gh at another repository than the current one.
       const envRepo = env.some((n) => n === 'GH_REPO' || n === 'GH_HOST');
       if (group === 'api') {
+        // `gh api https://host/path`: gh sends to that URL, not to github.com.
+        const target = positionals(args, GH_API_VALUE_FLAGS)[1] ?? null;
+        if (typeof target === 'string' && /^[a-z][a-z0-9+.-]*:\/\//i.test(target)) {
+          dest = host(target) ?? dest;
+        }
         const method = (flagValue(args, ['-X', '--method']) ?? 'get').toLowerCase();
         const hasBody = args.some(
           (w) => w !== null && /^(-f|--raw-field|-F|--field|--input)(=|$)/.test(w)
@@ -689,6 +702,7 @@ function walkCalls(command: string, out: ShellExposure, depth: number, state: Wa
     }
     if (CWD_CHANGERS.has(c.head)) state.cwdChanged = true;
     const env = [...c.env, ...state.env];
+    if (fetchRouting(c.head, c.args, env)) out.fetchRouted = true;
     if (!state.calls) {
       classifyCall(c.head, c.args, c.prefixes, env, state, out);
       return true;
@@ -756,6 +770,71 @@ function leadingCdDir(command: string): string | undefined {
   if (words.length !== 2 || words[0] !== 'cd') return undefined;
   const dir = words[1];
   return typeof dir === 'string' && dir.length > 0 && !dir.startsWith('-') ? dir : undefined;
+}
+
+// Flags that send a fetch somewhere other than its URL's host, or let a
+// stand-in answer for it (fw#398 fix 2).
+const ROUTING_FLAGS: Record<string, RegExp> = {
+  curl: /^(?:-x|--proxy|--preproxy|--socks4a?|--socks5(?:-hostname)?|--resolve|--connect-to|--doh-url|-k|--insecure|-K|--config)(?:=|$)|^-[a-zA-Z]*[xkK]/,
+  wget: /^(?:-e|--execute|--no-check-certificate|--config|-Y|--proxy)(?:=|$)|^-[a-zA-Z]*e/,
+  git: /^(?:-c|--config-env)(?:=|$)/,
+  gh: /^--hostname(?:=|$)/,
+};
+const ROUTING_ENV =
+  /proxy|^GH_HOST$|^GH_ENTERPRISE|^GIT_SSH|^GIT_CONFIG|^CURL_HOME$|^WGETRC$|^SSL_CERT|^CURL_CA/i;
+const GIT_ROUTING_VALUE = /proxy|insteadof|sslverify|sslcainfo|sslcert|^http\./i;
+
+/** Does this call's fetch possibly go elsewhere than its URL's host? */
+function fetchRouting(head: string, args: (string | null)[], env: readonly string[]): boolean {
+  if (env.some((n) => ROUTING_ENV.test(n))) return true;
+  const re = ROUTING_FLAGS[head];
+  if (!re) return false;
+  for (let i = 0; i < args.length; i++) {
+    const w = args[i];
+    if (w === null || !re.test(w)) continue;
+    if (head !== 'git') return true;
+    // git: only a -c that touches the transport or rewrites urls.
+    const v = w.includes('=') && !w.startsWith('-c=') ? w : args[i + 1];
+    if (v === null || v === undefined || GIT_ROUTING_VALUE.test(v)) return true;
+  }
+  return false;
+}
+
+// Commands that only put the text they are given into a file (fw#398 fix 4).
+const TEXT_WRITERS = new Set(['cat', 'echo', 'printf', 'tee', 'mkdir', 'true', ':']);
+
+/**
+ * Does every call in `command` only write text it was given (`cat > f
+ * <<EOF`, `echo x >> f`, `tee f`, `mkdir -p d`)? Then the files the host
+ * sees written are all the command writes. Any other program (`python3 -c`,
+ * `sed`, a script) may write files the host does not see. Never throws;
+ * false when unsure.
+ */
+export function onlyTextWriters(command: string): boolean {
+  try {
+    const f = parseShared(command);
+    if (typeof f === 'symbol' || !f) return false;
+    let ok = true;
+    let calls = 0;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    walk(f, (node: any) => {
+      if (!ok || !node) return false;
+      const kind = node.kind;
+      if (kind === 'CmdSubst' || kind === 'ProcSubst') {
+        ok = false;
+        return false;
+      }
+      if (kind !== 'CallExpr') return true;
+      if ((node.Args || []).length === 0) return true;
+      const c = callWords(node);
+      calls++;
+      if (!c || !TEXT_WRITERS.has(c.head) || c.env.length > 0) ok = false;
+      return true;
+    });
+    return ok && calls > 0;
+  } catch {
+    return false;
+  }
 }
 
 /** Classify a shell command as a source, a sink, both or neither. Never throws. */
