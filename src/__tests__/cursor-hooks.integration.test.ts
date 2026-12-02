@@ -379,9 +379,14 @@ describe('Delete and MCP calls (R1, R2)', () => {
     makeHome({ mode: 'standard', approvalTimeoutMs: 300 });
     expect(run('check', del(path.join(workspace, '.env')), home).status).toBe(2);
     // A delete is a change: the shell-startup rule asks (no one answers here).
-    const startup = run('check', del(path.join(home, '.bashrc')), home, ['--agent', 'cursor']);
-    expect(JSON.parse(startup.stdout).permission).toBe('deny');
-    expect(auditRows(home).some((r) => r.ruleName === 'review-shell-startup-mutation')).toBe(true);
+    // The protected-file policy is POSIX-only (protected-files-gate.spec.ts).
+    if (process.platform !== 'win32') {
+      const startup = run('check', del(path.join(home, '.bashrc')), home, ['--agent', 'cursor']);
+      expect(JSON.parse(startup.stdout).permission).toBe('deny');
+      expect(auditRows(home).some((r) => r.ruleName === 'review-shell-startup-mutation')).toBe(
+        true
+      );
+    }
     const ok = run('check', del(path.join(workspace, 'hello.txt')), home, ['--agent', 'cursor']);
     expect(JSON.parse(ok.stdout)).toEqual({ permission: 'allow' });
     const row = auditRows(home).at(-1)!;
