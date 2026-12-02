@@ -85,8 +85,10 @@ import {
 import { stripControlChars } from '../../utils/safe-text';
 import {
   CURSOR_AGENT,
+  CURSOR_NON_CALL_EVENTS,
   CURSOR_PERMISSION_EVENTS,
   isCursorPayload,
+  isKnownCursorEvent,
   normalizeCursorPayload,
   type CursorKind,
 } from '../../utils/cursor-payload';
@@ -290,10 +292,12 @@ let currentCursorEvent: string | undefined;
  */
 function exitCursorAllow(event: string | undefined): never {
   if (cursorNativeRoute) {
-    let out = '{}';
+    // A known non-permission event gets an empty answer; a permission event,
+    // and an event node9 cannot name, an explicit allow (an unknown event may
+    // be a permission hook, where no answer blocks).
+    let out = JSON.stringify({ permission: 'allow' });
     if (event === 'beforeSubmitPrompt') out = JSON.stringify({ continue: true });
-    else if (event && CURSOR_PERMISSION_EVENTS.has(event))
-      out = JSON.stringify({ permission: 'allow' });
+    else if (event && isKnownCursorEvent(event) && !CURSOR_PERMISSION_EVENTS.has(event)) out = '{}';
     try {
       writeStdoutSync(out + '\n');
     } catch {
@@ -449,10 +453,12 @@ function failHook(
     /* an unknown agent gets the default block shape below */
   }
   const isPrompt = event === 'UserPromptSubmit' || event === 'beforeSubmitPrompt';
-  // A Grok Build event other than preToolUse carries no call node9 gates
-  // (session start, stop, the app's own per-kind events): never stopped.
+  // A Grok Build event known to carry no call (session start, stop, the app's
+  // own per-kind events) is never stopped. An unknown or missing event is a
+  // call: a payload cut off before its event name must still be stopped
+  // under the block policy (review finding F1).
   const cursorNonCall =
-    agent === CURSOR_AGENT && !isPrompt && event !== 'PreToolUse' && event !== 'preToolUse';
+    agent === CURSOR_AGENT && typeof event === 'string' && CURSOR_NON_CALL_EVENTS.has(event);
   const isToolCall = !isPrompt && event !== 'SessionStart' && !cursorNonCall;
   const reading = readHookErrorPolicy();
   // A paused node9 checks nothing, so it has nothing to stop either.
@@ -584,6 +590,12 @@ function failHook(
       /* the fixed message */
     }
     try {
+      // A Grok Build event node9 cannot name (a payload cut off before it, or
+      // a new one) may be a prompt hook, which ignores a `permission` answer:
+      // exit 2 stops the action on every event.
+      const cursorEvent = currentCursorEvent ?? (typeof event === 'string' ? event : undefined);
+      if (agent === CURSOR_AGENT && !(cursorEvent && isKnownCursorEvent(cursorEvent)))
+        exitCursorPromptBlock(message);
       if (isPrompt) deliverPromptBlock(agent ?? 'Unknown Agent', message);
       deliverBlock(agent ?? 'Unknown Agent', message);
     } catch {
@@ -604,7 +616,7 @@ function failHook(
  */
 function deliverPromptBlock(agent: string, message: string): never {
   if (agent === 'Codex') exitCodexBlock(message);
-  if (agent === CURSOR_AGENT && cursorNativeRoute) exitCursorPromptBlock(message);
+  if (agent === CURSOR_AGENT) exitCursorPromptBlock(message);
   const userLine = userLineOf(message) ?? message;
   process.stdout.write(
     JSON.stringify({
@@ -622,15 +634,15 @@ function deliverPromptBlock(agent: string, message: string): never {
 }
 
 /**
- * Stop a Grok Build prompt through node9's native entry: `continue: false`
- * with the reason for the person. The prompt hook is not a permission hook,
- * so an unreadable answer would let the prompt go: exit 2 stops it anyway.
+ * Stop a Grok Build prompt (or an event node9 cannot name), on both routes:
+ * node9's line as plain text and exit 2. Verified live on Grok Build 3.32.24: exit 2 stops the prompt, and
+ * the app then shows the hook's stdout as it is, for its native hooks and the
+ * imported Claude Code ones alike, so a JSON answer (Claude's, or the
+ * documented `continue: false`) reached the person as raw JSON.
  */
 function exitCursorPromptBlock(message: string): never {
   try {
-    writeStdoutSync(
-      JSON.stringify({ continue: false, user_message: userLineOf(message) ?? message }) + '\n'
-    );
+    writeStdoutSync((userLineOf(message) ?? message) + '\n');
   } catch {
     /* exit 2 still stops the prompt */
   }
@@ -769,7 +781,7 @@ export function registerCheckCommand(program: Command): void {
             // hook has run in this session (cursor-hooks.ts): an entry the app
             // has not loaded yet, or a stale one, never leaves a call unchecked.
             if (cursorNativeRoute) {
-              noteNativeCursorSession(payload.session_id);
+              noteNativeCursorSession(payload.session_id, cursor.event);
             } else if (
               cursorKind !== 'pass' &&
               cursorImportRouteYields(cursor.event, payload.session_id)
@@ -780,7 +792,9 @@ export function registerCheckCommand(program: Command): void {
             // stop, the app's per-kind duplicates of preToolUse, a postToolUse
             // sent to `check`): let it through, never as "unrecognised".
             if (cursorKind === 'pass' || cursorKind === 'after') {
-              if (process.env.NODE9_DEBUG === '1') {
+              // An event name node9 does not know is always noted: an app
+              // update that renames an event shows up here, not in silence.
+              if (process.env.NODE9_DEBUG === '1' || !isKnownCursorEvent(cursor.event)) {
                 try {
                   appendToLog(HOOK_DEBUG_LOG, {
                     ts: new Date().toISOString(),
@@ -1090,7 +1104,7 @@ export function registerCheckCommand(program: Command): void {
             // Codex ignores stdout on exit 2 and reads the reason from stderr
             // only; the prompt is not submitted (#473).
             if (agent === 'Codex') exitCodexBlock(reason);
-            if (agent === CURSOR_AGENT && cursorNativeRoute) exitCursorPromptBlock(reason);
+            if (agent === CURSOR_AGENT) exitCursorPromptBlock(reason);
             process.stdout.write(
               JSON.stringify({
                 decision: 'block',

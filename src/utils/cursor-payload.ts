@@ -32,12 +32,50 @@ export const CURSOR_AGENT = 'Cursor';
  */
 export type CursorKind = 'tool' | 'prompt' | 'after' | 'pass';
 
-/** The Cursor events node9 reads, and the Claude event each one is. */
-const CURSOR_EVENT_TO_CLAUDE: Readonly<Record<string, { event: string; kind: CursorKind }>> = {
-  preToolUse: { event: 'PreToolUse', kind: 'tool' },
-  beforeSubmitPrompt: { event: 'UserPromptSubmit', kind: 'prompt' },
-  postToolUse: { event: 'PostToolUse', kind: 'after' },
-};
+/** The Cursor events node9 reads, and the Claude event each one is. Claude's
+ *  own spelling is listed too: the app sends it nowhere today, but a payload
+ *  that carries it is the same call. */
+// A Map, not an object: an event named `constructor` or `__proto__` must not
+// match an Object prototype member.
+const CURSOR_EVENT_TO_CLAUDE: ReadonlyMap<string, { event: string; kind: CursorKind }> = new Map([
+  ['preToolUse', { event: 'PreToolUse', kind: 'tool' }],
+  ['PreToolUse', { event: 'PreToolUse', kind: 'tool' }],
+  ['beforeSubmitPrompt', { event: 'UserPromptSubmit', kind: 'prompt' }],
+  ['UserPromptSubmit', { event: 'UserPromptSubmit', kind: 'prompt' }],
+  ['postToolUse', { event: 'PostToolUse', kind: 'after' }],
+  ['PostToolUse', { event: 'PostToolUse', kind: 'after' }],
+]);
+
+/**
+ * The Grok Build events that carry no call for node9 to gate (Grok Build
+ * hooks docs, and the live capture of 3.32.24). Every other event is treated
+ * as a possible call: an event the app adds or renames later must never pass
+ * unchecked just because node9 does not know its name.
+ */
+export const CURSOR_NON_CALL_EVENTS: ReadonlySet<string> = new Set([
+  'sessionStart',
+  'sessionEnd',
+  'stop',
+  'subagentStart',
+  'subagentStop',
+  'preCompact',
+  'beforeShellExecution',
+  'beforeMCPExecution',
+  'beforeReadFile',
+  'beforeTabFileRead',
+  'afterShellExecution',
+  'afterMCPExecution',
+  'afterFileEdit',
+  'afterAgentResponse',
+  'afterAgentThought',
+  'postToolUse',
+  'postToolUseFailure',
+]);
+
+/** True when node9 knows this Cursor event name (mapped or known non-call). */
+export function isKnownCursorEvent(event: string): boolean {
+  return CURSOR_EVENT_TO_CLAUDE.has(event) || CURSOR_NON_CALL_EVENTS.has(event);
+}
 
 /**
  * The Cursor permission events: a hook on one of these that prints no valid
@@ -118,7 +156,17 @@ export function normalizeCursorPayload(
     out.session_id = payload.conversation_id;
   }
 
-  const mapped = CURSOR_EVENT_TO_CLAUDE[event];
+  let mapped: { event: string; kind: CursorKind } | undefined = CURSOR_EVENT_TO_CLAUDE.get(event);
+  if (!mapped && !CURSOR_NON_CALL_EVENTS.has(event)) {
+    // An event node9 does not know (a renamed or new one, or none at all):
+    // what it carries decides. A tool name is a call to check, a prompt is a
+    // prompt to check; only a payload with neither passes.
+    if (typeof payload.tool_name === 'string' && payload.tool_name) {
+      mapped = { event: 'PreToolUse', kind: 'tool' };
+    } else if (typeof payload.prompt === 'string') {
+      mapped = { event: 'UserPromptSubmit', kind: 'prompt' };
+    }
+  }
   if (!mapped) return { payload: out, event, kind: 'pass' };
   out.hook_event_name = mapped.event;
 

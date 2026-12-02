@@ -115,6 +115,13 @@ describe('unwireCursorHooks', () => {
     expect(fs.existsSync(file)).toBe(false);
   });
 
+  it('leaves a hooks file that does not parse alone on teardown', () => {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, '{ "hooks": ');
+    expect(unwireCursorHooks(home)).toBe(false);
+    expect(fs.readFileSync(file, 'utf-8')).toBe('{ "hooks": ');
+  });
+
   it("keeps a file that holds the user's own hooks", () => {
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(
