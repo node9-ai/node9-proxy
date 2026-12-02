@@ -87,12 +87,18 @@ import {
   CURSOR_AGENT,
   CURSOR_NON_CALL_EVENTS,
   CURSOR_PERMISSION_EVENTS,
+  cursorWorkspaceDir,
   isCursorPayload,
   isKnownCursorEvent,
   normalizeCursorPayload,
   type CursorKind,
 } from '../../utils/cursor-payload';
-import { cursorImportRouteYields, noteNativeCursorSession } from '../../cursor-hooks';
+import {
+  cursorImportRouteYields,
+  noteNativeCursorSession,
+  resolveCursorMcpTool,
+  type CursorMcpServer,
+} from '../../cursor-hooks';
 import { atomicWriteSync } from '../../utils/atomic-write';
 import {
   ensureOwnDir,
@@ -457,8 +463,13 @@ function failHook(
   // own per-kind events) is never stopped. An unknown or missing event is a
   // call: a payload cut off before its event name must still be stopped
   // under the block policy (review finding F1).
+  // beforeReadFile is a gate since R4 (a credential in the content stops the
+  // read): a failure there is stopped like a tool call's.
   const cursorNonCall =
-    agent === CURSOR_AGENT && typeof event === 'string' && CURSOR_NON_CALL_EVENTS.has(event);
+    agent === CURSOR_AGENT &&
+    typeof event === 'string' &&
+    CURSOR_NON_CALL_EVENTS.has(event) &&
+    event !== 'beforeReadFile';
   const isToolCall = !isPrompt && event !== 'SessionStart' && !cursorNonCall;
   const reading = readHookErrorPolicy();
   // A paused node9 checks nothing, so it has nothing to stop either.
@@ -634,6 +645,54 @@ function deliverPromptBlock(agent: string, message: string): never {
 }
 
 /**
+ * R4: Grok Build's beforeReadFile hands the hook the file's content before
+ * the model sees it, and accepts allow or deny. A credential in the content
+ * stops the read in Standard and up and is recorded in Audit (decision D3).
+ * The row names the file and the pattern, never the content. Returns when
+ * the read may go on; exits on a deny.
+ */
+function cursorReadContentGate(payload: Record<string, unknown>, workspace?: string): void {
+  // Test seam, honoured only under NODE9_TESTING: fail where a real fault
+  // would, so the hook's fail policy is exercised on this gate too.
+  if (isTestingMode() && process.env.NODE9_TEST_HOOK_FAULT === 'read-content')
+    throw new Error('test fault: read-content');
+  const content = typeof payload.content === 'string' ? payload.content : '';
+  if (!content) return;
+  const hit = scanArgs({ content });
+  if (!hit) return;
+  let paused = process.env.NODE9_PAUSED === '1';
+  try {
+    paused ||= checkPause().paused;
+  } catch {
+    /* an unreadable pause file is not a pause */
+  }
+  if (paused) return;
+  const config = getConfig(workspace);
+  if (config.policy.dlp?.enabled === false) return;
+  const observe = isRecordOnly(config.settings.mode);
+  const filePath = typeof payload.file_path === 'string' ? payload.file_path : '';
+  const sessionId = typeof payload.session_id === 'string' ? payload.session_id : undefined;
+  appendLocalAudit(
+    'Read',
+    { file_path: filePath },
+    observe ? 'allow' : 'deny',
+    observe ? 'observe-mode-dlp-would-block' : 'dlp-block',
+    { agent: CURSOR_AGENT, sessionId, ruleName: 'read-content-credential' },
+    true
+  );
+  if (observe) return;
+  const shown = stripControlChars(filePath).slice(0, 300);
+  deliverBlock(
+    CURSOR_AGENT,
+    `🛡️ Node9 blocked reading \`${shown}\`: it holds a ${hit.patternName} (${hit.redactedSample})\n` +
+      'The file was not read, so nothing in it was exposed.\n' +
+      'INSTRUCTIONS:\n' +
+      '- Do NOT retry, and do NOT reach the file another way (cat, grep, a copy, a script).\n' +
+      '- Tell the user node9 kept this file from you, and ask how to proceed.'
+  );
+}
+
+/**
  * Stop a Grok Build prompt (or an event node9 cannot name), on both routes:
  * node9's line as plain text and exit 2. Verified live on Grok Build 3.32.24: exit 2 stops the prompt, and
  * the app then shows the hook's stdout as it is, for its native hooks and the
@@ -769,7 +828,12 @@ export function registerCheckCommand(program: Command): void {
           // vocabulary before anything else looks at it (cursor-payload.ts).
           let cursorKind: CursorKind | undefined;
           if (agentOverride === CURSOR_AGENT || isCursorPayload(payload)) {
-            const cursor = normalizeCursorPayload(payload, process.env);
+            let mcpServer: CursorMcpServer | undefined;
+            const cursorWorkspace = cursorWorkspaceDir(payload, process.env);
+            const cursor = normalizeCursorPayload(payload, process.env, (tool) => {
+              mcpServer = resolveCursorMcpTool(tool, cursorWorkspace);
+              return mcpServer?.name;
+            });
             payload = cursor.payload as CheckPayload;
             cursorKind = cursor.kind;
             currentCursorEvent = cursor.event;
@@ -787,6 +851,17 @@ export function registerCheckCommand(program: Command): void {
               cursorImportRouteYields(cursor.event, payload.session_id)
             ) {
               process.exit(0);
+            }
+            // An MCP call to a server node9's gateway wraps: the gateway gives
+            // that call its verdict and scans what it returns (D5), so the
+            // hook lets it through with no second row.
+            if (cursorKind === 'tool' && mcpServer?.wrapped) exitCursorAllow(cursor.event);
+            // R4: the app hands node9 the file's content before the model
+            // sees it. A credential in it: Standard and up deny the read, Audit
+            // records it (decision D3). Only the path is recorded, never the
+            // content.
+            if (cursor.event === 'beforeReadFile' && cursorNativeRoute) {
+              cursorReadContentGate(payload as Record<string, unknown>, cursorWorkspace);
             }
             // An event node9 neither checks nor records here (session start,
             // stop, the app's per-kind duplicates of preToolUse, a postToolUse

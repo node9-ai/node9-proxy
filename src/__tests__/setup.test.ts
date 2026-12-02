@@ -587,6 +587,8 @@ describe('setupCursor', () => {
     expect(hooks.hooks.preToolUse[0].command).toBe('node9 check --agent cursor');
     expect(hooks.hooks.beforeSubmitPrompt[0].command).toBe('node9 check --agent cursor');
     expect(hooks.hooks.postToolUse[0].command).toBe('node9 log --agent cursor');
+    expect(hooks.hooks.stop[0].command).toBe('node9 log --agent cursor');
+    expect(hooks.hooks.beforeReadFile[0].command).toBe('node9 check --agent cursor');
   });
 
   it('prompts before wrapping existing MCP servers', async () => {

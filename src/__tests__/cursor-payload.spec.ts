@@ -17,6 +17,7 @@ import {
   isNode9CursorHookCommand,
   nativeCursorHookWired,
   noteNativeCursorSession,
+  resolveCursorMcpTool,
 } from '../cursor-hooks';
 import {
   CURSOR_WORKSPACE,
@@ -243,6 +244,64 @@ describe('cursorImportRouteYields', () => {
       expect(cursorImportRouteYields('preToolUse', 's2', home, 'linux')).toBe(false);
       expect(cursorImportRouteYields('postToolUse', 's1', home, 'linux')).toBe(false);
       expect(cursorImportRouteYields('preToolUse', undefined, home, 'linux')).toBe(false);
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('Delete and MCP calls (R1, R2: shapes from the live capture)', () => {
+  it('MCP:<tool> is named as an MCP tool: the resolved server, else unknown', () => {
+    const p = { ...cursorPreToolRead('/x'), tool_name: 'MCP:node9_status', tool_input: {} };
+    expect(normalizeCursorPayload(p, NO_ENV, () => 'node9').payload.tool_name).toBe(
+      'mcp__node9__node9_status'
+    );
+    expect(normalizeCursorPayload(p, NO_ENV).payload.tool_name).toBe('mcp__unknown__node9_status');
+    // A server name that breaks the mcp__<server>__ form is not used.
+    expect(normalizeCursorPayload(p, NO_ENV, () => 'a__b').payload.tool_name).toBe(
+      'mcp__unknown__node9_status'
+    );
+  });
+
+  it('resolves the server from the app MCP files and node9 tool lists', () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'n9-cursor-mcp-'));
+    try {
+      fs.mkdirSync(path.join(home, '.cursor'));
+      fs.mkdirSync(path.join(home, '.node9'));
+      fs.writeFileSync(
+        path.join(home, '.cursor', 'mcp.json'),
+        JSON.stringify({
+          mcpServers: {
+            node9: { command: 'node9', args: ['mcp-server'] },
+            gmail: {
+              command: 'node9',
+              args: ['mcp-gateway', '--config-name', 'gmail', '--upstream', 'npx gmail-mcp'],
+            },
+            github: { command: 'npx', args: ['github-mcp'] },
+            other: { command: 'npx', args: ['other-mcp'] },
+          },
+        })
+      );
+      fs.writeFileSync(
+        path.join(home, '.node9', 'mcp-tools.json'),
+        JSON.stringify({
+          a: { name: 'gmail', tools: [{ name: 'send_email' }], disabled: [], status: 'ok' },
+          b: { name: 'github', tools: [{ name: 'list_issues' }, { name: 'search' }] },
+          c: { name: 'other', tools: [{ name: 'search' }] },
+        })
+      );
+      expect(resolveCursorMcpTool('node9_status', undefined, home)).toMatchObject({
+        name: 'node9',
+        wrapped: false,
+      });
+      expect(resolveCursorMcpTool('send_email', undefined, home)).toMatchObject({
+        name: 'gmail',
+        wrapped: true,
+      });
+      expect(resolveCursorMcpTool('list_issues', undefined, home)?.name).toBe('github');
+      // Two servers have it, or none: no guess.
+      expect(resolveCursorMcpTool('search', undefined, home)).toBeUndefined();
+      expect(resolveCursorMcpTool('nope', undefined, home)).toBeUndefined();
     } finally {
       fs.rmSync(home, { recursive: true, force: true });
     }

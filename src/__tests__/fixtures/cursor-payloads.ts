@@ -87,6 +87,17 @@ export function cursorBeforeShell(command: string): Record<string, unknown> {
   };
 }
 
+export function cursorBeforeRead(filePath: string, content: string): Record<string, unknown> {
+  return {
+    ...common,
+    content,
+    file_path: filePath,
+    attachments: [],
+    tool_use_id: 'call-963c5531-0000-44e7-a771-27620b79d2d9-1\nfc_e2bd1159-0000_0',
+    hook_event_name: 'beforeReadFile',
+  };
+}
+
 export const cursorStop: Record<string, unknown> = {
   ...common,
   model: 'grok-4.7-medium',

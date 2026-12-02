@@ -13,12 +13,13 @@ import path from 'path';
 import { COST_SOURCES, collectEntries } from '../costSync';
 
 describe('cost source registry — parity tripwire', () => {
-  it('covers every agent we know how to read (claude, codex, gemini, copilot)', () => {
+  it('covers every agent we know how to read (claude, codex, gemini, copilot, cursor)', () => {
     const ids = COST_SOURCES.map((s) => s.id).sort();
     // Removing an agent here without removing its reader is the drift we guard
-    // against. The local dashboard reads claude+codex+gemini; copilot is
-    // upload-only today. Antigravity flows through gemini (~/.gemini/tmp).
-    expect(ids).toEqual(['claude', 'codex', 'copilot', 'gemini']);
+    // against. The local dashboard reads claude+codex+gemini; copilot and
+    // cursor (Grok Build, from its stop hook) are upload-only today.
+    // Antigravity flows through gemini (~/.gemini/tmp).
+    expect(ids).toEqual(['claude', 'codex', 'copilot', 'cursor', 'gemini']);
   });
 
   it('every source has a string id and the CostSource shape', () => {

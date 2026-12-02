@@ -292,7 +292,13 @@ export const AGENT_SPECS: AgentSpec[] = [
     // wireCursorHooks), plus the MCP wrap.
     hookFile: (h) => path.join(h, '.cursor', 'hooks.json'),
     hookFormat: 'flat',
-    hookEvents: [ck('preToolUse'), ck('beforeSubmitPrompt'), lg('postToolUse')],
+    hookEvents: [
+      ck('preToolUse'),
+      ck('beforeSubmitPrompt'),
+      lg('postToolUse'),
+      lg('stop'),
+      ck('beforeReadFile'),
+    ],
     labelPad: 18, // width of 'beforeSubmitPrompt'
     mcpFile: (h) => path.join(h, '.cursor', 'mcp.json'),
     present: (h) => exists(path.join(h, '.cursor')),

@@ -18,6 +18,7 @@ import os from 'os';
 import path from 'path';
 import { FAKE_GH_TOKEN } from './helpers/github-token';
 import {
+  cursorBeforeRead,
   cursorBeforeShell,
   cursorPostToolShell,
   cursorPreToolRead,
@@ -62,6 +63,29 @@ function run(
   });
   expect(r.error).toBeUndefined();
   return { status: r.status, stdout: r.stdout ?? '', stderr: r.stderr ?? '' };
+}
+
+/** `run` with extra environment variables (test seams). */
+function runEnv(
+  sub: 'check' | 'log',
+  payload: Record<string, unknown>,
+  home: string,
+  args: string[],
+  extra: Record<string, string>
+): RunResult {
+  const saved: Record<string, string | undefined> = {};
+  for (const [k, v] of Object.entries(extra)) {
+    saved[k] = process.env[k];
+    process.env[k] = v;
+  }
+  try {
+    return run(sub, payload, home, args);
+  } finally {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
 }
 
 function auditRows(home: string): Array<Record<string, unknown>> {
@@ -331,6 +355,125 @@ describe('review findings F1, F2: no Cursor call passes unchecked', () => {
   });
 });
 
+describe('Delete and MCP calls (R1, R2)', () => {
+  beforeEach(() => makeHome({ mode: 'standard' }));
+  const del = (filePath: string) => ({
+    ...inWorkspace(cursorPreToolRead('/x')),
+    tool_name: 'Delete',
+    tool_input: { file_path: filePath },
+  });
+  const mcp = (tool: string) => ({
+    ...inWorkspace(cursorPreToolRead('/x')),
+    tool_name: `MCP:${tool}`,
+    tool_input: {},
+  });
+  function writeCursorMcp(servers: Record<string, unknown>): void {
+    fs.mkdirSync(path.join(home, '.cursor'), { recursive: true });
+    fs.writeFileSync(
+      path.join(home, '.cursor', 'mcp.json'),
+      JSON.stringify({ mcpServers: servers })
+    );
+  }
+
+  it('Delete: protected files are blocked, a shell startup file needs approval, a project file is allowed', () => {
+    makeHome({ mode: 'standard', approvalTimeoutMs: 300 });
+    expect(run('check', del(path.join(workspace, '.env')), home).status).toBe(2);
+    // A delete is a change: the shell-startup rule asks (no one answers here).
+    // The protected-file policy is POSIX-only (protected-files-gate.spec.ts).
+    if (process.platform !== 'win32') {
+      const startup = run('check', del(path.join(home, '.bashrc')), home, ['--agent', 'cursor']);
+      expect(JSON.parse(startup.stdout).permission).toBe('deny');
+      expect(auditRows(home).some((r) => r.ruleName === 'review-shell-startup-mutation')).toBe(
+        true
+      );
+    }
+    const ok = run('check', del(path.join(workspace, 'hello.txt')), home, ['--agent', 'cursor']);
+    expect(JSON.parse(ok.stdout)).toEqual({ permission: 'allow' });
+    const row = auditRows(home).at(-1)!;
+    expect(row.tool).toBe('Delete');
+    expect(row.agent).toBe('Cursor');
+  });
+
+  it("an MCP call to node9's own server is checked and recorded as an MCP tool", () => {
+    writeCursorMcp({ node9: { command: 'node9', args: ['mcp-server'] } });
+    const r = run('check', mcp('node9_status'), home, ['--agent', 'cursor']);
+    expect(JSON.parse(r.stdout)).toEqual({ permission: 'allow' });
+    expect(auditRows(home).at(-1)?.tool).toBe('mcp__node9__node9_status');
+  });
+
+  it('an MCP call to a server node9 cannot name is still checked as MCP', () => {
+    run('check', mcp('list_issues'), home, ['--agent', 'cursor']);
+    expect(auditRows(home).at(-1)?.tool).toBe('mcp__unknown__list_issues');
+  });
+
+  it('an MCP call to a gateway-wrapped server is left to the gateway: no hook row (D5)', () => {
+    writeCursorMcp({
+      gmail: {
+        command: 'node9',
+        args: ['mcp-gateway', '--config-name', 'gmail', '--upstream', 'npx gmail-mcp'],
+      },
+    });
+    fs.writeFileSync(
+      path.join(home, '.node9', 'mcp-tools.json'),
+      JSON.stringify({ a: { name: 'gmail', tools: [{ name: 'send_email' }] } })
+    );
+    const before = auditRows(home).length;
+    const r = run('check', mcp('send_email'), home, ['--agent', 'cursor']);
+    expect(JSON.parse(r.stdout)).toEqual({ permission: 'allow' });
+    expect(auditRows(home).length).toBe(before);
+  });
+});
+
+describe('a credential in the content of a file being read (R4)', () => {
+  const native = ['--agent', 'cursor'];
+  const secretFile = () =>
+    cursorBeforeRead(path.join(workspace, 'config.sh'), `export GH=${FAKE_GH_TOKEN}\n`);
+
+  it('Standard: the read is denied, the row names the file and never the content', () => {
+    makeHome({ mode: 'standard' });
+    const r = run('check', inWorkspace(secretFile()), home, native);
+    expect(r.status).toBe(0);
+    const body = JSON.parse(r.stdout) as Record<string, string>;
+    expect(body.permission).toBe('deny');
+    expect(body.user_message).toMatch(/Node9 blocked reading/);
+    expect(r.stdout).not.toContain(FAKE_GH_TOKEN);
+    const row = auditRows(home).at(-1)!;
+    expect(row.decision).toBe('deny');
+    expect(row.ruleName).toBe('read-content-credential');
+    expect(JSON.stringify(row)).not.toContain(FAKE_GH_TOKEN);
+  });
+
+  it('Audit: the read goes on and is recorded', () => {
+    makeHome({ mode: 'audit' });
+    const r = run('check', inWorkspace(secretFile()), home, native);
+    expect(JSON.parse(r.stdout)).toEqual({ permission: 'allow' });
+    expect(auditRows(home).at(-1)?.checkedBy).toBe('observe-mode-dlp-would-block');
+  });
+
+  it('a failure in the read gate is stopped under the block policy, let through by default', () => {
+    makeHome({ mode: 'standard', onHookError: 'block' });
+    const fault = { NODE9_TEST_HOOK_FAULT: 'read-content' };
+    const stopped = runEnv('check', inWorkspace(secretFile()), home, native, fault);
+    expect(JSON.parse(stopped.stdout).permission).toBe('deny');
+    fs.rmSync(home, { recursive: true, force: true });
+    makeHome({ mode: 'standard' });
+    const allowed = runEnv('check', inWorkspace(secretFile()), home, native, fault);
+    expect(JSON.parse(allowed.stdout)).toEqual({ permission: 'allow' });
+  });
+
+  it('clean content: allowed, no row', () => {
+    makeHome({ mode: 'standard' });
+    const r = run(
+      'check',
+      inWorkspace(cursorBeforeRead(path.join(workspace, 'notes.txt'), 'hello\n')),
+      home,
+      native
+    );
+    expect(JSON.parse(r.stdout)).toEqual({ permission: 'allow' });
+    expect(auditRows(home)).toEqual([]);
+  });
+});
+
 describe('Audit mode and payloads node9 cannot read (D1)', () => {
   const unknown = { session_id: 's1', hook_event_name: 'Mystery' };
 
@@ -389,6 +532,20 @@ describe('node9 log for Cursor', () => {
     const p = { ...inWorkspace(cursorPostToolShell('ls', 'a\n')), hook_event_name: 'afterToolRun' };
     expect(run('log', p, home).status).toBe(0);
     expect(auditRows(home).at(-1)?.agent).toBe('Cursor');
+  });
+
+  it('native stop: the turn tokens are kept for cost, no audit row (R3)', () => {
+    const r = run('log', inWorkspace(cursorStop), home, ['--agent', 'cursor']);
+    expect(r.status).toBe(0);
+    expect(auditRows(home)).toEqual([]);
+    const lines = fs
+      .readFileSync(path.join(home, '.node9', 'cost', 'cursor-turns.jsonl'), 'utf8')
+      .trim()
+      .split('\n');
+    expect(lines).toHaveLength(1);
+    const t = JSON.parse(lines[0]) as Record<string, unknown>;
+    expect(t.input).toBe(28975);
+    expect(t.workspace).toBe(workspace);
   });
 
   it('a stop event writes no row', () => {

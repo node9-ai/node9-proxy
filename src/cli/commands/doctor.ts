@@ -252,6 +252,26 @@ export function registerDoctorCommand(program: Command, version: string): void {
             `${a.label}: node9 plugin is outdated. OpenCode 2.x refuses to load it (OpenCode 1.x still runs it)`,
             `Run: ${a.setupCommand}`
           );
+        } else if (
+          a.id === 'cursor' &&
+          v.protection === 'protected' &&
+          v.anyHookWired &&
+          a.hooks.some((h) => !h.wired)
+        ) {
+          // Grok Build wired by an older node9 (2.80.x wrote three of the five
+          // entries): the newer ones (stop for cost, beforeReadFile for a
+          // credential in a file being read) are added by running setup again.
+          const missing = a.hooks.filter((h) => !h.wired).map((h) => h.label.split(' ')[0]);
+          warn(`${a.label}: hooks wired, but not ${missing.join(', ')}`, `Run: ${a.setupCommand}`);
+        } else if (v.protection === 'protected' && !v.anyHookWired && a.hooks.length > 0) {
+          // A hooks agent protected by the MCP wrap alone: its shell commands,
+          // file reads and writes are not checked. Grok Build (Cursor) users
+          // who installed node9 before 2.80 are in this state until they wire
+          // the native hooks (round 2, R5).
+          warn(
+            `${a.label}: only its MCP servers are checked; its own tool calls (shell, files) are not`,
+            `Run: ${a.setupCommand}`
+          );
         } else if (v.protection === 'protected') {
           // Protected via hooks OR an MCP proxy entry — name which so an
           // MCP-only agent (Windsurf) reads correctly instead of "not configured".

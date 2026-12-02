@@ -125,6 +125,9 @@ function shellInput(input: unknown): unknown {
   return rest;
 }
 
+/** A server name that fits node9's `mcp__<server>__<tool>` form. */
+const MCP_SERVER_NAME = /^[^_](?:[^_]|_(?!_))*$/;
+
 /** `tool_output` is a JSON string; read it as the object it holds, made safe
  *  to walk like the rest of the payload. Text that is not JSON stays text. */
 function toolResponse(output: string): unknown {
@@ -141,7 +144,9 @@ function toolResponse(output: string): unknown {
  */
 export function normalizeCursorPayload(
   payload: Record<string, unknown>,
-  env: NodeJS.ProcessEnv = process.env
+  env: NodeJS.ProcessEnv = process.env,
+  /** The server an `MCP:<tool>` call goes to (cursor-hooks.ts), if known. */
+  resolveMcpServer?: (tool: string) => string | undefined
 ): { payload: Record<string, unknown>; event: string; kind: CursorKind } {
   const event = typeof payload.hook_event_name === 'string' ? payload.hook_event_name : '';
   const out: Record<string, unknown> = { ...payload };
@@ -176,6 +181,14 @@ export function normalizeCursorPayload(
     if (payload.tool_name === 'Shell') {
       out.tool_name = 'Bash';
       out.tool_input = shellInput(payload.tool_input);
+    }
+    // MCP:<tool>: an MCP call with no server name. Named as node9 names MCP
+    // tools, so the gate treats it as MCP (taint, the scan of what is sent,
+    // the add-on rules); an unresolved server is `unknown`.
+    if (typeof payload.tool_name === 'string' && payload.tool_name.startsWith('MCP:')) {
+      const tool = payload.tool_name.slice(4);
+      const server = tool ? resolveMcpServer?.(tool) : undefined;
+      out.tool_name = `mcp__${server && MCP_SERVER_NAME.test(server) ? server : 'unknown'}__${tool}`;
     }
     if (
       mapped.kind === 'after' &&

@@ -146,13 +146,46 @@ describe('node9 doctor — agent hooks section', () => {
     expect(output).toMatch(/Gemini CLI.*BeforeTool hook active/);
   });
 
-  it('passes Cursor via MCP (node9 wraps it through ~/.cursor/mcp.json, not a hook)', () => {
-    const home = path.join(tmpBase, 'cursor-ok');
+  it('warns when Cursor is protected only through MCP: its own tool calls are not checked (R5)', () => {
+    const home = path.join(tmpBase, 'cursor-mcp-only');
     writeJson(path.join(home, '.cursor', 'mcp.json'), {
       mcpServers: { node9: { command: 'node9', args: ['mcp-server'] } },
     });
     const { output } = runDoctor(home);
-    expect(output).toMatch(/Cursor.*MCP proxy active/);
+    expect(output).toMatch(/Cursor: only its MCP servers are checked/);
+    expect(output).toMatch(/node9 agents add cursor/);
+  });
+
+  it('warns when Cursor was wired by 2.80.x: the newer hooks are missing', () => {
+    const home = path.join(tmpBase, 'cursor-old-wiring');
+    const entry = (sub: string) => [{ command: `node9 ${sub} --agent cursor` }];
+    writeJson(path.join(home, '.cursor', 'hooks.json'), {
+      version: 1,
+      hooks: {
+        preToolUse: entry('check'),
+        beforeSubmitPrompt: entry('check'),
+        postToolUse: entry('log'),
+      },
+    });
+    const { output } = runDoctor(home);
+    expect(output).toMatch(/Cursor: hooks wired, but not stop, beforeReadFile/);
+  });
+
+  it('passes Cursor once its native hooks are wired', () => {
+    const home = path.join(tmpBase, 'cursor-hooks');
+    const entry = (sub: string) => [{ command: `node9 ${sub} --agent cursor` }];
+    writeJson(path.join(home, '.cursor', 'hooks.json'), {
+      version: 1,
+      hooks: {
+        preToolUse: entry('check'),
+        beforeSubmitPrompt: entry('check'),
+        postToolUse: entry('log'),
+        stop: entry('log'),
+        beforeReadFile: entry('check'),
+      },
+    });
+    const { output } = runDoctor(home);
+    expect(output).toMatch(/Cursor.*preToolUse hook active/);
   });
 
   // Issue #480: the file existing is not OpenCode loading it.

@@ -77,12 +77,18 @@ import {
 } from '../../utils/hook-payload';
 import {
   CURSOR_AGENT,
+  cursorWorkspaceDir,
   isCursorPayload,
   isKnownCursorEvent,
   normalizeCursorPayload,
 } from '../../utils/cursor-payload';
-import { cursorImportRouteYields, noteNativeCursorSession } from '../../cursor-hooks';
+import {
+  cursorImportRouteYields,
+  noteNativeCursorSession,
+  resolveCursorMcpTool,
+} from '../../cursor-hooks';
 import { stripControlChars } from '../../utils/safe-text';
+import { cursorTurnFromStop, recordCursorTurn } from '../../cost-cursor';
 
 // Patterns for common test runners
 const TEST_COMMAND_RE =
@@ -266,12 +272,28 @@ export function registerLogCommand(program: Command): void {
             agentOverride === CURSOR_AGENT ||
             isCursorPayload(payload as Record<string, unknown>)
           ) {
-            const cursor = normalizeCursorPayload(payload as Record<string, unknown>, process.env);
+            const cursorWorkspace = cursorWorkspaceDir(
+              payload as Record<string, unknown>,
+              process.env
+            );
+            const cursor = normalizeCursorPayload(
+              payload as Record<string, unknown>,
+              process.env,
+              (tool) => resolveCursorMcpTool(tool, cursorWorkspace)?.name
+            );
             // An after-run event, or a call under an event name node9 does
             // not know (review finding F2: never dropped in silence).
             const isAfter =
               cursor.kind === 'after' ||
               (cursor.kind === 'tool' && !isKnownCursorEvent(cursor.event));
+            // A turn ended: its tokens, for cost and the spend budget (R3).
+            // node9's own `stop` entry only; nothing the person typed or the
+            // model wrote is kept.
+            if (cursor.event === 'stop' && agentOverride === CURSOR_AGENT) {
+              const turn = cursorTurnFromStop(payload as Record<string, unknown>, cursorWorkspace);
+              if (turn) recordCursorTurn(turn);
+              process.exit(0);
+            }
             if (!isAfter) process.exit(0);
             if (agentOverride === CURSOR_AGENT) {
               noteNativeCursorSession(payload.session_id, cursor.event);
