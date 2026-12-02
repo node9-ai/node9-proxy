@@ -455,6 +455,20 @@ describe('node9 log for Cursor', () => {
     expect(auditRows(home).at(-1)?.agent).toBe('Cursor');
   });
 
+  it('native stop: the turn tokens are kept for cost, no audit row (R3)', () => {
+    const r = run('log', inWorkspace(cursorStop), home, ['--agent', 'cursor']);
+    expect(r.status).toBe(0);
+    expect(auditRows(home)).toEqual([]);
+    const lines = fs
+      .readFileSync(path.join(home, '.node9', 'cost', 'cursor-turns.jsonl'), 'utf8')
+      .trim()
+      .split('\n');
+    expect(lines).toHaveLength(1);
+    const t = JSON.parse(lines[0]) as Record<string, unknown>;
+    expect(t.input).toBe(28975);
+    expect(t.workspace).toBe(workspace);
+  });
+
   it('a stop event writes no row', () => {
     const r = run('log', inWorkspace(cursorStop), home);
     expect(r.status).toBe(0);

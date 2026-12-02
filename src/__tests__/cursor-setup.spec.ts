@@ -20,7 +20,7 @@ beforeEach(() => {
 afterEach(() => fs.rmSync(home, { recursive: true, force: true }));
 
 describe('wireCursorHooks', () => {
-  it('writes the three node9 entries with a 600 s timeout', () => {
+  it('writes the four node9 entries with a 600 s timeout', () => {
     expect(wireCursorHooks(home)).toBe(true);
     const f = read();
     expect(f.version).toBe(1);
@@ -29,6 +29,7 @@ describe('wireCursorHooks', () => {
       { command: 'node9 check --agent cursor', timeout: 600 },
     ]);
     expect(f.hooks.postToolUse).toEqual([{ command: 'node9 log --agent cursor', timeout: 600 }]);
+    expect(f.hooks.stop).toEqual([{ command: 'node9 log --agent cursor', timeout: 600 }]);
     // The hook reads them back as wired: the import route then steps aside.
     expect(nativeCursorHookWired('preToolUse', home, 'linux')).toBe(true);
     // A second run changes nothing.
@@ -40,13 +41,20 @@ describe('wireCursorHooks', () => {
     const mine = { command: 'node /home/me/audit.js', matcher: 'Shell' };
     fs.writeFileSync(
       file,
-      JSON.stringify({ version: 1, hooks: { preToolUse: [mine], stop: [{ command: 'x' }] } })
+      JSON.stringify({
+        version: 1,
+        hooks: { preToolUse: [mine], stop: [{ command: 'x' }], sessionEnd: [{ command: 'y' }] },
+      })
     );
     wireCursorHooks(home);
     const f = read();
     expect(f.hooks.preToolUse[0]).toEqual(mine);
     expect(f.hooks.preToolUse[1].command).toBe('node9 check --agent cursor');
-    expect(f.hooks.stop).toEqual([{ command: 'x' }]);
+    // The user's stop hook stays first; node9's is added after it.
+    expect(f.hooks.stop[0]).toEqual({ command: 'x' });
+    expect(f.hooks.stop[1].command).toBe('node9 log --agent cursor');
+    // An event node9 does not wire is not touched.
+    expect(f.hooks.sessionEnd).toEqual([{ command: 'y' }]);
   });
 
   it('repairs a stale node9 entry and drops a duplicate', () => {

@@ -28,6 +28,7 @@ import { ensurePricingLoaded, pricingFor, normalizeModel } from './pricing/litel
 import { codexSource } from './cost-codex.js';
 import { geminiSource } from './cost-gemini.js';
 import { copilotSource } from './cost-copilot.js';
+import { cursorSource } from './cost-cursor.js';
 import { listSessionFiles } from './session-files.js';
 import { safeMessage } from './utils/safe-text';
 
@@ -255,7 +256,14 @@ export const claudeSource: CostSource = {
 // a parity tripwire test guards against silent drift (the exact regression that
 // hid Codex/Gemini/Copilot cost from the cloud Report). See
 // doc/cost-multi-agent-sources.md Phase 4.
-export const COST_SOURCES: CostSource[] = [claudeSource, codexSource, geminiSource, copilotSource];
+export const COST_SOURCES: CostSource[] = [
+  claudeSource,
+  codexSource,
+  geminiSource,
+  copilotSource,
+  // Grok Build (Cursor): turns recorded by its `stop` hook (cost-cursor.ts).
+  cursorSource,
+];
 
 /**
  * Collect cost entries across all available agents. Merges by

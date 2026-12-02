@@ -253,11 +253,11 @@ describe('agent-wiring registry', () => {
   });
 
   it('reads Grok Build (Cursor) hooks from ~/.cursor/hooks.json', () => {
-    // node9 wires preToolUse, beforeSubmitPrompt and postToolUse there.
+    // node9 wires preToolUse, beforeSubmitPrompt, postToolUse and stop there.
     writeJson('.cursor/hooks.json', { hooks: { preToolUse: [NODE9_HOOK] } });
     const cursor = getAgentWiring(home).find((a) => a.id === 'cursor');
     expect(cursor?.wireState).toBe('wired');
-    expect(cursor?.hooks.map((h) => h.wired)).toEqual([true, false, false]);
+    expect(cursor?.hooks.map((h) => h.wired)).toEqual([true, false, false, false]);
     expect(cursor?.isProtected).toBe(true);
   });
 

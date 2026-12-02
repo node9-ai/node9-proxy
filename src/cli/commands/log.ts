@@ -88,6 +88,7 @@ import {
   resolveCursorMcpTool,
 } from '../../cursor-hooks';
 import { stripControlChars } from '../../utils/safe-text';
+import { cursorTurnFromStop, recordCursorTurn } from '../../cost-cursor';
 
 // Patterns for common test runners
 const TEST_COMMAND_RE =
@@ -285,6 +286,14 @@ export function registerLogCommand(program: Command): void {
             const isAfter =
               cursor.kind === 'after' ||
               (cursor.kind === 'tool' && !isKnownCursorEvent(cursor.event));
+            // A turn ended: its tokens, for cost and the spend budget (R3).
+            // node9's own `stop` entry only; nothing the person typed or the
+            // model wrote is kept.
+            if (cursor.event === 'stop' && agentOverride === CURSOR_AGENT) {
+              const turn = cursorTurnFromStop(payload as Record<string, unknown>, cursorWorkspace);
+              if (turn) recordCursorTurn(turn);
+              process.exit(0);
+            }
             if (!isAfter) process.exit(0);
             if (agentOverride === CURSOR_AGENT) {
               noteNativeCursorSession(payload.session_id, cursor.event);
