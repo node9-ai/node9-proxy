@@ -13,8 +13,8 @@ import { findCorruptedMcpWraps } from '../../mcp-wrap';
 import { setupAgent, moveMcpEntriesToLauncher } from '../../setup';
 import { loadHookBaseline, loadNotified, saveNotified } from '../../daemon/hook-baseline';
 
-// A restorable hook/shim surface exists (excludes MCP-only agents like Cursor,
-// whose hooks array is empty and whose wireState is never 'wired').
+// A restorable hook/shim surface exists (excludes MCP-only agents like
+// Windsurf, whose hooks array is empty and whose wireState is never 'wired').
 const hasHookSurface = (a: AgentWiringRow): boolean => a.hooks.length > 0;
 
 // Back up a config file to <file>.node9-heal-bak before setup rewrites it. Distinct

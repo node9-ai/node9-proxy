@@ -146,13 +146,24 @@ describe('node9 doctor — agent hooks section', () => {
     expect(output).toMatch(/Gemini CLI.*BeforeTool hook active/);
   });
 
-  it('passes Cursor via MCP (node9 wraps it through ~/.cursor/mcp.json, not a hook)', () => {
-    const home = path.join(tmpBase, 'cursor-ok');
+  it('warns when Cursor is protected only through MCP: its own tool calls are not checked (R5)', () => {
+    const home = path.join(tmpBase, 'cursor-mcp-only');
     writeJson(path.join(home, '.cursor', 'mcp.json'), {
       mcpServers: { node9: { command: 'node9', args: ['mcp-server'] } },
     });
     const { output } = runDoctor(home);
-    expect(output).toMatch(/Cursor.*MCP proxy active/);
+    expect(output).toMatch(/Cursor: only its MCP servers are checked/);
+    expect(output).toMatch(/node9 agents add cursor/);
+  });
+
+  it('passes Cursor once its native hooks are wired', () => {
+    const home = path.join(tmpBase, 'cursor-hooks');
+    writeJson(path.join(home, '.cursor', 'hooks.json'), {
+      version: 1,
+      hooks: { preToolUse: [{ command: 'node9 check --agent cursor' }] },
+    });
+    const { output } = runDoctor(home);
+    expect(output).toMatch(/Cursor.*preToolUse hook active/);
   });
 
   // Issue #480: the file existing is not OpenCode loading it.
