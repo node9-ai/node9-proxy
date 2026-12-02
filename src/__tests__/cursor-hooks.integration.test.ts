@@ -284,8 +284,27 @@ describe('review findings F1, F2: no Cursor call passes unchecked', () => {
   it('F1: native route, block policy: a payload cut before its event name is stopped', () => {
     makeHome({ mode: 'standard', onHookError: 'block' });
     const r = runRaw(cutBeforeEvent(), native);
-    expect(r.status).toBe(0);
-    expect(JSON.parse(r.stdout).permission).toBe('deny');
+    // The event is unknown, so the stop is exit 2, which blocks on any event.
+    expect(r.status).toBe(2);
+    expect(r.stdout).toMatch(/Node9 stopped a tool call/);
+  });
+
+  it('F1: a native PROMPT cut before its event name is stopped with exit 2 (a prompt ignores permission)', () => {
+    makeHome({ mode: 'standard', onHookError: 'block' });
+    const text = JSON.stringify(inWorkspace(cursorPrompt('hello')));
+    const r = runRaw(text.slice(0, text.indexOf('"session_id"')), native);
+    expect(r.status).toBe(2);
+    expect(r.stdout).not.toContain('{');
+  });
+
+  it('an event named after an Object prototype member is not taken for a known one', () => {
+    makeHome({ mode: 'standard' });
+    for (const event of ['constructor', 'toString', '__proto__']) {
+      const p = { ...inWorkspace(cursorPreToolShell('rm -rf ~')), hook_event_name: event };
+      expect(run('check', p, home).status).toBe(2);
+      const ls = { ...inWorkspace(cursorPreToolShell('ls')), hook_event_name: event };
+      expect(JSON.parse(run('check', ls, home, native).stdout)).toEqual({ permission: 'allow' });
+    }
   });
 
   it('F1: native route, default policy: it is let through with an explicit allow', () => {

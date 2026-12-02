@@ -590,6 +590,12 @@ function failHook(
       /* the fixed message */
     }
     try {
+      // A Grok Build event node9 cannot name (a payload cut off before it, or
+      // a new one) may be a prompt hook, which ignores a `permission` answer:
+      // exit 2 stops the action on every event.
+      const cursorEvent = currentCursorEvent ?? (typeof event === 'string' ? event : undefined);
+      if (agent === CURSOR_AGENT && !(cursorEvent && isKnownCursorEvent(cursorEvent)))
+        exitCursorPromptBlock(message);
       if (isPrompt) deliverPromptBlock(agent ?? 'Unknown Agent', message);
       deliverBlock(agent ?? 'Unknown Agent', message);
     } catch {
@@ -628,8 +634,8 @@ function deliverPromptBlock(agent: string, message: string): never {
 }
 
 /**
- * Stop a Grok Build prompt, on both routes: node9's line as plain text and
- * exit 2. Verified live on Grok Build 3.32.24: exit 2 stops the prompt, and
+ * Stop a Grok Build prompt (or an event node9 cannot name), on both routes:
+ * node9's line as plain text and exit 2. Verified live on Grok Build 3.32.24: exit 2 stops the prompt, and
  * the app then shows the hook's stdout as it is, for its native hooks and the
  * imported Claude Code ones alike, so a JSON answer (Claude's, or the
  * documented `continue: false`) reached the person as raw JSON.

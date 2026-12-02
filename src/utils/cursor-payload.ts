@@ -35,14 +35,16 @@ export type CursorKind = 'tool' | 'prompt' | 'after' | 'pass';
 /** The Cursor events node9 reads, and the Claude event each one is. Claude's
  *  own spelling is listed too: the app sends it nowhere today, but a payload
  *  that carries it is the same call. */
-const CURSOR_EVENT_TO_CLAUDE: Readonly<Record<string, { event: string; kind: CursorKind }>> = {
-  preToolUse: { event: 'PreToolUse', kind: 'tool' },
-  PreToolUse: { event: 'PreToolUse', kind: 'tool' },
-  beforeSubmitPrompt: { event: 'UserPromptSubmit', kind: 'prompt' },
-  UserPromptSubmit: { event: 'UserPromptSubmit', kind: 'prompt' },
-  postToolUse: { event: 'PostToolUse', kind: 'after' },
-  PostToolUse: { event: 'PostToolUse', kind: 'after' },
-};
+// A Map, not an object: an event named `constructor` or `__proto__` must not
+// match an Object prototype member.
+const CURSOR_EVENT_TO_CLAUDE: ReadonlyMap<string, { event: string; kind: CursorKind }> = new Map([
+  ['preToolUse', { event: 'PreToolUse', kind: 'tool' }],
+  ['PreToolUse', { event: 'PreToolUse', kind: 'tool' }],
+  ['beforeSubmitPrompt', { event: 'UserPromptSubmit', kind: 'prompt' }],
+  ['UserPromptSubmit', { event: 'UserPromptSubmit', kind: 'prompt' }],
+  ['postToolUse', { event: 'PostToolUse', kind: 'after' }],
+  ['PostToolUse', { event: 'PostToolUse', kind: 'after' }],
+]);
 
 /**
  * The Grok Build events that carry no call for node9 to gate (Grok Build
@@ -72,7 +74,7 @@ export const CURSOR_NON_CALL_EVENTS: ReadonlySet<string> = new Set([
 
 /** True when node9 knows this Cursor event name (mapped or known non-call). */
 export function isKnownCursorEvent(event: string): boolean {
-  return event in CURSOR_EVENT_TO_CLAUDE || CURSOR_NON_CALL_EVENTS.has(event);
+  return CURSOR_EVENT_TO_CLAUDE.has(event) || CURSOR_NON_CALL_EVENTS.has(event);
 }
 
 /**
@@ -154,7 +156,7 @@ export function normalizeCursorPayload(
     out.session_id = payload.conversation_id;
   }
 
-  let mapped: { event: string; kind: CursorKind } | undefined = CURSOR_EVENT_TO_CLAUDE[event];
+  let mapped: { event: string; kind: CursorKind } | undefined = CURSOR_EVENT_TO_CLAUDE.get(event);
   if (!mapped && !CURSOR_NON_CALL_EVENTS.has(event)) {
     // An event node9 does not know (a renamed or new one, or none at all):
     // what it carries decides. A tool name is a call to check, a prompt is a
