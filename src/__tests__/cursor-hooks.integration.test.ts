@@ -116,10 +116,13 @@ describe('Cursor through the imported Claude Code hooks (no flag)', () => {
     expect(r.status).toBe(0);
   });
 
-  it('a prompt carrying a credential is still stopped', () => {
+  it('a prompt carrying a credential is still stopped, with node9 line as plain text', () => {
     const r = run('check', inWorkspace(cursorPrompt(`deploy with ${FAKE_GH_TOKEN}`)), home);
     expect(r.status).toBe(2);
     expect(r.stdout).not.toContain(FAKE_GH_TOKEN);
+    // The app shows this hook's stdout as it is: one readable line, no JSON.
+    expect(r.stdout.trim()).toMatch(/^🚨 Node9 DLP: GitHub Token detected in prompt/);
+    expect(r.stdout).not.toContain('{');
   });
 
   it('rm -rf of home is blocked in the Claude shape the app maps, as agent Cursor', () => {
@@ -233,9 +236,11 @@ describe('Cursor through node9 native entries (--agent cursor)', () => {
     expect(JSON.parse(ok.stdout)).toEqual({ continue: true });
     const stop = run('check', inWorkspace(cursorPrompt(`token ${FAKE_GH_TOKEN}`)), home, native);
     expect(stop.status).toBe(2);
-    const body = JSON.parse(stop.stdout) as Record<string, unknown>;
-    expect(body.continue).toBe(false);
-    expect(String(body.user_message)).not.toContain(FAKE_GH_TOKEN);
+    // The app shows the stdout of a prompt hook that exits 2 as it is, on
+    // the native route too: one readable line, no JSON.
+    expect(stop.stdout.trim()).toMatch(/^🚨 Node9 DLP: GitHub Token detected in prompt/);
+    expect(stop.stdout).not.toContain('{');
+    expect(stop.stdout).not.toContain(FAKE_GH_TOKEN);
   });
 
   it('events node9 does not gate get the allow their schema expects', () => {

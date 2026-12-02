@@ -604,7 +604,7 @@ function failHook(
  */
 function deliverPromptBlock(agent: string, message: string): never {
   if (agent === 'Codex') exitCodexBlock(message);
-  if (agent === CURSOR_AGENT && cursorNativeRoute) exitCursorPromptBlock(message);
+  if (agent === CURSOR_AGENT) exitCursorPromptBlock(message);
   const userLine = userLineOf(message) ?? message;
   process.stdout.write(
     JSON.stringify({
@@ -622,15 +622,15 @@ function deliverPromptBlock(agent: string, message: string): never {
 }
 
 /**
- * Stop a Grok Build prompt through node9's native entry: `continue: false`
- * with the reason for the person. The prompt hook is not a permission hook,
- * so an unreadable answer would let the prompt go: exit 2 stops it anyway.
+ * Stop a Grok Build prompt, on both routes: node9's line as plain text and
+ * exit 2. Verified live on Grok Build 3.32.24: exit 2 stops the prompt, and
+ * the app then shows the hook's stdout as it is, for its native hooks and the
+ * imported Claude Code ones alike, so a JSON answer (Claude's, or the
+ * documented `continue: false`) reached the person as raw JSON.
  */
 function exitCursorPromptBlock(message: string): never {
   try {
-    writeStdoutSync(
-      JSON.stringify({ continue: false, user_message: userLineOf(message) ?? message }) + '\n'
-    );
+    writeStdoutSync((userLineOf(message) ?? message) + '\n');
   } catch {
     /* exit 2 still stops the prompt */
   }
@@ -1090,7 +1090,7 @@ export function registerCheckCommand(program: Command): void {
             // Codex ignores stdout on exit 2 and reads the reason from stderr
             // only; the prompt is not submitted (#473).
             if (agent === 'Codex') exitCodexBlock(reason);
-            if (agent === CURSOR_AGENT && cursorNativeRoute) exitCursorPromptBlock(reason);
+            if (agent === CURSOR_AGENT) exitCursorPromptBlock(reason);
             process.stdout.write(
               JSON.stringify({
                 decision: 'block',
