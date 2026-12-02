@@ -1894,8 +1894,8 @@ interface CursorHooksFile {
 }
 
 /**
- * The events node9 wires: the three it wires for Claude Code, and `stop` for
- * the turn's tokens. The app's preToolUse covers every tool (shell, file
+ * The events node9 wires: the three it wires for Claude Code, `stop` for the
+ * turn's tokens, and `beforeReadFile` for a credential in what is read. The app's preToolUse covers every tool (shell, file
  * reads and writes with their content, MCP, subagents), so its per-kind
  * events (beforeShellExecution, beforeReadFile, ...) would only check the
  * same call twice.
@@ -1906,6 +1906,9 @@ const CURSOR_NODE9_EVENTS = [
   ['postToolUse', 'log --agent cursor'],
   // The turn's tokens, for cost and the spend budget (cost-cursor.ts).
   ['stop', 'log --agent cursor'],
+  // The content of a file the agent reads, before the model sees it: a
+  // credential in it stops the read (R4).
+  ['beforeReadFile', 'check --agent cursor'],
 ] as const;
 
 /** Seconds: room for a person to answer a review, as for every other agent. */

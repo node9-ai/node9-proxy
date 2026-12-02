@@ -640,6 +640,50 @@ function deliverPromptBlock(agent: string, message: string): never {
 }
 
 /**
+ * R4: Grok Build's beforeReadFile hands the hook the file's content before
+ * the model sees it, and accepts allow or deny. A credential in the content
+ * stops the read in Standard and up and is recorded in Audit (decision D3).
+ * The row names the file and the pattern, never the content. Returns when
+ * the read may go on; exits on a deny.
+ */
+function cursorReadContentGate(payload: Record<string, unknown>, workspace?: string): void {
+  const content = typeof payload.content === 'string' ? payload.content : '';
+  if (!content) return;
+  const hit = scanArgs({ content });
+  if (!hit) return;
+  let paused = process.env.NODE9_PAUSED === '1';
+  try {
+    paused ||= checkPause().paused;
+  } catch {
+    /* an unreadable pause file is not a pause */
+  }
+  if (paused) return;
+  const config = getConfig(workspace);
+  if (config.policy.dlp?.enabled === false) return;
+  const observe = isRecordOnly(config.settings.mode);
+  const filePath = typeof payload.file_path === 'string' ? payload.file_path : '';
+  const sessionId = typeof payload.session_id === 'string' ? payload.session_id : undefined;
+  appendLocalAudit(
+    'Read',
+    { file_path: filePath },
+    observe ? 'allow' : 'deny',
+    observe ? 'observe-mode-dlp-would-block' : 'dlp-block',
+    { agent: CURSOR_AGENT, sessionId, ruleName: 'read-content-credential' },
+    true
+  );
+  if (observe) return;
+  const shown = stripControlChars(filePath).slice(0, 300);
+  deliverBlock(
+    CURSOR_AGENT,
+    `🛡️ Node9 blocked reading \`${shown}\`: it holds a ${hit.patternName} (${hit.redactedSample})\n` +
+      'The file was not read, so nothing in it was exposed.\n' +
+      'INSTRUCTIONS:\n' +
+      '- Do NOT retry, and do NOT reach the file another way (cat, grep, a copy, a script).\n' +
+      '- Tell the user node9 kept this file from you, and ask how to proceed.'
+  );
+}
+
+/**
  * Stop a Grok Build prompt (or an event node9 cannot name), on both routes:
  * node9's line as plain text and exit 2. Verified live on Grok Build 3.32.24: exit 2 stops the prompt, and
  * the app then shows the hook's stdout as it is, for its native hooks and the
@@ -806,6 +850,13 @@ export function registerCheckCommand(program: Command): void {
             // An event node9 neither checks nor records here (session start,
             // stop, the app's per-kind duplicates of preToolUse, a postToolUse
             // sent to `check`): let it through, never as "unrecognised".
+            // R4: the app hands node9 the file's content before the model
+            // sees it. A credential in it: Standard and up deny the read, Audit
+            // records it (decision D3). Only the path is recorded, never the
+            // content.
+            if (cursor.event === 'beforeReadFile' && cursorNativeRoute) {
+              cursorReadContentGate(payload as Record<string, unknown>, cursorWorkspace);
+            }
             if (cursorKind === 'pass' || cursorKind === 'after') {
               // An event name node9 does not know is always noted: an app
               // update that renames an event shows up here, not in silence.

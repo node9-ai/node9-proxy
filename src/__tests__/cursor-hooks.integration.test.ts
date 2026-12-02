@@ -18,6 +18,7 @@ import os from 'os';
 import path from 'path';
 import { FAKE_GH_TOKEN } from './helpers/github-token';
 import {
+  cursorBeforeRead,
   cursorBeforeShell,
   cursorPostToolShell,
   cursorPreToolRead,
@@ -392,6 +393,45 @@ describe('Delete and MCP calls (R1, R2)', () => {
     const r = run('check', mcp('send_email'), home, ['--agent', 'cursor']);
     expect(JSON.parse(r.stdout)).toEqual({ permission: 'allow' });
     expect(auditRows(home).length).toBe(before);
+  });
+});
+
+describe('a credential in the content of a file being read (R4)', () => {
+  const native = ['--agent', 'cursor'];
+  const secretFile = () =>
+    cursorBeforeRead(path.join(workspace, 'config.sh'), `export GH=${FAKE_GH_TOKEN}\n`);
+
+  it('Standard: the read is denied, the row names the file and never the content', () => {
+    makeHome({ mode: 'standard' });
+    const r = run('check', inWorkspace(secretFile()), home, native);
+    expect(r.status).toBe(0);
+    const body = JSON.parse(r.stdout) as Record<string, string>;
+    expect(body.permission).toBe('deny');
+    expect(body.user_message).toMatch(/Node9 blocked reading/);
+    expect(r.stdout).not.toContain(FAKE_GH_TOKEN);
+    const row = auditRows(home).at(-1)!;
+    expect(row.decision).toBe('deny');
+    expect(row.ruleName).toBe('read-content-credential');
+    expect(JSON.stringify(row)).not.toContain(FAKE_GH_TOKEN);
+  });
+
+  it('Audit: the read goes on and is recorded', () => {
+    makeHome({ mode: 'audit' });
+    const r = run('check', inWorkspace(secretFile()), home, native);
+    expect(JSON.parse(r.stdout)).toEqual({ permission: 'allow' });
+    expect(auditRows(home).at(-1)?.checkedBy).toBe('observe-mode-dlp-would-block');
+  });
+
+  it('clean content: allowed, no row', () => {
+    makeHome({ mode: 'standard' });
+    const r = run(
+      'check',
+      inWorkspace(cursorBeforeRead(path.join(workspace, 'notes.txt'), 'hello\n')),
+      home,
+      native
+    );
+    expect(JSON.parse(r.stdout)).toEqual({ permission: 'allow' });
+    expect(auditRows(home)).toEqual([]);
   });
 });
 

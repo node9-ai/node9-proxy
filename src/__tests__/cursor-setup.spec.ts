@@ -20,7 +20,7 @@ beforeEach(() => {
 afterEach(() => fs.rmSync(home, { recursive: true, force: true }));
 
 describe('wireCursorHooks', () => {
-  it('writes the four node9 entries with a 600 s timeout', () => {
+  it('writes the five node9 entries with a 600 s timeout', () => {
     expect(wireCursorHooks(home)).toBe(true);
     const f = read();
     expect(f.version).toBe(1);
@@ -30,6 +30,9 @@ describe('wireCursorHooks', () => {
     ]);
     expect(f.hooks.postToolUse).toEqual([{ command: 'node9 log --agent cursor', timeout: 600 }]);
     expect(f.hooks.stop).toEqual([{ command: 'node9 log --agent cursor', timeout: 600 }]);
+    expect(f.hooks.beforeReadFile).toEqual([
+      { command: 'node9 check --agent cursor', timeout: 600 },
+    ]);
     // The hook reads them back as wired: the import route then steps aside.
     expect(nativeCursorHookWired('preToolUse', home, 'linux')).toBe(true);
     // A second run changes nothing.
