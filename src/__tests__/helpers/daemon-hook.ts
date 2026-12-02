@@ -57,7 +57,9 @@ export interface DaemonHook {
   check(
     tool: string,
     input: unknown,
-    tuid?: string
+    tuid?: string,
+    /** More payload fields (`scratchpad_dir`). */
+    extra?: Record<string, unknown>
   ): { status: number | null; ask?: string; reason: string; stdout: string };
   /** PostToolUse with a tool result. */
   log(
@@ -169,10 +171,13 @@ export async function startDaemonHook(opts: {
     env,
     writeConfig,
     run,
-    check(tool, input, id) {
+    check(tool, input, id, extra) {
       const r = run([
         'check',
-        payload({ hook_event_name: 'PreToolUse', tool_name: tool, tool_input: input }, id),
+        payload(
+          { hook_event_name: 'PreToolUse', tool_name: tool, tool_input: input, ...extra },
+          id
+        ),
       ]);
       const out = r.stdout.trim();
       let parsed: {

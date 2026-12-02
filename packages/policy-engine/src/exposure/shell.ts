@@ -64,6 +64,13 @@ export interface ShellExposure {
   fetchDestinations: string[];
   /** Short labels of the fetching calls ('curl', 'gh issue', 'git pull'), for the frame. */
   fetchKinds: string[];
+  /**
+   * The literal directory of a `cd` that opens the command and is joined to
+   * the rest by `&&` (`cd /repo && gh issue list`), as written (fw#398 fix 1).
+   * The host reads that directory's remotes too. Unset for `cd -`, a
+   * variable, `pushd`, or a `cd` followed by `;`.
+   */
+  cdDir?: string;
 }
 
 const EMPTY: ShellExposure = {
@@ -726,6 +733,31 @@ export function classifyShellCalls(command: string): ShellCall[] {
   return calls;
 }
 
+/** The literal target of a leading `cd X &&`, or undefined. */
+function leadingCdDir(command: string): string | undefined {
+  const f = parseShared(command);
+  if (typeof f === 'symbol' || !f?.Stmts?.length) return undefined;
+  const sample = parseShared('cd . && true');
+  if (typeof sample === 'symbol') return undefined;
+  const andOp = sample.Stmts[0].Cmd.Op;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  let stmt: any = f.Stmts[0];
+  let joined = false;
+  for (let i = 0; i < 64 && stmt?.Cmd?.kind === 'BinaryCmd'; i++) {
+    if (stmt.Cmd.Op !== andOp) return undefined;
+    joined = true;
+    stmt = stmt.Cmd.X;
+  }
+  if (!joined || !stmt || stmt.Background || stmt.Negated || stmt.Redirs?.length) return undefined;
+  const cmd = stmt.Cmd;
+  if (cmd?.kind !== 'CallExpr' || cmd.Assigns?.length) return undefined;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const words = (cmd.Args ?? []).map((w: any) => resolveWordLiteral(w));
+  if (words.length !== 2 || words[0] !== 'cd') return undefined;
+  const dir = words[1];
+  return typeof dir === 'string' && dir.length > 0 && !dir.startsWith('-') ? dir : undefined;
+}
+
 /** Classify a shell command as a source, a sink, both or neither. Never throws. */
 export function classifyShellExposure(command: string): ShellExposure {
   const out = fresh();
@@ -739,5 +771,11 @@ export function classifyShellExposure(command: string): ShellExposure {
   out.gitRemotes = [...new Set(out.gitRemotes)];
   out.repos = [...new Set(out.repos)];
   out.fetchKinds = [...new Set(out.fetchKinds)];
+  try {
+    const cd = leadingCdDir(command);
+    if (cd !== undefined) out.cdDir = cd;
+  } catch {
+    /* no cd context: the hook's cwd alone, as before */
+  }
   return out;
 }

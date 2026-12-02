@@ -1879,9 +1879,13 @@ export function registerCheckCommand(program: Command): void {
               : undefined;
           // One budget per judged call: this process judges one call.
           beginAnalysisBudget(analysisBudgetMs());
+          const scratchpadDir = (payload as { scratchpad_dir?: unknown }).scratchpad_dir;
           const result = await authorizeHeadless(toolName, toolInput, meta, {
             cwd: safeCwdForAuth,
             deferReview: askMode,
+            ...(typeof scratchpadDir === 'string' && path.isAbsolute(scratchpadDir)
+              ? { scratchpadDir }
+              : {}),
             ...(subagentId && { subagentId }),
           });
           // Whatever path the judgement took, nothing after it is analysis.
@@ -2024,6 +2028,9 @@ export function registerCheckCommand(program: Command): void {
               beginAnalysisBudget(analysisBudgetMs());
               const retry = await authorizeHeadless(toolName, toolInput, meta, {
                 cwd: safeCwdForAuth,
+                ...(typeof scratchpadDir === 'string' && path.isAbsolute(scratchpadDir)
+                  ? { scratchpadDir }
+                  : {}),
                 ...(subagentId && { subagentId }),
                 rejudged: true,
               });

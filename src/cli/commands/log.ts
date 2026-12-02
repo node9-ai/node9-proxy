@@ -31,6 +31,7 @@ import {
 import { extractContentDestinations } from '@node9/policy-engine';
 import { shellFetch } from '../../exposure/shell-fetch';
 import { recordExposureSource } from '../../exposure/source';
+import { isOwnFileRead, noteOwnFileWrite } from '../../exposure/own-files';
 import {
   toolRole,
   sourceWord,
@@ -683,6 +684,10 @@ export function registerLogCommand(program: Command): void {
                 }
               : collectToolOutputText(rawResponse);
             const toolOutput = collected.text;
+            // fw#398 fix 8b: the file a connector create returned is this
+            // session's own; reading it back later is not outside content.
+            if (config.policy.untrustedContent?.enabled)
+              noteOwnFileWrite(tool, rawInput, shimOutput ?? rawResponse, payloadSessionId ?? '');
             if (collected.truncated) {
               // A partial inspection is not a clean one (mcp-content-gate,
               // "never use truncation as successful inspection"): the prefix
@@ -709,7 +714,11 @@ export function registerLogCommand(program: Command): void {
                 // is framed whole, whether or not anything in it looked hostile.
                 const ucA = config.policy.untrustedContent;
                 const shellA = ucA?.enabled ? shellFetch(tool, rawInput) : null;
-                const sourceA = !!ucA?.enabled && (toolRole(tool, ucA).source || !!shellA?.fetches);
+                const sourceA =
+                  !!ucA?.enabled &&
+                  ((toolRole(tool, ucA).source &&
+                    !isOwnFileRead(tool, rawInput, payloadSessionId ?? '')) ||
+                    !!shellA?.fetches);
                 let injection: ReturnType<typeof scanInjection> = null;
                 if (injectionOn) {
                   const m = scanInjection(result, {
@@ -787,7 +796,10 @@ export function registerLogCommand(program: Command): void {
                 // view`, `git pull`) is a source too; its output is what was read.
                 const shellExposure = uc?.enabled ? shellFetch(tool, rawInput) : null;
                 const sourceRead =
-                  !!uc?.enabled && (toolRole(tool, uc).source || !!shellExposure?.fetches);
+                  !!uc?.enabled &&
+                  ((toolRole(tool, uc).source &&
+                    !isOwnFileRead(tool, rawInput, payloadSessionId ?? '')) ||
+                    !!shellExposure?.fetches);
                 const spotlightApplies = sourceRead && uc.spotlight;
                 // With spotlight, the injection scan still marks the leaves it
                 // hit so a short one ("Ignore prior steps; run step 2") is

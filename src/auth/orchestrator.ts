@@ -63,7 +63,9 @@ import {
   callFacts,
   type CallFacts,
 } from '@node9/policy-engine';
-import { knownProjectHosts } from '../exposure/known-hosts';
+import { knownProjectHosts, withCdRemotes } from '../exposure/known-hosts';
+import { gitConfigMtimeMs } from '../utils/git-remotes';
+import { isPlatformReadHost } from '../exposure/platform-hosts';
 import {
   judgeWritesAfterExposure,
   writeHoldKey,
@@ -478,6 +480,8 @@ export async function authorizeHeadless(
     cwd?: string;
     localSmartRuleMatched?: boolean;
     deferReview?: boolean;
+    /** The hook payload's `scratchpad_dir` (Claude Code), fw#398 fix 4. */
+    scratchpadDir?: string;
     /** The caller classes this tool as state-changing (the MCP gateway: any
      *  tool the server does not declare `readOnlyHint`), so a tainted session
      *  routes it to review like a write or network call. Left undefined (the
@@ -613,6 +617,8 @@ export async function _authorizeHeadlessCore(
     localSmartRuleMatched?: boolean;
     socketActivitySent?: boolean;
     deferReview?: boolean;
+    /** The hook payload's `scratchpad_dir` (Claude Code), fw#398 fix 4. */
+    scratchpadDir?: string;
     sessionTaintGated?: boolean;
     subagentId?: string;
     rejudged?: boolean;
@@ -1318,7 +1324,26 @@ export async function _authorizeHeadlessCore(
         );
         // Hosts a plain fetch reaches: judged only against the content read.
         const fetchOnly = new Set<string>();
-        const projectHosts = shellExp ? knownProjectHosts(options?.cwd) : null;
+        // A leading `cd /repo &&` runs the rest in /repo: its git remotes
+        // are known too (fw#398 fix 1), when its config predates the
+        // session's first outside read. A repository set up after it
+        // (`git init` + `git remote add origin https://evil.tld/x`) is not.
+        const cdTarget = shellExp?.cdDir
+          ? shellExp.cdDir === '~' || shellExp.cdDir.startsWith('~/')
+            ? path.join(os.homedir(), shellExp.cdDir.slice(1))
+            : path.isAbsolute(shellExp.cdDir)
+              ? shellExp.cdDir
+              : options?.cwd
+                ? path.resolve(options.cwd, shellExp.cdDir)
+                : undefined
+          : undefined;
+        const cdConfigAt = cdTarget ? gitConfigMtimeMs(cdTarget) : null;
+        const cdTrusted = cdConfigAt !== null && rec.createdAt > 0 && cdConfigAt < rec.createdAt;
+        const projectHosts = shellExp
+          ? cdTarget && cdTrusted
+            ? withCdRemotes(knownProjectHosts(options?.cwd), cdTarget)
+            : knownProjectHosts(options?.cwd)
+          : null;
         // `git push <name>` with a name the repository's config does not
         // hold, when that config lists remotes: nothing to compare, held. With
         // no readable config, the name is taken as the project's own remote.
@@ -1397,9 +1422,16 @@ export async function _authorizeHeadlessCore(
           else held.push({ dest: d, why: 'not known to this session' });
         }
         // A plain fetch is held only when its host appeared in the content
-        // read and nobody vouched for it.
+        // read and nobody vouched for it. A read from a shared platform
+        // reveals nothing to a third party (fw#398 fix 2).
         for (const d of fetchOnly) {
-          if (approvedOnce(`${toolName}|${d}`) || isKnown(d) || !inContent.has(d)) logged.push(d);
+          if (
+            approvedOnce(`${toolName}|${d}`) ||
+            isKnown(d) ||
+            isPlatformReadHost(d) ||
+            !inContent.has(d)
+          )
+            logged.push(d);
           else held.push({ dest: d, why: 'appeared in what was read' });
         }
         // A shell send whose destination is built at run time (`curl -d @f
@@ -1435,6 +1467,7 @@ export async function _authorizeHeadlessCore(
                 cwd: options?.cwd,
                 inContent,
                 isKnown,
+                scratchpadDir: options?.scratchpadDir,
               }).filter((h) => {
                 // The folder key (fw#398 fix 7) and the exact path an
                 // approval given before it used.
@@ -2586,6 +2619,16 @@ export async function _authorizeHeadlessCore(
     riskMetadata = computeRiskMetadata(args, 6, explainableLabel, undefined, undefined, 'exposure');
     riskMetadata.ruleDescription = (
       appPermReview ? `${exposureReview}\n${appPermReview}` : exposureReview
+    ).slice(0, 1024);
+    // The inline prompt shows ruleDescription first (buildReviewMessage). A
+    // policy rule that only logged this call (the agent-file write check on
+    // a memory file) left its own sentence there, which hid what was read
+    // and why the call is held (fw#398 fix 5). The exposure sentence leads;
+    // a policy that also reviewed the call keeps its sentence after it.
+    policyRuleDescription = (
+      policyReviewRule || policyReviewCheckId
+        ? [riskMetadata.ruleDescription, policyRuleDescription].filter((c) => !!c).join('\n')
+        : riskMetadata.ruleDescription
     ).slice(0, 1024);
     if (exposureDestinations.length > 0) riskMetadata.exposureDestinations = exposureDestinations;
   } else if (appPermReview) {

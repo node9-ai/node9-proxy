@@ -274,6 +274,43 @@ describe('local execution context', () => {
       expect(one(command).localCwd).toBeUndefined();
     }
   );
+  // fw#398 fix 6: a statement list keeps the context when nothing before can
+  // change which copy runs.
+  it.each([
+    'npx prettier --write a.ts; npx eslint a.ts',
+    'npx prettier --write a.ts && npx eslint a.ts',
+    'echo start\nnpx eslint a.ts',
+    'git status; ls src; npx eslint a.ts',
+    'npm exec prettier -- a.ts; npx eslint a.ts',
+    'false || npx eslint a.ts',
+  ])('keeps the installed-copy lookup across statements: %s', (command) => {
+    const e = extractPackageInstalls(command).find(
+      (r) => r.name === 'eslint' && r.manager === 'npx'
+    );
+    expect(e?.localCwd).toBeUndefined();
+  });
+  it.each([
+    'npm i eslint@latest; npx eslint a.ts',
+    'npm install && npx eslint a.ts',
+    'rm -rf node_modules; npx eslint',
+    './x.sh; npx eslint',
+    'cd app; npx eslint',
+    'cd app || true; npx eslint',
+    'npx prettier > out.txt; npx eslint',
+    'git -C other status; npx eslint',
+    'cat a | grep b; npx eslint',
+  ])('ends the lookup after a statement that may change node_modules: %s', (command) => {
+    const e = extractPackageInstalls(command).find(
+      (r) => r.name === 'eslint' && r.manager === 'npx'
+    );
+    expect(e?.localCwd).toBeNull();
+  });
+  it('a cd joined by && still carries its step across a later statement list', () => {
+    const e = extractPackageInstalls('cd app && npx prettier a.ts && npx eslint a.ts').find(
+      (r) => r.name === 'eslint' && r.manager === 'npx'
+    );
+    expect(e?.localCwd).toEqual(['app']);
+  });
   it('preserves directory steps for a literal successful chain', () => {
     expect(one('cd app && cd frontend && npx eslint').localCwd).toEqual(['app', 'frontend']);
   });

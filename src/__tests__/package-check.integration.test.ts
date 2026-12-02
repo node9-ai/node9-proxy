@@ -190,6 +190,23 @@ describe('node9 check — npx with an installed copy', () => {
     expect(out.hookSpecificOutput.permissionDecisionReason).toContain('installed');
   });
 
+  // fw#398 fix 6: the lookup holds in a statement list too.
+  itCli('`npx prettier --write a.ts; npx eslint a.ts` judges the installed eslint', () => {
+    writeIndex('npm', 'eslint', [{ id: 'MAL-0000-0009', versions: ['9.1.0'] }]);
+    const proj = project('9.1.0');
+    const prettier = path.join(proj, 'node_modules', 'prettier');
+    fs.mkdirSync(prettier, { recursive: true });
+    fs.writeFileSync(
+      path.join(prettier, 'package.json'),
+      JSON.stringify({ name: 'prettier', version: '3.3.3' })
+    );
+    const r = check('npx prettier --write a.ts; npx eslint a.ts', {}, proj);
+    expect(r.status).toBe(2);
+    const out = JSON.parse(r.stdout);
+    expect(out.hookSpecificOutput.permissionDecisionReason).toContain('MAL-0000-0009');
+    expect(out.hookSpecificOutput.permissionDecisionReason).toContain('installed');
+  });
+
   itCli('a different installed version is not the flagged one', () => {
     writeIndex('npm', 'eslint', [{ id: 'MAL-0000-0009', versions: ['9.1.0'] }]);
     const r = check('npx eslint .', {}, project('9.2.0'));

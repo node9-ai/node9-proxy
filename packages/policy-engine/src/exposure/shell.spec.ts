@@ -307,3 +307,24 @@ describe('wrappers, pipes and nested shells', () => {
     expect(c('curl "$BASE/x"').fetchDestinations).toEqual([]);
   });
 });
+
+describe('fw#398 fix 1: a leading cd', () => {
+  it('names the literal directory of a cd joined by &&', () => {
+    expect(classifyShellExposure('cd /repo && gh issue list').cdDir).toBe('/repo');
+    expect(classifyShellExposure('cd ../app && cd x && git fetch').cdDir).toBe('../app');
+    expect(classifyShellExposure('cd ~/w && gh pr list | head').cdDir).toBe('~/w');
+  });
+  it('is unset otherwise', () => {
+    for (const c of [
+      'cd /repo; gh issue list',
+      'cd $X && gh issue list',
+      'cd - && gh issue list',
+      'pushd /repo && gh issue list',
+      'gh issue list && cd /repo',
+      'cd /repo',
+      'cd /repo || gh issue list',
+    ]) {
+      expect(classifyShellExposure(c).cdDir, c).toBeUndefined();
+    }
+  });
+});

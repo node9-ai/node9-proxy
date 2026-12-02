@@ -32,8 +32,9 @@ export interface WriteHold {
 
 /**
  * Caches under the user cache folder whose content runs later: a package
- * manager installs from them, a hook runner executes them, a model loader
- * unpickles them. A write there is persistence, not scratch (fw#398 fix 7).
+ * manager installs from them, a hook runner or a shell prompt executes them
+ * (gitstatus, the editor's compiled Lua), a model loader unpickles them. A
+ * write there is persistence, not scratch (fw#398 fix 7).
  */
 const CODE_CACHES = new Set([
   'pip',
@@ -51,6 +52,23 @@ const CODE_CACHES = new Set([
   'puppeteer',
   'huggingface',
   'torch',
+  'prisma',
+  'esbuild',
+  'electron',
+  'cypress',
+  'selenium',
+  'ccache',
+  'sccache',
+  'bazel',
+  'composer',
+  'coursier',
+  'zig',
+  'gitstatus',
+  'oh-my-zsh',
+  'zsh',
+  'fish',
+  'nvim',
+  'vim',
 ]);
 
 /**
@@ -68,11 +86,15 @@ export function userCacheDir(home: string): string {
   return normalizeFilePath(path.join(h, '.cache'));
 }
 
-/** Is `p` scratch space under the user cache folder (not a code cache)? */
+/**
+ * Is `p` scratch space under the user cache folder: inside a folder there
+ * that is not a code cache? A file right in the cache folder is not: a shell
+ * prompt sources one at start (`p10k-instant-prompt-<user>.zsh`).
+ */
 function inUserCache(p: string, cacheDir: string): boolean {
   if (p === cacheDir || !isInside(cacheDir, p)) return false;
-  const first = p.slice(cacheDir.replace(/\/$/, '').length + 1).split('/')[0];
-  return !CODE_CACHES.has(first);
+  const parts = p.slice(cacheDir.replace(/\/$/, '').length + 1).split('/');
+  return parts.length >= 2 && !CODE_CACHES.has(parts[0]);
 }
 
 /**
@@ -90,6 +112,45 @@ export function writeHoldKey(toolName: string, h: WriteHold, home: string): stri
     if (parent !== '/' && !isInside(parent, hm)) return `${toolName}|path-dir:${parent}`;
   }
   return `${toolName}|path:${h.path}`;
+}
+
+/** Prose: read by people, run by nothing (fw#398 fix 4). */
+const PROSE_EXT = new Set(['.md', '.markdown', '.txt', '.rst']);
+/** Prose files an agent reads as instructions: never prose here. */
+const INSTRUCTION_PROSE = new Set(['claude.md', 'agents.md', 'gemini.md']);
+
+/**
+ * Is `p` a prose file whose content runs nothing and instructs no agent?
+ * A file in a hidden folder (`.github/copilot-instructions.md`,
+ * `.cursor/rules/x.md`) is not: agents read instructions from such folders.
+ * Folders above the project root do not count, so a project that lives
+ * under a hidden folder still has prose.
+ */
+function isProse(p: string, root: string | null): boolean {
+  const base = path.posix.basename(p).toLowerCase();
+  if (!PROSE_EXT.has(path.posix.extname(base)) || INSTRUCTION_PROSE.has(base)) return false;
+  const rel = root !== null && isInside(root, p) ? p.slice(root.replace(/\/$/, '').length) : p;
+  return !rel
+    .split('/')
+    .slice(0, -1)
+    .some((seg) => seg.startsWith('.'));
+}
+
+/**
+ * The agent's scratchpad folder from the hook payload (Claude Code's
+ * `scratchpad_dir`), or null when it is not a safe one: not absolute, `/`,
+ * HOME or a folder above it, or a folder holding the project.
+ */
+export function safeScratchpadDir(
+  dir: string | undefined,
+  home: string,
+  root: string | null
+): string | null {
+  if (!dir || !path.isAbsolute(dir)) return null;
+  const d = normalizeFilePath(dir);
+  if (d === '/' || isInside(d, normalizeFilePath(home))) return null;
+  if (root !== null && isInside(d, root)) return null;
+  return d;
 }
 
 const WRITE_OPS = new Set<FileAccess['operation']>(['write', 'create', 'remove']);
@@ -175,12 +236,15 @@ export function judgeWritesAfterExposure(opts: {
   /** The one known-destination test the send rules use (org, typed, trusted, allowed). */
   isKnown: (dest: string) => boolean;
   home?: string;
+  /** The hook payload's `scratchpad_dir` (fw#398 fix 4), validated here. */
+  scratchpadDir?: string;
 }): WriteHold[] {
   const holds: WriteHold[] = [];
   const home = opts.home ?? os.homedir();
   const tmp = normalizeFilePath(os.tmpdir());
   const cacheDir = userCacheDir(home);
   const root = opts.cwd ? normalizeFilePath(opts.cwd, '', home) : null;
+  const scratch = safeScratchpadDir(opts.scratchpadDir, home, root);
   const seen = new Set<string>();
   for (const access of opts.accesses) {
     if (!WRITE_OPS.has(access.operation)) continue;
@@ -213,12 +277,23 @@ export function judgeWritesAfterExposure(opts: {
     // The user cache folder is scratch space too (fw#398 fix 7), with the
     // same rule for a project that lives inside it.
     if (inUserCache(p, cacheDir) && !(root !== null && isInside(cacheDir, root))) continue;
+    // The agent's own scratchpad (Claude Code's scratchpad_dir) is scratch
+    // space by definition, wherever the platform puts it (fw#398 fix 4).
+    if (scratch !== null && isInside(scratch, p)) continue;
     holds.push({ path: p, why: 'outside-project' });
   }
   // Content: a destination from the content read, written into a file inside
   // the project (a config, a script), is the same exfiltration one step later.
+  // Not when every file written is prose or scratch (fw#398 fix 4): a PR body
+  // in the scratchpad carries the `claude.com` footer of the issue it read,
+  // and the send that follows is judged on its own. Instruction files and
+  // memory are held above by path, whatever their extension.
+  const targets = [...seen].filter((p) => p !== '/dev' && !p.startsWith('/dev/'));
+  const onlyProse =
+    targets.length > 0 &&
+    targets.every((p) => (scratch !== null && isInside(scratch, p)) || isProse(p, root));
   const texts = opts.shellCommand !== null ? [opts.shellCommand] : writtenContent(opts.args);
-  if (texts.length > 0 && opts.inContent.size > 0) {
+  if (texts.length > 0 && opts.inContent.size > 0 && !onlyProse) {
     for (const d of extractContentDestinations(texts.join('\n'))) {
       if (opts.inContent.has(d) && !opts.isKnown(d)) {
         const target = [...seen][0] ?? '';
