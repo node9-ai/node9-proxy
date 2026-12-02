@@ -55,6 +55,17 @@ export function fileToolOperation(tool: string, args: unknown): FileAccess['oper
       ? 'write'
       : null;
   }
+  // `delete` with a `file_path` (Grok Build's Delete tool): a delete changes
+  // the file as much as a write does, so the same rules apply (shell startup
+  // files, system directories, system authentication files). Only with a
+  // file_path: an MCP `delete_file {id}` stays a destructive action, judged
+  // as one, not as a write to nowhere.
+  if (
+    (name === 'delete' || name === 'delete_file') &&
+    typeof (args as Record<string, unknown> | null)?.file_path === 'string'
+  ) {
+    return 'write';
+  }
   return [
     'write',
     'write_file',

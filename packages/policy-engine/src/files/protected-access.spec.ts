@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { collectFileAccesses, evaluateProtectedFileAccess } from './protected-access';
+import {
+  collectFileAccesses,
+  evaluateProtectedFileAccess,
+  fileToolOperation,
+} from './protected-access';
 import { evaluatePolicy, type PolicyConfig } from '../policy';
 import { matchSensitivePath } from '../dlp';
 import { configurableValues } from '../catalog-knobs';
@@ -271,5 +275,29 @@ describe('operation-aware file tools and policy composition', () => {
       (await evaluatePolicy(config, 'Bash', args, { ...context, cwd: '/etc', agent: 'Terminal' }))
         .decision
     ).toBe('allow');
+  });
+});
+
+describe('a Delete tool call is a change to the file (Grok Build Delete {file_path})', () => {
+  const ruleOf = (tool: string, file_path: string) =>
+    evaluateProtectedFileAccess(collectFileAccesses(tool, { file_path }, context), context, {})
+      ?.ruleName;
+
+  it('deleting a shell startup file needs approval, like editing it', () => {
+    expect(ruleOf('Delete', '/home/u/.bashrc')).toBe('review-shell-startup-mutation');
+    expect(ruleOf('delete_file', '/home/u/.zshrc')).toBe('review-shell-startup-mutation');
+  });
+
+  it('deleting a system authentication file is blocked', () => {
+    expect(ruleOf('Delete', '/etc/sudoers')).toBe('block-system-auth-mutation');
+  });
+
+  it('an MCP delete_file {id} is not read as a file write (it stays a destructive action)', () => {
+    expect(fileToolOperation('delete_file', { id: '13' })).toBeNull();
+    expect(fileToolOperation('Delete', { file_path: '/work/a.txt' })).toBe('write');
+  });
+
+  it('deleting a file in the project is not a protected change', () => {
+    expect(ruleOf('Delete', '/work/notes.txt')).toBeUndefined();
   });
 });

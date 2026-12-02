@@ -331,6 +331,70 @@ describe('review findings F1, F2: no Cursor call passes unchecked', () => {
   });
 });
 
+describe('Delete and MCP calls (R1, R2)', () => {
+  beforeEach(() => makeHome({ mode: 'standard' }));
+  const del = (filePath: string) => ({
+    ...inWorkspace(cursorPreToolRead('/x')),
+    tool_name: 'Delete',
+    tool_input: { file_path: filePath },
+  });
+  const mcp = (tool: string) => ({
+    ...inWorkspace(cursorPreToolRead('/x')),
+    tool_name: `MCP:${tool}`,
+    tool_input: {},
+  });
+  function writeCursorMcp(servers: Record<string, unknown>): void {
+    fs.mkdirSync(path.join(home, '.cursor'), { recursive: true });
+    fs.writeFileSync(
+      path.join(home, '.cursor', 'mcp.json'),
+      JSON.stringify({ mcpServers: servers })
+    );
+  }
+
+  it('Delete: protected files are blocked, a shell startup file needs approval, a project file is allowed', () => {
+    makeHome({ mode: 'standard', approvalTimeoutMs: 300 });
+    expect(run('check', del(path.join(workspace, '.env')), home).status).toBe(2);
+    // A delete is a change: the shell-startup rule asks (no one answers here).
+    const startup = run('check', del(path.join(home, '.bashrc')), home, ['--agent', 'cursor']);
+    expect(JSON.parse(startup.stdout).permission).toBe('deny');
+    expect(auditRows(home).some((r) => r.ruleName === 'review-shell-startup-mutation')).toBe(true);
+    const ok = run('check', del(path.join(workspace, 'hello.txt')), home, ['--agent', 'cursor']);
+    expect(JSON.parse(ok.stdout)).toEqual({ permission: 'allow' });
+    const row = auditRows(home).at(-1)!;
+    expect(row.tool).toBe('Delete');
+    expect(row.agent).toBe('Cursor');
+  });
+
+  it("an MCP call to node9's own server is checked and recorded as an MCP tool", () => {
+    writeCursorMcp({ node9: { command: 'node9', args: ['mcp-server'] } });
+    const r = run('check', mcp('node9_status'), home, ['--agent', 'cursor']);
+    expect(JSON.parse(r.stdout)).toEqual({ permission: 'allow' });
+    expect(auditRows(home).at(-1)?.tool).toBe('mcp__node9__node9_status');
+  });
+
+  it('an MCP call to a server node9 cannot name is still checked as MCP', () => {
+    run('check', mcp('list_issues'), home, ['--agent', 'cursor']);
+    expect(auditRows(home).at(-1)?.tool).toBe('mcp__unknown__list_issues');
+  });
+
+  it('an MCP call to a gateway-wrapped server is left to the gateway: no hook row (D5)', () => {
+    writeCursorMcp({
+      gmail: {
+        command: 'node9',
+        args: ['mcp-gateway', '--config-name', 'gmail', '--upstream', 'npx gmail-mcp'],
+      },
+    });
+    fs.writeFileSync(
+      path.join(home, '.node9', 'mcp-tools.json'),
+      JSON.stringify({ a: { name: 'gmail', tools: [{ name: 'send_email' }] } })
+    );
+    const before = auditRows(home).length;
+    const r = run('check', mcp('send_email'), home, ['--agent', 'cursor']);
+    expect(JSON.parse(r.stdout)).toEqual({ permission: 'allow' });
+    expect(auditRows(home).length).toBe(before);
+  });
+});
+
 describe('Audit mode and payloads node9 cannot read (D1)', () => {
   const unknown = { session_id: 's1', hook_event_name: 'Mystery' };
 

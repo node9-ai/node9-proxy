@@ -12,6 +12,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { isNode9Hook, isStaleHookCommand } from './hook-command';
+import { isMcpWrapSubcommand, parseNode9Launch } from './mcp-entry';
 import { ensureOwnDir, isSameOwnDir } from './utils/own-dir';
 
 /** The flag node9 writes on its native Cursor hook entries. */
@@ -165,5 +166,105 @@ export function cursorImportRouteYields(
     return fs.lstatSync(file).isFile();
   } catch {
     return false;
+  }
+}
+
+// ── MCP servers the app runs ────────────────────────────────────────────────
+// A Grok Build MCP call reaches preToolUse as `MCP:<tool>` with the tool's
+// arguments and no server name (live capture, 3.32.24). The server is found
+// from the app's MCP files and the tool lists node9 keeps per server
+// (~/.node9/mcp-tools.json, filled by the MCP gateway); node9's own server
+// owns the `node9_*` tools.
+
+/** A server named in one of the app's MCP files. `wrapped`: every entry with
+ *  this name starts `node9 mcp-gateway`, which gives that call its verdict. */
+export interface CursorMcpServer {
+  name: string;
+  wrapped: boolean;
+  node9Self: boolean;
+}
+
+function readMcpServers(file: string): Record<string, unknown> {
+  try {
+    const parsed: unknown = JSON.parse(fs.readFileSync(file, 'utf-8'));
+    const servers = (parsed as { mcpServers?: unknown } | null)?.mcpServers;
+    return servers && typeof servers === 'object' && !Array.isArray(servers)
+      ? (servers as Record<string, unknown>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+/** The servers in ~/.cursor/mcp.json and the workspace's .cursor/mcp.json. */
+export function cursorMcpServers(
+  workspace: string | undefined,
+  home: string = os.homedir()
+): CursorMcpServer[] {
+  const files = [path.join(home, '.cursor', 'mcp.json')];
+  if (workspace && path.isAbsolute(workspace)) {
+    files.push(path.join(workspace, '.cursor', 'mcp.json'));
+  }
+  const byName = new Map<string, CursorMcpServer>();
+  for (const file of files) {
+    for (const [name, entry] of Object.entries(readMcpServers(file))) {
+      const launch = entry && typeof entry === 'object' ? parseNode9Launch(entry) : null;
+      const wrapped = !!launch && isMcpWrapSubcommand(launch.subcommand);
+      const node9Self = !!launch && launch.subcommand === 'mcp-server';
+      const seen = byName.get(name);
+      // The same name in two files: wrapped only if both are.
+      byName.set(name, {
+        name,
+        wrapped: seen ? seen.wrapped && wrapped : wrapped,
+        node9Self: seen ? seen.node9Self && node9Self : node9Self,
+      });
+    }
+  }
+  return [...byName.values()];
+}
+
+/** The tool lists node9 keeps per MCP server: server name -> tool names. */
+function knownServerTools(home: string): Map<string, Set<string>> {
+  const out = new Map<string, Set<string>>();
+  try {
+    const parsed: unknown = JSON.parse(
+      fs.readFileSync(path.join(home, '.node9', 'mcp-tools.json'), 'utf-8')
+    );
+    if (!parsed || typeof parsed !== 'object') return out;
+    for (const entry of Object.values(parsed as Record<string, unknown>)) {
+      const e = entry as { name?: unknown; tools?: unknown } | null;
+      if (!e || typeof e.name !== 'string' || !Array.isArray(e.tools)) continue;
+      const names = out.get(e.name) ?? new Set<string>();
+      for (const t of e.tools) {
+        const n = typeof t === 'string' ? t : (t as { name?: unknown } | null)?.name;
+        if (typeof n === 'string') names.add(n);
+      }
+      out.set(e.name, names);
+    }
+  } catch {
+    /* no registry: no tool is matched to a server */
+  }
+  return out;
+}
+
+/**
+ * The server an `MCP:<tool>` call goes to, when exactly one of the app's
+ * servers has a tool of that name; otherwise none. Never throws.
+ */
+export function resolveCursorMcpTool(
+  tool: string,
+  workspace: string | undefined,
+  home: string = os.homedir()
+): CursorMcpServer | undefined {
+  try {
+    const servers = cursorMcpServers(workspace, home);
+    if (servers.length === 0) return undefined;
+    const tools = knownServerTools(home);
+    const matches = servers.filter((s) =>
+      s.node9Self ? tool.startsWith('node9_') : (tools.get(s.name)?.has(tool) ?? false)
+    );
+    return matches.length === 1 ? matches[0] : undefined;
+  } catch {
+    return undefined;
   }
 }

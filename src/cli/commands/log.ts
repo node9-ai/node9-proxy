@@ -77,11 +77,16 @@ import {
 } from '../../utils/hook-payload';
 import {
   CURSOR_AGENT,
+  cursorWorkspaceDir,
   isCursorPayload,
   isKnownCursorEvent,
   normalizeCursorPayload,
 } from '../../utils/cursor-payload';
-import { cursorImportRouteYields, noteNativeCursorSession } from '../../cursor-hooks';
+import {
+  cursorImportRouteYields,
+  noteNativeCursorSession,
+  resolveCursorMcpTool,
+} from '../../cursor-hooks';
 import { stripControlChars } from '../../utils/safe-text';
 
 // Patterns for common test runners
@@ -266,7 +271,15 @@ export function registerLogCommand(program: Command): void {
             agentOverride === CURSOR_AGENT ||
             isCursorPayload(payload as Record<string, unknown>)
           ) {
-            const cursor = normalizeCursorPayload(payload as Record<string, unknown>, process.env);
+            const cursorWorkspace = cursorWorkspaceDir(
+              payload as Record<string, unknown>,
+              process.env
+            );
+            const cursor = normalizeCursorPayload(
+              payload as Record<string, unknown>,
+              process.env,
+              (tool) => resolveCursorMcpTool(tool, cursorWorkspace)?.name
+            );
             // An after-run event, or a call under an event name node9 does
             // not know (review finding F2: never dropped in silence).
             const isAfter =

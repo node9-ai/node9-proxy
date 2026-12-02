@@ -267,6 +267,9 @@ const WRITE_TOOLS = new Set([
   'replace',
   'notebook_edit',
   'notebookedit',
+  // Grok Build's Delete tool: a delete in a tainted session is gated like a write.
+  'delete',
+  'delete_file',
 ]);
 
 const VERDICT_RANK = { allow: 0, review: 1, block: 2 } as const;

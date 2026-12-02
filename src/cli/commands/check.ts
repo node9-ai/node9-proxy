@@ -87,12 +87,18 @@ import {
   CURSOR_AGENT,
   CURSOR_NON_CALL_EVENTS,
   CURSOR_PERMISSION_EVENTS,
+  cursorWorkspaceDir,
   isCursorPayload,
   isKnownCursorEvent,
   normalizeCursorPayload,
   type CursorKind,
 } from '../../utils/cursor-payload';
-import { cursorImportRouteYields, noteNativeCursorSession } from '../../cursor-hooks';
+import {
+  cursorImportRouteYields,
+  noteNativeCursorSession,
+  resolveCursorMcpTool,
+  type CursorMcpServer,
+} from '../../cursor-hooks';
 import { atomicWriteSync } from '../../utils/atomic-write';
 import {
   ensureOwnDir,
@@ -769,7 +775,12 @@ export function registerCheckCommand(program: Command): void {
           // vocabulary before anything else looks at it (cursor-payload.ts).
           let cursorKind: CursorKind | undefined;
           if (agentOverride === CURSOR_AGENT || isCursorPayload(payload)) {
-            const cursor = normalizeCursorPayload(payload, process.env);
+            let mcpServer: CursorMcpServer | undefined;
+            const cursorWorkspace = cursorWorkspaceDir(payload, process.env);
+            const cursor = normalizeCursorPayload(payload, process.env, (tool) => {
+              mcpServer = resolveCursorMcpTool(tool, cursorWorkspace);
+              return mcpServer?.name;
+            });
             payload = cursor.payload as CheckPayload;
             cursorKind = cursor.kind;
             currentCursorEvent = cursor.event;
@@ -788,6 +799,10 @@ export function registerCheckCommand(program: Command): void {
             ) {
               process.exit(0);
             }
+            // An MCP call to a server node9's gateway wraps: the gateway gives
+            // that call its verdict and scans what it returns (D5), so the
+            // hook lets it through with no second row.
+            if (cursorKind === 'tool' && mcpServer?.wrapped) exitCursorAllow(cursor.event);
             // An event node9 neither checks nor records here (session start,
             // stop, the app's per-kind duplicates of preToolUse, a postToolUse
             // sent to `check`): let it through, never as "unrecognised".
