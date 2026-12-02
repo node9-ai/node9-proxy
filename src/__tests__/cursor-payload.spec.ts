@@ -129,6 +129,21 @@ describe('normalizeCursorPayload', () => {
     expect(normalizeCursorPayload(p, NO_ENV).payload.tool_response).toBe('not json');
   });
 
+  it('an event node9 does not know: a tool name is a call, a prompt a prompt (F2)', () => {
+    const tool = { ...cursorPreToolShell('ls'), hook_event_name: 'beforeToolRun' };
+    expect(normalizeCursorPayload(tool, NO_ENV).kind).toBe('tool');
+    expect(normalizeCursorPayload(tool, NO_ENV).payload.tool_name).toBe('Bash');
+    const claudeSpelling = { ...cursorPreToolShell('ls'), hook_event_name: 'PreToolUse' };
+    expect(normalizeCursorPayload(claudeSpelling, NO_ENV).kind).toBe('tool');
+    const missing = { ...cursorPreToolShell('ls') } as Record<string, unknown>;
+    delete missing.hook_event_name;
+    expect(normalizeCursorPayload(missing, NO_ENV).kind).toBe('tool');
+    const prompt = { ...cursorPrompt('hi'), hook_event_name: 'beforePromptSend' };
+    expect(normalizeCursorPayload(prompt, NO_ENV).kind).toBe('prompt');
+    const bare = { ...cursorStop, hook_event_name: 'somethingNew' };
+    expect(normalizeCursorPayload(bare, NO_ENV).kind).toBe('pass');
+  });
+
   it('other events pass, unchanged', () => {
     for (const p of [cursorBeforeShell('ls'), cursorStop, cursorSessionStart]) {
       const n = normalizeCursorPayload(p, NO_ENV);
@@ -219,7 +234,10 @@ describe('cursorImportRouteYields', () => {
       );
       // The entry is there, but the app has not run it yet (no restart since).
       expect(cursorImportRouteYields('preToolUse', 's1', home, 'linux')).toBe(false);
-      noteNativeCursorSession('s1', home);
+      // A note for another event (the prompt hook) does not count.
+      noteNativeCursorSession('s1', 'beforeSubmitPrompt', home);
+      expect(cursorImportRouteYields('preToolUse', 's1', home, 'linux')).toBe(false);
+      noteNativeCursorSession('s1', 'preToolUse', home);
       expect(cursorImportRouteYields('preToolUse', 's1', home, 'linux')).toBe(true);
       // Another session, or an event with no native entry: the import route checks.
       expect(cursorImportRouteYields('preToolUse', 's2', home, 'linux')).toBe(false);

@@ -179,9 +179,13 @@ describe('Cursor through the imported Claude Code hooks (no flag)', () => {
     // reads its hook files when it starts), so the imported call still checks.
     const unseen = run('check', inWorkspace(cursorPreToolShell('rm -rf ~')), home);
     expect(unseen.status).toBe(2);
-    // Once the native hook has run in this session (its prompt hook runs
-    // before any tool call), the imported call steps aside.
+    // The native PROMPT hook running says nothing about the native preToolUse
+    // entry (it may have been added after the app started): still checked.
     run('check', inWorkspace(cursorPrompt('hello')), home, ['--agent', 'cursor']);
+    expect(run('check', inWorkspace(cursorPreToolShell('rm -rf ~')), home).status).toBe(2);
+    // Once the native preToolUse hook has run in this session, the imported
+    // call for that event steps aside.
+    run('check', inWorkspace(cursorPreToolShell('ls')), home, ['--agent', 'cursor']);
     const before = auditRows(home).length;
     const r = run('check', inWorkspace(cursorPreToolShell('rm -rf ~')), home);
     expect(r.status).toBe(0);
@@ -251,6 +255,63 @@ describe('Cursor through node9 native entries (--agent cursor)', () => {
   });
 });
 
+describe('review findings F1, F2: no Cursor call passes unchecked', () => {
+  const native = ['--agent', 'cursor'];
+  /** A preToolUse cut off before its event name, as a half-sent payload. */
+  function cutBeforeEvent(): string {
+    const text = JSON.stringify(inWorkspace(cursorPreToolShell('rm -rf ~')));
+    return text.slice(0, text.indexOf('"tool_use_id"') + 30);
+  }
+  function runRaw(raw: string, args: string[]): RunResult {
+    const r = spawnSync(process.execPath, [CLI, 'check', ...args], {
+      input: raw,
+      encoding: 'utf-8',
+      timeout: 60000,
+      cwd: home,
+      env: {
+        ...process.env,
+        HOME: home,
+        USERPROFILE: home,
+        NODE9_NO_AUTO_DAEMON: '1',
+        NODE9_TESTING: '1',
+        NODE9_NO_TELEMETRY: '1',
+      },
+    });
+    expect(r.error).toBeUndefined();
+    return { status: r.status, stdout: r.stdout ?? '', stderr: r.stderr ?? '' };
+  }
+
+  it('F1: native route, block policy: a payload cut before its event name is stopped', () => {
+    makeHome({ mode: 'standard', onHookError: 'block' });
+    const r = runRaw(cutBeforeEvent(), native);
+    expect(r.status).toBe(0);
+    expect(JSON.parse(r.stdout).permission).toBe('deny');
+  });
+
+  it('F1: native route, default policy: it is let through with an explicit allow', () => {
+    makeHome({ mode: 'standard' });
+    const r = runRaw(cutBeforeEvent(), native);
+    expect(r.status).toBe(0);
+    expect(JSON.parse(r.stdout)).toEqual({ permission: 'allow' });
+  });
+
+  it('F2: a tool call under an event name node9 does not know is checked, on both routes', () => {
+    makeHome({ mode: 'standard' });
+    for (const event of ['PreToolUse', 'beforeToolRun', '']) {
+      const p = { ...inWorkspace(cursorPreToolShell('rm -rf ~')), hook_event_name: event };
+      expect(run('check', p, home).status).toBe(2);
+      expect(JSON.parse(run('check', p, home, native).stdout).permission).toBe('deny');
+    }
+  });
+
+  it('a review is never sent to Cursor as ask (the app does not enforce it on preToolUse)', () => {
+    makeHome({ mode: 'standard', approvalTimeoutMs: 300 });
+    const r = run('check', inWorkspace(cursorPreToolShell('sudo ls')), home);
+    expect(r.stdout).not.toContain('"ask"');
+    expect(r.status).toBe(2);
+  });
+});
+
 describe('Audit mode and payloads node9 cannot read (D1)', () => {
   const unknown = { session_id: 's1', hook_event_name: 'Mystery' };
 
@@ -294,12 +355,21 @@ describe('node9 log for Cursor', () => {
         },
       })
     );
-    run('check', inWorkspace(cursorPrompt('hello')), home, ['--agent', 'cursor']);
     const post = inWorkspace(cursorPostToolShell('ls', 'a\n'));
+    // Before the native postToolUse hook has run in the session, both record.
     expect(run('log', post, home).status).toBe(0);
-    expect(auditRows(home).filter((r) => r.source === 'post-hook')).toHaveLength(0);
-    expect(run('log', post, home, ['--agent', 'cursor']).status).toBe(0);
     expect(auditRows(home).filter((r) => r.source === 'post-hook')).toHaveLength(1);
+    expect(run('log', post, home, ['--agent', 'cursor']).status).toBe(0);
+    expect(auditRows(home).filter((r) => r.source === 'post-hook')).toHaveLength(2);
+    // After it: the imported one steps aside.
+    expect(run('log', post, home).status).toBe(0);
+    expect(auditRows(home).filter((r) => r.source === 'post-hook')).toHaveLength(2);
+  });
+
+  it('a call under an event name node9 does not know is still recorded (F2)', () => {
+    const p = { ...inWorkspace(cursorPostToolShell('ls', 'a\n')), hook_event_name: 'afterToolRun' };
+    expect(run('log', p, home).status).toBe(0);
+    expect(auditRows(home).at(-1)?.agent).toBe('Cursor');
   });
 
   it('a stop event writes no row', () => {

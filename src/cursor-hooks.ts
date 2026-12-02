@@ -85,24 +85,37 @@ export function nativeCursorHookWired(
 // files when it starts, so between `node9 agents add cursor` and a restart
 // the native hook does not fire, and an imported call that stepped aside on
 // the file alone would leave the call with no check. The native hook notes
-// each session it runs in (the prompt hook runs before any tool call of a
-// turn); the imported call steps aside only for a session in that list.
+// each (session, event) it runs for; the imported call steps aside only for
+// an event the native hook has already run in this session, so the first call
+// of each kind in a session may be checked twice, and none is checked zero
+// times.
 
 const SESSIONS_DIR = 'cursor-native-sessions';
-const MAX_SESSIONS = 500;
+const MAX_SESSIONS = 1500; // three events per session
 
-function sessionFile(dir: string, sessionId: string): string {
-  return path.join(dir, createHash('sha256').update(sessionId).digest('hex').slice(0, 32));
+/** One note per (session, event): a native entry the app runs for one event
+ *  says nothing about another event's entry, which the app may not have
+ *  loaded (it was added after the app started). */
+function sessionFile(dir: string, sessionId: string, event: string): string {
+  return path.join(
+    dir,
+    createHash('sha256').update(`${sessionId}\0${event}`).digest('hex').slice(0, 32)
+  );
 }
 
-/** Note that node9's native hook ran in this session. Best-effort, never throws. */
-export function noteNativeCursorSession(sessionId: unknown, home: string = os.homedir()): void {
-  if (typeof sessionId !== 'string' || !sessionId) return;
+/** Note that node9's native hook for this event ran in this session.
+ *  Best-effort, never throws. */
+export function noteNativeCursorSession(
+  sessionId: unknown,
+  event: string,
+  home: string = os.homedir()
+): void {
+  if (typeof sessionId !== 'string' || !sessionId || !event) return;
   try {
     const dir = path.join(home, '.node9', SESSIONS_DIR);
     const own = ensureOwnDir(dir);
     if (!own) return;
-    const file = sessionFile(dir, sessionId);
+    const file = sessionFile(dir, sessionId, event);
     if (fs.existsSync(file)) return;
     // Keep the list small: drop the oldest notes once it is full.
     const names = fs.readdirSync(dir);
@@ -134,7 +147,8 @@ export function noteNativeCursorSession(sessionId: unknown, home: string = os.ho
 
 /**
  * The imported Claude Code hook steps aside for this call: node9's native
- * entry covers the event in a hook file AND has already run in this session.
+ * entry covers the event in a hook file AND has already run for this event in
+ * this session.
  * Otherwise the imported call checks, at worst a second verdict for the same
  * call, never none.
  */
@@ -147,7 +161,7 @@ export function cursorImportRouteYields(
   if (typeof sessionId !== 'string' || !sessionId) return false;
   if (!nativeCursorHookWired(event, home, platform)) return false;
   try {
-    const file = sessionFile(path.join(home, '.node9', SESSIONS_DIR), sessionId);
+    const file = sessionFile(path.join(home, '.node9', SESSIONS_DIR), sessionId, event);
     return fs.lstatSync(file).isFile();
   } catch {
     return false;

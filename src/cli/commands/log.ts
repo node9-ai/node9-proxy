@@ -75,8 +75,13 @@ import {
   agentLabelFromFlag,
   inspectablePayload,
 } from '../../utils/hook-payload';
-import { CURSOR_AGENT, isCursorPayload, normalizeCursorPayload } from '../../utils/cursor-payload';
-import { cursorImportRouteYields } from '../../cursor-hooks';
+import {
+  CURSOR_AGENT,
+  isCursorPayload,
+  isKnownCursorEvent,
+  normalizeCursorPayload,
+} from '../../utils/cursor-payload';
+import { cursorImportRouteYields, noteNativeCursorSession } from '../../cursor-hooks';
 import { stripControlChars } from '../../utils/safe-text';
 
 // Patterns for common test runners
@@ -262,7 +267,15 @@ export function registerLogCommand(program: Command): void {
             isCursorPayload(payload as Record<string, unknown>)
           ) {
             const cursor = normalizeCursorPayload(payload as Record<string, unknown>, process.env);
-            if (cursor.kind !== 'after') process.exit(0);
+            // An after-run event, or a call under an event name node9 does
+            // not know (review finding F2: never dropped in silence).
+            const isAfter =
+              cursor.kind === 'after' ||
+              (cursor.kind === 'tool' && !isKnownCursorEvent(cursor.event));
+            if (!isAfter) process.exit(0);
+            if (agentOverride === CURSOR_AGENT) {
+              noteNativeCursorSession(payload.session_id, cursor.event);
+            }
             // One row per call: the imported Claude Code hook steps aside when
             // node9's native postToolUse entry is wired (cursor-hooks.ts).
             if (
