@@ -65,6 +65,29 @@ function run(
   return { status: r.status, stdout: r.stdout ?? '', stderr: r.stderr ?? '' };
 }
 
+/** `run` with extra environment variables (test seams). */
+function runEnv(
+  sub: 'check' | 'log',
+  payload: Record<string, unknown>,
+  home: string,
+  args: string[],
+  extra: Record<string, string>
+): RunResult {
+  const saved: Record<string, string | undefined> = {};
+  for (const [k, v] of Object.entries(extra)) {
+    saved[k] = process.env[k];
+    process.env[k] = v;
+  }
+  try {
+    return run(sub, payload, home, args);
+  } finally {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+}
+
 function auditRows(home: string): Array<Record<string, unknown>> {
   const file = path.join(home, '.node9', 'audit.log');
   if (!fs.existsSync(file)) return [];
@@ -420,6 +443,17 @@ describe('a credential in the content of a file being read (R4)', () => {
     const r = run('check', inWorkspace(secretFile()), home, native);
     expect(JSON.parse(r.stdout)).toEqual({ permission: 'allow' });
     expect(auditRows(home).at(-1)?.checkedBy).toBe('observe-mode-dlp-would-block');
+  });
+
+  it('a failure in the read gate is stopped under the block policy, let through by default', () => {
+    makeHome({ mode: 'standard', onHookError: 'block' });
+    const fault = { NODE9_TEST_HOOK_FAULT: 'read-content' };
+    const stopped = runEnv('check', inWorkspace(secretFile()), home, native, fault);
+    expect(JSON.parse(stopped.stdout).permission).toBe('deny');
+    fs.rmSync(home, { recursive: true, force: true });
+    makeHome({ mode: 'standard' });
+    const allowed = runEnv('check', inWorkspace(secretFile()), home, native, fault);
+    expect(JSON.parse(allowed.stdout)).toEqual({ permission: 'allow' });
   });
 
   it('clean content: allowed, no row', () => {

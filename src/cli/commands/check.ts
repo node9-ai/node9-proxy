@@ -463,8 +463,13 @@ function failHook(
   // own per-kind events) is never stopped. An unknown or missing event is a
   // call: a payload cut off before its event name must still be stopped
   // under the block policy (review finding F1).
+  // beforeReadFile is a gate since R4 (a credential in the content stops the
+  // read): a failure there is stopped like a tool call's.
   const cursorNonCall =
-    agent === CURSOR_AGENT && typeof event === 'string' && CURSOR_NON_CALL_EVENTS.has(event);
+    agent === CURSOR_AGENT &&
+    typeof event === 'string' &&
+    CURSOR_NON_CALL_EVENTS.has(event) &&
+    event !== 'beforeReadFile';
   const isToolCall = !isPrompt && event !== 'SessionStart' && !cursorNonCall;
   const reading = readHookErrorPolicy();
   // A paused node9 checks nothing, so it has nothing to stop either.
@@ -647,6 +652,10 @@ function deliverPromptBlock(agent: string, message: string): never {
  * the read may go on; exits on a deny.
  */
 function cursorReadContentGate(payload: Record<string, unknown>, workspace?: string): void {
+  // Test seam, honoured only under NODE9_TESTING: fail where a real fault
+  // would, so the hook's fail policy is exercised on this gate too.
+  if (isTestingMode() && process.env.NODE9_TEST_HOOK_FAULT === 'read-content')
+    throw new Error('test fault: read-content');
   const content = typeof payload.content === 'string' ? payload.content : '';
   if (!content) return;
   const hit = scanArgs({ content });
@@ -847,9 +856,6 @@ export function registerCheckCommand(program: Command): void {
             // that call its verdict and scans what it returns (D5), so the
             // hook lets it through with no second row.
             if (cursorKind === 'tool' && mcpServer?.wrapped) exitCursorAllow(cursor.event);
-            // An event node9 neither checks nor records here (session start,
-            // stop, the app's per-kind duplicates of preToolUse, a postToolUse
-            // sent to `check`): let it through, never as "unrecognised".
             // R4: the app hands node9 the file's content before the model
             // sees it. A credential in it: Standard and up deny the read, Audit
             // records it (decision D3). Only the path is recorded, never the
@@ -857,6 +863,9 @@ export function registerCheckCommand(program: Command): void {
             if (cursor.event === 'beforeReadFile' && cursorNativeRoute) {
               cursorReadContentGate(payload as Record<string, unknown>, cursorWorkspace);
             }
+            // An event node9 neither checks nor records here (session start,
+            // stop, the app's per-kind duplicates of preToolUse, a postToolUse
+            // sent to `check`): let it through, never as "unrecognised".
             if (cursorKind === 'pass' || cursorKind === 'after') {
               // An event name node9 does not know is always noted: an app
               // update that renames an event shows up here, not in silence.

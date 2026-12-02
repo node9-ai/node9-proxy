@@ -156,11 +156,33 @@ describe('node9 doctor — agent hooks section', () => {
     expect(output).toMatch(/node9 agents add cursor/);
   });
 
-  it('passes Cursor once its native hooks are wired', () => {
-    const home = path.join(tmpBase, 'cursor-hooks');
+  it('warns when Cursor was wired by 2.80.x: the newer hooks are missing', () => {
+    const home = path.join(tmpBase, 'cursor-old-wiring');
+    const entry = (sub: string) => [{ command: `node9 ${sub} --agent cursor` }];
     writeJson(path.join(home, '.cursor', 'hooks.json'), {
       version: 1,
-      hooks: { preToolUse: [{ command: 'node9 check --agent cursor' }] },
+      hooks: {
+        preToolUse: entry('check'),
+        beforeSubmitPrompt: entry('check'),
+        postToolUse: entry('log'),
+      },
+    });
+    const { output } = runDoctor(home);
+    expect(output).toMatch(/Cursor: hooks wired, but not stop, beforeReadFile/);
+  });
+
+  it('passes Cursor once its native hooks are wired', () => {
+    const home = path.join(tmpBase, 'cursor-hooks');
+    const entry = (sub: string) => [{ command: `node9 ${sub} --agent cursor` }];
+    writeJson(path.join(home, '.cursor', 'hooks.json'), {
+      version: 1,
+      hooks: {
+        preToolUse: entry('check'),
+        beforeSubmitPrompt: entry('check'),
+        postToolUse: entry('log'),
+        stop: entry('log'),
+        beforeReadFile: entry('check'),
+      },
     });
     const { output } = runDoctor(home);
     expect(output).toMatch(/Cursor.*preToolUse hook active/);
