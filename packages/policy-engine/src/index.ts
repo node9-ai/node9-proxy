@@ -30,6 +30,7 @@ export {
   AGENT_INSTRUCTION_FILES,
   AGENT_INSTRUCTION_DIRS,
   isAgentInstructionPath,
+  isAgentMemoryPath,
   isInside,
   isPublicSshMaterial,
   PUBLIC_SSH_NAME_SOURCE,

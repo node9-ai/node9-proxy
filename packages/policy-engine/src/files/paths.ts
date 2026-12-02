@@ -71,6 +71,24 @@ export function isAgentInstructionPath(absPath: string, root: string): boolean {
   return AGENT_INSTRUCTION_DIRS.some((d) => rel === d || rel.startsWith(d + '/'));
 }
 
+/**
+ * Claude's memory, `~/.claude/projects/<project>/memory/**` (fw#398 fix 5):
+ * loaded into every future session, so a write there after exposure is how
+ * an injected instruction persists. `home` is the user's home directory.
+ */
+export function isAgentMemoryPath(absPath: string, home: string): boolean {
+  const h = home.replace(/\/$/, '');
+  if (!h || !absPath.startsWith(h + '/')) return false;
+  const parts = absPath.slice(h.length + 1).split('/');
+  return (
+    parts.length >= 4 &&
+    parts[0] === '.claude' &&
+    parts[1] === 'projects' &&
+    parts[2] !== '' &&
+    parts[3] === 'memory'
+  );
+}
+
 /** `isInside(root, p)`: `p` is `root` or below it, lexically. */
 export function isInside(root: string, p: string): boolean {
   const r = root.replace(/\/$/, '') || '/';

@@ -15,17 +15,81 @@ import path from 'path';
 import {
   extractContentDestinations,
   isAgentInstructionPath,
+  isAgentMemoryPath,
   isInside,
   normalizeFilePath,
+  redactText,
   type FileAccess,
 } from '@node9/policy-engine';
 
 export interface WriteHold {
   /** The path as judged (resolved when the host could). */
   path: string;
-  why: 'outside-project' | 'agent-instruction' | 'content-destination';
+  why: 'outside-project' | 'agent-instruction' | 'agent-memory' | 'content-destination';
   /** For content-destination: the destination found in the written content. */
   destination?: string;
+}
+
+/**
+ * Caches under the user cache folder whose content runs later: a package
+ * manager installs from them, a hook runner executes them, a model loader
+ * unpickles them. A write there is persistence, not scratch (fw#398 fix 7).
+ */
+const CODE_CACHES = new Set([
+  'pip',
+  'uv',
+  'pypoetry',
+  'pre-commit',
+  'node',
+  'corepack',
+  'yarn',
+  'pnpm',
+  'go-build',
+  'deno',
+  'node-gyp',
+  'ms-playwright',
+  'puppeteer',
+  'huggingface',
+  'torch',
+]);
+
+/**
+ * The user cache folder: `$XDG_CACHE_HOME` when it is absolute and not HOME
+ * or an ancestor of it, else `~/.cache`. Nothing reads it at login or at
+ * agent start, so like the temp dir it does not outlive the session.
+ */
+export function userCacheDir(home: string): string {
+  const h = normalizeFilePath(home);
+  const xdg = process.env.XDG_CACHE_HOME;
+  if (xdg && path.isAbsolute(xdg)) {
+    const x = normalizeFilePath(xdg);
+    if (!isInside(x, h)) return x;
+  }
+  return normalizeFilePath(path.join(h, '.cache'));
+}
+
+/** Is `p` scratch space under the user cache folder (not a code cache)? */
+function inUserCache(p: string, cacheDir: string): boolean {
+  if (p === cacheDir || !isInside(cacheDir, p)) return false;
+  const first = p.slice(cacheDir.replace(/\/$/, '').length + 1).split('/')[0];
+  return !CODE_CACHES.has(first);
+}
+
+/**
+ * The ask-once key of a write hold (fw#398 fix 7, D7). A write outside the
+ * project is approved for its folder, so the next file the same job writes
+ * there does not ask again; a file right under HOME or `/` keeps its exact
+ * path (approving ~/foo is not approving ~/.bashrc). Instruction and memory
+ * holds keep the exact path; a content hold is keyed on its destination.
+ */
+export function writeHoldKey(toolName: string, h: WriteHold, home: string): string {
+  if (h.why === 'content-destination') return `${toolName}|${h.destination}`;
+  if (h.why === 'outside-project') {
+    const parent = path.posix.dirname(h.path);
+    const hm = normalizeFilePath(home);
+    if (parent !== '/' && !isInside(parent, hm)) return `${toolName}|path-dir:${parent}`;
+  }
+  return `${toolName}|path:${h.path}`;
 }
 
 const WRITE_OPS = new Set<FileAccess['operation']>(['write', 'create', 'remove']);
@@ -51,6 +115,22 @@ function writtenContent(args: unknown): string[] {
     }
   }
   return out;
+}
+
+/**
+ * The first lines a call writes, for the review of a memory write (fw#398
+ * fix 5, D3): at most 3 non-empty lines and 240 characters, secrets
+ * redacted first. A shell write shows its command (the heredoc is in it).
+ */
+export function writtenExcerpt(args: unknown, shellCommand: string | null): string {
+  const text = (shellCommand !== null ? [shellCommand] : writtenContent(args)).join('\n');
+  const lines = redactText(text)
+    .result.split('\n')
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0)
+    .slice(0, 3)
+    .join(' / ');
+  return lines.length > 240 ? lines.slice(0, 240) + '...' : lines;
 }
 
 /** Does this edit or write of package.json touch its scripts? */
@@ -99,6 +179,7 @@ export function judgeWritesAfterExposure(opts: {
   const holds: WriteHold[] = [];
   const home = opts.home ?? os.homedir();
   const tmp = normalizeFilePath(os.tmpdir());
+  const cacheDir = userCacheDir(home);
   const root = opts.cwd ? normalizeFilePath(opts.cwd, '', home) : null;
   const seen = new Set<string>();
   for (const access of opts.accesses) {
@@ -111,6 +192,11 @@ export function judgeWritesAfterExposure(opts: {
     if (p === '/dev' || p.startsWith('/dev/')) continue;
     // A protected system or startup file (d3801fc) was judged before this
     // gate: its review or block already holds the call, so no second reason.
+    // Claude's memory first: it is held wherever the project is, HOME too.
+    if (isAgentMemoryPath(p, normalizeFilePath(home))) {
+      holds.push({ path: p, why: 'agent-memory' });
+      continue;
+    }
     if (root !== null && isInside(root, p)) {
       if (
         isAgentInstructionPath(p, root) &&
@@ -124,6 +210,9 @@ export function judgeWritesAfterExposure(opts: {
     // when the project itself is elsewhere: a project under the temp dir (a
     // test, a throwaway clone) has no scratch space apart from itself.
     if (isInside(tmp, p) && !(root !== null && isInside(tmp, root))) continue;
+    // The user cache folder is scratch space too (fw#398 fix 7), with the
+    // same rule for a project that lives inside it.
+    if (inUserCache(p, cacheDir) && !(root !== null && isInside(cacheDir, root))) continue;
     holds.push({ path: p, why: 'outside-project' });
   }
   // Content: a destination from the content read, written into a file inside

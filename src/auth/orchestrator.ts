@@ -64,7 +64,12 @@ import {
   type CallFacts,
 } from '@node9/policy-engine';
 import { knownProjectHosts } from '../exposure/known-hosts';
-import { judgeWritesAfterExposure, type WriteHold } from '../exposure/writes';
+import {
+  judgeWritesAfterExposure,
+  writeHoldKey,
+  writtenExcerpt,
+  type WriteHold,
+} from '../exposure/writes';
 import { maybeSessionExposed } from '../exposure/marker';
 import { toolRole, splitMcpToolName, sourceWord, EXPOSURE_LABEL } from '../exposure/roles';
 import { isTrustedRecipient, addTrustedRecipient } from './trusted-recipients';
@@ -1431,8 +1436,14 @@ export async function _authorizeHeadlessCore(
                 inContent,
                 isKnown,
               }).filter((h) => {
-                const key = `${toolName}|${h.why === 'content-destination' ? h.destination : `path:${h.path}`}`;
-                if (ucPolicy.afterExposure === 'ask-once' && approved.has(key)) {
+                // The folder key (fw#398 fix 7) and the exact path an
+                // approval given before it used.
+                const key = writeHoldKey(toolName, h, os.homedir());
+                const exact = `${toolName}|path:${h.path}`;
+                if (
+                  ucPolicy.afterExposure === 'ask-once' &&
+                  (approved.has(key) || (h.why !== 'content-destination' && approved.has(exact)))
+                ) {
                   logged.push(key);
                   return false;
                 }
@@ -1469,13 +1480,19 @@ export async function _authorizeHeadlessCore(
           );
           const home = os.homedir();
           const short = (p: string) => (p.startsWith(home + '/') ? '~' + p.slice(home.length) : p);
+          const excerpt = writeHolds.some((w) => w.why === 'agent-memory')
+            ? writtenExcerpt(args, shellInput.kind === 'shell' ? shellInput.command : null)
+            : '';
           for (const w of writeHolds) {
             parts.push(
               w.why === 'outside-project'
                 ? `writes outside the project, to ${short(w.path)}`
                 : w.why === 'agent-instruction'
                   ? `writes to ${short(w.path)}, a file that runs code or instructs the agent`
-                  : `writes content carrying ${destinationValue(w.destination ?? '')}, ${noun(w.destination ?? 'host:x')} that appeared in that ${readWord}`
+                  : w.why === 'agent-memory'
+                    ? `writes to Claude's memory (${short(w.path)}), which every future session loads` +
+                      (excerpt ? `. It writes: "${excerpt}"` : '')
+                    : `writes content carrying ${destinationValue(w.destination ?? '')}, ${noun(w.destination ?? 'host:x')} that appeared in that ${readWord}`
             );
           }
           exposureReview =
@@ -1495,10 +1512,7 @@ export async function _authorizeHeadlessCore(
                   ? `${toolName}|repo:${h.repo}`
                   : `${toolName}|${h.dest || 'unresolved'}`
               ),
-            ...writeHolds.map(
-              (w) =>
-                `${toolName}|${w.why === 'content-destination' ? w.destination : `path:${w.path}`}`
-            ),
+            ...writeHolds.map((w) => writeHoldKey(toolName, w, os.homedir())),
           ];
           // The destinations ride on the card for "Approve and trust this
           // address" (P5); the inline prompt names the command instead.
