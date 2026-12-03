@@ -52,17 +52,19 @@ describe('VS Code Copilot agent tools get the verdict of the same action under C
     expect(await verdict('Read', { filePath: env, startLine: 1, endLine: 30 })).toBe(expected);
   });
 
+  // A write to .env is held on every platform (a write to ~/.bashrc is not
+  // a startup file on Windows, so it could not show the mapping there).
   it('create_file with filePath writes the file it names', async () => {
-    const expected = await verdict('Write', { file_path: bashrc, content: 'x' });
+    const expected = await verdict('Write', { file_path: env, content: 'x' });
     expect(expected).not.toBe('allow');
-    expect(await verdict('create_file', { filePath: bashrc, content: 'x' })).toBe(expected);
+    expect(await verdict('create_file', { filePath: env, content: 'x' })).toBe(expected);
   });
 
   it('replace_string_in_file with filePath edits the file it names', async () => {
-    const expected = await verdict('Edit', { file_path: bashrc, old_string: 'a', new_string: 'b' });
+    const expected = await verdict('Edit', { file_path: env, old_string: 'a', new_string: 'b' });
     expect(expected).not.toBe('allow');
     expect(
-      await verdict('replace_string_in_file', { filePath: bashrc, oldString: 'a', newString: 'b' })
+      await verdict('replace_string_in_file', { filePath: env, oldString: 'a', newString: 'b' })
     ).toBe(expected);
   });
 
