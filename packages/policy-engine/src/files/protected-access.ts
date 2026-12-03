@@ -89,14 +89,18 @@ export function fileToolOperation(tool: string, args: unknown): FileAccess['oper
 
 /** Patch headers that name a file: `*** Add File: p`, `*** Update File: p`,
  *  `*** Delete File: p`, and a rename's `*** Move to: p`. */
-const PATCH_HEADER = /^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+?)\s*$/;
+// The rest of the line is taken whole and trimmed in code: a lazy group
+// before `\s*$` is polynomial on a long run of spaces (CodeQL
+// js/polynomial-redos).
+const PATCH_HEADER = /^\*\*\* (?:Add File|Update File|Delete File|Move to): (.*)$/;
 
 /** The files a patch in the apply_patch format names, each once. */
 export function patchPaths(patch: string): string[] {
   const out = new Set<string>();
   for (const line of patch.split(/\r?\n/)) {
     const m = PATCH_HEADER.exec(line);
-    if (m?.[1]) out.add(m[1]);
+    const p = m?.[1]?.trimEnd();
+    if (p) out.add(p);
   }
   return [...out];
 }

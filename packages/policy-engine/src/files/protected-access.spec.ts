@@ -342,6 +342,15 @@ describe('apply_patch (VS Code Copilot agent, captured 2026-12-03)', () => {
     ).toEqual(['/w/a.txt']);
   });
 
+  it('trailing spaces are trimmed, and a long run of them stays linear', () => {
+    expect(patchPaths('*** Update File: /w/a.txt   \n')).toEqual(['/w/a.txt']);
+    expect(patchPaths('*** Move to: ' + ' '.repeat(5) + '\n')).toEqual([]);
+    const hostile = '*** Move to: a' + ' '.repeat(200_000) + 'b'.repeat(1);
+    const t0 = performance.now();
+    patchPaths(hostile + '\n' + hostile);
+    expect(performance.now() - t0).toBeLessThan(500);
+  });
+
   it('an apply_patch with no input text is no file operation', () => {
     expect(fileToolOperation('apply_patch', { patch: 1 })).toBeNull();
   });
