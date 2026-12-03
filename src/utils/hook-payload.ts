@@ -240,6 +240,17 @@ export function canonicalToolName(name: string): string {
     // Antigravity (agy) — shell tool renamed from Gemini's run_shell_command
     case 'run_command':
       return 'Bash';
+    // VS Code's Copilot agent (captured live 2026-12-03, docs roadmap/active/
+    // vscode-copilot-tools-design.md). It sends `Read` already in Claude's
+    // name; its patch tool `apply_patch` has no Claude twin and is read as
+    // a patch (policy-engine files/protected-access.ts, patchPaths).
+    case 'run_in_terminal':
+      return 'Bash';
+    case 'create_file':
+      return 'Write';
+    case 'replace_string_in_file':
+    case 'insert_edit_into_file':
+      return 'Edit';
     default:
       return name;
   }
@@ -285,6 +296,27 @@ export function agentLabelFromFlag(flag: unknown): string | undefined {
   }
 }
 
+/** VS Code's Copilot agent file tools: the path arrives as `filePath`.
+ *  `Read` and `create_file` were captured live; the edit tools are VS Code's
+ *  single-file edits, given `file_path` the same way so no rule misses them. */
+const VSCODE_FILE_TOOLS = new Set([
+  'Read',
+  'Write',
+  'Edit',
+  'create_file',
+  'replace_string_in_file',
+  'insert_edit_into_file',
+]);
+
+/** Claude's `file_path` beside VS Code's `filePath` (which stays, for the
+ *  audit log). A payload that already has `file_path` is left as it is. */
+function withFilePath(input: unknown): unknown {
+  if (typeof input !== 'object' || input === null || Array.isArray(input)) return input;
+  const args = input as Record<string, unknown>;
+  if (typeof args.filePath !== 'string' || args.file_path !== undefined) return input;
+  return { ...args, file_path: args.filePath };
+}
+
 /**
  * Translate agent-native tool arguments to the canonical Claude shape.
  *
@@ -299,9 +331,11 @@ export function agentLabelFromFlag(flag: unknown): string | undefined {
  * Agy-specific metadata fields (`toolAction`, `toolSummary`,
  * `WaitMsBeforeAsync`, …) are preserved as-is so they stay visible in
  * the audit log. (GitHub Copilot CLI needs no mapping — its `bash` tool
- * args are already `{ command, description }`.)
+ * args are already `{ command, description }`; VS Code's Copilot agent sends
+ * `filePath`, see withFilePath.)
  */
 export function canonicalToolInput(rawToolName: string, input: unknown): unknown {
+  if (VSCODE_FILE_TOOLS.has(rawToolName)) return withFilePath(input);
   if (rawToolName !== 'run_command') return input;
   if (typeof input !== 'object' || input === null || Array.isArray(input)) return input;
 

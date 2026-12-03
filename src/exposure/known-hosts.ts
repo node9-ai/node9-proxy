@@ -81,6 +81,27 @@ export function knownProjectHosts(dir: string | undefined): KnownProjectHosts {
   return out;
 }
 
+/**
+ * The project's known hosts plus the git remotes of the folder a command
+ * opens with `cd` (fw#398 fix 1): hosts and repositories only. The folder's
+ * registries are not added (a fresh `package.json` there would make a publish
+ * known), and remote NAMES stay the hook's own (`git push <name>` resolves in
+ * the hook's repository; a push after a `cd` is unresolved anyway). The
+ * caller decides whether the folder's remotes can be trusted.
+ */
+export function withCdRemotes(base: KnownProjectHosts, cdDir: string): KnownProjectHosts {
+  const out: KnownProjectHosts = {
+    hosts: new Set(base.hosts),
+    repos: new Set(base.repos),
+    remotes: base.remotes,
+  };
+  for (const r of readGitRemotes(cdDir)) {
+    for (const h of r.hosts) out.hosts.add(h);
+    for (const repo of r.repos) out.repos.add(repo);
+  }
+  return out;
+}
+
 export function _resetKnownHostsCache(): void {
   cache.clear();
 }

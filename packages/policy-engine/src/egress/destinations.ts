@@ -47,6 +47,8 @@ import type { Destination } from './index';
  */
 export const DESTINATION_ARGS: ReadonlyMap<string, readonly string[]> = new Map([
   ['webfetch', ['url']],
+  // VS Code's Copilot agent (captured live 2026-12-03): every URL it fetches.
+  ['fetch_webpage', ['urls[]']],
   ['fetch', ['url', 'uri']],
   ['navigate', ['url']],
   ['preview_start', ['url']],

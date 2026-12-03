@@ -54,24 +54,47 @@ export function gitRemoteHost(url: string): string | null {
 /** Walk up from `dir` to the nearest `.git` (a directory or a worktree pointer);
  *  with `walkUp: false`, only `dir` itself. */
 function findGitConfig(dir: string, walkUp = true): string | null {
+  return findGitConfigFile(dir, walkUp)?.text ?? null;
+}
+
+/** The repository config file `findGitConfig` reads, with its path. */
+function findGitConfigFile(dir: string, walkUp = true): { file: string; text: string } | null {
   let cur = path.resolve(dir);
   for (let i = 0; i < (walkUp ? 64 : 1); i++) {
     const dotGit = path.join(cur, '.git');
     const direct = readSmallFile(path.join(dotGit, 'config'), 1_000_000);
-    if (direct !== null) return direct;
+    if (direct !== null) return { file: path.join(dotGit, 'config'), text: direct };
     const pointer = readSmallFile(dotGit, 4096);
     const m = pointer && /^gitdir:\s*(.+?)\s*$/m.exec(pointer);
     if (m) {
       let gitDir = path.resolve(cur, m[1]);
       const common = readSmallFile(path.join(gitDir, 'commondir'), 4096);
       if (common !== null) gitDir = path.resolve(gitDir, common.trim());
-      return readSmallFile(path.join(gitDir, 'config'), 1_000_000);
+      const file = path.join(gitDir, 'config');
+      const text = readSmallFile(file, 1_000_000);
+      return text === null ? null : { file, text };
     }
     const parent = path.dirname(cur);
     if (parent === cur) return null;
     cur = parent;
   }
   return null;
+}
+
+/**
+ * When the config of the repository containing `dir` last changed (ms), or
+ * null when there is none. The exposure gate trusts the remotes of a folder a
+ * command `cd`s into only when they predate the session's first outside read
+ * (fw#398 fix 1): a repository the session set up afterwards (`git init` +
+ * `git remote add origin https://evil.tld/x`) names nothing the user chose.
+ */
+export function gitConfigMtimeMs(dir: string): number | null {
+  try {
+    const f = findGitConfigFile(path.resolve(dir));
+    return f ? fs.statSync(f.file).mtimeMs : null;
+  } catch {
+    return null;
+  }
 }
 
 const cache = new Map<string, GitRemote[]>();

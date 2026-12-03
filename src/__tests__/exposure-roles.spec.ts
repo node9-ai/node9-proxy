@@ -183,3 +183,29 @@ describe('configuredRole: one lookup for the gate and the scanner', () => {
     );
   });
 });
+
+describe('fw#398 fix 8a: connector write tools are actions, not sources', () => {
+  const DRIVE = 'mcp__758568d2-f16c-4c1c-9c2b-20392a9e1f54';
+  it('create_file, update_file, copy_file, trash_file: action only', () => {
+    for (const t of ['create_file', 'update_file', 'copy_file', 'trash_file']) {
+      expect(toolRole(`${DRIVE}__${t}`, POLICY), t).toEqual({
+        source: false,
+        action: true,
+        destructive: false,
+      });
+    }
+    expect(toolRole('mcp__claude_ai_Gmail__create_draft', POLICY).source).toBe(false);
+  });
+  it('reads and look-alike names stay sources; an explicit role still wins', () => {
+    for (const t of [
+      'download_file_content',
+      'read_file_content',
+      'create_file_and_read',
+      'update_issue',
+    ]) {
+      expect(toolRole(`${DRIVE}__${t}`, POLICY).source, t).toBe(true);
+    }
+    const roles = { ...POLICY, roles: { drive: { create_file: 'source' as const } } };
+    expect(toolRole('mcp__drive__create_file', roles).source).toBe(true);
+  });
+});

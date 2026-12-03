@@ -1222,9 +1222,31 @@ function pipInstall(
     pushPy(out, manager, operands(words, v + 1, PIP_VALUE_FLAGS));
 }
 
-// Only a simple call, optionally preceded by literal `cd ... &&` steps, can
-// prove which local tree will be used. Other shell structures still extract
-// every package, but must not take the local-only shortcut.
+// Commands that cannot change which copy of a package runs: they write
+// nothing and install nothing (fw#398 fix 6). git only with these verbs.
+const CONTEXT_NEUTRAL = new Set([
+  'echo',
+  'printf',
+  'true',
+  'false',
+  ':',
+  'ls',
+  'cat',
+  'pwd',
+  'head',
+  'tail',
+  'wc',
+  'grep',
+]);
+const GIT_READ_VERBS = new Set(['status', 'diff', 'log', 'show']);
+
+// Only calls preceded by literal `cd ... &&` steps and by commands that
+// cannot change node_modules can prove which local tree will be used. A
+// statement list (`;`, newline, `&&`, `||`) keeps the context across
+// read-only commands and other local runs (fw#398 fix 6); an install, a
+// removal, a redirect, an unknown executable or a pipeline ends it. Other
+// shell structures still extract every package, but must not take the
+// local-only shortcut.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function localContexts(file: any): Map<number, string[]> {
   const contexts = new Map<number, string[]>();
@@ -1233,6 +1255,8 @@ function localContexts(file: any): Map<number, string[]> {
   const sample = parseShared('cd . && true');
   if (typeof sample === 'symbol') return contexts;
   const andOp = sample.Stmts[0].Cmd.Op;
+  const orSample = parseShared('false || true');
+  const orOp = typeof orSample === 'symbol' ? null : orSample.Stmts[0].Cmd.Op;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   function visit(stmt: any, steps: string[], depth = 0): string[] | null {
     if (depth > 64) return null;
@@ -1242,6 +1266,13 @@ function localContexts(file: any): Map<number, string[]> {
     if (kind === 'BinaryCmd' && cmd.Op === andOp) {
       const next = visit(cmd.X, steps, depth + 1);
       return next === null ? null : visit(cmd.Y, next, depth + 1);
+    }
+    // `a || b`: b runs where a left the shell only when a failed, so a
+    // directory change on the left leaves the right side unknown.
+    if (kind === 'BinaryCmd' && orOp !== null && cmd.Op === orOp) {
+      const left = visit(cmd.X, steps, depth + 1);
+      if (left === null || left.length !== steps.length) return null;
+      return visit(cmd.Y, steps, depth + 1);
     }
     if (kind !== 'CallExpr' || cmd.Assigns?.length) return null;
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -1254,6 +1285,14 @@ function localContexts(file: any): Map<number, string[]> {
       !/^[-~]/.test(words[1])
     )
       return [...steps, words[1]];
+    if (typeof words[0] === 'string' && CONTEXT_NEUTRAL.has(words[0])) return steps;
+    if (
+      words[0] === 'git' &&
+      typeof words[1] === 'string' &&
+      GIT_READ_VERBS.has(words[1]) &&
+      !words.some((w: string | null) => w === null)
+    )
+      return steps;
     if (!['npx', 'npm', 'bunx', 'bun'].includes(words[0])) return null;
     // Context-changing flags, wrappers and expansions cannot prove locality.
     if (
@@ -1267,10 +1306,25 @@ function localContexts(file: any): Map<number, string[]> {
     )
       return null;
     contexts.set(cmd.pos, steps);
-    // An arbitrary executable can mutate node_modules before the next call.
-    return null;
+    // A local run (`npx x`, `bunx x`, `npm exec x`, `bun x x`) is judged by
+    // the same check on its own; anything else npm or bun does (install,
+    // update, rebuild) can change node_modules before the next call.
+    const verb = words[1];
+    const localRun =
+      words[0] === 'npx' ||
+      words[0] === 'bunx' ||
+      (words[0] === 'npm' && (verb === 'exec' || verb === 'x')) ||
+      (words[0] === 'bun' && verb === 'x');
+    return localRun ? steps : null;
   }
-  if (file.Stmts?.length === 1) visit(file.Stmts[0], []);
+  let steps: string[] | null = [];
+  for (const stmt of file.Stmts ?? []) {
+    if (steps === null) break;
+    const next: string[] | null = visit(stmt, steps);
+    // A `cd` that ends a statement (`cd app; npx x`): when it fails the
+    // rest runs elsewhere, so the context is unknown from here on.
+    steps = next !== null && next.length !== steps.length ? null : next;
+  }
   return contexts;
 }
 

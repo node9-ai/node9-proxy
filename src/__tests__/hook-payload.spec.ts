@@ -229,6 +229,48 @@ describe('canonicalToolInput', () => {
   });
 });
 
+describe('VS Code Copilot agent (captured live 2026-12-03)', () => {
+  it('names its terminal and create tools in Claude vocabulary', () => {
+    expect(canonicalToolName('run_in_terminal')).toBe('Bash');
+    expect(canonicalToolName('create_file')).toBe('Write');
+    expect(canonicalToolName('Read')).toBe('Read');
+    expect(canonicalToolName('apply_patch')).toBe('apply_patch');
+    expect(canonicalToolName('mcp__x__create_file')).toBe('mcp__x__create_file');
+  });
+
+  it('adds file_path beside filePath for its file tools, and keeps filePath', () => {
+    expect(canonicalToolInput('Read', { filePath: '/w/.env', startLine: 1, endLine: 30 })).toEqual({
+      filePath: '/w/.env',
+      file_path: '/w/.env',
+      startLine: 1,
+      endLine: 30,
+    });
+    expect(canonicalToolInput('create_file', { filePath: '/w/n.txt', content: 'x' })).toEqual({
+      filePath: '/w/n.txt',
+      file_path: '/w/n.txt',
+      content: 'x',
+    });
+  });
+
+  it('its single-file edit tools are edits of the file filePath names', () => {
+    expect(canonicalToolName('replace_string_in_file')).toBe('Edit');
+    expect(canonicalToolName('insert_edit_into_file')).toBe('Edit');
+    for (const tool of ['Edit', 'Write', 'replace_string_in_file', 'insert_edit_into_file']) {
+      expect(
+        canonicalToolInput(tool, { filePath: '/h/.bashrc', oldString: 'a', newString: 'b' }),
+        tool
+      ).toMatchObject({ file_path: '/h/.bashrc' });
+    }
+  });
+
+  it('never overwrites a file_path the payload already has, nor touches other tools', () => {
+    const both = { filePath: '/a', file_path: '/b' };
+    expect(canonicalToolInput('Read', both)).toBe(both);
+    const other = { filePath: '/a' };
+    expect(canonicalToolInput('mcp__x__read', other)).toBe(other);
+  });
+});
+
 describe('agentLabelFromFlag', () => {
   it('maps antigravity (any case) and agy alias to Antigravity', () => {
     expect(agentLabelFromFlag('antigravity')).toBe('Antigravity');

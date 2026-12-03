@@ -85,6 +85,7 @@ const BUILTIN_SOURCES = new Set([
   'webfetch',
   'websearch',
   'web_fetch',
+  'fetch_webpage',
   'web_search',
   'fetch',
   'navigate',
@@ -98,6 +99,32 @@ const BUILTIN_SOURCES = new Set([
   // server's own tools: an email read as a resource is still an email.
   'readmcpresourcetool',
   'listmcpresourcestool',
+]);
+
+/**
+ * Connector tools that write and return only what was written or its
+ * metadata (fw#398 fix 8a): an action, not a source. Exact bare names,
+ * lower-cased, no prefix match: a tool that returns content others wrote
+ * (`update_issue` returning the thread) stays a source.
+ */
+const ACTION_ONLY_TOOLS = new Set([
+  'create_file',
+  'update_file',
+  'copy_file',
+  'trash_file',
+  'share_file',
+  'create_draft',
+  'update_draft',
+  'delete_draft',
+  'create_label',
+  'update_label',
+  'delete_label',
+  'label_message',
+  'label_thread',
+  'unlabel_message',
+  'unlabel_thread',
+  'trash_message',
+  'trash_thread',
 ]);
 
 const MCP_RE = /^mcp__([^_](?:[^_]|_(?!_))*?)__(.+)$/i;
@@ -143,10 +170,12 @@ export function toolRole(toolName: string, policy: Config['policy']['untrustedCo
     if (AGENT_INTERNAL_PREFIXES.some((p) => serverLower.startsWith(p)))
       return { source: false, action: false };
     if (BUILTIN_SOURCES.has(bare)) return { source: true, action: false };
+    const ann = resolveToolAnnotations(mcp.server, mcp.bare);
+    if (ACTION_ONLY_TOOLS.has(bare))
+      return { source: false, action: true, destructive: ann?.destructiveHint === true };
     // Annotations add caution only (P2 decision 9.1): a declared
     // destructiveHint makes the call destructive; readOnlyHint or
     // openWorldHint:false never relax by themselves.
-    const ann = resolveToolAnnotations(mcp.server, mcp.bare);
     return { source: true, action: true, destructive: ann?.destructiveHint === true };
   }
   return { source: BUILTIN_SOURCES.has(bare), action: false };

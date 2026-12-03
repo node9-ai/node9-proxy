@@ -867,6 +867,15 @@ export const LONG_OUTPUT_THRESHOLD_BYTES = 100 * 1024;
 // count. A deeper path is no longer a home delete (a worktree's node_modules
 // by absolute path was). Histories scanned under v45 re-read.
 export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v46';
+// 2026-12-03, hash bumped with NO version bump (VS Code Copilot agent tools):
+// files/protected-access.ts reads the files an `apply_patch` call names from
+// its `input` patch text, and egress/destinations.ts lists fetch_webpage. The
+// extractor's input from Claude Code and Codex history is unchanged: Claude
+// transcripts have no apply_patch, and 0 Codex function_call rows named it
+// across the founder's sessions (checked 2026-12-03). The host-side
+// canonicalToolInput (node9-proxy hook-payload.ts) now adds `file_path` to a
+// Copilot `Read {filePath}` row, so a scanned Copilot history can gain a file
+// finding on rows it reads from now on; rows read before are not re-read.
 
 // 2026-11-08, hash bumped with NO version bump (node9Firewall#451): dlp/index.ts
 // gained the Inline Secret Assignment pattern. argumentsOnly, which scanArgs
@@ -930,7 +939,7 @@ export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v46';
  * files changed, this hash must change too, and you must consciously
  * decide whether to bump CANONICAL_EXTRACTOR_VERSION."
  */
-export const CANONICAL_EXTRACTOR_HASH = 'd45655b6022d52ba';
+export const CANONICAL_EXTRACTOR_HASH = 'dc76cabc5c99c909';
 
 // Dedupe key length cap — match what scan.ts:502 uses today.
 const DEDUPE_PREVIEW_LEN = 120;

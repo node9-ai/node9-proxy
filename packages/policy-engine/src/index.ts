@@ -30,6 +30,7 @@ export {
   AGENT_INSTRUCTION_FILES,
   AGENT_INSTRUCTION_DIRS,
   isAgentInstructionPath,
+  isAgentMemoryPath,
   isInside,
   isPublicSshMaterial,
   PUBLIC_SSH_NAME_SOURCE,
@@ -283,7 +284,7 @@ export {
   maskPersonalValue,
 } from './exposure/mask';
 export type { ShellExposure, ShellCall } from './exposure/shell';
-export { classifyShellExposure, classifyShellCalls } from './exposure/shell';
+export { classifyShellExposure, classifyShellCalls, onlyTextWriters } from './exposure/shell';
 export type {
   CallFacts,
   CallFactsOptions,

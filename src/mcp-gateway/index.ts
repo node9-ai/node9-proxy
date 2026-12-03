@@ -47,6 +47,7 @@ import { stripControlChars } from '../utils/safe-text';
 import { scanToolResult } from './result-scan';
 import { injectionOrigin, sourceWord, toolRole } from '../exposure/roles';
 import { recordExposureSource } from '../exposure/source';
+import { isOwnFileRead, noteOwnFileWrite } from '../exposure/own-files';
 
 // readActiveShields + waitForMcpApproval helper removed — the
 // mcp-tool-gating shield (which used the browser dashboard for the
@@ -1007,7 +1008,11 @@ export async function runMcpGateway(
             // spotlight, is framed whole.
             const uc = cfg.policy.untrustedContent;
             const nsName = gatewayNsName(exec.toolName);
-            const isSource = gatewayToolIsSource(exec.toolName, cfg);
+            // fw#398 fix 8b: a create is remembered; reading it back is not a source.
+            if (uc?.enabled) noteOwnFileWrite(nsName, exec.args, parsed.result, gatewaySessionId);
+            const isSource =
+              gatewayToolIsSource(exec.toolName, cfg) &&
+              !isOwnFileRead(nsName, exec.args, gatewaySessionId);
             const scan = scanToolResult(line, parsed, exec.toolName, {
               dlpEnabled: cfg.policy.dlp.enabled,
               injection: cfg.policy.injectionScan,
