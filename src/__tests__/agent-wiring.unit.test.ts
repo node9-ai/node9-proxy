@@ -69,8 +69,26 @@ describe('agent-wiring registry', () => {
       expect(row?.installed, id).toBe(true);
       expect(row?.mcpProtected, id).toBe(true);
       expect(row?.isProtected, id).toBe(true);
-      expect(row?.hooks, id).toEqual([]);
+      // VS Code lists the Copilot hook events (none wired here): it is
+      // protected through its MCP config alone.
+      if (id === 'vscode')
+        expect(
+          row?.hooks.every((h) => !h.wired),
+          id
+        ).toBe(true);
+      else expect(row?.hooks, id).toEqual([]);
     }
+  });
+
+  it('VS Code is protected through hooks when the Copilot hook file is wired (it reads it)', () => {
+    fs.mkdirSync(path.join(home, '.vscode'), { recursive: true });
+    writeJson('.copilot/hooks/node9.json', {
+      version: 1,
+      hooks: { PreToolUse: [{ type: 'command', command: 'node9 check --agent copilot' }] },
+    });
+    const vscode = getAgentWiring(home).find((a) => a.id === 'vscode');
+    expect(vscode?.isProtected).toBe(true);
+    expect(vscode?.hooks.some((h) => h.wired)).toBe(true);
   });
 
   it('an installed Windsurf without node9 on its servers is not protected', () => {

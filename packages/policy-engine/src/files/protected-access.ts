@@ -66,6 +66,14 @@ export function fileToolOperation(tool: string, args: unknown): FileAccess['oper
   ) {
     return 'write';
   }
+  // A patch (VS Code's Copilot agent edits through it) writes every file it
+  // names; the paths come from its headers (patchPaths).
+  if (
+    name === 'apply_patch' &&
+    typeof (args as Record<string, unknown> | null)?.input === 'string'
+  ) {
+    return 'write';
+  }
   return [
     'write',
     'write_file',
@@ -77,6 +85,20 @@ export function fileToolOperation(tool: string, args: unknown): FileAccess['oper
   ].includes(name)
     ? 'write'
     : null;
+}
+
+/** Patch headers that name a file: `*** Add File: p`, `*** Update File: p`,
+ *  `*** Delete File: p`, and a rename's `*** Move to: p`. */
+const PATCH_HEADER = /^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+?)\s*$/;
+
+/** The files a patch in the apply_patch format names, each once. */
+export function patchPaths(patch: string): string[] {
+  const out: string[] = [];
+  for (const line of patch.split(/\r?\n/)) {
+    const m = PATCH_HEADER.exec(line);
+    if (m && m[1] && !out.includes(m[1])) out.push(m[1]);
+  }
+  return out;
 }
 
 export function collectFileAccesses(
@@ -92,6 +114,11 @@ export function collectFileAccesses(
   const operation = fileToolOperation(tool, args);
   if (!operation) return [];
   const out: FileAccess[] = [];
+  if (tool.toLowerCase() === 'apply_patch') {
+    for (const p of patchPaths(String(a.input)))
+      out.push({ operation, path: p, cwd: context.cwd, followFinal: true });
+    return out;
+  }
   const visit = (entry: Record<string, unknown>): void => {
     for (const key of ['file_path', 'path', 'filename']) {
       if (typeof entry[key] === 'string' && entry[key]) {

@@ -3,6 +3,7 @@ import {
   collectFileAccesses,
   evaluateProtectedFileAccess,
   fileToolOperation,
+  patchPaths,
 } from './protected-access';
 import { evaluatePolicy, type PolicyConfig } from '../policy';
 import { matchSensitivePath } from '../dlp';
@@ -299,5 +300,49 @@ describe('a Delete tool call is a change to the file (Grok Build Delete {file_pa
 
   it('deleting a file in the project is not a protected change', () => {
     expect(ruleOf('Delete', '/work/notes.txt')).toBeUndefined();
+  });
+});
+
+describe('apply_patch (VS Code Copilot agent, captured 2026-12-03)', () => {
+  const patch = [
+    '*** Begin Patch',
+    '*** Add File: /w/new.txt',
+    '+x',
+    '*** Update File: /w/a.txt',
+    '*** Move to: /w/b.txt',
+    '@@',
+    '-a',
+    '+b',
+    '*** Delete File: /w/old.txt',
+    '*** Update File: /w/a.txt',
+    '*** End Patch',
+  ].join('\n');
+
+  it('names every file the headers add, update, move to or delete, once each', () => {
+    expect(patchPaths(patch)).toEqual(['/w/new.txt', '/w/a.txt', '/w/b.txt', '/w/old.txt']);
+  });
+
+  it('is a write of each of those files', () => {
+    expect(fileToolOperation('apply_patch', { input: patch })).toBe('write');
+    expect(
+      collectFileAccesses('apply_patch', { input: patch }).map((a) => [a.operation, a.path])
+    ).toEqual([
+      ['write', '/w/new.txt'],
+      ['write', '/w/a.txt'],
+      ['write', '/w/b.txt'],
+      ['write', '/w/old.txt'],
+    ]);
+  });
+
+  it('a patch body line that looks like a header is not a header', () => {
+    expect(
+      patchPaths(
+        '*** Begin Patch\n*** Update File: /w/a.txt\n+*** Update File: /etc/x\n*** End Patch'
+      )
+    ).toEqual(['/w/a.txt']);
+  });
+
+  it('an apply_patch with no input text is no file operation', () => {
+    expect(fileToolOperation('apply_patch', { patch: 1 })).toBeNull();
   });
 });

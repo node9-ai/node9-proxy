@@ -85,6 +85,7 @@ const BUILTIN_SOURCES = new Set([
   'webfetch',
   'websearch',
   'web_fetch',
+  'fetch_webpage',
   'web_search',
   'fetch',
   'navigate',

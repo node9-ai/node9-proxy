@@ -1537,21 +1537,19 @@ interface CopilotMcpConfig {
   [key: string]: unknown;
 }
 
-export async function setupCopilot(): Promise<void> {
-  seedMcpPinsIfMissing(); // #179
-  const homeDir = os.homedir();
+/**
+ * Write node9's hooks into ~/.copilot/hooks/node9.json. Copilot CLI reads
+ * that file, and so does VS Code's Copilot agent (docs roadmap/active/
+ * vscode-copilot-tools-design.md), so `agents add copilot` and
+ * `agents add vscode` both call this. Returns whether the file changed.
+ */
+export function wireCopilotHooks(homeDir: string = os.homedir()): boolean {
   const hooksPath = path.join(homeDir, '.copilot', 'hooks', 'node9.json');
-  const mcpPath = path.join(homeDir, '.copilot', 'mcp-config.json');
-
   const hooksFile = readJson<CopilotHooksFile>(hooksPath) ?? { version: 1 };
   if (!hooksFile.version) hooksFile.version = 1;
   if (!hooksFile.hooks) hooksFile.hooks = {};
 
-  const mcpConfig = readJson<CopilotMcpConfig>(mcpPath) ?? {};
-  const servers = mcpConfig.mcpServers ?? {};
-
   let hooksChanged = false;
-  let anythingChanged = false;
 
   // Each event registers one node9 command hook. timeoutSec is seconds;
   // preToolUse is fail-closed (a timeout DENIES the tool), so 600 s covers
@@ -1568,7 +1566,6 @@ export async function setupCopilot(): Promise<void> {
       hooksFile.hooks![event] = arr;
       console.log(chalk.green(`  ✅ ${event} hook added  → node9 ${subcommand.split(' ')[0]}`));
       hooksChanged = true;
-      anythingChanged = true;
     } else {
       // Self-heal: rewrite node9 hooks whose absolute paths have vanished.
       for (const h of arr) {
@@ -1576,7 +1573,6 @@ export async function setupCopilot(): Promise<void> {
           h.command = rewrittenHookCommand(h.command, subcommand);
           console.log(chalk.yellow(`  🔧 ${event} hook repaired (stale path → current binary)`));
           hooksChanged = true;
-          anythingChanged = true;
         }
       }
     }
@@ -1591,6 +1587,18 @@ export async function setupCopilot(): Promise<void> {
     writeJson(hooksPath, hooksFile);
     console.log('');
   }
+  return hooksChanged;
+}
+
+export async function setupCopilot(): Promise<void> {
+  seedMcpPinsIfMissing(); // #179
+  const homeDir = os.homedir();
+  const mcpPath = path.join(homeDir, '.copilot', 'mcp-config.json');
+
+  const mcpConfig = readJson<CopilotMcpConfig>(mcpPath) ?? {};
+  const servers = mcpConfig.mcpServers ?? {};
+
+  let anythingChanged = wireCopilotHooks(homeDir);
 
   // Add the node9 MCP server entry if not already present (pure addition).
   // Also repair any wrap left behind with the invalid `mcp` subcommand. The
@@ -2755,7 +2763,9 @@ export async function setupVSCode(): Promise<void> {
   const mcpConfig = readJson<VSCodeMcpConfig>(mcpPath) ?? {};
   const servers = mcpConfig.servers ?? {};
 
-  let anythingChanged = false;
+  // VS Code's Copilot agent runs the hooks in ~/.copilot/hooks: every tool
+  // call reaches node9, not only the MCP ones.
+  let anythingChanged = wireCopilotHooks(homeDir);
 
   // Also repair any wrap left behind with the invalid `mcp` subcommand. VS Code
   // keeps its own entry shape and its own presence check, which is why this

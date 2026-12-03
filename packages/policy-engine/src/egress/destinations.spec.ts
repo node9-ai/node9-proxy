@@ -35,6 +35,13 @@ describe('A. the closed list', () => {
     ).toBe('metadata');
   });
 
+  it('A2b VS Code fetch_webpage: every URL in urls is judged (captured payload 2026-12-03)', () => {
+    expect(
+      hit('fetch_webpage', { urls: ['https://example.com', `http://${META}/`], query: 'title' })
+        ?.tier
+    ).toBe('metadata');
+  });
+
   it('A3 an MCP server prefix does not hide a listed tool', () => {
     expect(hit('mcp__Claude_Browser__navigate', { url: `http://${META}/` })?.tier).toBe('metadata');
   });

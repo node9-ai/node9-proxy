@@ -319,8 +319,12 @@ export const AGENT_SPECS: AgentSpec[] = [
     id: 'vscode',
     label: 'VSCode',
     setupCommand: 'node9 agents add vscode',
+    // VS Code's Copilot agent reads the hooks Copilot CLI uses (verified live
+    // 2026-12-03): with them every tool call reaches node9; without them only
+    // the MCP servers below do.
+    hookFile: (h) => path.join(h, '.copilot', 'hooks', 'node9.json'),
     hookFormat: 'flat',
-    hookEvents: [],
+    hookEvents: [ck('PreToolUse'), lg('PostToolUse'), ck('UserPromptSubmit')],
     mcpFile: (h) => path.join(h, '.vscode', 'mcp.json'),
     mcpFormat: 'vscode',
     mcpInventory: false,
