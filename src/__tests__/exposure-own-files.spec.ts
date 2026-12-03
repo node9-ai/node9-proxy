@@ -17,14 +17,20 @@ const created = (id: string) => [
 
 let home: string;
 let origHome: string | undefined;
+let origProfile: string | undefined;
 beforeEach(() => {
   home = fs.mkdtempSync(path.join(os.tmpdir(), 'node9-own-files-'));
   origHome = process.env.HOME;
+  origProfile = process.env.USERPROFILE;
   process.env.HOME = home;
+  // os.homedir() reads USERPROFILE on Windows.
+  process.env.USERPROFILE = home;
 });
 afterEach(() => {
   if (origHome !== undefined) process.env.HOME = origHome;
   else delete process.env.HOME;
+  if (origProfile !== undefined) process.env.USERPROFILE = origProfile;
+  else delete process.env.USERPROFILE;
   fs.rmSync(home, { recursive: true, force: true });
 });
 

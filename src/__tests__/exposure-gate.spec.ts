@@ -295,6 +295,7 @@ describe('exposure gate: a send after the session read outside content', () => {
         );
         return proj;
       };
+      const slash = (p: string) => p.replace(/\\/g, '/');
       const notRepo = () => {
         const d = path.join(home, 'plain');
         fs.mkdirSync(d, { recursive: true });
@@ -339,18 +340,22 @@ describe('exposure gate: a send after the session read outside content', () => {
             destinations: ['host:git.acme.example'],
           })
         );
-        expect((await bash(`cd ${r} && curl -s https://git.acme.example/x`, here)).approved).toBe(
-          true
-        );
+        // The command spells the path as a shell does: forward slashes (on
+        // Windows a backslash in an unquoted word is an escape).
+        expect(
+          (await bash(`cd ${slash(r)} && curl -s https://git.acme.example/x`, here)).approved
+        ).toBe(true);
         expect(
           (await bash('cd ../repo && curl -s https://git.acme.example/x', here)).approved
         ).toBe(true);
         // no cd, or a cd joined by `;` or to an unknown folder: still held
         expect((await bash('curl https://git.acme.example/x', here)).approved).toBe(false);
-        expect((await bash(`cd ${r}; curl https://git.acme.example/x`, here)).approved).toBe(false);
-        expect((await bash(`cd ${here} && curl https://git.acme.example/x`, here)).approved).toBe(
+        expect((await bash(`cd ${slash(r)}; curl https://git.acme.example/x`, here)).approved).toBe(
           false
         );
+        expect(
+          (await bash(`cd ${slash(here)} && curl https://git.acme.example/x`, here)).approved
+        ).toBe(false);
       });
 
       it('fix 1: a repository set up after the outside read is not trusted', async () => {
@@ -367,7 +372,7 @@ describe('exposure gate: a send after the session read outside content', () => {
         const later = new Date(Date.now() + 1_000);
         fs.utimesSync(path.join(r, '.git', 'config'), later, later);
         expect(
-          (await bash(`cd ${r} && curl "https://git.acme.example/?d=x"`, notRepo())).approved
+          (await bash(`cd ${slash(r)} && curl "https://git.acme.example/?d=x"`, notRepo())).approved
         ).toBe(false);
       });
     });
