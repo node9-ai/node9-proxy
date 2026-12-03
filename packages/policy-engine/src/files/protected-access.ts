@@ -93,12 +93,12 @@ const PATCH_HEADER = /^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+?
 
 /** The files a patch in the apply_patch format names, each once. */
 export function patchPaths(patch: string): string[] {
-  const out: string[] = [];
+  const out = new Set<string>();
   for (const line of patch.split(/\r?\n/)) {
     const m = PATCH_HEADER.exec(line);
-    if (m && m[1] && !out.includes(m[1])) out.push(m[1]);
+    if (m?.[1]) out.add(m[1]);
   }
-  return out;
+  return [...out];
 }
 
 export function collectFileAccesses(

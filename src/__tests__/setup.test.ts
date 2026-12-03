@@ -9,6 +9,7 @@ import {
   setupGemini,
   setupAntigravity,
   setupCopilot,
+  setupVSCode,
   setupCursor,
   setupCodex,
   codexHookCommands,
@@ -1108,8 +1109,33 @@ describe('setupCopilot', () => {
   });
 });
 
+describe('setupVSCode', () => {
+  it("writes the Copilot hooks too: VS Code's Copilot agent runs them", async () => {
+    await setupVSCode();
+    const written = writtenTo(path.join(os.homedir(), '.copilot', 'hooks', 'node9.json'));
+    expect(written.hooks.PreToolUse[0].command).toBe('node9 check --agent copilot');
+    expect(written.hooks.PostToolUse[0].command).toBe('node9 log --agent copilot');
+  });
+});
+
 describe('teardownCopilot', () => {
   const hooksPath = path.join(os.homedir(), '.copilot', 'hooks', 'node9.json');
+
+  it('says VS Code loses its hooks too when VS Code is installed', () => {
+    const unlinkSpy = vi.spyOn(fs, 'unlinkSync').mockImplementation(() => undefined);
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    withExistingFile(hooksPath, {
+      version: 1,
+      hooks: { PreToolUse: [{ type: 'command', command: 'node9 check --agent copilot' }] },
+    });
+    const vscodeDir = path.join(os.homedir(), '.vscode');
+    const exists = vi.mocked(fs.existsSync).getMockImplementation();
+    vi.mocked(fs.existsSync).mockImplementation((p) => String(p) === vscodeDir || !!exists?.(p));
+    teardownCopilot();
+    expect(logSpy.mock.calls.some((c) => String(c[0]).includes('agents add vscode'))).toBe(true);
+    logSpy.mockRestore();
+    unlinkSpy.mockRestore();
+  });
 
   it('deletes node9.json when node9 authored every hook', () => {
     const unlinkSpy = vi.spyOn(fs, 'unlinkSync').mockImplementation(() => undefined);

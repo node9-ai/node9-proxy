@@ -252,6 +252,17 @@ describe('VS Code Copilot agent (captured live 2026-12-03)', () => {
     });
   });
 
+  it('its single-file edit tools are edits of the file filePath names', () => {
+    expect(canonicalToolName('replace_string_in_file')).toBe('Edit');
+    expect(canonicalToolName('insert_edit_into_file')).toBe('Edit');
+    for (const tool of ['Edit', 'Write', 'replace_string_in_file', 'insert_edit_into_file']) {
+      expect(
+        canonicalToolInput(tool, { filePath: '/h/.bashrc', oldString: 'a', newString: 'b' }),
+        tool
+      ).toMatchObject({ file_path: '/h/.bashrc' });
+    }
+  });
+
   it('never overwrites a file_path the payload already has, nor touches other tools', () => {
     const both = { filePath: '/a', file_path: '/b' };
     expect(canonicalToolInput('Read', both)).toBe(both);

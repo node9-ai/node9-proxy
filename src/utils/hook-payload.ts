@@ -248,6 +248,9 @@ export function canonicalToolName(name: string): string {
       return 'Bash';
     case 'create_file':
       return 'Write';
+    case 'replace_string_in_file':
+    case 'insert_edit_into_file':
+      return 'Edit';
     default:
       return name;
   }
@@ -293,8 +296,17 @@ export function agentLabelFromFlag(flag: unknown): string | undefined {
   }
 }
 
-/** VS Code's Copilot agent file tools: the path arrives as `filePath`. */
-const VSCODE_FILE_TOOLS = new Set(['Read', 'create_file']);
+/** VS Code's Copilot agent file tools: the path arrives as `filePath`.
+ *  `Read` and `create_file` were captured live; the edit tools are VS Code's
+ *  single-file edits, given `file_path` the same way so no rule misses them. */
+const VSCODE_FILE_TOOLS = new Set([
+  'Read',
+  'Write',
+  'Edit',
+  'create_file',
+  'replace_string_in_file',
+  'insert_edit_into_file',
+]);
 
 /** Claude's `file_path` beside VS Code's `filePath` (which stays, for the
  *  audit log). A payload that already has `file_path` is left as it is. */

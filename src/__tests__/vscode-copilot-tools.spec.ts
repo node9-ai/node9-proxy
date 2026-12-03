@@ -58,6 +58,14 @@ describe('VS Code Copilot agent tools get the verdict of the same action under C
     expect(await verdict('create_file', { filePath: bashrc, content: 'x' })).toBe(expected);
   });
 
+  it('replace_string_in_file with filePath edits the file it names', async () => {
+    const expected = await verdict('Edit', { file_path: bashrc, old_string: 'a', new_string: 'b' });
+    expect(expected).not.toBe('allow');
+    expect(
+      await verdict('replace_string_in_file', { filePath: bashrc, oldString: 'a', newString: 'b' })
+    ).toBe(expected);
+  });
+
   it('apply_patch writes every file its headers name', async () => {
     const expected = await verdict('Write', { file_path: bashrc, content: 'x' });
     const patch = [

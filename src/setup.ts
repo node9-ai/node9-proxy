@@ -1704,6 +1704,15 @@ export function teardownCopilot(): void {
   } else {
     console.log(chalk.blue('  ℹ️  ~/.copilot/hooks/node9.json not found — nothing to remove'));
   }
+  // VS Code's Copilot agent runs the same hooks: with them gone it is back
+  // to its MCP servers only. Say so rather than drop it silently.
+  if (changed && fs.existsSync(path.join(homeDir, '.vscode'))) {
+    console.log(
+      chalk.yellow(
+        "  ⚠️  VS Code's Copilot agent used these hooks too. To keep it checked: node9 agents add vscode"
+      )
+    );
+  }
 
   // Unwrap MCP servers.
   const mcpConfig = readJson<CopilotMcpConfig>(mcpPath);
