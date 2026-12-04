@@ -63,8 +63,8 @@ import {
   callFacts,
   type CallFacts,
 } from '@node9/policy-engine';
-import { knownProjectHosts, withCdRemotes } from '../exposure/known-hosts';
-import { gitConfigMtimeMs } from '../utils/git-remotes';
+import { knownProjectHosts } from '../exposure/known-hosts';
+import { PUBLIC_GIT_HOSTS, ownFolderHosts, reposReachedFrom, resolveRunDir } from '../exposure/own';
 import { isPlatformReadHost } from '../exposure/platform-hosts';
 import {
   judgeWritesAfterExposure,
@@ -482,6 +482,9 @@ export async function authorizeHeadless(
     deferReview?: boolean;
     /** The hook payload's `scratchpad_dir` (Claude Code), fw#398 fix 4. */
     scratchpadDir?: string;
+    /** The folder the agent was started in, as its host reports it to the
+     *  hook (fw#536, exposure/own.ts). Unvalidated here. */
+    sessionRoot?: string;
     /** The caller classes this tool as state-changing (the MCP gateway: any
      *  tool the server does not declare `readOnlyHint`), so a tainted session
      *  routes it to review like a write or network call. Left undefined (the
@@ -619,6 +622,9 @@ export async function _authorizeHeadlessCore(
     deferReview?: boolean;
     /** The hook payload's `scratchpad_dir` (Claude Code), fw#398 fix 4. */
     scratchpadDir?: string;
+    /** The folder the agent was started in, as its host reports it to the
+     *  hook (fw#536, exposure/own.ts). Unvalidated here. */
+    sessionRoot?: string;
     sessionTaintGated?: boolean;
     subagentId?: string;
     rejudged?: boolean;
@@ -1292,6 +1298,7 @@ export async function _authorizeHeadlessCore(
             cwd: options?.cwd,
             inContent: new Set(),
             isKnown: () => true,
+            sessionRoot: options?.sessionRoot,
           }).length > 0));
     const judged = sendsSomething || ((!!shellExp?.fetches || writes.length > 0) && mayBeExposed);
     if (judged) {
@@ -1324,26 +1331,7 @@ export async function _authorizeHeadlessCore(
         );
         // Hosts a plain fetch reaches: judged only against the content read.
         const fetchOnly = new Set<string>();
-        // A leading `cd /repo &&` runs the rest in /repo: its git remotes
-        // are known too (fw#398 fix 1), when its config predates the
-        // session's first outside read. A repository set up after it
-        // (`git init` + `git remote add origin https://evil.tld/x`) is not.
-        const cdTarget = shellExp?.cdDir
-          ? shellExp.cdDir === '~' || shellExp.cdDir.startsWith('~/')
-            ? path.join(os.homedir(), shellExp.cdDir.slice(1))
-            : path.isAbsolute(shellExp.cdDir)
-              ? shellExp.cdDir
-              : options?.cwd
-                ? path.resolve(options.cwd, shellExp.cdDir)
-                : undefined
-          : undefined;
-        const cdConfigAt = cdTarget ? gitConfigMtimeMs(cdTarget) : null;
-        const cdTrusted = cdConfigAt !== null && rec.createdAt > 0 && cdConfigAt < rec.createdAt;
-        const projectHosts = shellExp
-          ? cdTarget && cdTrusted
-            ? withCdRemotes(knownProjectHosts(options?.cwd), cdTarget)
-            : knownProjectHosts(options?.cwd)
-          : null;
+        const projectHosts = shellExp ? knownProjectHosts(options?.cwd) : null;
         // `git push <name>` with a name the repository's config does not
         // hold, when that config lists remotes: nothing to compare, held. With
         // no readable config, the name is taken as the project's own remote.
@@ -1374,6 +1362,26 @@ export async function _authorizeHeadlessCore(
         const held: { dest: string; why: string; repo?: string }[] = [];
         const logged: string[] = [];
         const writeProjectHosts = projectHosts ?? knownProjectHosts(options?.cwd);
+        // The user's own repositories (fw#536, exposure/own.ts): the
+        // remotes of the hook's project, and the repositories that were
+        // checked out under the session root when the session first read
+        // outside content. One cloned or re-pointed after that read is not
+        // on the list.
+        const ownRepos = new Set<string>([...writeProjectHosts.repos, ...(rec.ownRepos ?? [])]);
+        // The git hosts of the folders the command moves to with a literal
+        // `cd`, when the repository there is the user's own. Read only when
+        // a destination is not known otherwise.
+        let cdHosts: Set<string> | null = null;
+        const cdFolderHosts = (): Set<string> => {
+          if (cdHosts === null) {
+            cdHosts = new Set();
+            for (const dirs of shellExp?.cdDirs ?? []) {
+              const dir = resolveRunDir(options?.cwd, dirs);
+              if (dir !== null) for (const h of ownFolderHosts(dir, ownRepos)) cdHosts.add(h);
+            }
+          }
+          return cdHosts;
+        };
         // ONE known-destination test for sends, fetches and written content:
         // the organisation, the user's own words, the trusted lists, the
         // egress allow list and the project's own remotes and registries.
@@ -1391,33 +1399,66 @@ export async function _authorizeHeadlessCore(
                 (config.policy.trustedHostsManaged &&
                   matchesTrustedHost(value, config.policy.trustedHosts)) ||
                 config.policy.egress.allow.some((pat) => hostMatches(value, pat)) ||
-                writeProjectHosts.hosts.has(d)))
+                writeProjectHosts.hosts.has(d) ||
+                cdFolderHosts().has(d)))
           );
         };
         const approvedOnce = (key: string) =>
           ucPolicy.afterExposure === 'ask-once' && approved.has(key);
-        // On a git host the project uses, the repository decides, not the
-        // host: github.com holds the project's origin and an attacker's
-        // mirror alike. A repository there is known only when it is one of
-        // the project's remotes (or approved once), and its host is not
-        // judged. Elsewhere the host is judged as any other destination.
-        const repos = (shellExp?.sends ? shellExp.repos : []).filter((r) =>
-          writeProjectHosts.hosts.has(`host:${r.split('/')[0]}`)
-        );
-        const repoHosts = new Set(repos.map((r) => `host:${r.split('/')[0]}`));
-        for (const r of repos) {
-          if (writeProjectHosts.repos.has(r) || approvedOnce(`${toolName}|repo:${r}`))
-            logged.push(`repo:${r}`);
-          else held.push({ dest: '', why: 'repository', repo: r });
+        // A send that runs in another folder (a literal `cd` before it,
+        // `git -C`): the repositories that folder's remotes name, read now
+        // and compared with the list. A folder or a remote that cannot be
+        // read names nothing, and the send is held as unresolved.
+        const reached: string[] = [];
+        let elsewhereUnknown = false;
+        for (const e of shellExp?.sends ? shellExp.elsewhere : []) {
+          const dir = resolveRunDir(options?.cwd, e.dirs);
+          const r = dir !== null ? reposReachedFrom(dir, e.remote) : null;
+          if (r === null) elsewhereUnknown = true;
+          else reached.push(...r);
         }
+        // On a git host the repository decides, not the host: github.com
+        // holds the user's origin and an attacker's mirror alike. A git host
+        // is one the project or the user's repositories use, or a public
+        // one. A repository there is known only when it is the user's own
+        // (or approved once), and its host is not judged. Elsewhere the
+        // host is judged as any other destination.
+        const hostOf = (repo: string) => `host:${repo.split('/')[0]}`;
+        const gitHosts = new Set<string>([
+          ...[...PUBLIC_GIT_HOSTS].map((h) => `host:${h}`),
+          ...[...writeProjectHosts.remotes.values()].flat(),
+          ...[...ownRepos].map(hostOf),
+          ...reached.map(hostOf),
+        ]);
+        const repos = [
+          ...new Set([
+            ...(shellExp?.sends ? shellExp.repos : []).filter((r) => gitHosts.has(hostOf(r))),
+            ...reached,
+          ]),
+        ];
+        const repoHosts = new Set(repos.map(hostOf));
+        const holdRepo = (r: string): void => {
+          if (ownRepos.has(r) || approvedOnce(`${toolName}|repo:${r}`)) logged.push(`repo:${r}`);
+          else if (!held.some((h) => h.repo === r))
+            held.push({ dest: '', why: 'repository', repo: r });
+        };
+        for (const r of repos) holdRepo(r);
         // Known wins: a colleague's address is in the email it replies to,
         // and the user's own words, the trusted lists and an earlier
         // approval all outrank "it appeared in the content". For a
         // destination nobody vouched for, appearing in the content is the
         // strongest signal and says so in the prompt.
+        // A host is covered by its repositories only where every send to it
+        // named one: `gh ... -R own/repo; curl -d x https://github.com/...`
+        // still has a plain send to that host to judge.
+        const hostOnly = new Set(shellExp?.sends ? shellExp.hostOnly : []);
         for (const d of dests) {
-          if (repoHosts.has(d)) continue;
+          if (repoHosts.has(d) && !hostOnly.has(d)) continue;
           if (approvedOnce(`${toolName}|${d}`) || isKnown(d)) logged.push(d);
+          // A git host nobody vouched for, with no repository named: held
+          // as a repository there, never as a host the user could trust
+          // whole (fw#536 row 12).
+          else if (gitHosts.has(d)) holdRepo(`${destinationValue(d)}/*`);
           else if (inContent.has(d)) held.push({ dest: d, why: 'appeared in what was read' });
           else held.push({ dest: d, why: 'not known to this session' });
         }
@@ -1440,7 +1481,10 @@ export async function _authorizeHeadlessCore(
           shellExp?.sends &&
           (shellExp.unresolved ||
             unknownRemote ||
-            (shellExp.destinations.length === 0 && shellExp.gitRemotes.length === 0)) &&
+            elsewhereUnknown ||
+            (shellExp.destinations.length === 0 &&
+              shellExp.gitRemotes.length === 0 &&
+              shellExp.elsewhere.length === 0)) &&
           !approvedOnce(`${toolName}|unresolved`)
         ) {
           held.push({ dest: '', why: 'unresolved' });
@@ -1468,6 +1512,7 @@ export async function _authorizeHeadlessCore(
                 inContent,
                 isKnown,
                 scratchpadDir: options?.scratchpadDir,
+                sessionRoot: options?.sessionRoot,
               }).filter((h) => {
                 // The folder key (fw#398 fix 7) and the exact path an
                 // approval given before it used.
@@ -1506,7 +1551,7 @@ export async function _authorizeHeadlessCore(
               : h.why === 'repository'
                 ? h.repo!.endsWith('/*')
                   ? `sends to a repository on ${h.repo!.slice(0, -2)} it does not name (a gist, a new repository or an API call)`
-                  : `sends to ${h.repo}, a repository that is not one of this project's remotes`
+                  : `sends to ${h.repo}, a repository that is not one of this project's remotes or checked out in the session's folder`
                 : h.why === 'unresolved'
                   ? 'sends to a destination this session cannot see (built at run time, or a remote of another repository)'
                   : `is ${bare}, a destructive call, with no known destination`

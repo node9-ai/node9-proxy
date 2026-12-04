@@ -46,6 +46,12 @@ export interface ShellExposure {
   sends: boolean;
   /** Normalised destinations of the sending calls ('host:x.example'). */
   destinations: string[];
+  /**
+   * The destinations among `destinations` that a call reaches as a plain
+   * host (`curl -d`, `scp`, `ssh`, a publish), naming no repository. A git
+   * host is judged by repository only where every send to it named one.
+   */
+  hostOnly: string[];
   /** `git push <remote-name>`: the remote names used, for the host to resolve;
    *  '' is a push with no target (the branch's default remote). */
   gitRemotes: string[];
@@ -57,20 +63,29 @@ export interface ShellExposure {
    * comment 7`) names none.
    */
   repos: string[];
-  /** A send whose target this command makes unknowable (`cd x && git push`,
-   *  `git -C x push`, a dynamic `-R`): held after exposure. */
+  /** A send whose target this command makes unknowable (`cd "$X" && git
+   *  push`, `pushd x`, GIT_DIR, a dynamic `-R`): held after exposure. */
   unresolved: boolean;
+  /**
+   * Sends that run in another folder than the hook's own: a literal `cd`
+   * before them, or `git -C <dir>` (fw#536 row 9). `dirs` are the folders as
+   * written, in order; the host resolves each against the one before it,
+   * starting from the hook's folder. `remote` is the remote a `git push`
+   * names; '' is the folder's default (a push with no target, a `gh` call
+   * that names no repository).
+   */
+  elsewhere: { dirs: string[]; remote: string }[];
+  /**
+   * Every folder the command moves to with a literal `cd`, each spelled as
+   * `elsewhere.dirs` is. The host counts the remote hosts of such a folder
+   * as known when its repository is the user's own (`cd /repo && curl
+   * https://its-git-host/...`, fw#398 fix 1).
+   */
+  cdDirs: string[][];
   /** Hosts the fetching calls reach ('host:x.example'), literal prefixes of dynamic URLs included. */
   fetchDestinations: string[];
   /** Short labels of the fetching calls ('curl', 'gh issue', 'git pull'), for the frame. */
   fetchKinds: string[];
-  /**
-   * The literal directory of a `cd` that opens the command and is joined to
-   * the rest by `&&` (`cd /repo && gh issue list`), as written (fw#398 fix 1).
-   * The host reads that directory's remotes too. Unset for `cd -`, a
-   * variable, `pushd`, or a `cd` followed by `;`.
-   */
-  cdDir?: string;
   /**
    * A fetch whose request may not go where its URL says (fw#398 fix 2): a
    * proxy, a forced address or a disabled certificate check (`curl -x`,
@@ -85,9 +100,12 @@ const EMPTY: ShellExposure = {
   fetches: false,
   sends: false,
   destinations: [],
+  hostOnly: [],
   gitRemotes: [],
   repos: [],
   unresolved: false,
+  elsewhere: [],
+  cdDirs: [],
   fetchDestinations: [],
   fetchKinds: [],
 };
@@ -211,9 +229,28 @@ function host(token: string | null | undefined): string | null {
  *  resolves in a repository the hook did not read. */
 const CWD_CHANGERS = new Set(['cd', 'pushd', 'popd']);
 
+/**
+ * The folder a call runs in, as the command spells it: the literal `cd`
+ * targets since the hook's own folder, in order (an absolute one starts the
+ * list again). Empty is the hook's folder; null is a folder this command
+ * makes unknowable.
+ */
+type RunDir = string[] | null;
+
 /** Per-command state across the calls of one command line. */
 interface WalkState {
-  cwdChanged: boolean;
+  /** The folder of the call being classified. */
+  dir: RunDir;
+  /**
+   * This call's folder cannot be trusted past the hook's own: the command
+   * holds something that may move the shell or set a variable unseen
+   * (isPlainCommand), or the call runs behind a wrapper or with a variable
+   * set for it (`env -C /x git push`, `GIT_DIR=... git push`). A send that
+   * a `cd` or `-C` moved is then unresolved.
+   */
+  strict: boolean;
+  /** The command can be followed (isPlainCommand), `sh -c` payloads included. */
+  plain: boolean;
   /** Variables set for the rest of the command (`export GH_REPO=x &&`). */
   env: Set<string>;
   /** When set, every call that fetches or sends is also listed here, one
@@ -286,6 +323,8 @@ function callWords(call: unknown): {
   prefixes: string[];
   /** Environment names set for this call (`X=1 cmd`, `env X=1 cmd`). */
   env: string[];
+  /** The binary runs behind a wrapper (`sudo`, `env`, `timeout`). */
+  wrapped: boolean;
 } | null {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const raw: any[] = (call as any).Args || [];
@@ -306,7 +345,13 @@ function callWords(call: unknown): {
       .slice(0, at)
       .map((w) => (w === null ? '' : (/^([A-Za-z_][A-Za-z0-9_]*)=/.exec(w)?.[1] ?? ''))),
   ].filter(Boolean);
-  return { head, args: words.slice(at + 1), prefixes: prefixes.slice(at + 1), env };
+  return {
+    head,
+    args: words.slice(at + 1),
+    prefixes: prefixes.slice(at + 1),
+    env,
+    wrapped: at > 0,
+  };
 }
 
 /** Flag values of the given names (`--x V`, `--x=V`), first one wins. */
@@ -392,6 +437,10 @@ function classifyCall(
       if (sends) {
         out.sends = true;
         out.destinations.push(...dests);
+        out.hostOnly.push(...dests);
+        // A send that names no host (`curl -d @f "$URL"`) is unresolved on
+        // its own, whatever else the command sends.
+        if (dests.length === 0) out.unresolved = true;
       }
       return;
     }
@@ -408,7 +457,10 @@ function classifyCall(
       if (remote(target)) {
         out.sends = true;
         const h = host(target);
-        if (h) out.destinations.push(h);
+        if (h) {
+          out.destinations.push(h);
+          out.hostOnly.push(h);
+        }
       }
       if (sources.some(remote)) {
         out.fetches = true;
@@ -431,6 +483,7 @@ function classifyCall(
         const h = host(t);
         if (h) {
           out.destinations.push(h);
+          out.hostOnly.push(h);
           out.fetchDestinations.push(h);
         }
       }
@@ -462,6 +515,10 @@ function classifyCall(
           const repo = ghApiRepo(endpoint, ghHost);
           if (repo !== undefined) out.repos.push(repo);
           else if (envRepo) out.repos.push(`${ghHost}/*`);
+          else if (state.dir !== null && state.dir.length > 0 && !state.strict)
+            out.elsewhere.push({ dirs: state.dir, remote: '' });
+          // GH_HOST sends the call to another host than the one read here.
+          if (env.includes('GH_HOST')) out.unresolved = true;
         } else {
           out.fetches = true;
           out.fetchKinds.push('gh api');
@@ -506,6 +563,13 @@ function classifyCall(
         }
         out.destinations.push(dest);
         if (repo !== undefined) out.repos.push(repo);
+        // The current repository, in a folder the command moved to: the
+        // host reads that folder's remotes. An unknowable folder stays as
+        // it was, judged by the hook's own project.
+        else if (state.dir !== null && state.dir.length > 0 && !state.strict)
+          out.elsewhere.push({ dirs: state.dir, remote: '' });
+        // GH_HOST sends the call to another host than the one read here.
+        if (env.includes('GH_HOST')) out.unresolved = true;
       } else if (GH_READ.has(verb)) {
         out.fetches = true;
         out.fetchKinds.push(`gh ${group}`);
@@ -581,13 +645,17 @@ function classifyCall(
         // A local path (`../backup`, `/srv/git/app.git`) stays on the machine.
         if (target !== null && /^[./~]|\//.test(target)) return;
         out.sends = true;
-        // A remote name resolves in the repository the hook reads; in
-        // another one (`cd x &&`, `-C x`, GIT_DIR) it names nothing known.
-        const elsewhere =
-          state.cwdChanged ||
-          args.some((w) => w !== null && /^(-C|--git-dir|--work-tree)(=|$)/.test(w)) ||
+        // A remote name resolves in the repository the hook reads. In
+        // another folder (a literal `cd`, `-C <dir>`) the host reads that
+        // folder's remotes; where the folder or the repository cannot be
+        // known (a dynamic `cd`, GIT_DIR, --git-dir) it names nothing.
+        let dir = gitRunDir(state.dir, args);
+        if (dir !== null && dir.length > 0 && state.strict) dir = null;
+        const redirected =
+          args.some((w) => w !== null && /^(--git-dir|--work-tree)(=|$)/.test(w)) ||
           env.some((n) => n === 'GIT_DIR' || n === 'GIT_WORK_TREE' || n === 'GIT_CONFIG');
-        if (elsewhere) out.unresolved = true;
+        if (dir === null || redirected) out.unresolved = true;
+        else if (dir.length > 0) out.elsewhere.push({ dirs: dir, remote: target ?? '' });
         else out.gitRemotes.push(target ?? '');
       }
       return;
@@ -608,9 +676,11 @@ function classifyCall(
         const first = image?.split('/')[0] ?? '';
         const reg = first.includes('.') || first.includes(':') ? host(first) : null;
         out.destinations.push(reg ?? 'host:docker.io');
+        out.hostOnly.push(reg ?? 'host:docker.io');
         return;
       }
       out.destinations.push(h ?? `host:${pub.registry}`);
+      out.hostOnly.push(h ?? `host:${pub.registry}`);
     }
   }
 }
@@ -651,16 +721,242 @@ function fresh(): ShellExposure {
   return {
     ...EMPTY,
     destinations: [],
+    hostOnly: [],
     gitRemotes: [],
     repos: [],
+    elsewhere: [],
+    cdDirs: [],
     fetchDestinations: [],
     fetchKinds: [],
   };
 }
 
+/** The `&&` operator as mvdan numbers it, read once from a sample. */
+let andOpCache: number | null | undefined;
+function andOp(): number | null {
+  if (andOpCache === undefined) {
+    const sample = parseShared('a && b');
+    andOpCache = typeof sample === 'symbol' ? null : (sample.Stmts[0].Cmd.Op as number);
+  }
+  return andOpCache;
+}
+
+/** Does this call move the shell (`cd`, `pushd`, `popd`, also behind
+ *  `builtin`, `command` or another wrapper)? */
+function changesDir(call: unknown): boolean {
+  const c = callWords(call);
+  if (!c) return false;
+  if (CWD_CHANGERS.has(c.head)) return true;
+  if (c.head !== 'builtin' && c.head !== 'command') return false;
+  const next = c.args.find((w) => w === null || !w.startsWith('-'));
+  return next === null || (next !== undefined && CWD_CHANGERS.has(next));
+}
+
+/**
+ * The folder after moving to `target` from `dir`, or null when it cannot be
+ * known. Followed: an absolute path, and a relative one that starts with
+ * `./` or `../`. Not followed: `~` (it reads HOME), `~user`, and a bare
+ * relative name, which `cd` looks up in CDPATH first.
+ */
+function afterCd(dir: RunDir, target: string): RunDir {
+  if (target.startsWith('/')) return [target];
+  if (dir === null || !/^\.\.?(?:\/|$)/.test(target)) return null;
+  return [...dir, target];
+}
+
+/** Git options before the subcommand that cannot send a push elsewhere. */
+const GIT_PLAIN_GLOBALS = new Set(['--no-pager', '-P', '-p', '--paginate', '--no-optional-locks']);
+
+/**
+ * The folder `git -C <dir> ...` runs in, each `-C` applied in turn. Null
+ * when a moved folder comes with another option that may send the push
+ * elsewhere (`-c url.x.insteadOf=`, `--config-env`, `--exec-path`): only
+ * `-c user.*`, `-c color.*`, `-c advice.*` and the pager options are let by.
+ */
+function gitRunDir(dir: RunDir, args: (string | null)[]): RunDir {
+  let cur = dir;
+  let clean = true;
+  for (let i = 0; i < args.length; i++) {
+    const w = args[i];
+    if (w === null) {
+      clean = false;
+      continue;
+    }
+    // Global options end at the subcommand.
+    if (!w.startsWith('-')) break;
+    if (w === '-C') {
+      const v = args[++i];
+      // `~` is expanded by the shell from HOME before git reads it.
+      if (typeof v !== 'string' || v === '' || v.startsWith('~')) return null;
+      // `-C` is a plain chdir: a bare relative name is not looked up anywhere.
+      cur = afterCd(cur, /^[./]/.test(v) ? v : `./${v}`);
+      continue;
+    }
+    if (w === '-c') {
+      const v = args[++i];
+      if (typeof v !== 'string' || !/^(?:user|color|advice)\./i.test(v)) clean = false;
+      continue;
+    }
+    if (!GIT_PLAIN_GLOBALS.has(w)) clean = false;
+  }
+  return cur !== null && cur.length > 0 && !clean ? null : cur;
+}
+
+/** Shell builtins that may move the shell, change what a later word means,
+ *  or set a variable from data the classifier does not read. */
+const OPAQUE_HEADS = new Set([
+  'eval',
+  'source',
+  '.',
+  'trap',
+  'alias',
+  'unalias',
+  'exec',
+  'enable',
+  'shopt',
+  'setopt',
+  'read',
+  'mapfile',
+  'readarray',
+  'getopts',
+  'let',
+  'unset',
+  'export',
+  'declare',
+  'typeset',
+  'readonly',
+  'local',
+]);
+
+/**
+ * Can this command's folder be followed? Not when anything in it may move
+ * the shell or set a variable without the classifier seeing where or what:
+ * a function, an assignment (`HOME=`, `GIT_DIR=`, `X=1 cmd`), `export` and
+ * its kin, a loop variable, arithmetic, `${X:=v}`, `eval`, `source`, `trap`,
+ * `alias`, `read`, `printf -v`, or a command word built at run time. Such a
+ * command keeps the hook's folder for the calls no `cd` or `-C` moved, as
+ * before, and every moved send in it is unresolved.
+ */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function isPlainCommand(f: any): boolean {
+  let plain = true;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  walk(f, (n: any) => {
+    if (!plain || !n) return false;
+    switch (n.kind) {
+      case 'FuncDecl':
+      case 'DeclClause':
+      case 'LetClause':
+      case 'ForClause':
+      case 'ArithmCmd':
+      case 'ArithmExp':
+      case 'Assign':
+      case 'CoprocClause':
+        plain = false;
+        return false;
+      case 'ParamExp':
+        if (n.Exp) plain = false;
+        return plain;
+      case 'CallExpr': {
+        if ((n.Args || []).length === 0) return true;
+        const c = callWords(n);
+        const first = resolveWordLiteral(n.Args[0]);
+        if (c === null || first === null) {
+          plain = false;
+          return false;
+        }
+        const heads = [first.toLowerCase().split('/').pop() ?? '', c.head];
+        if (heads.some((h) => OPAQUE_HEADS.has(h))) plain = false;
+        // `printf -v NAME` sets a variable.
+        if (c.head === 'printf' && (c.args[0] === null || c.args.includes('-v'))) plain = false;
+        return plain;
+      }
+    }
+    return true;
+  });
+  return plain;
+}
+
+/**
+ * The folder every call of `f` runs in. A `cd <literal>` is followed only
+ * in a command that can be followed (`plain`, isPlainCommand) and only
+ * where it surely runs before what comes after: a statement of its own at
+ * the top level, or a link of an `&&` chain there. Any other change of
+ * folder (`pushd`, `cd -`, a variable, a `cd` in a pipeline, a subshell, an
+ * `||` list, a loop, a background job) leaves the folder unknown until the
+ * next followed `cd` to an absolute path. `sh -c` payloads start from the
+ * folder of the `sh` call.
+ */
+function runDirs(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  f: any,
+  base: RunDir,
+  plain: boolean,
+  moved: string[][]
+): Map<object, RunDir> {
+  const at = new Map<object, RunDir>();
+  let dir: RunDir = base;
+  /** Give every call under `node` the folder `d`; true when one of them
+   *  changes the folder (they are all unknown then). */
+  const markAll = (node: unknown, d: RunDir): boolean => {
+    const calls: object[] = [];
+    let changer = false;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    walk(node as any, (n: any) => {
+      if (n?.kind !== 'CallExpr' || (n.Args || []).length === 0) return true;
+      calls.push(n);
+      if (changesDir(n)) changer = true;
+      return true;
+    });
+    for (const c of calls) at.set(c, changer ? null : d);
+    return changer;
+  };
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const visit = (stmt: any): void => {
+    const cmd = stmt?.Cmd;
+    if (!cmd) return;
+    // A statement that simply runs, in the foreground, with no redirect.
+    const bare =
+      !stmt.Background && !stmt.Negated && !stmt.Coprocess && !(stmt.Redirs || []).length;
+    if (bare && cmd.kind === 'BinaryCmd' && cmd.Op === andOp()) {
+      visit(cmd.X);
+      visit(cmd.Y);
+      return;
+    }
+    if (bare && cmd.kind === 'CallExpr' && (cmd.Args || []).length > 0) {
+      if (changesDir(cmd)) {
+        at.set(cmd, dir);
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        const words = (cmd.Args as any[]).map((w) => resolveWordLiteral(w));
+        const target = words[1];
+        dir =
+          plain &&
+          words.length === 2 &&
+          words[0] === 'cd' &&
+          !(cmd.Assigns || []).length &&
+          typeof target === 'string' &&
+          target !== '' &&
+          !target.startsWith('-')
+            ? afterCd(dir, target)
+            : null;
+        if (dir !== null) moved.push(dir);
+        return;
+      }
+    }
+    // Anything else runs where the command stands. A change of folder inside
+    // it (a subshell's included: not followed) leaves the folder unknown.
+    if (markAll(stmt, dir)) dir = null;
+  };
+  for (const stmt of f.Stmts || []) visit(stmt);
+  return at;
+}
+
 function walkCalls(command: string, out: ShellExposure, depth: number, state: WalkState): void {
   const f = parseShared(command);
   if (typeof f === 'symbol' || !f) return;
+  const outer = { dir: state.dir, plain: state.plain, strict: state.strict };
+  state.plain = outer.plain && isPlainCommand(f);
+  const dirs = runDirs(f, state.dir, state.plain, out.cdDirs);
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   walk(f, (node: any) => {
     if (!node) return false;
@@ -681,6 +977,7 @@ function walkCalls(command: string, out: ShellExposure, depth: number, state: Wa
         if (!h) continue;
         out.sends = true;
         out.destinations.push(`host:${h}`);
+        out.hostOnly.push(`host:${h}`);
         state.calls?.push({ via: 'redirect', sends: true, fetches: false, hosts: [h] });
       }
       return true;
@@ -694,13 +991,20 @@ function walkCalls(command: string, out: ShellExposure, depth: number, state: Wa
     }
     const c = callWords(node);
     if (!c) return true;
+    state.dir = dirs.has(node) ? (dirs.get(node) as RunDir) : null;
+    state.strict = !state.plain || c.wrapped || c.env.length > 0 || state.env.size > 0;
     if (SHELLS.has(c.head) && depth < MAX_DEPTH) {
+      // A shell behind a wrapper or with its own variables: its payload is
+      // followed from an unknown folder once anything moved it.
+      if (state.strict && state.dir !== null && state.dir.length > 0) state.dir = null;
+      const wasPlain = state.plain;
+      if (state.strict) state.plain = false;
       const i = c.args.findIndex((w) => w === '-c' || w === '-lc' || w === '-ec');
       const payload = i >= 0 ? c.args[i + 1] : null;
       if (typeof payload === 'string') walkCalls(payload, out, depth + 1, state);
+      state.plain = wasPlain;
       return true;
     }
-    if (CWD_CHANGERS.has(c.head)) state.cwdChanged = true;
     const env = [...c.env, ...state.env];
     if (fetchRouting(c.head, c.args, env)) out.fetchRouted = true;
     if (!state.calls) {
@@ -715,8 +1019,11 @@ function walkCalls(command: string, out: ShellExposure, depth: number, state: Wa
     out.sends ||= one.sends;
     out.unresolved ||= one.unresolved;
     out.destinations.push(...one.destinations);
+    out.hostOnly.push(...one.hostOnly);
     out.gitRemotes.push(...one.gitRemotes);
     out.repos.push(...one.repos);
+    out.elsewhere.push(...one.elsewhere);
+    out.cdDirs.push(...one.cdDirs);
     out.fetchDestinations.push(...one.fetchDestinations);
     out.fetchKinds.push(...one.fetchKinds);
     if (one.sends || one.fetches) {
@@ -729,6 +1036,9 @@ function walkCalls(command: string, out: ShellExposure, depth: number, state: Wa
     }
     return true;
   });
+  state.dir = outer.dir;
+  state.plain = outer.plain;
+  state.strict = outer.strict;
 }
 
 /**
@@ -740,36 +1050,17 @@ function walkCalls(command: string, out: ShellExposure, depth: number, state: Wa
 export function classifyShellCalls(command: string): ShellCall[] {
   const calls: ShellCall[] = [];
   try {
-    walkCalls(command, fresh(), 0, { cwdChanged: false, env: new Set(), calls });
+    walkCalls(command, fresh(), 0, {
+      dir: [],
+      strict: false,
+      plain: true,
+      env: new Set(),
+      calls,
+    });
   } catch {
     return [];
   }
   return calls;
-}
-
-/** The literal target of a leading `cd X &&`, or undefined. */
-function leadingCdDir(command: string): string | undefined {
-  const f = parseShared(command);
-  if (typeof f === 'symbol' || !f?.Stmts?.length) return undefined;
-  const sample = parseShared('cd . && true');
-  if (typeof sample === 'symbol') return undefined;
-  const andOp = sample.Stmts[0].Cmd.Op;
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  let stmt: any = f.Stmts[0];
-  let joined = false;
-  for (let i = 0; i < 64 && stmt?.Cmd?.kind === 'BinaryCmd'; i++) {
-    if (stmt.Cmd.Op !== andOp) return undefined;
-    joined = true;
-    stmt = stmt.Cmd.X;
-  }
-  if (!joined || !stmt || stmt.Background || stmt.Negated || stmt.Redirs?.length) return undefined;
-  const cmd = stmt.Cmd;
-  if (cmd?.kind !== 'CallExpr' || cmd.Assigns?.length) return undefined;
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const words = (cmd.Args ?? []).map((w: any) => resolveWordLiteral(w));
-  if (words.length !== 2 || words[0] !== 'cd') return undefined;
-  const dir = words[1];
-  return typeof dir === 'string' && dir.length > 0 && !dir.startsWith('-') ? dir : undefined;
 }
 
 // Flags that send a fetch somewhere other than its URL's host, or let a
@@ -841,20 +1132,19 @@ export function onlyTextWriters(command: string): boolean {
 export function classifyShellExposure(command: string): ShellExposure {
   const out = fresh();
   try {
-    walkCalls(command, out, 0, { cwdChanged: false, env: new Set() });
+    walkCalls(command, out, 0, { dir: [], strict: false, plain: true, env: new Set() });
   } catch {
     return { ...EMPTY };
   }
   out.destinations = [...new Set(out.destinations)];
+  out.hostOnly = [...new Set(out.hostOnly)];
   out.fetchDestinations = [...new Set(out.fetchDestinations)];
   out.gitRemotes = [...new Set(out.gitRemotes)];
   out.repos = [...new Set(out.repos)];
   out.fetchKinds = [...new Set(out.fetchKinds)];
-  try {
-    const cd = leadingCdDir(command);
-    if (cd !== undefined) out.cdDir = cd;
-  } catch {
-    /* no cd context: the hook's cwd alone, as before */
-  }
+  const seen = new Set<string>();
+  const once = (k: string): boolean => (seen.has(k) ? false : (seen.add(k), true));
+  out.elsewhere = out.elsewhere.filter((e) => once(JSON.stringify([e.dirs, e.remote])));
+  out.cdDirs = out.cdDirs.filter((d) => once(JSON.stringify(d)));
   return out;
 }

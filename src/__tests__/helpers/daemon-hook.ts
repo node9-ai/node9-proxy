@@ -49,6 +49,8 @@ export interface DaemonHook {
   home: string;
   proj: string;
   port: number;
+  /** The environment of every hook run; a test may set a variable on it
+   *  (`CLAUDE_PROJECT_DIR`, the session root the agent host reports). */
   env: Record<string, string | undefined>;
   /** Overwrite ~/.node9/config.json; settings merge over the test defaults. */
   writeConfig(policy: Record<string, unknown>, settings?: Record<string, unknown>): void;
@@ -66,7 +68,9 @@ export interface DaemonHook {
     tool: string,
     input: unknown,
     response: unknown,
-    tuid?: string
+    tuid?: string,
+    /** More payload fields (`cwd`). */
+    extra?: Record<string, unknown>
   ): {
     status: number | null;
     out: {
@@ -195,7 +199,7 @@ export async function startDaemonHook(opts: {
         stdout: r.stdout,
       };
     },
-    log(tool, input, response, id) {
+    log(tool, input, response, id, extra) {
       const r = run([
         'log',
         payload(
@@ -204,6 +208,7 @@ export async function startDaemonHook(opts: {
             tool_name: tool,
             tool_input: input,
             tool_response: response,
+            ...extra,
           },
           id
         ),

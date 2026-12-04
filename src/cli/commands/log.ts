@@ -31,6 +31,7 @@ import {
 import { extractContentDestinations } from '@node9/policy-engine';
 import { shellFetch } from '../../exposure/shell-fetch';
 import { recordExposureSource } from '../../exposure/source';
+import { sessionRootFromEnv } from '../../exposure/own';
 import { isOwnFileRead, noteOwnFileWrite } from '../../exposure/own-files';
 import {
   toolRole,
@@ -745,6 +746,7 @@ export function registerLogCommand(program: Command): void {
                     agent,
                     agentToolName: rawToolName,
                     hashArgs: config.settings.auditHashArgs === true,
+                    folders: { cwd: safeCwd, sessionRoot: sessionRootFromEnv() },
                   });
                   if (ucA.spotlight) out = frameUntrustedSource(result, wordA);
                 }
@@ -882,6 +884,7 @@ export function registerLogCommand(program: Command): void {
                     agent,
                     agentToolName: rawToolName,
                     hashArgs: config.settings.auditHashArgs === true,
+                    folders: { cwd: safeCwd, sessionRoot: sessionRootFromEnv() },
                   });
                   if (spotlightApplies) {
                     const word = shellExposure?.fetches

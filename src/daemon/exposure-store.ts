@@ -32,6 +32,13 @@ export interface SessionExposureRecord {
   userMentioned: string[];
   /** '<tool>|<destination>' keys an approval cleared (ask-once). */
   approved: string[];
+  /**
+   * The repositories (`host/owner/name`) the user had checked out when the
+   * session first read outside content (fw#536, exposure/own.ts). Reported
+   * once by the hook that marked the first read; absent when no hook did
+   * (the gateway, an older hook). A send to one of them is logged.
+   */
+  ownRepos?: string[];
   createdAt: number;
   expiresAt: number;
 }
@@ -42,6 +49,7 @@ interface Entry {
   destinations: Set<string>;
   userMentioned: Set<string>;
   approved: Set<string>;
+  ownRepos?: string[];
   createdAt: number;
   expiresAt: number;
 }
@@ -101,15 +109,18 @@ export class SessionExposureStore {
     return e;
   }
 
-  /** The session read outside content. Merges destinations, refreshes the TTL. */
+  /** The session read outside content. Merges destinations, refreshes the
+   *  TTL. True when this is the record's first read: the caller then reports
+   *  the user's own repositories (setOwnRepos). */
   mark(
     sessionId: string,
     source: ExposureSource,
     destinations: readonly string[] = [],
     ttlMs = SESSION_EXPOSURE_TTL_MS
-  ): void {
-    if (!sessionId || sessionId.length > MAX_SESSION_ID) return;
+  ): boolean {
+    if (!sessionId || sessionId.length > MAX_SESSION_ID) return false;
     const e = this.ensure(sessionId, ttlMs);
+    const first = e.sources.length === 0;
     e.sources.push({
       tool: source.tool,
       server: source.server,
@@ -120,6 +131,22 @@ export class SessionExposureStore {
     if (e.sources.length > MAX_SOURCES) e.sources.splice(0, e.sources.length - MAX_SOURCES);
     addCapped(e.destinations, destinations, MAX_VALUES);
     e.expiresAt = Date.now() + ttlMs;
+    return first;
+  }
+
+  /**
+   * The user's own repositories as they were at the session's first outside
+   * read. Kept once: a later list would name what was cloned or re-pointed
+   * after the read, which is what the list exists to leave out. False when
+   * the session is not exposed or already has a list.
+   */
+  setOwnRepos(sessionId: string, repos: readonly string[]): boolean {
+    const e = this.live(sessionId);
+    if (!e || e.sources.length === 0 || e.ownRepos !== undefined) return false;
+    const kept = new Set<string>();
+    addCapped(kept, repos, MAX_VALUES);
+    e.ownRepos = [...kept];
+    return true;
   }
 
   /** The user named these destinations in a prompt. Does not create exposure
@@ -176,6 +203,7 @@ function toRecord(e: Entry): SessionExposureRecord {
     destinations: [...e.destinations],
     userMentioned: [...e.userMentioned],
     approved: [...e.approved],
+    ...(e.ownRepos !== undefined ? { ownRepos: [...e.ownRepos] } : {}),
     createdAt: e.createdAt,
     expiresAt: e.expiresAt,
   };

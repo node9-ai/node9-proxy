@@ -71,6 +71,42 @@ describe('SessionExposureStore', () => {
     expect(s.list()).toEqual([]);
   });
 
+  it('fw#536: the own-repositories list is kept once, from the first read on', () => {
+    const s = new SessionExposureStore();
+    // not exposed yet (a mention alone): nothing to attach a list to
+    s.mention('a', ['email:dani@example.com']);
+    expect(s.setOwnRepos('a', ['github.com/o/api'])).toBe(false);
+    // the first read says so; later reads do not
+    expect(s.mark('a', { tool: 'WebFetch', at: 1 })).toBe(true);
+    expect(s.check('a')?.ownRepos).toBeUndefined();
+    expect(s.mark('a', { tool: 'WebFetch', at: 2 })).toBe(false);
+    expect(s.setOwnRepos('a', ['github.com/o/api', 'github.com/o/api', ''])).toBe(true);
+    expect(s.check('a')?.ownRepos).toEqual(['github.com/o/api']);
+    // a repository cloned after the read cannot join the list
+    expect(s.setOwnRepos('a', ['github.com/o/api', 'github.com/attacker/x'])).toBe(false);
+    expect(s.check('a')?.ownRepos).toEqual(['github.com/o/api']);
+    expect(s.list()[0].ownRepos).toEqual(['github.com/o/api']);
+    // an empty list is a list: nothing is the user's own, and it stays so
+    expect(s.mark('b', { tool: 'WebFetch', at: 1 })).toBe(true);
+    expect(s.setOwnRepos('b', [])).toBe(true);
+    expect(s.setOwnRepos('b', ['github.com/o/api'])).toBe(false);
+    expect(s.check('b')?.ownRepos).toEqual([]);
+    expect(s.setOwnRepos('unknown', ['github.com/o/api'])).toBe(false);
+    expect(s.mark('', { tool: 'WebFetch', at: 1 })).toBe(false);
+  });
+
+  it('fw#536: a record that expired starts again with a new list', () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(1_000_000);
+    const s = new SessionExposureStore();
+    expect(s.mark('a', { tool: 'WebFetch', at: 1 })).toBe(true);
+    s.setOwnRepos('a', ['github.com/o/api']);
+    vi.setSystemTime(1_000_000 + SESSION_EXPOSURE_TTL_MS + 1000);
+    expect(s.mark('a', { tool: 'WebFetch', at: 2 })).toBe(true);
+    expect(s.check('a')?.ownRepos).toBeUndefined();
+    expect(s.setOwnRepos('a', ['github.com/o/web'])).toBe(true);
+  });
+
   it('clear and empty ids', () => {
     const s = new SessionExposureStore();
     s.mark('', { tool: 'WebFetch', at: 1 });

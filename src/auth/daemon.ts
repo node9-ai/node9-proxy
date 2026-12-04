@@ -861,22 +861,46 @@ async function exposurePost(route: string, body: unknown, timeoutMs: number): Pr
   return res.json();
 }
 
-/** The session read a source. */
+/** The session read a source. True when it is the first read of the
+ *  session's record: the caller then reports the user's own repositories. */
 export async function notifySessionExposure(
   sessionId: string,
   source: { tool: string; server?: string; word?: string; eid?: string },
   destinations: readonly string[]
-): Promise<void> {
+): Promise<boolean> {
   const forecast = forecastRun();
   if (forecast) {
     forecast.session.noteOutsideContent({ ...source, at: forecast.now }, [...destinations]);
-    return;
+    return false;
   }
-  if (!sessionId || !isDaemonRunning()) return;
+  if (!sessionId || !isDaemonRunning()) return false;
   try {
-    await exposurePost('/session-exposure', { sessionId, source, destinations }, 1000);
+    const res = (await exposurePost(
+      '/session-exposure',
+      { sessionId, source, destinations },
+      1000
+    )) as { first?: unknown };
+    return res?.first === true;
   } catch {
     // Best-effort — daemon unreachable is non-fatal.
+    return false;
+  }
+}
+
+/** The user's own repositories at the session's first outside read (fw#536). */
+export async function notifyOwnRepos(sessionId: string, repos: readonly string[]): Promise<void> {
+  if (forecastRun() || !sessionId || !isDaemonRunning()) return;
+  try {
+    await exposurePost('/session-exposure/own', { sessionId, repos }, 1000);
+  } catch (err) {
+    // Without the list every send to a sibling repository is held for the
+    // rest of the session: safe, but worth a line for whoever wonders why.
+    const { appendToLog, HOOK_DEBUG_LOG } = await import('../audit/index.js');
+    appendToLog(HOOK_DEBUG_LOG, {
+      ts: new Date().toISOString(),
+      event: 'exposure-own-repos-fail',
+      error: err instanceof Error ? err.message : String(err),
+    });
   }
 }
 

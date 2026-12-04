@@ -100,6 +100,7 @@ import {
   type CursorMcpServer,
 } from '../../cursor-hooks';
 import { atomicWriteSync } from '../../utils/atomic-write';
+import { sessionRootFromEnv } from '../../exposure/own';
 import {
   ensureOwnDir,
   isSameOwnDir,
@@ -1914,9 +1915,14 @@ export function registerCheckCommand(program: Command): void {
           // One budget per judged call: this process judges one call.
           beginAnalysisBudget(analysisBudgetMs());
           const scratchpadDir = (payload as { scratchpad_dir?: unknown }).scratchpad_dir;
+          // The folder the agent was started in, as its host reports it to
+          // this hook process (fw#536): the project for the exposure gate
+          // even after the session moved with `cd`.
+          const sessionRoot = sessionRootFromEnv();
           const result = await authorizeHeadless(toolName, toolInput, meta, {
             cwd: safeCwdForAuth,
             deferReview: askMode,
+            ...(sessionRoot && { sessionRoot }),
             ...(typeof scratchpadDir === 'string' && path.isAbsolute(scratchpadDir)
               ? { scratchpadDir }
               : {}),
@@ -2071,6 +2077,7 @@ export function registerCheckCommand(program: Command): void {
               beginAnalysisBudget(analysisBudgetMs());
               const retry = await authorizeHeadless(toolName, toolInput, meta, {
                 cwd: safeCwdForAuth,
+                ...(sessionRoot && { sessionRoot }),
                 ...(typeof scratchpadDir === 'string' && path.isAbsolute(scratchpadDir)
                   ? { scratchpadDir }
                   : {}),

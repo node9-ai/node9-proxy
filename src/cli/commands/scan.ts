@@ -1051,6 +1051,9 @@ async function processClaudeFile(
   let firstDlpTs: string | null = null;
   let firstEditTs: string | null = null;
 
+  const projDir = path.basename(projPath);
+  let rootKnown = false;
+
   for (const line of raw.split('\n')) {
     if (!line.trim()) continue;
     onLine?.();
@@ -1060,6 +1063,15 @@ async function processClaudeFile(
       entry = JSON.parse(line) as JournalEntry;
     } catch {
       continue;
+    }
+
+    // The folder the session was started in (fw#536): Claude names the
+    // project directory after it, so the entry whose cwd spells that name
+    // is the session root. Read before the window cut: the first entries
+    // carry it.
+    if (!rootKnown && typeof entry.cwd === 'string' && claudeDirNameOf(entry.cwd) === projDir) {
+      judge.setSessionRoot(sessionId, entry.cwd);
+      rootKnown = true;
     }
 
     if (entry.type !== 'assistant' && entry.type !== 'user') continue;
@@ -1433,6 +1445,12 @@ async function processClaudeProjectAsync(
     await yieldTick();
     await yieldTick();
   }
+}
+
+/** The project directory name Claude gives a session started in `cwd`:
+ *  every character that is not a letter or a digit becomes `-`. */
+function claudeDirNameOf(cwd: string): string {
+  return cwd.replace(/[^A-Za-z0-9]/g, '-');
 }
 
 /** Claude names a project directory after the session's cwd with every `/`

@@ -76,6 +76,9 @@ export interface ForecastMeta {
 
 export interface ForecastOptions {
   cwd?: string;
+  /** The folder the session was started in, when the caller knows it
+   *  (fw#536): what the agent host reports to the live hook. */
+  sessionRoot?: string;
   /** The configuration to judge under; `getConfig(cwd)` when absent. A
    *  caller that judges many calls resolves it once per project. */
   config?: Config;
@@ -175,6 +178,7 @@ export async function forecastDecision(
   const result = await runForecast(run, () =>
     _authorizeHeadlessCore(toolName, args, meta, {
       cwd: opts.cwd,
+      ...(opts.sessionRoot && { sessionRoot: opts.sessionRoot }),
       deferReview: true,
       ...(opts.sessionTaintGated !== undefined && { sessionTaintGated: opts.sessionTaintGated }),
     })

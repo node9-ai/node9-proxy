@@ -75,6 +75,14 @@ export class HistoryJudge {
   private readonly sessions = new Map<string, ForecastSessionState>();
   private readonly repos = new Map<string, string | undefined>();
   private readonly hashes = new Map<string, string>();
+  /** Session id -> the folder the session was started in (fw#536). */
+  private readonly roots = new Map<string, string>();
+
+  /** The folder a session was started in, when its transcript says. The
+   *  live hook gets it from the agent host; a replay from the transcript. */
+  setSessionRoot(sessionId: string, root: string): void {
+    if (path.isAbsolute(root) && !this.roots.has(sessionId)) this.roots.set(sessionId, root);
+  }
 
   /** The cache key of the configuration a call in `cwd` is judged under. */
   configHashFor(cwd: string | undefined): string {
@@ -167,7 +175,8 @@ export class HistoryJudge {
         ...(mcp && { server: mcp[1] }),
         at: clockOf(timestamp),
       },
-      read.output ? extractContentDestinations(read.output) : []
+      read.output ? extractContentDestinations(read.output) : [],
+      { cwd, sessionRoot: this.roots.get(sessionId) }
     );
   }
 
@@ -181,7 +190,13 @@ export class HistoryJudge {
       call.toolName,
       call.input,
       { agent: call.agent, sessionId: call.sessionId },
-      { cwd: call.cwd, config, session, at: clockOf(call.timestamp) }
+      {
+        cwd: call.cwd,
+        sessionRoot: this.roots.get(call.sessionId),
+        config,
+        session,
+        at: clockOf(call.timestamp),
+      }
     );
     for (const u of verdict.unknown) {
       result.unknownInputs ??= {};
