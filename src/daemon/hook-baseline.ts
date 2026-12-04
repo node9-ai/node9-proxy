@@ -13,6 +13,10 @@
 //  - unwired-agents-nudged.json — installed agents node9 never wired that the
 //                              daemon already told the user about, once each
 //                              (node9-proxy#522).
+//  - agent-auto-wire.json    — agents the daemon tried to add node9 to by itself
+//                              (settings.agentAutoWire), with the outcome. One
+//                              attempt per agent, so node9 never fights a person
+//                              or another tool over an agent's config.
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
@@ -25,6 +29,7 @@ const BASELINE_FILE = path.join(os.homedir(), '.node9', 'hooks-baseline.json');
 const NOTIFIED_FILE = path.join(os.homedir(), '.node9', 'hook-heal-notified.json');
 const DECLINED_FILE = path.join(os.homedir(), '.node9', 'hooks-declined.json');
 const UNWIRED_NUDGED_FILE = path.join(os.homedir(), '.node9', 'unwired-agents-nudged.json');
+const AUTO_WIRE_FILE = path.join(os.homedir(), '.node9', 'agent-auto-wire.json');
 
 export type HookBaseline = Record<string, { wiredAt: number }>;
 
@@ -92,7 +97,13 @@ export function forgetHookBaseline(agentId: string): void {
 
 /** Forget ALL intended governance — called from `node9 uninstall` (all-agent teardown). */
 export function clearHookBaseline(): void {
-  for (const f of [BASELINE_FILE, NOTIFIED_FILE, DECLINED_FILE, UNWIRED_NUDGED_FILE]) {
+  for (const f of [
+    BASELINE_FILE,
+    NOTIFIED_FILE,
+    DECLINED_FILE,
+    UNWIRED_NUDGED_FILE,
+    AUTO_WIRE_FILE,
+  ]) {
     try {
       fs.rmSync(f, { force: true });
     } catch {
@@ -143,6 +154,25 @@ export function loadDeclined(): Set<string> {
   return loadIdSet(DECLINED_FILE);
 }
 
+/**
+ * Can the declined list be trusted to be complete? Absent is yes (nobody
+ * declined). A file that is there and is not the list is no: it reads as
+ * empty, and node9 must not add itself to an agent on the strength of that.
+ */
+export function declinedIsReadable(): boolean {
+  let text: string;
+  try {
+    text = fs.readFileSync(DECLINED_FILE, 'utf-8');
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'ENOENT';
+  }
+  try {
+    return Array.isArray(JSON.parse(text));
+  } catch {
+    return false;
+  }
+}
+
 /** `node9 agents remove <id>`: the user chose not to have node9 on this agent. */
 export function recordDeclined(agentId: string): void {
   const s = loadDeclined();
@@ -169,4 +199,52 @@ export function clearUnwiredMarks(agentId: string): void {
     if (s.delete(agentId)) saveIdSet(file, s);
   }
   dropPendingUnwiredNotice(agentId);
+}
+
+// ── Auto-wire attempts (node9-proxy#522 phase 4) ──────────────────────────────
+// `started` is written before the setup runs: a daemon that dies in the middle
+// has still made its one attempt, and does not start over on every restart.
+export type AutoWireOutcome = 'started' | 'wired' | 'failed' | 'timeout';
+export type AutoWireAttempts = Record<string, { at: number; outcome: AutoWireOutcome }>;
+
+const AUTO_WIRE_OUTCOMES: ReadonlySet<string> = new Set(['started', 'wired', 'failed', 'timeout']);
+
+/** The attempts made so far; a file that is not this shape reads as none. */
+export function loadAutoWireAttempts(): AutoWireAttempts {
+  const out: AutoWireAttempts = {};
+  try {
+    const raw = JSON.parse(fs.readFileSync(AUTO_WIRE_FILE, 'utf-8')) as unknown;
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+    for (const [id, v] of Object.entries(raw as Record<string, unknown>)) {
+      const rec = v as { at?: unknown; outcome?: unknown } | null;
+      if (!rec || typeof rec !== 'object') continue;
+      if (typeof rec.at !== 'number' || typeof rec.outcome !== 'string') continue;
+      if (!AUTO_WIRE_OUTCOMES.has(rec.outcome)) continue;
+      out[id] = { at: rec.at, outcome: rec.outcome as AutoWireOutcome };
+    }
+  } catch {
+    /* absent or unreadable: no attempts */
+  }
+  return out;
+}
+
+/**
+ * Record the attempt for `agentId`. Returns false when it could not be written:
+ * the caller then makes no attempt, since one it cannot remember could repeat.
+ */
+export function recordAutoWireAttempt(
+  agentId: string,
+  outcome: AutoWireOutcome,
+  now: number
+): boolean {
+  try {
+    const all = loadAutoWireAttempts();
+    all[agentId] = { at: now, outcome };
+    const dir = path.dirname(AUTO_WIRE_FILE);
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(AUTO_WIRE_FILE, JSON.stringify(all, null, 2), { mode: 0o600 });
+    return true;
+  } catch {
+    return false;
+  }
 }

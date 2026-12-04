@@ -49,6 +49,12 @@ import { recordHookBaseline, clearUnwiredMarks } from './daemon/hook-baseline';
 import { renderOpencodeShim } from './setup-opencode-shim';
 import { renderPiShim } from './setup-pi-shim';
 import { atomicWriteSync } from './utils/atomic-write';
+import {
+  backupBeforeUnattendedWrite,
+  isUnattended,
+  refuseUnparseableInUnattended,
+  UNATTENDED_BACKUP_SUFFIX,
+} from './utils/unattended';
 
 // Non-interactive guard for setup prompts. Under `curl | sh` (no TTY) or when a
 // caller (e.g. `node9 connect`, or an installer one-liner) sets
@@ -64,6 +70,11 @@ async function confirm(opts: { message: string; default?: boolean }): Promise<bo
   if (isNonInteractive()) return opts.default ?? false;
   return rawConfirm(opts);
 }
+
+// Unattended setup (the daemon adding node9 to an agent by itself) lives in
+// utils/unattended.ts: the readers below refuse a file that does not parse, and
+// the writers back a file up before node9 first writes it.
+export { isUnattended, UNATTENDED_BACKUP_SUFFIX };
 
 // Wire one agent by key (the dispatch shared by `init` and `connect`).
 export async function setupAgent(agent: string): Promise<void> {
@@ -101,6 +112,9 @@ export function moveMcpEntriesToLauncher(): LauncherMigration[] {
   const failed: string[] = [];
   try {
     moved = migrateMcpLaunchers({
+      // Unattended: only to a launcher that is already there, and never a TOML
+      // file, the same limits the daemon's own launcher pass keeps.
+      unattended: isUnattended(),
       onError: (entry) => failed.push(`${entry.name} (${entry.agentLabel})`),
     });
   } catch (err) {
@@ -545,7 +559,9 @@ function readJson<T>(filePath: string): T | null {
       return JSON.parse(fs.readFileSync(filePath, 'utf-8')) as T;
     }
   } catch {
-    // ignore corrupt files
+    // A corrupt file reads as absent, and the caller starts from an empty
+    // config. Unattended, that would replace a file nobody asked node9 to touch.
+    refuseUnparseableInUnattended(filePath);
   }
   return null;
 }
@@ -553,6 +569,7 @@ function readJson<T>(filePath: string): T | null {
 function writeJson(filePath: string, data: unknown): void {
   const dir = path.dirname(filePath);
   if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+  backupBeforeUnattendedWrite(filePath);
   fs.writeFileSync(filePath, JSON.stringify(data, null, 2) + '\n');
 }
 
@@ -2209,12 +2226,14 @@ function readToml<T>(filePath: string): T | null {
       return parseToml(fs.readFileSync(filePath, 'utf-8')) as T;
     }
   } catch {
-    // ignore corrupt or missing files
+    // ignore corrupt or missing files (unattended: see readJson)
+    refuseUnparseableInUnattended(filePath);
   }
   return null;
 }
 
 function writeToml(filePath: string, data: unknown): void {
+  backupBeforeUnattendedWrite(filePath);
   const dir = path.dirname(filePath);
   if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(filePath, stringifyToml(data as Record<string, unknown>));
@@ -2363,10 +2382,17 @@ export async function setupCodex(): Promise<void> {
   // wrap loop below skips anything already commanded by node9, so without this
   // a broken wrap survives every upgrade with the user's own server dead. Like
   // the addition above there is nothing for the user to decide, so no prompt.
-  const repairedMcpWraps = repairLegacyMcpWraps(
-    servers as Record<string, { command?: string; args?: unknown }>
-  );
-  const addNode9McpServer = !hasNode9McpServer(servers);
+  //
+  // Unattended (the daemon adding node9 by itself, node9-proxy#522 phase 4):
+  // config.toml is not written at all. writeToml rewrites the whole file and
+  // drops the user's comments, which is why the daemon's MCP reconciler never
+  // rewrites TOML either. The hooks above are what check Codex's shell, patch
+  // and prompt; its MCP servers wait for a person to run `node9 agents add codex`.
+  const tomlAllowed = !isUnattended();
+  const repairedMcpWraps = tomlAllowed
+    ? repairLegacyMcpWraps(servers as Record<string, { command?: string; args?: unknown }>)
+    : [];
+  const addNode9McpServer = tomlAllowed && !hasNode9McpServer(servers);
   if (addNode9McpServer || repairedMcpWraps.length > 0) {
     if (addNode9McpServer) servers['node9'] = node9SelfEntry();
     config.mcp_servers = servers;
@@ -2387,7 +2413,7 @@ export async function setupCodex(): Promise<void> {
   // ── Modifications — show preview and ask ─────────────────────────
   const serversToWrap: Array<{ name: string; upstream: string }> = [];
   const appManaged: string[] = [];
-  for (const candidate of mcpWrapCandidates(servers)) {
+  for (const candidate of tomlAllowed ? mcpWrapCandidates(servers) : []) {
     // Entries the Codex app owns are not ours to wrap — see
     // isCodexAppManagedServer. Skipping them is the fix for a wrap that broke
     // the app's own tooling and never stuck.
@@ -2467,6 +2493,9 @@ export async function setupCodex(): Promise<void> {
   // succeeds, because the hooks ARE installed and MCP/network protection is
   // already live — only shell gating waits on trust.
   const ensureCodexTrust = async (): Promise<void> => {
+    // When Codex agrees it records the trust in config.toml itself. Unattended,
+    // that file is kept as it was first, like any file node9 writes.
+    backupBeforeUnattendedWrite(configPath);
     const outcome = await establishCodexTrust(codexHookCommands());
     if (outcome.ok) {
       console.log(chalk.green('  ✅ Trusted with Codex'));
@@ -3119,6 +3148,7 @@ export async function setupOpencode(): Promise<void> {
     }
   })();
   if (existingShim !== shimContent) {
+    backupBeforeUnattendedWrite(pluginPath);
     fs.writeFileSync(pluginPath, shimContent);
     pluginChanged = true;
     if (existingShim) {
@@ -3291,6 +3321,7 @@ export async function setupPi(): Promise<void> {
     return;
   }
 
+  backupBeforeUnattendedWrite(extensionPath);
   fs.writeFileSync(extensionPath, shimContent);
   if (existingShim) {
     console.log(chalk.yellow('  🔧 Pi extension shim updated to current version'));

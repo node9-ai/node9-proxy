@@ -131,6 +131,11 @@ export interface Config {
     /** Auto-wire reconciler (P3 2.6): when true, a newly-detected ungoverned MCP
      *  server is auto-wrapped through the gateway; default (false) = nudge only. */
     mcpAutoWrap?: boolean;
+    /** node9-proxy#522 phase 4: when true, the daemon adds node9 to an agent
+     *  that was installed after node9 (what `node9 agents add <id>` does), once,
+     *  and says so; default (false) = it only tells the user. Read from the
+     *  user's own config only, never from a project file. */
+    agentAutoWire?: boolean;
     /** Reconcile scan cadence in minutes (default 60, clamp 5-1440). A managed
      *  value from the dashboard overrides this. */
     mcpReconcileIntervalMinutes?: number;
@@ -1150,6 +1155,10 @@ export function getConfig(cwd?: string): Config {
     if (s.cloudSyncIntervalHours !== undefined)
       mergedSettings.cloudSyncIntervalHours = s.cloudSyncIntervalHours;
     if (s.mcpAutoWrap !== undefined) mergedSettings.mcpAutoWrap = s.mcpAutoWrap === true;
+    // Not from a project file: a daemon started by a hook runs in that project's
+    // folder, and a repository must not make node9 write into agent configs.
+    if (s.agentAutoWire !== undefined && !isProject)
+      mergedSettings.agentAutoWire = s.agentAutoWire === true;
     if (s.mcpReconcileIntervalMinutes !== undefined)
       mergedSettings.mcpReconcileIntervalMinutes = s.mcpReconcileIntervalMinutes;
     if (s.mcpStaleAfterDays !== undefined) mergedSettings.mcpStaleAfterDays = s.mcpStaleAfterDays;
