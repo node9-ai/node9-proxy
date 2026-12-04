@@ -31,6 +31,12 @@ import {
   type AgentName,
 } from '../../setup';
 import { getAgentWiring } from '../../agent-wiring';
+import {
+  clearUnwiredMarks,
+  forgetHookBaseline,
+  recordDeclined,
+  recordHookBaseline,
+} from '../../daemon/hook-baseline';
 
 const SETUP_FN: Record<AgentName, () => Promise<void> | void> = {
   claude: setupClaude,
@@ -162,6 +168,13 @@ export function registerAgentsCommand(program: Command): void {
       }
       await fn();
       moveMcpEntriesToLauncher();
+      // The same bookkeeping `node9 init` does (setupAgent), and only when the
+      // agent really ended up wired: the daemon then reports its hooks if they
+      // are lost, and stops treating it as removed or never wired.
+      if (getAgentWiring().find((a) => a.id === name)?.isProtected) {
+        recordHookBaseline(name, Date.now());
+        clearUnwiredMarks(name);
+      }
     });
 
   // ── remove ────────────────────────────────────────────────────────────────
@@ -178,6 +191,10 @@ export function registerAgentsCommand(program: Command): void {
       }
       console.log(chalk.cyan(`\n🛡️  Node9: removing from ${name}...\n`));
       fn();
+      // The user's choice: the daemon neither reports this agent's hooks as
+      // lost nor reminds them that it is not checked (node9-proxy#522).
+      forgetHookBaseline(name);
+      recordDeclined(name);
       console.log(chalk.gray('\n  Restart the agent for changes to take effect.'));
     });
 }

@@ -75,7 +75,9 @@ describe('runHookHeal (P1 detect + nudge)', () => {
     expect(sendDesktopNotification).toHaveBeenCalledTimes(1);
   });
 
-  it('does NOT nudge for an agent node9 never governed (not in baseline)', () => {
+  // An agent node9 never governed, on a machine where node9 does govern one,
+  // is reported once (node9-proxy#522): unwired-agent-nudge.integration.test.ts.
+  it('does NOT nudge when node9 governs no agent on the machine (empty baseline)', () => {
     getAgentWiring.mockReturnValue([row({ id: 'gemini', label: 'Gemini', wireState: 'unwired' })]);
     runHookHeal();
     expect(sendDesktopNotification).not.toHaveBeenCalled();
@@ -131,13 +133,17 @@ describe('runHookHeal (P1 detect + nudge)', () => {
     expect(sendDesktopNotification).not.toHaveBeenCalled();
   });
 
-  it('seeds intent from currently-wired agents on first run without nudging, then detects a later wipe', () => {
+  it('seeds intent from currently-wired agents on first run without a lost-hooks nudge, then detects a later wipe', () => {
     getAgentWiring.mockReturnValue([
       row({ id: 'claude', wireState: 'wired' }),
       row({ id: 'gemini', label: 'Gemini', wireState: 'unwired' }),
     ]);
     runHookHeal(); // seeding pass — no prior intent to diff
-    expect(sendDesktopNotification).not.toHaveBeenCalled();
+    // Nothing is reported as lost. Gemini, installed and never wired, is
+    // reported as not checked (node9-proxy#522), once.
+    expect(sendDesktopNotification).toHaveBeenCalledTimes(1);
+    expect(sendDesktopNotification.mock.calls[0][0]).toBe('⚠️ node9: an agent is not checked');
+    expect(loadNotified().size).toBe(0);
     const b = JSON.parse(
       fs.readFileSync(path.join(home, '.node9', 'hooks-baseline.json'), 'utf-8')
     );
@@ -145,7 +151,8 @@ describe('runHookHeal (P1 detect + nudge)', () => {
 
     getAgentWiring.mockReturnValue([row({ id: 'claude', wireState: 'unwired' })]);
     runHookHeal(); // baseline no longer empty → a wipe of the seeded agent nudges
-    expect(sendDesktopNotification).toHaveBeenCalledTimes(1);
+    expect(sendDesktopNotification).toHaveBeenCalledTimes(2);
+    expect(sendDesktopNotification.mock.calls[1][0]).toBe('⚠️ node9: protection removed');
   });
 
   it('recordHookBaseline is idempotent and clearHookBaseline forgets everything', () => {

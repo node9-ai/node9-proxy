@@ -45,7 +45,7 @@ import { codexTrustInstruction } from './codex-trust';
 import { establishCodexTrust } from './codex-app-server';
 import * as yaml from 'yaml';
 import { seedMcpPinsIfMissing } from './mcp-pin';
-import { recordHookBaseline } from './daemon/hook-baseline';
+import { recordHookBaseline, clearUnwiredMarks } from './daemon/hook-baseline';
 import { renderOpencodeShim } from './setup-opencode-shim';
 import { renderPiShim } from './setup-pi-shim';
 import { atomicWriteSync } from './utils/atomic-write';
@@ -83,6 +83,8 @@ export async function setupAgent(agent: string): Promise<void> {
   // Record node9's intent to govern this agent so the daemon's hook-heal pass can
   // tell "an update wiped a server we govern" (nudge) from "never governed" (ignore).
   recordHookBaseline(agent, Date.now());
+  // Wired now: no longer "removed by the user" or "installed and never wired".
+  clearUnwiredMarks(agent);
   moveMcpEntriesToLauncher();
 }
 
