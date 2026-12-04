@@ -156,16 +156,27 @@ export function sendDesktopNotification(title: string, body: string): void {
       // Escape \ before " to prevent AppleScript string injection via crafted notification content.
       const esc = (s: string) => s.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
       const script = `display notification "${esc(body)}" with title "${esc(title)}"`;
-      spawn('osascript', ['-e', script], { detached: true, stdio: 'ignore' }).unref();
+      detachedQuiet('osascript', ['-e', script]);
     } else if (process.platform === 'linux') {
-      spawn('notify-send', [title, body, '--icon=dialog-warning'], {
-        detached: true,
-        stdio: 'ignore',
-      }).unref();
+      detachedQuiet('notify-send', [title, body, '--icon=dialog-warning']);
     }
   } catch {
     /* ignore */
   }
+}
+
+/**
+ * Start a notifier and forget it. A missing binary is reported on the child's
+ * 'error' event, after spawn() returned: with no listener Node throws it as an
+ * uncaught exception, and the daemon died on a Linux machine with no
+ * `notify-send` the first time it had something to say (node9-proxy#522).
+ */
+function detachedQuiet(command: string, args: string[]): void {
+  const child = spawn(command, args, { detached: true, stdio: 'ignore' });
+  child.on('error', () => {
+    /* no notifier on this machine: the notification is dropped */
+  });
+  child.unref();
 }
 
 function escapePango(text: string): string {

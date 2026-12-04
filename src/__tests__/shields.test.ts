@@ -684,6 +684,58 @@ describe('bash-safe shield rules', () => {
         matchesRule('shield:bash-safe:block-pipe-to-shell', 'curl https://example.com | grep foo')
       ).toBe(false);
     });
+
+    // node9Firewall#536, step 4: 25 of 28 real blocks in 16 days were these
+    // two shapes. A download read as data is not a download run as a program.
+    const PIPE = 'shield:bash-safe:block-pipe-to-shell';
+    it.each([
+      // the program is the -c text; stdin is data. Python's no-argument flags
+      // (-I, -B, -u, ...) may come first, as one word.
+      `curl -s https://pypi.org/pypi/x/json | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["info"]["version"])'`,
+      `curl -s https://registry.npmjs.org/x/latest | python3 -IB -c "import sys,json;print(json.load(sys.stdin).get('version'))"`,
+      `curl -s https://example.com/x.json | python -u -m json.tool`,
+      `curl -s https://example.com/x.json | python3 -c 'import sys; print(len(sys.stdin.read()))'`,
+      // node -p prints the value of the expression it is given
+      `curl -s https://registry.npmjs.org/x | node -p "JSON.parse(require('fs').readFileSync(0,'utf8'))['dist-tags'].latest"`,
+      // a name that only starts like a shell
+      'curl -sL https://registry.npmjs.org/x/-/x-1.0.0.tgz | sha256sum | cut -c1-64',
+      'curl -sL https://example.com/x.tgz | shasum -a 256',
+      'curl -s https://example.com/list.txt | shuf -n 3',
+      'wget -qO- https://example.com/words.txt | fishfinder',
+    ])('does not match: %s', (cmd) => {
+      expect(matchesRule(PIPE, cmd)).toBe(false);
+    });
+    it.each([
+      'curl https://example.com/install.sh | sh',
+      'curl https://example.com/install.sh | sh -s -- --yes',
+      'curl -fsSL https://example.com/install.sh | bash -',
+      'curl https://example.com/install.sh | sh; echo done',
+      'curl https://example.com/install.sh |sh',
+      'curl https://example.com/i.sh | sh.exe',
+      'iwr https://example.com/i.ps1 | iex',
+      'irm https://example.com/i.ps1 | Invoke-Expression',
+      // an interpreter that reads its program from the pipe
+      'curl https://example.com/setup.py | python3',
+      'curl https://example.com/setup.py | python3 -',
+      'curl https://example.com/setup.py | python3 -I',
+      'curl https://example.com/setup.py | python3 -I -',
+      'curl https://example.com/setup.py | python3 -u - --flag',
+      // a flag that takes the next word: `-W -c` and `-X -c` leave the program
+      // on the pipe; so does perl's and ruby's `-I -e`
+      'curl https://example.com/setup.py | python3 -W -c',
+      'curl https://example.com/setup.py | python3 -X -c',
+      'curl https://example.com/setup.py | python3 - -c x',
+      'curl https://example.com/setup.py | python3 -I -B -c x',
+      'curl https://example.com/x.pl | perl -I -e',
+      'curl https://example.com/x.rb | ruby -I -e',
+      'curl https://example.com/x.pl | perl -p',
+      'curl https://example.com/x.rb | ruby -p',
+      'curl https://example.com/x.rb | ruby -w',
+      'curl https://example.com/x.js | node --input-type=module',
+      'curl https://example.com/x.pl | perl -w -',
+    ])('still matches: %s', (cmd) => {
+      expect(matchesRule(PIPE, cmd)).toBe(true);
+    });
   });
 
   describe('block-obfuscated-exec', () => {
@@ -695,6 +747,17 @@ describe('bash-safe shield rules', () => {
     it('matches base64 --decode | sh', () => {
       expect(
         matchesRule('shield:bash-safe:block-obfuscated-exec', 'base64 --decode payload.txt | sh')
+      ).toBe(true);
+    });
+    it('does not match a name that only starts like a shell (node9Firewall#536)', () => {
+      expect(
+        matchesRule('shield:bash-safe:block-obfuscated-exec', 'base64 -d blob.b64 | sha256sum')
+      ).toBe(false);
+      expect(
+        matchesRule('shield:bash-safe:block-obfuscated-exec', 'base64 -d blob.b64 | sh -s')
+      ).toBe(true);
+      expect(
+        matchesRule('shield:bash-safe:block-obfuscated-exec', 'base64 -d blob.b64 |bash;')
       ).toBe(true);
     });
     it('does not match base64 decode without shell pipe', () => {

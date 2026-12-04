@@ -60,6 +60,17 @@ export interface GitFinding {
    * without an answer the finding stands (node9Firewall#413).
    */
   ifWorkTreeTop?: string;
+  /**
+   * A forced `git worktree remove` that holds only if the worktree at this
+   * path (absolute, or under `~/`) has work the removal would delete
+   * (node9Firewall#536). `--force` changes nothing for a clean worktree: git
+   * removes it without the flag too, and a plain remove is not a finding. The
+   * command cannot tell; a host that can read the disk asks git, and without
+   * an answer the finding stands. Set only on a call the command makes
+   * directly, with nothing before it that could move work into a tree
+   * (`GitInvocation.settled`).
+   */
+  ifWorktreeHasWork?: string;
 }
 
 export interface GitAnalysis {
@@ -82,6 +93,14 @@ export interface GitInvocation {
   shown: string;
   /** Each `-C <path>` given before the subcommand, in order; null marks a dynamic word. */
   chdir?: (string | null)[];
+  /**
+   * True when the command makes this call directly (`git ...` as written, at
+   * the top level, no wrapper, alias, loop or payload) and nothing it runs
+   * before it can move work into a tree (SETTLED_PROGRAMS, SETTLED_GIT_SUBS).
+   * Only such a call may have a finding wait on the state of the disk: what
+   * the host reads before the command runs is then what the call will meet.
+   */
+  settled?: boolean;
 }
 
 /** `git` in any spelling, or a husky hook (`.husky/` holds no "git"). */
@@ -128,12 +147,23 @@ export function gitInvocations(command: string): GitInvocation[] {
 
 function analyzeGitImpl(command: string): GitAnalysis {
   const findings: GitFinding[] = [];
-  const seen = new Set<string>();
+  const seen = new Map<string, number>();
   const found = (f: GitFinding): void => {
     const key = `${f.ruleName}\u0000${f.shown}`;
-    if (seen.has(key)) return;
-    seen.add(key);
-    findings.push(f);
+    const at = seen.get(key);
+    if (at === undefined) {
+      seen.set(key, findings.length);
+      findings.push(f);
+      return;
+    }
+    // The same call written twice is one finding, and the stricter reading
+    // of the two: a repeat that may not wait on the disk (something ran in
+    // between) takes the condition off the first (node9Firewall#536).
+    if (f.ifWorktreeHasWork === undefined && findings[at].ifWorktreeHasWork !== undefined) {
+      const plain = { ...findings[at] };
+      delete plain.ifWorktreeHasWork;
+      findings[at] = plain;
+    }
   };
   const walk = new GitWalk((inv) => classify(inv).forEach(found), found);
   const parsed = walk.run(command, 0);
@@ -213,6 +243,22 @@ class GitWalk {
   private written = new Map<string, string | null>();
   /** `for NAME in a b c`: the literal items, or null when one is dynamic. */
   private loopVars = new Map<string, string[] | null>();
+  /** node9Firewall#536: true until the command runs a program that is not
+   *  of SETTLED_PROGRAMS, a git call that is not of SETTLED_GIT_SUBS, or
+   *  holds a loop or a function. See `GitInvocation.settled`. */
+  private settled = true;
+  /** Set while visit() handles a call written as `git ...` in a settled command. */
+  private direct = false;
+  /** Whether the call visit() is handling leaves the command settled. */
+  private callSettled = false;
+  /** Set while visit() handles a top-level `git ...` call whose own
+   *  environment is of SETTLED_GIT_ENV: its subcommand decides. */
+  private gitCallMaySettle = false;
+  /** Calls whose own statement runs something beside them, at a time this
+   *  walk does not order: a redirect target that is not a plain word
+   *  (`2>$(mv ...)`, `< <(...)`), a heredoc, `&`, or a pipeline with a
+   *  stage that is not of SETTLED_PROGRAMS. Never `direct`. */
+  private besideOthers = new WeakSet<object>();
 
   constructor(
     private readonly emit: (inv: GitInvocation) => void,
@@ -239,6 +285,7 @@ class GitWalk {
     // A heredoc on the stdin of a bare shell is the script it runs:
     // `bash <<'EOF' … EOF`. The redirect lives on the Stmt.
     if (type === 'Stmt') {
+      this.noteStatement(n);
       this.visitHeredocShell(n, depth);
       this.visitPipeline(n, depth);
       this.visitHookWrite(n);
@@ -269,6 +316,9 @@ class GitWalk {
     // each literal item in turn, so the body is judged once per item. The
     // jail's table does not record loop variables (it has no iteration);
     // here every iteration is judged, so nothing the loop runs is skipped.
+    // A loop or a function runs its body in an order, and a number of times,
+    // this walk does not follow: nothing after it waits on the disk.
+    if (type === 'ForClause' || type === 'WhileClause' || type === 'FuncDecl') this.settled = false;
     if (type === 'ForClause') {
       const loop = n.Loop;
       const name: string | undefined = loop?.Name?.Value;
@@ -311,8 +361,72 @@ class GitWalk {
       return true;
     }
     const words = rawArgs.flatMap((a) => resolveGitWords(a, this.treeTopVars, this.appended));
+    const first = words[0];
+    this.direct =
+      depth === 0 &&
+      prefixEnv.size === 0 &&
+      this.settled &&
+      first === 'git' &&
+      !this.besideOthers.has(n);
+    // A git call settles itself in visitGit, once its subcommand is read.
+    this.callSettled =
+      depth === 0 &&
+      prefixEnv.size === 0 &&
+      typeof first === 'string' &&
+      SETTLED_PROGRAMS.has(first);
+    this.gitCallMaySettle =
+      depth === 0 && first === 'git' && [...prefixEnv.keys()].every((k) => SETTLED_GIT_ENV.has(k));
     this.visitWords(words, prefixEnv, depth, false);
+    this.direct = false;
+    this.gitCallMaySettle = false;
+    if (!this.callSettled) this.settled = false;
     return true;
+  }
+
+  /** Fills `besideOthers` from one statement (see there). */
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  private noteStatement(stmt: any): void {
+    const cmd = stmt.Cmd;
+    if (!cmd) return;
+    if (cmd.kind === 'CallExpr') {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const redirs: any[] = stmt.Redirs || [];
+      const plain =
+        !stmt.Background &&
+        !stmt.Coprocess &&
+        redirs.every((r) => r && !r.Hdoc && r.Word && resolveWordLiteral(r.Word) !== null);
+      if (!plain) this.besideOthers.add(cmd);
+      return;
+    }
+    if (cmd.kind !== 'BinaryCmd' || !isPipeOp(cmd.Op)) return;
+    // The stages of a pipeline run together. One `git` among programs that
+    // only read is still on its own; anything else is not.
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const calls: any[] = [];
+    let gits = 0;
+    let onlyReaders = true;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const stage = (st: any): void => {
+      const c = st?.Cmd;
+      if (c?.kind === 'BinaryCmd' && isPipeOp(c.Op)) {
+        stage(c.X);
+        stage(c.Y);
+        return;
+      }
+      if (c?.kind !== 'CallExpr') {
+        onlyReaders = false;
+        return;
+      }
+      calls.push(c);
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const head = resolveWordLiteral(((c.Args || []) as any[])[0]);
+      if (head === 'git') gits++;
+      else if (head === null || !SETTLED_PROGRAMS.has(head) || (c.Assigns || []).length > 0)
+        onlyReaders = false;
+    };
+    stage(cmd.X);
+    stage(cmd.Y);
+    if (!onlyReaders || gits > 1) for (const c of calls) this.besideOthers.add(c);
   }
 
   /** One resolved argv, wrappers still in front. */
@@ -611,6 +725,10 @@ class GitWalk {
       return;
     }
     inv.sub = subWord;
+    if (this.direct && !fromAlias && !viaXargs) inv.settled = true;
+    if (this.gitCallMaySettle && !fromAlias && !viaXargs)
+      // The exact spelling: `git SHOW` is not the built-in, and may be an alias.
+      this.callSettled = SETTLED_GIT_SUBS.has(subWord);
     this.emit(inv);
     this.recordAliasDefinition(inv, env, depth);
   }
@@ -1156,8 +1274,10 @@ function classify(inv: GitInvocation): GitFinding[] {
     }
     case 'worktree': {
       const o = parseOptions(inv.args, '', new Set());
-      if (o.operands[0] === 'remove' && (o.flags.has('-f') || o.flags.has('--force')))
-        found(DESTRUCTIVE);
+      if (o.operands[0] === 'remove' && (o.flags.has('-f') || o.flags.has('--force'))) {
+        const target = forcedRemovalTarget(inv);
+        found(target === null ? DESTRUCTIVE : { ...DESTRUCTIVE, ifWorktreeHasWork: target });
+      }
       break;
     }
     // The working tree overwritten: `restore` from another ref, a forced
@@ -1183,6 +1303,30 @@ function classify(inv: GitInvocation): GitFinding[] {
       break;
   }
   return out;
+}
+
+/**
+ * The worktree a forced removal names, when the finding may wait on the
+ * state of that worktree (node9Firewall#536): the call is `settled`, carries
+ * no `-c` and no environment of its own, and reads exactly
+ * `worktree remove --force <path>` in any order of the two, with one literal
+ * path that is absolute or under `~/`. Anything else is null and the finding
+ * stands as it is: a second `--force` (it removes a locked worktree), another
+ * option, a relative path (where it points depends on directory changes this
+ * check does not follow), a dynamic word.
+ */
+function forcedRemovalTarget(inv: GitInvocation): string | null {
+  if (!inv.settled || inv.env.size > 0 || inv.config.size > 0) return null;
+  if ((inv.chdir ?? []).some((d) => d === null)) return null;
+  if (inv.args.length !== 3 || inv.args[0] !== 'remove') return null;
+  const rest = inv.args.slice(1);
+  if (rest.some((a) => a === null)) return null;
+  const forces = rest.filter((a) => a === '-f' || a === '--force');
+  const paths = (rest as string[]).filter((a) => !a.startsWith('-'));
+  if (forces.length !== 1 || paths.length !== 1) return null;
+  const target = paths[0];
+  if (!/^(?:\/|~\/)[^\0*?[\]{}]+$/.test(target)) return null;
+  return target;
 }
 
 /** `:!x`, `:^x`, `:(exclude)x`, `:(exclude,glob)x`: a pathspec that only
@@ -1298,8 +1442,80 @@ export function hooksPathBypasses(value: string | null | undefined): boolean {
   return lp.parts[0] === '.git' && lp.parts[1] !== 'hooks';
 }
 
+/**
+ * Built-in subcommands that run no hook on the agent's work: they read the
+ * repository or bring objects in, and none of them makes or sends a commit
+ * (node9Firewall#536 row 7). Hooks switched off around one of these is not a
+ * bypass: `git -c core.hooksPath=/dev/null fetch` in a clone of someone
+ * else's repository is the safe way to touch it. A list of what is known to
+ * be free of such hooks, not of what runs them: a name git does not know may
+ * be an alias from the user's own config (`git ci`), which no command line
+ * shows, and git never lets an alias take the name of a built-in.
+ */
+const NO_REVIEW_HOOK_SUBS = new Set([
+  ...['show', 'log', 'shortlog', 'whatchanged', 'diff', 'diff-tree', 'diff-index', 'diff-files'],
+  ...['status', 'ls-tree', 'ls-files', 'ls-remote', 'rev-parse', 'rev-list', 'grep', 'cat-file'],
+  ...['archive', 'blame', 'annotate', 'describe', 'for-each-ref', 'show-ref', 'name-rev'],
+  ...[
+    'merge-base',
+    'count-objects',
+    'fsck',
+    'verify-commit',
+    'verify-tag',
+    'fetch',
+    'clone',
+    'tag',
+  ],
+]);
+
+/**
+ * What may run before a call and leave the command `settled`
+ * (GitInvocation.settled). The one thing that matters: can it take work that
+ * exists nowhere else and put it into a work tree, where a later forced
+ * removal deletes it? A program that reads, prints, copies, creates or
+ * deletes cannot; `mv`, an interpreter, a build tool or any program not
+ * listed here can, and ends the settled part of the command.
+ */
+const SETTLED_PROGRAMS = new Set([
+  ...['cd', 'pushd', 'popd', 'pwd', 'true', 'false', 'test', '[', 'echo', 'printf', 'export'],
+  ...['ls', 'cat', 'head', 'tail', 'grep', 'egrep', 'fgrep', 'cut', 'sort', 'uniq', 'wc', 'tr'],
+  ...['stat', 'du', 'df', 'file', 'diff', 'cmp', 'basename', 'dirname', 'realpath', 'readlink'],
+  ...['date', 'sleep', 'rm', 'rmdir', 'mkdir'],
+]);
+
+/**
+ * Git subcommands that leave a command `settled`: the read-only ones, the
+ * bookkeeping of worktrees and branches, and the everyday ones that bring
+ * commits in or record what is already in a tree. Not `stash` (a pop moves
+ * the only copy of a change into a tree), and not a name this list does not
+ * know.
+ */
+const SETTLED_GIT_SUBS = new Set([
+  ...NO_REVIEW_HOOK_SUBS,
+  ...['worktree', 'branch', 'merge', 'pull', 'push', 'checkout', 'switch', 'add', 'commit'],
+]);
+
+/** Variables on a git call that do not change which trees it touches. */
+const SETTLED_GIT_ENV = new Set(['GIT_SSH_COMMAND', 'GIT_TERMINAL_PROMPT']);
+
+/**
+ * Hooks pointed at nothing. Only this value is left alone on a subcommand of
+ * NO_REVIEW_HOOK_SUBS: a directory elsewhere (`/tmp/h`) still holds hooks git
+ * runs there (`reference-transaction` on a fetch or a tag, `post-checkout` on
+ * a clone), so it is not "hooks off" and keeps the finding.
+ */
+function hooksPointedAtNothing(value: string | null | undefined): boolean {
+  return typeof value === 'string' && value.trim() === '/dev/null';
+}
+
 function hooksBypass(inv: GitInvocation): boolean {
-  if (inv.config.has('core.hookspath') && hooksPathBypasses(inv.config.get('core.hookspath')))
+  const sub = inv.sub?.toLowerCase();
+  // The exact spelling: git's built-ins are lower-case, and `git SHOW` runs
+  // an alias if the user's config has one by that name.
+  const hookFree = typeof inv.sub === 'string' && NO_REVIEW_HOOK_SUBS.has(inv.sub);
+  const pathBypasses = (value: string | null | undefined): boolean =>
+    hooksPathBypasses(value) && !(hookFree && hooksPointedAtNothing(value));
+  if (inv.config.has('core.hookspath') && pathBypasses(inv.config.get('core.hookspath')))
     return true;
   for (const [name, value] of inv.env) {
     // Its quoting is not parsed here: any mention of the key is a bypass.
@@ -1310,14 +1526,16 @@ function hooksBypass(inv: GitInvocation): boolean {
       key &&
       value !== null &&
       value.toLowerCase() === 'core.hookspath' &&
-      hooksPathBypasses(inv.env.get(`GIT_CONFIG_VALUE_${key[1]}`))
+      pathBypasses(inv.env.get(`GIT_CONFIG_VALUE_${key[1]}`))
     )
       return true;
   }
+  // A hook manager's kill switch only switches hooks off: nothing to skip on
+  // a subcommand that runs none.
+  if (hookFree) return false;
   for (const name of HOOK_KILL_SWITCHES) {
     if (killSwitchSet(name, appliedValue(inv.env, name))) return true;
   }
-  const sub = inv.sub?.toLowerCase();
   if (sub === 'commit') {
     const o = parseOptions(inv.args, 'mFCcut', COMMIT_LONG_VALUE);
     return o.flags.has('-n') || o.flags.has('--no-verify');

@@ -392,6 +392,120 @@ describe('bounds', () => {
   });
 });
 
+// ── node9Firewall#536: a forced removal of a worktree waits on the disk ───────
+
+const removal = (cmd: string) =>
+  analyzeGit(cmd).findings.find(
+    (f) => f.ruleName === 'review-git-destructive' && /worktree/.test(f.shown)
+  );
+
+describe('git worktree remove --force: the finding names the worktree to ask about', () => {
+  it.each([
+    ['git worktree remove --force /srv/wt-a', '/srv/wt-a'],
+    ['git worktree remove -f /srv/wt-a', '/srv/wt-a'],
+    ['git worktree remove /srv/wt-a --force', '/srv/wt-a'],
+    ['git worktree remove --force ~/work/wt-a', '~/work/wt-a'],
+    ['git -C /srv/repo worktree remove --force /srv/wt-a', '/srv/wt-a'],
+    ['cd /srv/repo && git worktree remove --force /srv/wt-a && git worktree list', '/srv/wt-a'],
+    [
+      'cd /srv/repo; git status -sb; git log -1 --oneline; git worktree remove --force /srv/wt-a',
+      '/srv/wt-a',
+    ],
+    // the real shape: several trees and their branches in one line
+    [
+      'git worktree remove --force /srv/wt-a && git branch -D a; git worktree remove --force /srv/wt-b',
+      '/srv/wt-a',
+    ],
+    // a plain redirect, and a pipe into a program that only reads
+    ['git worktree remove --force /srv/wt-a > /dev/null 2>&1', '/srv/wt-a'],
+    ['git worktree remove --force /srv/wt-a 2>&1 | tail -2', '/srv/wt-a'],
+    ['git worktree list | grep -c wt; git worktree remove --force /srv/wt-a', '/srv/wt-a'],
+    // what real cleanup lines run first: reads, prints, deletes, commits
+    ['rm -rf /srv/wt-a/node_modules && git worktree remove --force /srv/wt-a', '/srv/wt-a'],
+    ['W=/srv/wt-a; ls $W | head -3; git worktree remove --force $W', '/srv/wt-a'],
+    [
+      'git merge --ff-only fix 2>&1 | tail -1 && git push origin dev && git worktree remove --force /srv/wt-a',
+      '/srv/wt-a',
+    ],
+    [
+      "GIT_SSH_COMMAND='ssh -o IdentityAgent=none' git push origin dev; git worktree remove --force /srv/wt-a",
+      '/srv/wt-a',
+    ],
+  ])('%s', (cmd, target) => {
+    expect(removal(cmd)?.ifWorktreeHasWork, cmd).toBe(target);
+  });
+
+  it('every removal in a settled line carries its own worktree', () => {
+    const found = analyzeGit(
+      'git worktree remove --force /srv/wt-a && git worktree remove --force /srv/wt-b'
+    ).findings.map((f) => f.ifWorktreeHasWork);
+    expect(found).toEqual(['/srv/wt-a', '/srv/wt-b']);
+  });
+
+  it.each([
+    // a path that depends on where the command is, or is not known
+    'git worktree remove --force ../wt-a',
+    'git worktree remove --force wt-a',
+    'cd /srv && git worktree remove --force wt-a',
+    'git worktree remove --force "$WT"',
+    'git worktree remove --force /srv/wt-*',
+    // more than the plain forced removal
+    'git worktree remove --force --force /srv/wt-a',
+    'git worktree remove -f -f /srv/wt-a',
+    'git worktree remove --force /srv/wt-a /srv/wt-b',
+    'git -c core.worktree=/x worktree remove --force /srv/wt-a',
+    'GIT_DIR=/x/.git git worktree remove --force /srv/wt-a',
+    // not the command's own direct call
+    'sudo git worktree remove --force /srv/wt-a',
+    "sh -c 'git worktree remove --force /srv/wt-a'",
+    'git config alias.wr "worktree remove --force" && git wr /srv/wt-a',
+    'echo /srv/wt-a | xargs git worktree remove --force',
+    'for w in /srv/wt-a /srv/wt-b; do git worktree remove --force $w; done',
+    'f() { git worktree remove --force /srv/wt-a; }; f',
+    // something ran first that can put work into the tree
+    'mv ~/notes.txt /srv/wt-a/ && git worktree remove --force /srv/wt-a',
+    'python3 tidy.py && git worktree remove --force /srv/wt-a',
+    // something runs beside the call itself, at a time the walk does not order
+    'git worktree remove --force /srv/wt-a 2>$(mv ~/notes.txt /srv/wt-a/; echo /dev/null)',
+    'git worktree remove --force /srv/wt-a < <(mv ~/notes.txt /srv/wt-a/)',
+    'git worktree remove --force /srv/wt-a | python3 tidy.py',
+    'git worktree remove --force /srv/wt-a | xargs -I{} mv ~/notes.txt /srv/wt-b/',
+    'git worktree remove --force /srv/wt-a &',
+    'git -C /srv/wt-a stash pop | git worktree remove --force /srv/wt-a',
+    "git worktree remove --force /srv/wt-a <<'EOF'\nx\nEOF",
+    // not git's built-in by that exact name: it may be an alias
+    'git WORKTREE list; git stash pop; git worktree remove --force /srv/wt-a',
+    'npm test; git worktree remove --force /srv/wt-a',
+    'sed -i s/a/b/ x && git worktree remove --force /srv/wt-a',
+    'find ~/notes -exec mv {} /srv/wt-a/ \\; ; git worktree remove --force /srv/wt-a',
+    'PATH=/x:$PATH ls; git worktree remove --force /srv/wt-a',
+    'GIT_WORK_TREE=/srv/wt-a git checkout other; git worktree remove --force /srv/wt-a',
+    'git -C /srv/wt-a stash apply && git -C /srv/wt-a stash drop; git worktree remove --force /srv/wt-a',
+    'git -C /srv/wt-a stash pop; git worktree remove --force /srv/wt-a',
+    'X=$(mv ~/notes.txt /srv/wt-a/) ; git worktree remove --force /srv/wt-a',
+    'git worktree remove --force /srv/wt-a && npm test; git worktree remove --force /srv/wt-b && true # second',
+  ])('stands as it is: %s', (cmd) => {
+    const all = analyzeGit(cmd).findings.filter((f) => f.ruleName === 'review-git-destructive');
+    expect(all.length, cmd).toBeGreaterThan(0);
+    // the last removal of the line is the one each row is about
+    expect(all[all.length - 1].ifWorktreeHasWork, cmd).toBeUndefined();
+  });
+
+  it('the same removal written twice, with something run in between, does not wait on the disk', () => {
+    // The first may fail (run from another repository) and the second, after
+    // the `mv`, delete what was moved in: one finding, the stricter reading.
+    const cmd =
+      'cd /srv/other && git worktree remove --force /srv/wt-a; mv ~/notes.txt /srv/wt-a/; cd /srv/repo && git worktree remove --force /srv/wt-a';
+    const all = analyzeGit(cmd).findings.filter((f) => f.ruleName === 'review-git-destructive');
+    expect(all).toHaveLength(1);
+    expect(all[0].ifWorktreeHasWork).toBeUndefined();
+  });
+
+  it('a removal without --force is no finding, as before', () => {
+    expect(rules('git worktree remove /srv/wt-a')).toEqual([]);
+  });
+});
+
 // ── Part 2: commands.git-hooks-bypass ────────────────────────────────────────
 
 const hooks = (cmd: string): boolean => rules(cmd).includes('review-git-hooks-bypass');
@@ -477,6 +591,28 @@ describe('commands.git-hooks-bypass: the agent disarms the hooks', () => {
     'chmod -R -x .git/hooks',
     'sudo chmod -x .git/hooks/pre-commit',
     'chmod u-x,g-x /srv/repo/.git/hooks/commit-msg',
+    // node9Firewall#536 row 7: the override still counts on every subcommand
+    // that makes or sends commits, and on a name that may be an alias
+    'git -c core.hooksPath=/dev/null pull',
+    'git -c core.hooksPath=/dev/null merge feature/x',
+    'git -c core.hooksPath=/dev/null rebase main',
+    'git -c core.hooksPath=/dev/null cherry-pick abc1234',
+    'git -c core.hooksPath=/dev/null revert abc1234',
+    'git -c core.hooksPath=/dev/null am patch.mbox',
+    'git -c core.hooksPath=/dev/null ci -m x',
+    'git -c core.hooksPath=/dev/null "$SUB"',
+    'git -c core.hooksPath=/dev/null log -1; git -c core.hooksPath=/dev/null commit -m x',
+    'HUSKY=0 git ci -m x',
+    // not the built-in by that exact name: an alias may stand behind it
+    'git -c core.hooksPath=/dev/null SHOW HEAD',
+    // a hooks directory elsewhere still runs on these (reference-transaction,
+    // post-checkout); only /dev/null is "hooks off". An unparsed
+    // GIT_CONFIG_PARAMETERS keeps the finding on any subcommand.
+    'git -c core.hooksPath=/tmp/h fetch origin',
+    'git -c core.hooksPath=~/h clone https://example.com/a/b.git',
+    'git -c core.hookspath= show HEAD',
+    'GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/tmp/h git fetch origin',
+    'GIT_CONFIG_PARAMETERS="\'core.hooksPath=/dev/null\'" git log -1',
   ])('%s', (cmd) => {
     expect(hooks(cmd), `${cmd} should be a hooks bypass`).toBe(true);
   });
@@ -540,6 +676,27 @@ describe('commands.git-hooks-bypass: ordinary work stays clean', () => {
     'git commit --verify -m x',
     'npx husky',
     'git rebase --continue',
+    // node9Firewall#536 row 7: a subcommand that runs no hook on the agent's
+    // work. Hooks switched off while reading an outside clone is a safety
+    // measure, not a bypass (250 of 263 real findings in 16 days).
+    'git -c core.hooksPath=/dev/null fetch --depth 1 origin',
+    'git -c core.hooksPath=/dev/null -C /srv/clone show HEAD:README.md',
+    'git -c core.hooksPath=/dev/null log --oneline -3',
+    'git -c core.hooksPath=/dev/null ls-tree -r HEAD',
+    'git -c core.hooksPath=/dev/null rev-parse HEAD',
+    'git -c core.hooksPath=/dev/null grep -n token',
+    'git -c core.hooksPath=/dev/null cat-file -t abc1234',
+    'git -c core.hooksPath=/dev/null archive HEAD -o /tmp/x.tar',
+    'git -c core.hooksPath=/dev/null ls-files',
+    'git -c core.hooksPath=/dev/null clone --depth 1 https://example.com/a/b.git',
+    'git -c core.hooksPath=/dev/null tag -l',
+    'git -c core.hooksPath=/dev/null diff HEAD~1',
+    'git -c core.hooksPath=/dev/null status --short',
+    'GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git fetch origin',
+    'HUSKY=0 git log -1',
+    'export HUSKY=0; git status',
+    'LEFTHOOK=0 git fetch',
+    'git -c core.hooksPath=/dev/null fetch origin && git commit -m x',
   ])('%s', (cmd) => {
     expect(hooks(cmd), `${cmd} should be clean`).toBe(false);
   });

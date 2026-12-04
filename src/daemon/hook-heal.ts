@@ -9,33 +9,54 @@
 // ONE-shot nudge ("run node9 init"). No writes to agent configs in P1 — the
 // mutating `node9 heal` / opt-in auto-heal are later phases.
 //
+// The same pass also covers an agent node9 was never wired into (installed after
+// `node9 init`): the user is told once, with the command that adds node9 to it
+// (node9-proxy#522). Still no writes to agent configs.
+//
 // Mirrors mcp-reconciler.ts (same loop shape + notification channel). Persistence
 // lives in hook-baseline.ts (pure fs) to avoid an import cycle with setup.
-import { getAgentWiring } from '../agent-wiring';
+import os from 'os';
+import { getAgentWiring, type AgentWiringRow } from '../agent-wiring';
+import { agentVerdict } from '../agent-verdict';
 import { sendDesktopNotification } from '../ui/native';
 import { getConfig } from '../config';
 import { checkPause } from '../auth/state';
 import {
+  addPendingUnwiredNotice,
+  keepPendingUnwiredNotice,
+  listWords,
+} from '../notices/unwired-agent-notice';
+import {
+  loadDeclined,
   loadHookBaseline,
   loadNotified,
+  loadUnwiredNudged,
   saveNotified,
+  saveUnwiredNudged,
   seedHookBaselineIfEmpty,
 } from './hook-baseline';
 
 const DEFAULT_INTERVAL_MIN = 60;
 
 /** One detection pass. Exported for tests. NEVER mutates an agent config (P1). */
-export function runHookHeal(home?: string): void {
+export function runHookHeal(home: string = os.homedir()): void {
   if (checkPause().paused) return; // respect `node9 pause`
 
   const wiring = getAgentWiring(home);
 
   // First run: seed intent from what's governed now (existing installs get coverage
-  // without a re-init). A seeding pass never nudges — nothing to diff against yet.
+  // without a re-init). A seeding pass has no prior intent to diff against, so it
+  // skips the lost-hooks check; the never-wired check below still runs.
   const wiredNow = wiring.filter((a) => a.wireState === 'wired').map((a) => a.id);
-  if (seedHookBaselineIfEmpty(wiredNow, Date.now())) return;
+  const seeded = seedHookBaselineIfEmpty(wiredNow, Date.now());
 
   const baseline = loadHookBaseline();
+  if (!seeded) nudgeLostHooks(wiring, baseline);
+  nudgeNeverWired(wiring, baseline, home);
+}
+
+/** A governed agent whose node9 hooks went missing: one nudge per episode. */
+function nudgeLostHooks(wiring: AgentWiringRow[], baseline: Record<string, unknown>): void {
   const notified = loadNotified();
 
   const newlyWiped: string[] = [];
@@ -72,6 +93,78 @@ export function runHookHeal(home?: string): void {
     );
   }
   if (changed) saveNotified(notified);
+}
+
+/** The notification for agents that are installed and were never wired. */
+export function neverWiredNotification(agents: Array<{ label: string; setupCommand: string }>): {
+  title: string;
+  body: string;
+} {
+  const one = agents.length === 1;
+  return {
+    title: one
+      ? '⚠️ node9: an agent is not checked'
+      : `⚠️ node9: ${agents.length} agents are not checked`,
+    body:
+      `${listWords(agents.map((a) => a.label))} ${one ? 'is' : 'are'} installed and node9 ` +
+      `does not check ${one ? 'it' : 'them'}. Run: ${agents.map((a) => a.setupCommand).join(', ')}`,
+  };
+}
+
+/**
+ * An agent that is installed, that node9 does not check, and that node9 was
+ * never wired into (not in the baseline): typically installed after
+ * `node9 init`. One notification per agent, ever, naming the command. The
+ * verdict is the one `node9 doctor` prints and the dashboard shows, so an app
+ * with nothing to check (Claude Desktop with no MCP server) is left out, and an
+ * MCP-only agent with unwrapped servers (Windsurf) is in.
+ */
+function nudgeNeverWired(
+  wiring: AgentWiringRow[],
+  baseline: Record<string, unknown>,
+  home: string
+): void {
+  // node9 protects no agent on this machine (`init --skip-setup`, or right
+  // after `node9 uninstall`): nothing was "left out", so nothing to say.
+  if (Object.keys(baseline).length === 0) return;
+
+  const declined = loadDeclined();
+  const nudged = loadUnwiredNudged();
+  /** Installed, never wired, not declined, and `agents add` is the fix. */
+  const open: AgentWiringRow[] = [];
+
+  for (const a of wiring) {
+    if (!a.installed || baseline[a.id] || declined.has(a.id)) continue;
+    let verdict;
+    try {
+      verdict = agentVerdict(a, home);
+    } catch {
+      continue; // one unreadable agent must not hide the others
+    }
+    // Only where `agents add` is the fix: node9 was never added, or its hook
+    // is absent. A broken settings file or an untrusted Codex hook needs
+    // something else, and `node9 doctor` says what.
+    if (verdict.protection !== 'not-protected') continue;
+    if (verdict.reason !== 'not-set-up' && verdict.reason !== 'hook-missing') continue;
+    open.push(a);
+  }
+
+  // The chat line still waiting for a session names only agents it is still
+  // true for: one that was wired by hand or removed from the machine is dropped.
+  keepPendingUnwiredNotice((id) => open.some((a) => a.id === id), home);
+
+  const found = open.filter((a) => !nudged.has(a.id));
+  if (found.length === 0) return;
+
+  const { title, body } = neverWiredNotification(found);
+  sendDesktopNotification(title, body);
+  // The same agents, once, in the next Claude Code or Codex session.
+  addPendingUnwiredNotice(
+    found.map((a) => a.id),
+    home
+  );
+  for (const a of found) nudged.add(a.id);
+  saveUnwiredNudged(nudged);
 }
 
 /** Start the heal loop: once at daemon start, then on the reconcile interval. */

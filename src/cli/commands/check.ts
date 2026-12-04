@@ -115,6 +115,7 @@ import {
   budgetNoticeOutput,
   NO_DAEMON_SUFFIX,
 } from '../../notices/session-notice';
+import { claimUnwiredAgentLine } from '../../notices/unwired-agent-notice';
 
 /**
  * Identify the AI agent running this tool call. Source of truth for the
@@ -289,6 +290,22 @@ function exitCodexBlock(reason: string): never {
     // node9 must never turn its own block into an allow.
   }
   process.exit(2);
+}
+
+/**
+ * VS Code's Copilot agent takes a prompt hook's reason from stderr when the
+ * hook exits 2 and never reads stdout then (1.139: ChatHookService
+ * _toHookResult), so a blocked prompt showed only "A hook prevented chat from
+ * continuing". Copilot CLI runs the same hook file. Write the person's line on
+ * stderr as well; the exit code, and so the block, is unchanged.
+ */
+function copilotPromptReasonOnStderr(agent: string, line: string): void {
+  if (agent !== 'GitHub Copilot') return;
+  try {
+    writeFdSync(2, line + '\n');
+  } catch {
+    // The reason is lost, the block is not: the caller still exits 2.
+  }
 }
 
 /** Write all of `text` to a file descriptor before the process exits:
@@ -644,6 +661,7 @@ function deliverPromptBlock(agent: string, message: string): never {
   if (agent === 'Codex') exitCodexBlock(message);
   if (agent === CURSOR_AGENT) exitCursorPromptBlock(message);
   const userLine = userLineOf(message) ?? message;
+  copilotPromptReasonOnStderr(agent, userLine);
   process.stdout.write(
     JSON.stringify({
       decision: 'block',
@@ -943,7 +961,10 @@ export function registerCheckCommand(program: Command): void {
                       kind,
                       daemonStaysDown,
                       null,
-                      'SessionStart'
+                      'SessionStart',
+                      // node9-proxy#522: an agent on this machine that node9
+                      // does not check is named once, with a session's notice.
+                      claimUnwiredAgentLine()
                     ) + '\n'
                   );
                 }
@@ -1171,7 +1192,7 @@ export function registerCheckCommand(program: Command): void {
 
             const reason =
               `🚨 Node9 DLP: ${shownPattern} detected in prompt ` +
-              `(${shownSample}). Prompt was not submitted — ` +
+              `(${shownSample}). Prompt was not submitted: ` +
               `remove the credential and try again.`;
 
             // /dev/tty banner for the human, mirroring sendBlock's UX. Never
@@ -1195,6 +1216,7 @@ export function registerCheckCommand(program: Command): void {
             // only; the prompt is not submitted (#473).
             if (agent === 'Codex') exitCodexBlock(reason);
             if (agent === CURSOR_AGENT) exitCursorPromptBlock(reason);
+            copilotPromptReasonOnStderr(agent, reason);
             process.stdout.write(
               JSON.stringify({
                 decision: 'block',
@@ -1982,7 +2004,16 @@ export function registerCheckCommand(program: Command): void {
                 fs.writeSync(
                   1,
                   (notice
-                    ? sessionNoticeOutput(config.settings.mode, notice, daemonStaysDown, budgetLine)
+                    ? sessionNoticeOutput(
+                        config.settings.mode,
+                        notice,
+                        daemonStaysDown,
+                        budgetLine,
+                        'PreToolUse',
+                        // node9-proxy#522: an agent on this machine that node9
+                        // does not check is named once, with a session's notice.
+                        claimUnwiredAgentLine()
+                      )
                     : budgetNoticeOutput(budgetLine!)) + '\n'
                 );
               } catch {

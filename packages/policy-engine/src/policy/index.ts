@@ -185,6 +185,13 @@ export interface PolicyHostHooks {
    *  holds a `.git` entry. Decides `git -C <dir> add .` (node9Firewall#413).
    *  Absent, or no cwd: the stage-all finding stands. */
   isGitWorkTreeTop?: (dir: string, cwd: string) => boolean;
+  /** What a forced `git worktree remove` of this worktree (an absolute path,
+   *  or one under `~/`) would delete (node9Firewall#536): 'clean' when git
+   *  would remove it without `--force` too and no commit is left without a
+   *  ref, 'work' when it holds changes, untracked files or such a commit,
+   *  'unknown' when the host could not tell. Only 'clean' drops the finding.
+   *  Absent: the finding stands. */
+  worktreeState?: (worktree: string) => 'clean' | 'work' | 'unknown';
   /** The running daemon's pid from ~/.node9/daemon.pid, or null. A `kill` of
    *  that number switches node9 off (commands.node9-disarm). Absent: a numeric
    *  kill is never read as the daemon. */
@@ -559,8 +566,14 @@ async function evaluatePolicyCore(
   hooks: PolicyHostHooks = {}
 ): Promise<PolicyVerdict> {
   const { agent, cwd, activeEnvironment } = context;
-  const { checkProvenance, isTrustedHost, isConfiguredRegistry, isGitWorkTreeTop, daemonPid } =
-    hooks;
+  const {
+    checkProvenance,
+    isTrustedHost,
+    isConfiguredRegistry,
+    isGitWorkTreeTop,
+    worktreeState,
+    daemonPid,
+  } = hooks;
   const settingsView = catalogSettings(config);
   const layers = inspectionLayers(config.policy);
   // ONE reader for every built-in site: the check's value in force.
@@ -868,16 +881,40 @@ async function evaluatePolicyCore(
       const git = analyzeGit(bashCommand);
       for (const id of gitChecks) {
         const action = cv(id);
-        const finding = action === 'off' ? undefined : git.findings.find((f) => f.checkId === id);
+        if (action === 'off') continue;
+        // The first finding of the check that holds. One that waits on the
+        // disk is asked there, and dropped only on a clear answer:
+        // `git -C <dir> add .` stages the whole tree only if <dir> is its
+        // top; a forced removal of a clean worktree deletes nothing
+        // (node9Firewall#536). A later finding of the same check still counts.
+        let finding: (typeof git.findings)[number] | undefined;
+        for (const f of git.findings) {
+          if (f.checkId !== id) continue;
+          if (
+            f.ifWorkTreeTop !== undefined &&
+            isGitWorkTreeTop &&
+            cwd &&
+            !isGitWorkTreeTop(f.ifWorkTreeTop, cwd)
+          )
+            continue;
+          if (f.ifWorktreeHasWork !== undefined && worktreeState) {
+            const state = worktreeState(f.ifWorktreeHasWork);
+            if (state === 'clean') continue;
+            finding =
+              state === 'work'
+                ? {
+                    ...f,
+                    reason: `This worktree holds changes, untracked files or commits no branch keeps, and a forced removal deletes them: ${f.shown}`,
+                    description:
+                      'The AI wants to force the removal of a git worktree that holds changes, untracked files or commits no branch keeps. They are deleted with it and cannot be brought back.',
+                  }
+                : f;
+            break;
+          }
+          finding = f;
+          break;
+        }
         if (!finding) continue;
-        // `git -C <dir> add .` stages the whole tree only if <dir> is its top.
-        if (
-          finding.ifWorkTreeTop !== undefined &&
-          isGitWorkTreeTop &&
-          cwd &&
-          !isGitWorkTreeTop(finding.ifWorkTreeTop, cwd)
-        )
-          continue;
         const v = applyCheckValue(action, {
           decision: 'review',
           blockedByLabel: `Node9 (AST): ${finding.ruleName}`,

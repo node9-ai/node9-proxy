@@ -314,6 +314,72 @@ describe('an opt-in check is silent until a person sets it (node9Firewall#413 pa
     // No host answer: the plain reading, as before.
     expect((await run()).decision).toBe('review');
   });
+  it('a forced removal of a worktree asks the host what it would delete (node9Firewall#536)', async () => {
+    const run = (
+      command: string,
+      state?: (worktree: string) => 'clean' | 'work' | 'unknown',
+      checks: Record<string, string> = {}
+    ) =>
+      evaluatePolicy(
+        cfg(checks),
+        'bash',
+        { command },
+        { agent: 'Claude Code', cwd: '/work' },
+        state ? { worktreeState: state } : {}
+      );
+    const one = 'git worktree remove --force /srv/wt-a';
+    const asked: string[] = [];
+    // Clean: `--force` changes nothing, so there is nothing to ask about.
+    expect(
+      await run(one, (w) => {
+        asked.push(w);
+        return 'clean';
+      })
+    ).toEqual({ decision: 'allow' });
+    expect(asked).toEqual(['/srv/wt-a']);
+    // Work in it: asked, and the reason says what goes.
+    const work = await run(one, () => 'work');
+    expect(work).toMatchObject({
+      decision: 'review',
+      checkId: 'commands.git-destructive',
+      ruleName: 'review-git-destructive',
+    });
+    expect(work.reason).toMatch(/holds changes, untracked files or commits/);
+    expect(work.ruleDescription).toMatch(
+      /holds changes, untracked files or commits no branch keeps/
+    );
+    // No clear answer, or no host: the plain finding, as before.
+    const unknown = await run(one, () => 'unknown');
+    expect(unknown.decision).toBe('review');
+    expect(unknown.reason).toMatch(/^Destructive git operation/);
+    expect((await run(one)).decision).toBe('review');
+    // A clean removal does not hide the next finding of the same check.
+    const two = await run(
+      'git worktree remove --force /srv/wt-a && git worktree remove --force /srv/wt-b',
+      (w) => (w === '/srv/wt-a' ? 'clean' : 'work')
+    );
+    expect(two.decision).toBe('review');
+    expect(two.reason).toMatch(/wt-b/);
+    const withBranch = await run(`${one} && git branch -D a`, () => 'clean');
+    expect(withBranch.decision).toBe('review');
+    expect(withBranch.reason).toMatch(/branch -D a/);
+    // The value set on the Protection page governs what is left: block blocks
+    // a worktree with work, and a clean one is still no finding.
+    const blockCfg = { 'commands.git-destructive': 'block' };
+    expect((await run(one, () => 'work', blockCfg)).decision).toBe('block');
+    expect(await run(one, () => 'clean', blockCfg)).toEqual({ decision: 'allow' });
+    // Off: the host is not asked at all.
+    const offAsked: string[] = [];
+    await run(
+      one,
+      (w) => {
+        offAsked.push(w);
+        return 'work';
+      },
+      { 'commands.git-destructive': 'off' }
+    );
+    expect(offAsked).toEqual([]);
+  });
   it('set to log, an allow that names the check; block blocks', async () => {
     const log = await bash(cfg({ 'commands.git-stage-all': 'log' }), 'git commit -am wip');
     expect(log).toMatchObject({

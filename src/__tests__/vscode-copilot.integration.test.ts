@@ -111,6 +111,55 @@ function copilotCliVerdicts(stdout: string): { flat: unknown; nestedFirst: unkno
   };
 }
 
+/** A prompt as VS Code 1.139 hands it to the UserPromptSubmit hook (fields
+ *  from the live hooks log of 2026-12-03). */
+function submitPrompt(project: string, prompt: string) {
+  const env = { ...process.env };
+  delete env.NODE9_API_KEY;
+  delete env.NODE9_API_URL;
+  delete env.CLAUDECODE;
+  delete env.CLAUDE_CODE_SESSION_ID;
+  const payload = {
+    timestamp: '2026-12-03T05:36:04.356Z',
+    hook_event_name: 'UserPromptSubmit',
+    session_id: '6c4d4600-vscode-prompt',
+    transcript_path: path.join(home, 'transcript.jsonl'),
+    prompt,
+    cwd: project,
+  };
+  const r = spawnSync(
+    process.execPath,
+    [CLI, 'check', '--agent', 'copilot', JSON.stringify(payload)],
+    {
+      encoding: 'utf-8',
+      timeout: 60000,
+      cwd: project,
+      env: { ...env, NODE9_NO_AUTO_DAEMON: '1', NODE9_TESTING: '1', HOME: home, USERPROFILE: home },
+    }
+  );
+  expect(r.error).toBeUndefined();
+  return { status: r.status, stdout: r.stdout ?? '', stderr: r.stderr ?? '' };
+}
+
+/**
+ * What VS Code 1.139 shows for a prompt hook (ChatHookService._toHookResult +
+ * the UserPromptSubmit handler): exit 2 blocks with stderr as the reason; on
+ * exit 0 `decision: "block"` blocks with `reason`. Anything else lets the
+ * prompt through.
+ */
+function vscodePromptOutcome(
+  status: number | null,
+  stdout: string,
+  stderr: string
+): { blocked: boolean; reason: string } {
+  if (status === 2) return { blocked: true, reason: stderr.trim() };
+  if (status !== 0) return { blocked: false, reason: '' };
+  const answer = parseAnswer(stdout);
+  if (answer?.decision === 'block')
+    return { blocked: true, reason: typeof answer.reason === 'string' ? answer.reason : '' };
+  return { blocked: false, reason: '' };
+}
+
 beforeAll(() => {
   if (!fs.existsSync(CLI)) throw new Error(`dist/cli.js not found. Run "npm run build" first.`);
 });
@@ -178,5 +227,28 @@ describe('VS Code Copilot agent through node9 check (integration)', () => {
       expect(vscodeVerdict(r.status, r.stdout), tool).toBeUndefined();
       expect(r.stdout.trim(), tool).toBe('');
     }
+  });
+});
+
+describe('a prompt VS Code sends with a credential in it', () => {
+  // A fake AWS access key id: the DLP pattern, not a real credential.
+  const fakeKey = 'AKIA' + 'Q3EGRTZXHN5V7KDW';
+
+  it('is blocked, and VS Code shows the person why', () => {
+    const { project } = setup();
+    const r = submitPrompt(project, `deploy with ${fakeKey} please`);
+    const outcome = vscodePromptOutcome(r.status, r.stdout, r.stderr);
+    expect(outcome.blocked).toBe(true);
+    // Before the fix VS Code showed only "A hook prevented chat from
+    // continuing": exit 2 with an empty stderr.
+    expect(outcome.reason).toMatch(/Node9/);
+    expect(outcome.reason).not.toContain(fakeKey);
+  });
+
+  it('a harmless prompt goes through untouched', () => {
+    const { project } = setup();
+    const r = submitPrompt(project, 'Run the command ls in the terminal.');
+    expect(r.status).toBe(0);
+    expect(vscodePromptOutcome(r.status, r.stdout, r.stderr).blocked).toBe(false);
   });
 });
