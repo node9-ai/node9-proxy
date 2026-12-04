@@ -866,7 +866,18 @@ export const LONG_OUTPUT_THRESHOLD_BYTES = 100 * 1024;
 // command made, or the agent's own cwd; `/home`, `/Users` and a macOS home
 // count. A deeper path is no longer a home delete (a worktree's node_modules
 // by absolute path was). Histories scanned under v45 re-read.
-export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v46';
+// canonical-v47 (2026-12-04, node9Firewall#536): hooks pointed at /dev/null, or
+// a hook manager's kill switch, on a git subcommand that runs no hook on the
+// agent's work (`git -c core.hooksPath=/dev/null fetch`, `show`, `log`,
+// `ls-tree`, `rev-parse`, ...) is no longer review-git-hooks-bypass; a hooks
+// directory elsewhere, and every subcommand that makes or sends commits, keep
+// the finding. bash-safe's pipe-to-shell rule no longer matches a name that
+// only starts like a shell (`| sha256sum`), python given its program after
+// no-argument flags (`python3 -I -c`), or `node -p`. Histories scanned under
+// v46 re-read. A forced `git worktree remove` is the same finding in a scan;
+// only the live hook asks the disk whether the worktree is clean
+// (GitFinding.ifWorktreeHasWork).
+export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v47';
 // 2026-12-04, hash bumped with NO version bump (node9Firewall#536):
 // dlp/index.ts looksLikeJoinedWords accepts a one-letter word segment. Its
 // only callers are the validators of Assigned Secret, Credential in URL Query
@@ -945,7 +956,7 @@ export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v46';
  * files changed, this hash must change too, and you must consciously
  * decide whether to bump CANONICAL_EXTRACTOR_VERSION."
  */
-export const CANONICAL_EXTRACTOR_HASH = 'ac46b2911bc08d42';
+export const CANONICAL_EXTRACTOR_HASH = '1387a09af1ed650f';
 
 // Dedupe key length cap — match what scan.ts:502 uses today.
 const DEDUPE_PREVIEW_LEN = 120;
