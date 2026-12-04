@@ -17,11 +17,11 @@ import os from 'os';
 import path from 'path';
 import { atomicWriteSync } from '../utils/atomic-write';
 
-const ICON = '\u{1F6E1}️';
+const ICON = '\u{1F6E1}\uFE0F';
 
 /**
  * The agents a line can name: id (what `node9 agents add` takes) to the name
- * the user knows. Kept equal to AGENT_SPECS by unwired-agent-notice.spec.ts;
+ * the user knows. Kept equal to AGENT_SPECS by unwired-agent-notice.integration.test.ts;
  * not imported from there, because the registry loads the setup code and the
  * hook must not.
  */
@@ -116,7 +116,7 @@ export function clearPendingUnwiredNotice(home: string = os.homedir()): void {
 }
 
 /** "A", "A and B", "A, B and C". */
-function listWords(items: string[]): string {
+export function listWords(items: string[]): string {
   if (items.length <= 1) return items.join('');
   return `${items.slice(0, -1).join(', ')} and ${items[items.length - 1]}`;
 }

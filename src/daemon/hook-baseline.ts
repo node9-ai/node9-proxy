@@ -106,22 +106,11 @@ export function clearHookBaseline(): void {
 // Persisted so a daemon restart doesn't re-nudge; an agent is removed when it
 // becomes wired again, so a FUTURE wipe re-nudges (re-arm on heal).
 export function loadNotified(): Set<string> {
-  try {
-    const raw = JSON.parse(fs.readFileSync(NOTIFIED_FILE, 'utf-8')) as unknown;
-    return new Set(Array.isArray(raw) ? (raw as string[]) : []);
-  } catch {
-    return new Set();
-  }
+  return loadIdSet(NOTIFIED_FILE);
 }
 
 export function saveNotified(s: Set<string>): void {
-  try {
-    const dir = path.dirname(NOTIFIED_FILE);
-    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(NOTIFIED_FILE, JSON.stringify([...s]), { mode: 0o600 });
-  } catch {
-    /* ignore */
-  }
+  saveIdSet(NOTIFIED_FILE, s);
 }
 
 // ── Agents node9 never wired (node9-proxy#522) ────────────────────────────────
@@ -129,6 +118,8 @@ export function saveNotified(s: Set<string>): void {
 // nudge. `nudged`: the user was told once that the agent is installed and not
 // checked; never again. Both are cleared for an agent when node9 is wired into
 // it, where the baseline takes over.
+
+/** A set of agent ids kept as a JSON array; anything else reads as empty. */
 function loadIdSet(file: string): Set<string> {
   try {
     const raw = JSON.parse(fs.readFileSync(file, 'utf-8')) as unknown;

@@ -28,7 +28,7 @@ if (!cliExists) {
 }
 const itUnix = it.skipIf(process.platform === 'win32' || !cliExists);
 
-const SHIELD = '\u{1F6E1}️';
+const SHIELD = '\u{1F6E1}\uFE0F';
 const STANDARD = `${SHIELD} Node9 is on (Standard). Every action in this session is checked.`;
 const CODEX_LINE =
   `${SHIELD} Node9: Codex is installed on this machine and node9 does not check it. ` +
@@ -263,13 +263,14 @@ describe('the names the line can use', () => {
 
 describe('from the daemon pass to the chat (#522)', () => {
   let home: string;
-  let savedEnv: Record<string, string | undefined>;
+  let savedEnv: Record<string, string | undefined> | undefined;
 
   afterEach(() => {
     for (const [k, v] of Object.entries(savedEnv ?? {})) {
       if (v === undefined) delete process.env[k];
       else process.env[k] = v;
     }
+    savedEnv = undefined;
     vi.restoreAllMocks();
   });
 
@@ -296,7 +297,8 @@ describe('from the daemon pass to the chat (#522)', () => {
 
   /** One pass of the daemon's hook-heal loop over the test HOME. */
   async function daemonPass() {
-    savedEnv = {
+    // Saved once per test: a second pass must not save the test's own values.
+    savedEnv ??= {
       HOME: process.env.HOME,
       USERPROFILE: process.env.USERPROFILE,
       PATH: process.env.PATH,

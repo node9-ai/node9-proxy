@@ -189,12 +189,17 @@ export function registerAgentsCommand(program: Command): void {
         console.error(chalk.red(`Unknown agent: "${agent}". Supported: ${AGENT_NAMES.join(', ')}`));
         process.exit(1);
       }
+      // Read before the teardown: some agents are only "installed" through a
+      // file node9 itself wrote.
+      const onMachine = getAgentWiring().find((a) => a.id === name)?.installed === true;
       console.log(chalk.cyan(`\n🛡️  Node9: removing from ${name}...\n`));
       fn();
       // The user's choice: the daemon neither reports this agent's hooks as
-      // lost nor reminds them that it is not checked (node9-proxy#522).
+      // lost nor reminds them that it is not checked (node9-proxy#522). Only
+      // for an agent that is here: removing one that is not installed says
+      // nothing about a later install of it.
       forgetHookBaseline(name);
-      recordDeclined(name);
+      if (onMachine) recordDeclined(name);
       console.log(chalk.gray('\n  Restart the agent for changes to take effect.'));
     });
 }

@@ -193,6 +193,20 @@ describe('hook-heal: an installed agent node9 was never wired into', () => {
     expect(sent).not.toHaveBeenCalled();
   });
 
+  itUnix(
+    '`agents remove` on an agent that is not installed does not silence a later install',
+    () => {
+      cli('agents', 'add', 'claude');
+      cli('agents', 'remove', 'codex'); // no Codex on this machine
+      expect(idsIn('hooks-declined.json')).toEqual([]);
+
+      fs.mkdirSync(path.join(home, '.codex')); // installed later
+      runHookHeal(home);
+      expect(sent).toHaveBeenCalledTimes(1);
+      expect((sent.mock.calls[0] as [string, string])[1]).toContain('node9 agents add codex');
+    }
+  );
+
   itUnix('`agents remove` on a wired agent is not reported as lost protection', () => {
     cli('agents', 'add', 'claude');
     fs.mkdirSync(path.join(home, '.codex'));

@@ -21,7 +21,11 @@ import { agentVerdict } from '../agent-verdict';
 import { sendDesktopNotification } from '../ui/native';
 import { getConfig } from '../config';
 import { checkPause } from '../auth/state';
-import { addPendingUnwiredNotice, keepPendingUnwiredNotice } from '../notices/unwired-agent-notice';
+import {
+  addPendingUnwiredNotice,
+  keepPendingUnwiredNotice,
+  listWords,
+} from '../notices/unwired-agent-notice';
 import {
   loadDeclined,
   loadHookBaseline,
@@ -89,12 +93,6 @@ function nudgeLostHooks(wiring: AgentWiringRow[], baseline: Record<string, unkno
     );
   }
   if (changed) saveNotified(notified);
-}
-
-/** "A", "A and B", "A, B and C". */
-function listWords(items: string[]): string {
-  if (items.length <= 1) return items.join('');
-  return `${items.slice(0, -1).join(', ')} and ${items[items.length - 1]}`;
 }
 
 /** The notification for agents that are installed and were never wired. */
