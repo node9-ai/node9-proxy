@@ -1721,15 +1721,22 @@ describe('inline-ask (--ask routes review verdicts to the agent prompt)', () => 
     expect(r.stdout).not.toContain('"permissionDecision":"ask"');
   });
 
-  it('GitHub Copilot + --ask → emits FLAT permissionDecision:"ask"', () => {
+  it('GitHub Copilot + --ask → emits the ask in both shapes', () => {
+    // Copilot CLI reads the flat fields, VS Code's Copilot agent only the
+    // nested ones; the two must carry the same verdict.
     const r = runCheckArgs(['--ask', '--agent', 'copilot'], claudePayload, { HOME: tmpHome });
     expect(r.status).toBe(0);
     const body = JSON.parse(r.stdout.trim()) as {
       permissionDecision?: string;
+      permissionDecisionReason?: string;
       hookSpecificOutput?: unknown;
     };
-    expect(body.permissionDecision).toBe('ask'); // flat, not nested
-    expect(body.hookSpecificOutput).toBeUndefined();
+    expect(body.permissionDecision).toBe('ask');
+    expect(body.hookSpecificOutput).toEqual({
+      hookEventName: 'PreToolUse',
+      permissionDecision: 'ask',
+      permissionDecisionReason: body.permissionDecisionReason,
+    });
   });
 
   const reviewRule = {

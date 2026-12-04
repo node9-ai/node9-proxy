@@ -867,6 +867,12 @@ export const LONG_OUTPUT_THRESHOLD_BYTES = 100 * 1024;
 // count. A deeper path is no longer a home delete (a worktree's node_modules
 // by absolute path was). Histories scanned under v45 re-read.
 export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v46';
+// 2026-12-04, hash bumped with NO version bump (node9Firewall#536):
+// dlp/index.ts looksLikeJoinedWords accepts a one-letter word segment. Its
+// only callers are the validators of Assigned Secret, Credential in URL Query
+// and OTP Secret, all argumentsOnly, which scanArgs skips. History findings
+// are the same.
+
 // 2026-12-03, hash bumped with NO version bump (VS Code Copilot agent tools):
 // files/protected-access.ts reads the files an `apply_patch` call names from
 // its `input` patch text, and egress/destinations.ts lists fetch_webpage. The
@@ -939,7 +945,7 @@ export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v46';
  * files changed, this hash must change too, and you must consciously
  * decide whether to bump CANONICAL_EXTRACTOR_VERSION."
  */
-export const CANONICAL_EXTRACTOR_HASH = 'dc76cabc5c99c909';
+export const CANONICAL_EXTRACTOR_HASH = 'ac46b2911bc08d42';
 
 // Dedupe key length cap — match what scan.ts:502 uses today.
 const DEDUPE_PREVIEW_LEN = 120;
