@@ -1509,7 +1509,7 @@ export function teardownAntigravity(): void {
 // dir, so node9 owns a dedicated node9.json rather than editing the
 // auto-managed settings.json. Payload is byte-identical to Claude Code, so
 // check/log need no new dialect — only the --agent copilot flag (which also
-// selects the flat permissionDecision deny shape). All verified live against
+// selects the Copilot deny shape, see copilotPermissionAnswer). All verified live against
 // Copilot CLI 1.0.60 (doc/roadmap/copilot-target.md).
 
 // Copilot accepts bash / powershell / command; `command` is the
@@ -1554,7 +1554,7 @@ export function wireCopilotHooks(homeDir: string = os.homedir()): boolean {
   // Each event registers one node9 command hook. timeoutSec is seconds;
   // preToolUse is fail-closed (a timeout DENIES the tool), so 600 s covers
   // slow human approvals without spuriously blocking. --agent copilot pins
-  // attribution AND selects the flat permissionDecision deny shape in check.
+  // attribution AND selects the Copilot deny shape in check.
   const addHook = (
     event: 'PreToolUse' | 'PostToolUse' | 'UserPromptSubmit',
     subcommand: string

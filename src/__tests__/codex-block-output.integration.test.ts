@@ -266,15 +266,24 @@ describe('Codex block output (node9Firewall#473)', () => {
     });
   });
 
-  it('GitHub Copilot block is unchanged: exit 0, flat deny on stdout, empty stderr', () => {
+  it('GitHub Copilot block: exit 0, the deny in both shapes on stdout, empty stderr', () => {
     const r = runCheck(claudePreToolUse(BLOCKED_COMMAND), home, ['--agent', 'copilot']);
     expect(r.error).toBeUndefined();
     expect(r.status).toBe(0);
     expect(r.stderr).toBe('');
-    const out = JSON.parse(r.stdout) as Record<string, string>;
-    expect(Object.keys(out).sort()).toEqual(['permissionDecision', 'permissionDecisionReason']);
+    const out = JSON.parse(r.stdout) as Record<string, unknown>;
+    expect(Object.keys(out).sort()).toEqual([
+      'hookSpecificOutput',
+      'permissionDecision',
+      'permissionDecisionReason',
+    ]);
     expect(out.permissionDecision).toBe('deny');
     expect(out.permissionDecisionReason).toContain('Force push blocked by policy');
+    expect(out.hookSpecificOutput).toEqual({
+      hookEventName: 'PreToolUse',
+      permissionDecision: 'deny',
+      permissionDecisionReason: out.permissionDecisionReason,
+    });
   });
 
   it('Codex allowed call: exit 0, nothing on stdout or stderr', () => {

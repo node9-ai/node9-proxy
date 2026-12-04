@@ -7,8 +7,9 @@
  * byte-identical to Claude Code's, so the only behavior that differs is
  * the deny response shape:
  *
- *   Copilot honours a FLAT `{permissionDecision:"deny",
- *   permissionDecisionReason}` (NOT Claude's nested hookSpecificOutput).
+ *   Copilot CLI honours a FLAT `{permissionDecision:"deny",
+ *   permissionDecisionReason}`; VS Code's Copilot agent, which runs the same
+ *   hook file, only the nested hookSpecificOutput. node9 writes both.
  *   Verified live: this shape with exit 0 blocks and surfaces the reason
  *   to the model. The `--agent copilot` flag selects it — without the
  *   flag the identical-to-Claude payload is (acceptably) attributed to
@@ -128,9 +129,10 @@ describe('copilot check — deny response shape', () => {
   });
   afterEach(() => cleanupHome(tmpHome));
 
-  it('--agent copilot → flat {permissionDecision:"deny"} on stdout, exit 0', () => {
-    // The flat shape (no nested hookSpecificOutput) is what Copilot CLI
-    // honours; verified live to block and surface the reason.
+  it('--agent copilot → the deny in both shapes on stdout, exit 0', () => {
+    // Copilot CLI reads the flat fields (verified live to block and surface
+    // the reason); VS Code's Copilot agent runs the same hook file and reads
+    // only the nested ones. The two must carry the same verdict.
     const r = run(
       'check',
       ['--agent', 'copilot'],
@@ -140,8 +142,12 @@ describe('copilot check — deny response shape', () => {
     const parsed = JSON.parse(r.stdout.trim());
     expect(parsed.permissionDecision).toBe('deny');
     expect(parsed.permissionDecisionReason).toContain('Smart Rule: block-force-push');
-    // No Claude nesting in the Copilot shape.
-    expect(parsed.hookSpecificOutput).toBeUndefined();
+    expect(parsed.hookSpecificOutput).toEqual({
+      hookEventName: 'PreToolUse',
+      permissionDecision: parsed.permissionDecision,
+      permissionDecisionReason: parsed.permissionDecisionReason,
+    });
+    // Not Claude's `decision: "block"` envelope.
     expect(parsed.decision).toBeUndefined();
     expect(r.status).toBe(0);
     expect(r.stderr).toBe('');

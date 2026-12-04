@@ -240,12 +240,38 @@ export function detectAiAgent(payload: Record<string, unknown>): string {
 
 // Agents whose PreToolUse hook contract can render an inline approve/deny prompt
 // from a `permissionDecision:"ask"` verdict. EMPIRICALLY VERIFIED (2026-06-23):
-// Claude Code (nested envelope) and GitHub Copilot (flat envelope). Codex errors
+// Claude Code (nested envelope) and GitHub Copilot CLI (flat envelope; see copilotPermissionAnswer). Codex errors
 // on "ask", Antigravity/Gemini/Hermes fail open or have no ask verdict — they must
 // NEVER receive an ask (it would silently bypass the review); they fall back to the
 // routed approver. See doc/roadmap/active/review-ask-inline-v1-spec.md §8.
 function agentSupportsAsk(agent: string): boolean {
   return agent === 'Claude Code' || agent === 'GitHub Copilot';
+}
+
+/**
+ * The PreToolUse answer for the Copilot hook file (~/.copilot/hooks/node9.json),
+ * which two hosts run and each reads differently:
+ *  - Copilot CLI reads the flat `permissionDecision` (verified live against
+ *    1.0.60; in 1.0.64 its PascalCase-event mode reads the nested one first
+ *    and falls back to the flat one).
+ *  - VS Code's Copilot agent reads ONLY `hookSpecificOutput.permissionDecision`
+ *    and drops it unless `hookEventName` matches the event (read in the
+ *    1.139 bundle, executePreToolUseHook). A flat-only answer is "no decision"
+ *    there: on 2026-12-03 VS Code ran a `cat .env` node9 had denied.
+ * So the same verdict is written in both places. Never let them differ.
+ */
+function copilotPermissionAnswer(decision: 'deny' | 'ask', reason: string): string {
+  return (
+    JSON.stringify({
+      permissionDecision: decision,
+      permissionDecisionReason: reason,
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: decision,
+        permissionDecisionReason: reason,
+      },
+    }) + '\n'
+  );
 }
 
 // node9Firewall#473: Codex reads a hook's exit 2 as a block only when stderr
@@ -331,20 +357,9 @@ function deliverBlock(agent: string, message: string): never {
     process.exit(0);
   }
   if (agent === 'GitHub Copilot') {
-    // GitHub Copilot CLI's preToolUse decision is a flat
-    // `permissionDecision`/`permissionDecisionReason` (NOT Claude's
-    // nested hookSpecificOutput). Verified live against Copilot CLI
-    // 1.0.60: this shape with exit 0 blocks and surfaces the reason
-    // to the model as "Denied by preToolUse hook: …". The Claude
-    // shape below also blocks here (preToolUse is fail-closed on
-    // non-zero exit), but the reason then shows only as a bare
-    // warning — the native shape gives the clean negotiation UX.
-    process.stdout.write(
-      JSON.stringify({
-        permissionDecision: 'deny',
-        permissionDecisionReason: message,
-      }) + '\n'
-    );
+    // Exit 0: both hosts read stdout only then. Copilot CLI surfaces the
+    // reason to the model as "Denied by preToolUse hook: ...".
+    process.stdout.write(copilotPermissionAnswer('deny', message));
     process.exit(0);
   }
   // Codex: the reason on stderr, exit 2, nothing on stdout (#473).
@@ -1613,10 +1628,7 @@ export function registerCheckCommand(program: Command): void {
               // /dev/tty unavailable (CI, non-interactive) — skip visual output.
             }
             if (agent === 'GitHub Copilot') {
-              // Copilot honours a FLAT permissionDecision (verified live 2026-06-23).
-              process.stdout.write(
-                JSON.stringify({ permissionDecision: 'ask', permissionDecisionReason: msg }) + '\n'
-              );
+              process.stdout.write(copilotPermissionAnswer('ask', msg));
             } else {
               // Claude Code: nested hookSpecificOutput (verified live, incl. bypass mode).
               process.stdout.write(
