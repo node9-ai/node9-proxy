@@ -1116,6 +1116,16 @@ describe('setupVSCode', () => {
     expect(written.hooks.PreToolUse[0].command).toBe('node9 check --agent copilot');
     expect(written.hooks.PostToolUse[0].command).toBe('node9 log --agent copilot');
   });
+
+  it('does not tell the user VS Code has no hooks, now that it runs them', async () => {
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    await setupVSCode();
+    const printed = logSpy.mock.calls.map((c) => String(c[0])).join('\n');
+    logSpy.mockRestore();
+    expect(printed).not.toMatch(/hooks are not supported/i);
+    expect(printed).not.toMatch(/MCP proxy wrapping only/i);
+    expect(printed).toMatch(/Copilot agent/);
+  });
 });
 
 describe('teardownCopilot', () => {

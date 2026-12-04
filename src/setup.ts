@@ -2749,7 +2749,8 @@ export function teardownWindsurf(): void {
 // ── VSCode (GitHub Copilot) ───────────────────────────────────────────────────
 // Config: ~/.vscode/mcp.json  (VS Code 1.99+, requires GitHub Copilot extension)
 // Format: { servers: { name: { type: "stdio", command, args } } }
-// Note: VSCode does not support pre-execution hooks — MCP only.
+// Hooks: VS Code's Copilot agent runs ~/.copilot/hooks (wireCopilotHooks), so
+// every agent tool call reaches node9; the MCP servers are wrapped as well.
 
 interface VSCodeMcpServer {
   type?: string;
@@ -2837,8 +2838,8 @@ export async function setupVSCode(): Promise<void> {
 
   console.log(
     chalk.yellow(
-      '  ⚠️  Note: VSCode MCP support requires the GitHub Copilot extension (v1.99+).\n' +
-        '     Pre-execution hooks are not supported — MCP proxy wrapping only.'
+      '  ⚠️  Note: node9 checks the GitHub Copilot agent in VS Code (agent hooks, VS Code 1.139+).\n' +
+        '     Other AI extensions in VS Code are not covered by these hooks.'
     )
   );
   console.log('');
@@ -2850,7 +2851,11 @@ export async function setupVSCode(): Promise<void> {
   }
 
   if (anythingChanged) {
-    console.log(chalk.green.bold('🛡️  Node9 is now protecting VSCode via MCP proxy!'));
+    console.log(
+      chalk.green.bold(
+        "🛡️  Node9 is now protecting VS Code's Copilot agent: every tool call is checked."
+      )
+    );
     console.log(chalk.gray('    Restart VSCode for changes to take effect.'));
     printDaemonTip();
   }
