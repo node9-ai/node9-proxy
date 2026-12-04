@@ -291,6 +291,22 @@ function exitCodexBlock(reason: string): never {
   process.exit(2);
 }
 
+/**
+ * VS Code's Copilot agent takes a prompt hook's reason from stderr when the
+ * hook exits 2 and never reads stdout then (1.139: ChatHookService
+ * _toHookResult), so a blocked prompt showed only "A hook prevented chat from
+ * continuing". Copilot CLI runs the same hook file. Write the person's line on
+ * stderr as well; the exit code, and so the block, is unchanged.
+ */
+function copilotPromptReasonOnStderr(agent: string, line: string): void {
+  if (agent !== 'GitHub Copilot') return;
+  try {
+    writeFdSync(2, line + '\n');
+  } catch {
+    // The reason is lost, the block is not: the caller still exits 2.
+  }
+}
+
 /** Write all of `text` to a file descriptor before the process exits:
  *  synchronous, in a loop because a pipe write can be partial. */
 function writeFdSync(fd: number, text: string): void {
@@ -644,6 +660,7 @@ function deliverPromptBlock(agent: string, message: string): never {
   if (agent === 'Codex') exitCodexBlock(message);
   if (agent === CURSOR_AGENT) exitCursorPromptBlock(message);
   const userLine = userLineOf(message) ?? message;
+  copilotPromptReasonOnStderr(agent, userLine);
   process.stdout.write(
     JSON.stringify({
       decision: 'block',
@@ -1171,7 +1188,7 @@ export function registerCheckCommand(program: Command): void {
 
             const reason =
               `🚨 Node9 DLP: ${shownPattern} detected in prompt ` +
-              `(${shownSample}). Prompt was not submitted — ` +
+              `(${shownSample}). Prompt was not submitted: ` +
               `remove the credential and try again.`;
 
             // /dev/tty banner for the human, mirroring sendBlock's UX. Never
@@ -1195,6 +1212,7 @@ export function registerCheckCommand(program: Command): void {
             // only; the prompt is not submitted (#473).
             if (agent === 'Codex') exitCodexBlock(reason);
             if (agent === CURSOR_AGENT) exitCursorPromptBlock(reason);
+            copilotPromptReasonOnStderr(agent, reason);
             process.stdout.write(
               JSON.stringify({
                 decision: 'block',
