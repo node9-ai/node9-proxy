@@ -481,6 +481,7 @@ describe('git worktree remove --force: the finding names the worktree to ask abo
     'PATH=/x:$PATH ls; git worktree remove --force /srv/wt-a',
     'GIT_WORK_TREE=/srv/wt-a git checkout other; git worktree remove --force /srv/wt-a',
     'git -C /srv/wt-a stash apply && git -C /srv/wt-a stash drop; git worktree remove --force /srv/wt-a',
+    'git -c core.fsmonitor="mv ~/notes.txt /srv/wt-a/" status; git worktree remove --force /srv/wt-a',
     'git -C /srv/wt-a stash pop; git worktree remove --force /srv/wt-a',
     'X=$(mv ~/notes.txt /srv/wt-a/) ; git worktree remove --force /srv/wt-a',
     'git worktree remove --force /srv/wt-a && npm test; git worktree remove --force /srv/wt-b && true # second',
@@ -503,6 +504,152 @@ describe('git worktree remove --force: the finding names the worktree to ask abo
 
   it('a removal without --force is no finding, as before', () => {
     expect(rules('git worktree remove /srv/wt-a')).toEqual([]);
+  });
+});
+
+// ── node9Firewall#536, stage 2: a forced branch delete waits on the refs ─────
+
+const branchDelete = (cmd: string) =>
+  analyzeGit(cmd).findings.filter(
+    (f) => f.ruleName === 'review-git-destructive' && /\bbranch\b/.test(f.shown)
+  );
+
+describe('git branch -D: the finding names the branches and where the call runs', () => {
+  it.each([
+    ['git branch -D fix-a', ['fix-a'], []],
+    ['git branch -D fix-a -q', ['fix-a'], []],
+    ['git branch -d -f fix-a', ['fix-a'], []],
+    ['git branch --delete --force fix-a fix-b', ['fix-a', 'fix-b'], []],
+    ['git branch -D hotfix/onboarding-signup', ['hotfix/onboarding-signup'], []],
+    ['git -C /srv/repo branch -D fix-a', ['fix-a'], ['/srv/repo']],
+    ['cd /srv/repo && git branch -D fix-a', ['fix-a'], ['/srv/repo']],
+    ['cd /srv/repo; cd sub; git branch -D fix-a', ['fix-a'], ['/srv/repo', 'sub']],
+    [
+      'export PATH=/opt/node/bin:$PATH; cd /srv/repo && git branch -D fix-a',
+      ['fix-a'],
+      ['/srv/repo'],
+    ],
+    ['cd ~/work/repo; git -C sub branch -D fix-a', ['fix-a'], ['~/work/repo', 'sub']],
+    ['cd repo && git branch -D fix-a', ['fix-a'], ['repo']],
+    // the real shape: the worktree goes first, the listing is piped
+    [
+      'cd /srv/repo && git worktree remove --force /srv/wt-a && git branch -D fix-a | tail -1',
+      ['fix-a'],
+      ['/srv/repo'],
+    ],
+    // deletes, lists and plain redirects before it change nothing it rests on
+    ['git branch -D old-a; git branch -dq old-b; git branch -D fix-a', ['fix-a'], []],
+    ['git branch -vv | grep gone > /dev/null 2>&1; git branch -D fix-a', ['fix-a'], []],
+    ['rm -rf /srv/wt-a/node_modules; ls /tmp/x*.log | sort -u; git branch -D fix-a', ['fix-a'], []],
+    [
+      'git status -sb; cd /srv/repo && git worktree prune && git push origin dev && git branch -D fix-a',
+      ['fix-a'],
+      ['/srv/repo'],
+    ],
+  ])('%s', (cmd, branches, dirs) => {
+    // the last forced delete of the line is the one each row is about
+    const found = branchDelete(cmd);
+    expect(found.length, cmd).toBeGreaterThan(0);
+    expect(found[found.length - 1].ifBranchHolds, cmd).toEqual({ branches, in: dirs });
+  });
+
+  it('a `cd` in a chain holds for the rest of that chain only as far as it is first', () => {
+    // `cd /srv/repo && cd sub`: the second cd is not the first command of a
+    // statement, so from there the directory is not followed.
+    expect(branchDelete('cd /srv/repo && cd sub && git branch -D fix-a')[0].ifBranchHolds).toBe(
+      undefined
+    );
+  });
+
+  it.each([
+    // where the call runs is not known
+    'test -d /srv/repo && cd /srv/repo; git branch -D fix-a',
+    'git status && cd /srv/repo && git branch -D fix-a',
+    '(cd /srv/other); git branch -D fix-a',
+    'cd /srv/other | cat; git branch -D fix-a',
+    'cd "$REPO" && git branch -D fix-a',
+    'cd - ; git branch -D fix-a',
+    'pushd /srv/repo; git branch -D fix-a',
+    'cd /srv/repo & git branch -D fix-a',
+    'git -C "$REPO" branch -D fix-a',
+    // git pointed at another repository
+    'git --git-dir=/srv/other/.git branch -D fix-a',
+    'git --work-tree=/srv/other branch -D fix-a',
+    'GIT_DIR=/srv/other/.git git branch -D fix-a',
+    'export GIT_DIR=/srv/other/.git; git branch -D fix-a',
+    'GIT_DIR=/srv/other/.git; export GIT_DIR; git branch -D fix-a',
+    'declare -x GIT_WORK_TREE=/srv/other; git branch -D fix-a',
+    'export CDPATH=/srv; cd repo; git branch -D fix-a',
+    // not a plain forced delete of local branches
+    'git branch -D -r origin/fix-a',
+    'git branch -D "fix-*"',
+    'git branch -D "$B"',
+    'git branch -D a b c d e f',
+    'git branch -D fix-a..fix-b',
+    'git -c core.x=y branch -D fix-a',
+    // a commit added, or a ref moved or deleted, before the delete
+    'git commit -am wip && git branch -D fix-a',
+    'git merge fix-a && git branch -D fix-a',
+    'git fetch --prune && git branch -D fix-a',
+    'git branch -f keep main && git branch -D fix-a',
+    'git branch -m keep other; git branch -D fix-a',
+    'git checkout -B keep main && git branch -D fix-a',
+    'git update-ref -d refs/remotes/origin/fix-a; git branch -D fix-a',
+    'git remote remove origin && git branch -D fix-a',
+    'git tag -d v1 && git branch -D fix-a',
+    'rm .git/refs/remotes/origin/fix-a; git branch -D fix-a',
+    'rm -rf /srv/repo/.git/refs/remotes && git branch -D fix-a',
+    'git stash pop; git branch -D fix-a',
+    // a branch moved inside a flag cluster, by a worktree, or pruned by a push
+    'git branch -fq keep main && git branch -D fix-a',
+    'git branch --force keep main; git branch -D fix-a',
+    'git worktree add -B keep /srv/wt-k main && git branch -D fix-a',
+    'git push --prune origin "refs/heads/*"; git branch -D fix-a',
+    // a ref rewritten by hand: a redirect, an output option, a cd into .git
+    'echo 0000000000000000000000000000000000000000 > .git/refs/heads/keep; git branch -D fix-a',
+    'cat x > /srv/repo/.git/packed-refs; git branch -D fix-a',
+    'echo x > "$F"; git branch -D fix-a',
+    'sort -o .git/packed-refs x; git branch -D fix-a',
+    'rm .gi*/refs/heads/keep; git branch -D fix-a',
+    'cd .git; rm refs/heads/keep; cd ..; git branch -D fix-a',
+    'cd /srv/repo/.git && rm -rf refs/remotes; git -C /srv/repo branch -D fix-a',
+    // a program named by a -c on an earlier git call
+    'git -c core.fsmonitor="git update-ref -d refs/heads/keep" status; git branch -D fix-a',
+    // not the command's own plain call
+    'sudo git branch -D fix-a',
+    "sh -c 'git branch -D fix-a'",
+    'for b in fix-a fix-b; do git branch -D $b; done',
+    'git branch -D fix-a 2>$(git update-ref -d refs/heads/keep; echo /dev/null)',
+    'git branch -D fix-a | xargs git update-ref -d',
+  ])('stands as it is: %s', (cmd) => {
+    const found = branchDelete(cmd);
+    expect(found.length, cmd).toBeGreaterThan(0);
+    for (const f of found) expect(f.ifBranchHolds, cmd).toBeUndefined();
+  });
+
+  it('the same delete in two repositories is two findings, each asked where it runs', () => {
+    const found = branchDelete(
+      'cd /srv/a && git branch -D fix-a; cd /srv/b && git branch -D fix-a'
+    );
+    expect(found.map((f) => f.ifBranchHolds?.in)).toEqual([['/srv/a'], ['/srv/b']]);
+    // and a repeat that may not wait takes the condition off: one plain finding
+    const strict = branchDelete('git branch -D fix-a; npm test; git branch -D fix-a');
+    expect(strict).toHaveLength(1);
+    expect(strict[0].ifBranchHolds).toBeUndefined();
+  });
+
+  it.each([
+    'HOME=/srv/other; cd ~/repo; git branch -D fix-a',
+    'CDPATH=/srv; cd repo; git branch -D fix-a',
+    'GIT_DIR=/srv/other/.git; git branch -D fix-a',
+  ])('a variable that moves where the call runs: %s', (cmd) => {
+    for (const f of branchDelete(cmd)) expect(f.ifBranchHolds, cmd).toBeUndefined();
+  });
+
+  it('a plain delete is no finding, and a delete before it does not unsettle the next', () => {
+    expect(rules('git branch -d fix-a')).toEqual([]);
+    const two = branchDelete('git branch -D fix-a && git branch -D fix-b');
+    expect(two.map((f) => f.ifBranchHolds?.branches)).toEqual([['fix-a'], ['fix-b']]);
   });
 });
 

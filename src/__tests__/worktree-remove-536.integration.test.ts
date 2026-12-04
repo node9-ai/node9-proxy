@@ -11,7 +11,7 @@ import { spawnSync } from 'child_process';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { worktreeState } from '../policy/worktree-state';
+import { worktreeState, branchState } from '../policy/worktree-state';
 
 const CLI = path.resolve(__dirname, '../../dist/cli.js');
 // The engine names a worktree to ask about only by a POSIX absolute path
@@ -135,6 +135,48 @@ beforeAll(() => {
   // Clean, and locked by a person.
   git(repo, 'worktree', 'add', '-q', '-b', 'b-locked', wt('wt-locked'));
   git(repo, 'worktree', 'lock', wt('wt-locked'));
+
+  // Stage 2: branches, and a remote to hold what was pushed.
+  const remote = path.join(root, 'remote.git');
+  git(root, 'init', '-q', '--bare', remote);
+  git(repo, 'remote', 'add', 'origin', remote);
+  git(repo, 'push', '-q', 'origin', 'main');
+  const commitOn = (branch: string, file: string): void => {
+    git(repo, 'checkout', '-q', '-b', branch, 'main');
+    fs.writeFileSync(path.join(repo, file), `${branch}\n`);
+    git(repo, 'add', file);
+    git(repo, 'commit', '-q', '-m', `work on ${branch}`);
+    git(repo, 'checkout', '-q', 'main');
+  };
+  // At main's own commit: merged in every sense.
+  git(repo, 'branch', 'b-merged');
+  // A commit of its own, pushed: the remote-tracking branch holds it.
+  commitOn('b-pushed', 'pushed.txt');
+  git(repo, 'push', '-q', 'origin', 'b-pushed');
+  // Commits of their own that nothing else has.
+  commitOn('b-own', 'own.txt');
+  commitOn('b-twin1', 'twin.txt');
+  git(repo, 'branch', 'b-twin2', 'b-twin1');
+  // Rebased: main moves on, then takes the branch's change under a new id.
+  commitOn('b-rebased', 'rebased.txt');
+  commitOn('b-upstream', 'upstream.txt');
+  fs.writeFileSync(path.join(repo, 'main2.txt'), 'main moves on\n');
+  git(repo, 'add', 'main2.txt');
+  git(repo, 'commit', '-q', '-m', 'main moves on');
+  git(repo, 'cherry-pick', 'b-rebased');
+  git(repo, 'cherry-pick', 'b-upstream');
+  git(repo, 'push', '-q', 'origin', 'main');
+  // Its change is on main under a new id, but it also carries a merge
+  // commit, which `git cherry` does not list.
+  commitOn('b-side', 'side.txt');
+  commitOn('b-merge-base', 'merge-base.txt');
+  git(repo, 'checkout', '-q', '-b', 'b-with-merge', 'b-merge-base');
+  git(repo, 'merge', '-q', '--no-ff', '-m', 'merge side', 'b-side');
+  git(repo, 'checkout', '-q', 'main');
+  git(repo, 'cherry-pick', 'b-side');
+  git(repo, 'cherry-pick', 'b-merge-base');
+  // Its upstream is origin/main, and the repository may be on any branch.
+  git(repo, 'branch', '-q', '--set-upstream-to=origin/main', 'b-upstream');
 }, 120000);
 
 afterAll(() => {
@@ -208,6 +250,144 @@ describeUnix('worktreeState: what a forced removal would delete', () => {
       if (before === undefined) delete process.env.GIT_DIR;
       else process.env.GIT_DIR = before;
     }
+  });
+});
+
+describeUnix('branchState: what a forced branch delete would lose', () => {
+  it('the fixture is what it says: the rebased commit has a new id on main', () => {
+    const own = git(repo, 'rev-list', '--count', 'main..b-rebased').trim();
+    expect(own).toBe('1');
+    expect(git(repo, 'cherry', 'main', 'b-rebased').trim().startsWith('- ')).toBe(true);
+  });
+
+  it.each([
+    [['b-merged'], 'clean'],
+    [['b-clean'], 'clean'], // checked out in a worktree, at a commit main has
+    [['b-pushed'], 'clean'],
+    [['b-rebased'], 'clean'],
+    [['b-upstream'], 'clean'],
+    [['b-merged', 'b-pushed', 'b-rebased'], 'clean'],
+    [['b-own'], 'work'],
+    [['b-merged', 'b-own'], 'work'],
+    // each twin holds the other: one may go, both may not
+    [['b-twin1'], 'clean'],
+    [['b-twin1', 'b-twin2'], 'work'],
+    // every plain commit has an equivalent, but a merge commit is its own
+    [['b-with-merge'], 'unknown'],
+    [['no-such-branch'], 'unknown'],
+    [['b-merged', 'no-such-branch'], 'unknown'],
+  ] as const)('%j is %s', (branches, state) => {
+    expect(branchState([...branches], [], repo)).toBe(state);
+  });
+
+  it('a branch deleted elsewhere in the same command holds nothing', () => {
+    expect(branchState(['b-twin1'], [], repo)).toBe('clean');
+    expect(branchState(['b-twin1'], [], repo, ['b-twin1', 'b-twin2'])).toBe('work');
+    expect(branchState(['b-twin2'], [], repo, ['b-twin1', 'b-twin2'])).toBe('work');
+  });
+
+  it('follows the directories the command entered', () => {
+    expect(branchState(['b-own'], [repo], home)).toBe('work');
+    expect(branchState(['b-rebased'], ['repo'], root)).toBe('clean');
+    expect(branchState(['b-rebased'], ['repo', '.'], root)).toBe('clean');
+    // not a repository, a missing directory, a relative working directory
+    expect(branchState(['b-rebased'], [], home)).toBe('unknown');
+    expect(branchState(['b-rebased'], ['no-such-dir'], root)).toBe('unknown');
+    expect(branchState(['b-rebased'], [], 'repo')).toBe('unknown');
+  });
+
+  it('never compares with a detached HEAD', () => {
+    // In this worktree HEAD is detached: a rebased branch has no base to be
+    // compared with, while a held one is still held.
+    expect(branchState(['b-rebased'], [], wt('wt-detached-held'))).toBe('unknown');
+    expect(branchState(['b-pushed'], [], wt('wt-detached-held'))).toBe('clean');
+  });
+
+  it('a name that is not a plain branch name is never read', () => {
+    for (const name of ['-D', 'a..b', 'x y', '', 'refs/heads/*', '--all'])
+      expect(branchState([name], [], repo)).toBe('unknown');
+    expect(branchState([], [], repo)).toBe('unknown');
+  });
+
+  it('answers unknown when the environment points git elsewhere', () => {
+    const before = process.env.GIT_DIR;
+    process.env.GIT_DIR = path.join(repo, '.git');
+    try {
+      expect(branchState(['b-merged'], [], repo)).toBe('unknown');
+    } finally {
+      if (before === undefined) delete process.env.GIT_DIR;
+      else process.env.GIT_DIR = before;
+    }
+  });
+});
+
+describeUnix('node9 check: git branch -D (the built hook)', () => {
+  const decision = (out: string): { decision: string; reason: string } | null => {
+    if (out.trim() === '') return null;
+    const parsed = JSON.parse(out.trim());
+    return {
+      decision: parsed.hookSpecificOutput.permissionDecision,
+      reason: parsed.hookSpecificOutput.permissionDecisionReason,
+    };
+  };
+
+  it('the real cleanup line: a clean worktree and its merged branch, no question', () => {
+    const r = check(
+      `cd ${repo} && git worktree remove --force ${wt('wt-clean')} && git branch -D b-clean | tail -1`
+    );
+    expect(r.status).toBe(0);
+    expect(r.stdout).toBe('');
+  });
+
+  it('a branch rebased onto main under new ids is deleted without a question', () => {
+    const r = check('git branch -D b-rebased');
+    expect(r.status).toBe(0);
+    expect(r.stdout).toBe('');
+    const pushed = check(`git -C ${repo} branch -D b-pushed -q`);
+    expect(pushed.status).toBe(0);
+    expect(pushed.stdout).toBe('');
+  });
+
+  it('a branch with commits of its own is asked about, and the reason says so', () => {
+    const r = check('git branch -D b-own');
+    expect(r.status).toBe(0);
+    const d = decision(r.stdout);
+    expect(d?.decision).toBe('ask');
+    expect(d?.reason).toContain('commits no other branch, tag or remote holds');
+  });
+
+  it('two branches that only hold each other are asked about, in one call or two', () => {
+    for (const cmd of [
+      'git branch -D b-twin1 b-twin2',
+      'git branch -D b-twin1 && git branch -D b-twin2',
+    ]) {
+      const r = check(cmd);
+      expect(r.status, cmd).toBe(0);
+      expect(decision(r.stdout)?.decision, cmd).toBe('ask');
+    }
+    // one of them alone is held by the other
+    expect(check('git branch -D b-twin1').stdout).toBe('');
+  });
+
+  it('a commit made first, a missing branch, another repository: asked about as before', () => {
+    for (const cmd of [
+      'git commit --allow-empty -m x && git branch -D b-merged',
+      'git branch -D no-such-branch',
+      `git --git-dir=${path.join(repo, '.git')} branch -D b-merged`,
+      `cd ${home} && git branch -D b-merged`,
+    ]) {
+      const r = check(cmd);
+      expect(r.status, cmd).toBe(0);
+      const d = decision(r.stdout);
+      expect(d?.decision, cmd).toBe('ask');
+      expect(d?.reason, cmd).toContain('destructive git operation');
+    }
+  });
+
+  it('no branch was deleted by the checks', () => {
+    const left = git(repo, 'branch', '--format=%(refname:short)');
+    for (const name of ['b-clean', 'b-rebased', 'b-pushed', 'b-own', 'b-twin1', 'b-twin2'])
+      expect(left, name).toContain(name);
   });
 });
 

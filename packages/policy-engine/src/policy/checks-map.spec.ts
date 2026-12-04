@@ -380,6 +380,62 @@ describe('an opt-in check is silent until a person sets it (node9Firewall#413 pa
     );
     expect(offAsked).toEqual([]);
   });
+  it('a forced branch delete asks the host what it would lose (node9Firewall#536, stage 2)', async () => {
+    type State = 'clean' | 'work' | 'unknown';
+    const run = (
+      command: string,
+      state?: (branches: string[], dirs: string[], cwd: string, alsoDeleted: string[]) => State,
+      cwd: string | undefined = '/work'
+    ) =>
+      evaluatePolicy(
+        cfg(),
+        'bash',
+        { command },
+        { agent: 'Claude Code', cwd },
+        state ? { branchState: state, worktreeState: () => 'clean' } : {}
+      );
+    const one = 'cd /srv/repo && git branch -D fix-a';
+    const asked: unknown[][] = [];
+    // Held elsewhere: nothing to ask about.
+    expect(
+      await run(one, (b, d, c) => {
+        asked.push([b, d, c]);
+        return 'clean';
+      })
+    ).toEqual({ decision: 'allow' });
+    expect(asked).toEqual([[['fix-a'], ['/srv/repo'], '/work']]);
+    // Commits of its own: asked, with its own text.
+    const work = await run(one, () => 'work');
+    expect(work).toMatchObject({ decision: 'review', checkId: 'commands.git-destructive' });
+    expect(work.reason).toMatch(/commits that exist nowhere else/);
+    expect(work.ruleDescription).toMatch(/no other branch, tag or remote holds/);
+    // No clear answer, no host, or no working directory: the plain finding.
+    const unknown = await run(one, () => 'unknown');
+    expect(unknown.reason).toMatch(/^Destructive git operation/);
+    expect((await run(one)).decision).toBe('review');
+    expect((await run(one, () => 'clean', '')).decision).toBe('review');
+    // The whole real line: a clean worktree and a held branch pass together;
+    // one branch with work among them is asked about.
+    const line =
+      'cd /srv/repo && git worktree remove --force /srv/wt-a && git branch -D fix-a | tail -1';
+    expect(await run(line, () => 'clean')).toEqual({ decision: 'allow' });
+    const mixed = await run('git branch -D fix-a && git branch -D fix-b', (b) =>
+      b[0] === 'fix-a' ? 'clean' : 'work'
+    );
+    expect(mixed.decision).toBe('review');
+    expect(mixed.reason).toMatch(/fix-b/);
+    // Every branch the command force-deletes is told to the host with each
+    // question: two branches that hold only each other are not "held".
+    const told: string[][] = [];
+    await run('git branch -D fix-a && git branch -D fix-b', (_b, _d, _c, also) => {
+      told.push([...also].sort());
+      return 'clean';
+    });
+    expect(told).toEqual([
+      ['fix-a', 'fix-b'],
+      ['fix-a', 'fix-b'],
+    ]);
+  });
   it('set to log, an allow that names the check; block blocks', async () => {
     const log = await bash(cfg({ 'commands.git-stage-all': 'log' }), 'git commit -am wip');
     expect(log).toMatchObject({

@@ -192,6 +192,22 @@ export interface PolicyHostHooks {
    *  'unknown' when the host could not tell. Only 'clean' drops the finding.
    *  Absent: the finding stands. */
   worktreeState?: (worktree: string) => 'clean' | 'work' | 'unknown';
+  /** What a forced delete of these local branches would lose
+   *  (node9Firewall#536, stage 2), in the repository the call runs in: `dirs`
+   *  are the directories entered before it, in order, the first relative to
+   *  `cwd`. 'clean' when every commit of every branch is held by another ref
+   *  or has an equivalent on the branch's upstream (or the current branch),
+   *  'work' when one has commits of its own, 'unknown' otherwise. Only
+   *  'clean' drops the finding. Absent, or no cwd: the finding stands. */
+  branchState?: (
+    branches: string[],
+    dirs: string[],
+    cwd: string,
+    /** Every branch any forced delete of this command names: none of them
+     *  counts as holding another's commits (`git branch -D a && git branch
+     *  -D b`, where a and b hold only each other). */
+    alsoDeleted: string[]
+  ) => 'clean' | 'work' | 'unknown';
   /** The running daemon's pid from ~/.node9/daemon.pid, or null. A `kill` of
    *  that number switches node9 off (commands.node9-disarm). Absent: a numeric
    *  kill is never read as the daemon. */
@@ -572,6 +588,7 @@ async function evaluatePolicyCore(
     isConfiguredRegistry,
     isGitWorkTreeTop,
     worktreeState,
+    branchState,
     daemonPid,
   } = hooks;
   const settingsView = catalogSettings(config);
@@ -907,6 +924,26 @@ async function evaluatePolicyCore(
                     reason: `This worktree holds changes, untracked files or commits no branch keeps, and a forced removal deletes them: ${f.shown}`,
                     description:
                       'The AI wants to force the removal of a git worktree that holds changes, untracked files or commits no branch keeps. They are deleted with it and cannot be brought back.',
+                  }
+                : f;
+            break;
+          }
+          if (f.ifBranchHolds !== undefined && branchState && cwd) {
+            const alsoDeleted = git.findings.flatMap((g) => g.ifBranchHolds?.branches ?? []);
+            const state = branchState(
+              f.ifBranchHolds.branches,
+              f.ifBranchHolds.in,
+              cwd,
+              alsoDeleted
+            );
+            if (state === 'clean') continue;
+            finding =
+              state === 'work'
+                ? {
+                    ...f,
+                    reason: `This branch has commits that exist nowhere else, and a forced delete loses them: ${f.shown}`,
+                    description:
+                      'The AI wants to force-delete a git branch that has commits no other branch, tag or remote holds, and that have no equivalent upstream. They are lost with the branch.',
                   }
                 : f;
             break;

@@ -194,6 +194,23 @@ describe('one wiring registry', () => {
     expect(cursor).toMatch(/✓.*✓.*hooks/);
   });
 
+  it('agents list: the closing line gives the command for every unwired agent', () => {
+    // Two agents installed and not wired. The machine running the test may
+    // add more (a binary on PATH), so the check is against the table itself.
+    fs.mkdirSync(path.join(home, '.codex'), { recursive: true });
+    fs.mkdirSync(path.join(home, '.codeium', 'windsurf'), { recursive: true });
+    const r = run(['agents', 'list']);
+    expect(r.status).toBe(0);
+
+    const hinted = [...r.stdout.matchAll(/← (node9 agents add \S+)/g)].map((m) => m[1]);
+    expect(hinted).toEqual(
+      expect.arrayContaining(['node9 agents add codex', 'node9 agents add windsurf'])
+    );
+    const summary = r.stdout.slice(r.stdout.indexOf('not yet wired'));
+    expect(r.stdout).toContain(`${hinted.length} agents not yet wired`);
+    for (const cmd of hinted) expect(summary).toContain(cmd);
+  });
+
   it('claudeDesktopConfigPath resolves under the given home (APPDATA on Windows)', () => {
     const p = claudeDesktopConfigPath(home);
     if (process.platform === 'win32') expect(p === null || typeof p === 'string').toBe(true);

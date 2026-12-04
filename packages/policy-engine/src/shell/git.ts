@@ -71,6 +71,17 @@ export interface GitFinding {
    * (`GitInvocation.settled`).
    */
   ifWorktreeHasWork?: string;
+  /**
+   * A forced branch delete (`git branch -D a b`) that holds only if one of
+   * these branches has commits nothing else keeps (node9Firewall#536, stage
+   * 2): after a rebase and a push the commits live on under new ids, and the
+   * delete loses nothing. `in` is where the call runs: the directories the
+   * command entered before it and the call's own `-C`, in order, each
+   * absolute, under `~/`, or relative to the one before (the first to the
+   * host's working directory). The host asks git; without a clear answer the
+   * finding stands. Set only on a call with `GitInvocation.refsSettled`.
+   */
+  ifBranchHolds?: { branches: string[]; in: string[] };
 }
 
 export interface GitAnalysis {
@@ -101,6 +112,20 @@ export interface GitInvocation {
    * the host reads before the command runs is then what the call will meet.
    */
   settled?: boolean;
+  /**
+   * Like `settled`, for a finding that waits on the repository's refs: the
+   * call is written directly, nothing before it can add a commit or move or
+   * delete a ref (SETTLED_PROGRAMS, refSettledCall), and the directory it
+   * runs in is known (`dir`).
+   */
+  refsSettled?: boolean;
+  /** The directories the command entered before this call (`cd` as the first
+   *  command of a statement, with one literal path), in order. Set with
+   *  `refsSettled`; empty when the command never changed directory. */
+  dir?: string[];
+  /** A global option that points git at another repository or environment
+   *  (`--git-dir`, `--work-tree`, `--namespace`, `--config-env`, ...). */
+  redirected?: boolean;
 }
 
 /** `git` in any spelling, or a husky hook (`.husky/` holds no "git"). */
@@ -148,6 +173,8 @@ export function gitInvocations(command: string): GitInvocation[] {
 function analyzeGitImpl(command: string): GitAnalysis {
   const findings: GitFinding[] = [];
   const seen = new Map<string, number>();
+  const waitsOn = (f: GitFinding): string =>
+    JSON.stringify([f.ifWorktreeHasWork ?? null, f.ifBranchHolds ?? null]);
   const found = (f: GitFinding): void => {
     const key = `${f.ruleName}\u0000${f.shown}`;
     const at = seen.get(key);
@@ -157,13 +184,25 @@ function analyzeGitImpl(command: string): GitAnalysis {
       return;
     }
     // The same call written twice is one finding, and the stricter reading
-    // of the two: a repeat that may not wait on the disk (something ran in
-    // between) takes the condition off the first (node9Firewall#536).
-    if (f.ifWorktreeHasWork === undefined && findings[at].ifWorktreeHasWork !== undefined) {
-      const plain = { ...findings[at] };
+    // of the two (node9Firewall#536). A repeat that may not wait on the disk
+    // (something ran in between) takes the condition off the first. A repeat
+    // that waits on something else (the same `git branch -D x` after a `cd`
+    // into another repository) is a finding of its own: each is asked there.
+    const kept = findings[at];
+    const plainKept = kept.ifWorktreeHasWork === undefined && kept.ifBranchHolds === undefined;
+    const plainNew = f.ifWorktreeHasWork === undefined && f.ifBranchHolds === undefined;
+    if (plainKept || waitsOn(f) === waitsOn(kept)) return;
+    if (plainNew) {
+      const plain = { ...kept };
       delete plain.ifWorktreeHasWork;
+      delete plain.ifBranchHolds;
       findings[at] = plain;
+      return;
     }
+    const other = `${key}\u0000${waitsOn(f)}`;
+    if (seen.has(other)) return;
+    seen.set(other, findings.length);
+    findings.push(f);
   };
   const walk = new GitWalk((inv) => classify(inv).forEach(found), found);
   const parsed = walk.run(command, 0);
@@ -249,6 +288,8 @@ class GitWalk {
   private settled = true;
   /** Set while visit() handles a call written as `git ...` in a settled command. */
   private direct = false;
+  /** The same, for a command whose refs are settled and whose directory is known. */
+  private directRefs = false;
   /** Whether the call visit() is handling leaves the command settled. */
   private callSettled = false;
   /** Set while visit() handles a top-level `git ...` call whose own
@@ -259,6 +300,15 @@ class GitWalk {
    *  (`2>$(mv ...)`, `< <(...)`), a heredoc, `&`, or a pipeline with a
    *  stage that is not of SETTLED_PROGRAMS. Never `direct`. */
   private besideOthers = new WeakSet<object>();
+  /** Like `settled`, for the repository's refs. See `GitInvocation.refsSettled`. */
+  private refsSettled = true;
+  private callRefsSettled = false;
+  /** The first command of each top-level statement: the only place a `cd`
+   *  is known to run, and to hold for what follows. */
+  private leading = new WeakSet<object>();
+  /** Directories entered so far, or null once a directory change could not
+   *  be followed (a `cd` elsewhere, `pushd`, a dynamic or missing target). */
+  private dirs: string[] | null = [];
 
   constructor(
     private readonly emit: (inv: GitInvocation) => void,
@@ -270,6 +320,7 @@ class GitWalk {
   run(command: string, depth: number): boolean {
     let status: 'ok' | 'parse-fail';
     try {
+      if (depth === 0) this.noteLeadingCalls(command);
       status = walkCommandScope(command, (node) => this.visit(node, depth));
     } catch {
       return false;
@@ -295,6 +346,12 @@ class GitWalk {
     }
     if (type === 'Assign' && n.Name?.Value && n.Value) {
       const name: string = n.Name.Value;
+      // `HOME=/x` moves `~`, `CDPATH` moves a relative `cd`, an exported
+      // `GIT_DIR` moves git: where a later call runs is no longer known.
+      if (/^(HOME|CDPATH)$/.test(name) || (/^GIT_/.test(name) && !SETTLED_GIT_ENV.has(name))) {
+        this.settled = false;
+        this.refsSettled = false;
+      }
       if (n.Append) {
         const prev = this.appended.has(name)
           ? this.appended.get(name)
@@ -318,7 +375,21 @@ class GitWalk {
     // here every iteration is judged, so nothing the loop runs is skipped.
     // A loop or a function runs its body in an order, and a number of times,
     // this walk does not follow: nothing after it waits on the disk.
-    if (type === 'ForClause' || type === 'WhileClause' || type === 'FuncDecl') this.settled = false;
+    if (type === 'ForClause' || type === 'WhileClause' || type === 'FuncDecl') {
+      this.settled = false;
+      this.refsSettled = false;
+    }
+    // `export GIT_DIR=...` (a declaration, not a call): every later git call
+    // goes to another repository. A name that is not plain is treated alike.
+    if (type === 'DeclClause') {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const names = ((n.Args || []) as any[]).map((a) => a?.Name?.Value);
+      if (names.some((name) => typeof name !== 'string' || /^(GIT_|CDPATH$)/i.test(name))) {
+        this.settled = false;
+        this.refsSettled = false;
+      }
+      return true;
+    }
     if (type === 'ForClause') {
       const loop = n.Loop;
       const name: string | undefined = loop?.Name?.Value;
@@ -362,25 +433,86 @@ class GitWalk {
     }
     const words = rawArgs.flatMap((a) => resolveGitWords(a, this.treeTopVars, this.appended));
     const first = words[0];
-    this.direct =
-      depth === 0 &&
-      prefixEnv.size === 0 &&
-      this.settled &&
-      first === 'git' &&
-      !this.besideOthers.has(n);
+    const top = depth === 0;
+    const plainCall = top && prefixEnv.size === 0;
+    const ownGit = plainCall && first === 'git' && !this.besideOthers.has(n);
+    this.direct = ownGit && this.settled;
+    this.directRefs = ownGit && this.refsSettled && this.dirs !== null;
     // A git call settles itself in visitGit, once its subcommand is read.
-    this.callSettled =
-      depth === 0 &&
-      prefixEnv.size === 0 &&
-      typeof first === 'string' &&
-      SETTLED_PROGRAMS.has(first);
+    const settledProgram = plainCall && settledProgramCall(words);
+    this.callSettled = settledProgram;
+    this.callRefsSettled = settledProgram;
     this.gitCallMaySettle =
-      depth === 0 && first === 'git' && [...prefixEnv.keys()].every((k) => SETTLED_GIT_ENV.has(k));
+      top && first === 'git' && [...prefixEnv.keys()].every((k) => SETTLED_GIT_ENV.has(k));
+    if (top && (first === 'cd' || first === 'pushd' || first === 'popd'))
+      this.followCd(n, words, prefixEnv.size === 0);
     this.visitWords(words, prefixEnv, depth, false);
     this.direct = false;
+    this.directRefs = false;
     this.gitCallMaySettle = false;
     if (!this.callSettled) this.settled = false;
+    if (!this.callRefsSettled) this.refsSettled = false;
     return true;
+  }
+
+  /** The first command of each top-level statement of this command. */
+  private noteLeadingCalls(command: string): void {
+    const f = parseShared(command);
+    if (typeof f === 'symbol') return;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    for (const stmt of (f.Stmts || []) as any[]) {
+      let st = stmt;
+      // `cd a && b || c`: the left-most command runs first, whatever follows.
+      // A pipeline runs its stages in subshells, so its first is not followed.
+      while (
+        st &&
+        !st.Background &&
+        !st.Coprocess &&
+        !st.Negated &&
+        st.Cmd?.kind === 'BinaryCmd' &&
+        !isPipeOp(st.Cmd.Op)
+      )
+        st = st.Cmd.X;
+      if (
+        st &&
+        !st.Background &&
+        !st.Coprocess &&
+        !st.Negated &&
+        st.Cmd?.kind === 'CallExpr' &&
+        (st.Redirs || []).length === 0
+      )
+        this.leading.add(st.Cmd);
+    }
+  }
+
+  /**
+   * A directory change at the top level. Followed only when it is the first
+   * command of a statement (it runs, and holds for what comes after) and
+   * reads `cd <one literal path>`. Anything else (a `cd` that may not run,
+   * `pushd`, `cd -`, an option, a dynamic target, a path into a `.git`
+   * directory, where a plain `rm` or `echo >` rewrites refs) leaves the
+   * directory unknown for the rest of the command.
+   */
+  private followCd(node: object, words: (string | null)[], plain: boolean): void {
+    const target = words[1];
+    if (
+      this.dirs === null ||
+      !plain ||
+      words[0] !== 'cd' ||
+      words.length !== 2 ||
+      typeof target !== 'string' ||
+      target === '' ||
+      target.startsWith('-') ||
+      mayNameGitDir(target) ||
+      !this.leading.has(node)
+    ) {
+      this.dirs = null;
+      return;
+    }
+    this.dirs =
+      target.startsWith('/') || target === '~' || target.startsWith('~/')
+        ? [target]
+        : [...this.dirs, target];
   }
 
   /** Fills `besideOthers` from one statement (see there). */
@@ -388,6 +520,15 @@ class GitWalk {
   private noteStatement(stmt: any): void {
     const cmd = stmt.Cmd;
     if (!cmd) return;
+    // `echo <sha> > .git/refs/heads/keep` moves a branch with no git call at
+    // all. A redirect into a `.git` directory, or to a target not known
+    // here, leaves the refs unsettled from this statement on.
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    for (const r of (stmt.Redirs || []) as any[]) {
+      if (!r || r.Hdoc || !r.Word) continue;
+      const target = resolveWordLiteral(r.Word);
+      if (target === null || mayNameGitDir(target)) this.refsSettled = false;
+    }
     if (cmd.kind === 'CallExpr') {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const redirs: any[] = stmt.Redirs || [];
@@ -658,6 +799,7 @@ class GitWalk {
   ): void {
     const config = new Map<string, string>();
     const chdir: (string | null)[] = [];
+    let redirected = false;
     let i = 0;
     while (i < rest.length) {
       const w = rest[i];
@@ -683,6 +825,7 @@ class GitWalk {
         // `xargs -I{} git -C {} …`, `find -exec git -C {} …`: the directory
         // is filled in at run time, so it is dynamic.
         if (name === '-C') chdir.push(viaXargs || (value ?? '').includes('{}') ? null : value);
+        else if (name !== '-c') redirected = true;
         if (name === '-c' && value !== null) {
           const ceq = value.indexOf('=');
           const key = (ceq > 0 ? value.slice(0, ceq) : value).toLowerCase();
@@ -703,6 +846,7 @@ class GitWalk {
     const subWord = i < rest.length ? rest[i] : undefined;
     const args = rest.slice(i + 1);
     const inv: GitInvocation = { sub: null, args, config, env, shown, chdir };
+    if (redirected) inv.redirected = true;
 
     if (subWord === undefined) {
       // `git` alone prints help; `… | xargs git` reads the subcommand from
@@ -726,9 +870,17 @@ class GitWalk {
     }
     inv.sub = subWord;
     if (this.direct && !fromAlias && !viaXargs) inv.settled = true;
-    if (this.gitCallMaySettle && !fromAlias && !viaXargs)
+    if (this.directRefs && !fromAlias && !viaXargs && this.dirs !== null) {
+      inv.refsSettled = true;
+      inv.dir = [...this.dirs];
+    }
+    // A `-c` on the call can name a program git then runs (`core.fsmonitor`,
+    // `core.sshCommand`, `diff.external`): such a call settles nothing.
+    if (this.gitCallMaySettle && !fromAlias && !viaXargs && config.size === 0) {
       // The exact spelling: `git SHOW` is not the built-in, and may be an alias.
       this.callSettled = SETTLED_GIT_SUBS.has(subWord);
+      this.callRefsSettled = !redirected && refSettledCall(subWord, args);
+    }
     this.emit(inv);
     this.recordAliasDefinition(inv, env, depth);
   }
@@ -1239,7 +1391,10 @@ function classify(inv: GitInvocation): GitFinding[] {
       const o = parseOptions(inv.args, 'u', BRANCH_LONG_VALUE);
       const del = o.flags.has('-d') || o.flags.has('--delete') || o.flags.has('-D');
       const force = o.flags.has('-D') || o.flags.has('-f') || o.flags.has('--force');
-      if (del && force) found(DESTRUCTIVE);
+      if (del && force) {
+        const held = forcedDeleteTarget(inv);
+        found(held === null ? DESTRUCTIVE : { ...DESTRUCTIVE, ifBranchHolds: held });
+      }
       break;
     }
     case 'tag': {
@@ -1303,6 +1458,33 @@ function classify(inv: GitInvocation): GitFinding[] {
       break;
   }
   return out;
+}
+
+const BRANCH_DELETE_FLAGS = new Set(['-D', '-d', '--delete', '-f', '--force', '-q', '--quiet']);
+/** A plain branch name: no option, no revision syntax, no glob. */
+const PLAIN_BRANCH_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,200}$/;
+
+/**
+ * The branches a forced delete names and where the call runs, when the
+ * finding may wait on the repository (node9Firewall#536, stage 2): the call
+ * has `refsSettled`, no `-c`, no environment of its own and no option that
+ * points git elsewhere, and reads `branch -D <names>` with nothing but the
+ * delete, force and quiet flags and one to five plain local names. Anything
+ * else is null and the finding stands: `-r` (remote-tracking refs), a
+ * pattern, a dynamic word.
+ */
+function forcedDeleteTarget(inv: GitInvocation): { branches: string[]; in: string[] } | null {
+  if (!inv.refsSettled || inv.redirected || inv.env.size > 0 || inv.config.size > 0) return null;
+  const chdir = inv.chdir ?? [];
+  if (chdir.some((d) => d === null || d === '')) return null;
+  if (inv.args.some((a) => a === null)) return null;
+  const args = inv.args as string[];
+  const branches = args.filter((a) => !a.startsWith('-'));
+  if (args.some((a) => a.startsWith('-') && !BRANCH_DELETE_FLAGS.has(a))) return null;
+  if (branches.length < 1 || branches.length > 5) return null;
+  if (branches.some((b) => !PLAIN_BRANCH_RE.test(b) || b.includes('..') || b.endsWith('.lock')))
+    return null;
+  return { branches, in: [...(inv.dir ?? []), ...(chdir as string[])] };
 }
 
 /**
@@ -1482,6 +1664,83 @@ const SETTLED_PROGRAMS = new Set([
   ...['stat', 'du', 'df', 'file', 'diff', 'cmp', 'basename', 'dirname', 'realpath', 'readlink'],
   ...['date', 'sleep', 'rm', 'rmdir', 'mkdir'],
 ]);
+
+/** Inside a `.git` directory: a ref, a lock or a worktree record changed by
+ *  hand changes what git will do, whatever the state read before said. */
+const GIT_DIR_PATH_RE = /(^|\/)\.git(\/|$)/;
+
+/** A word that may name something inside a `.git` directory: it does by its
+ *  text, or it is a pattern with a part that can match the name (`.gi*`,
+ *  `*`). Dynamic words are the caller's to refuse. */
+function mayNameGitDir(word: string): boolean {
+  if (GIT_DIR_PATH_RE.test(word)) return true;
+  if (!/[*?[{]/.test(word)) return false;
+  return word.split('/').some((part) => /^[.*?[{]/.test(part) && /[*?[{]/.test(part));
+}
+
+/** Programs of SETTLED_PROGRAMS that write, create or delete what their
+ *  arguments name (`sort -o f`, `uniq in out`, `diff --output=f`). */
+const ARGUMENT_WRITERS = new Set(['rm', 'rmdir', 'mkdir', 'sort', 'uniq', 'diff', 'file', 'date']);
+
+/**
+ * A call of SETTLED_PROGRAMS that stays what the list says it is. One that
+ * writes or deletes what its arguments name must name nothing inside a
+ * `.git` directory, with every word known; `export` must set no `GIT_*`
+ * variable (`GIT_DIR` sends every later git call to another repository).
+ */
+function settledProgramCall(words: (string | null)[]): boolean {
+  const head = words[0];
+  if (typeof head !== 'string' || !SETTLED_PROGRAMS.has(head)) return false;
+  if (ARGUMENT_WRITERS.has(head)) return words.every((w) => w !== null && !mayNameGitDir(w));
+  if (head === 'export') return words.every((w) => w !== null && !/^GIT_/i.test(w));
+  return true;
+}
+
+/**
+ * Git subcommands that leave a command's refs settled
+ * (GitInvocation.refsSettled): nothing here adds a commit, or moves or
+ * deletes a ref another branch's commits may rest on. The read-only ones
+ * (not `fetch`, which can prune remote-tracking refs, nor `tag`), `worktree`,
+ * `push`, and `branch` when it lists or deletes. A forced or remote delete
+ * among them is a finding of its own, so the command is asked about anyway.
+ */
+const REF_SETTLED_GIT_SUBS = new Set(
+  [...NO_REVIEW_HOOK_SUBS, 'worktree', 'push', 'branch'].filter(
+    (sub) => sub !== 'fetch' && sub !== 'clone' && sub !== 'tag'
+  )
+);
+/** `git branch` long options that move, copy or re-point a branch. */
+const BRANCH_MOVE_OPTIONS = new Set([
+  ...['--force', '--move', '--copy', '--set-upstream-to', '--unset-upstream'],
+  ...['--edit-description', '--track', '--no-track'],
+]);
+
+/**
+ * Does this git call leave the refs as the host read them? Its subcommand is
+ * of REF_SETTLED_GIT_SUBS and every word is known; `branch` only lists or
+ * deletes (`-f`, `-m`, `-c`, `-u` and their long forms move a branch, also
+ * inside a cluster such as `-fq`); `worktree add -B` and `push --prune` are
+ * out, the first moves a branch and the second deletes remote-tracking refs.
+ */
+function refSettledCall(sub: string, args: (string | null)[]): boolean {
+  if (!REF_SETTLED_GIT_SUBS.has(sub)) return false;
+  if (args.some((a) => a === null)) return false;
+  const words = args as string[];
+  const short = (a: string): string => (a.startsWith('-') && !a.startsWith('--') ? a.slice(1) : '');
+  if (sub === 'worktree') return !words.some((a) => short(a).includes('B'));
+  if (sub === 'push') return !words.some((a) => a === '--prune' || a === '--mirror');
+  if (sub !== 'branch') return true;
+  const deletes = words.some((a) => a === '--delete' || /[dD]/.test(short(a)));
+  return !words.some((a) => {
+    if (a.startsWith('--')) {
+      const name = a.includes('=') ? a.slice(0, a.indexOf('=')) : a;
+      // `--force` beside a delete forces the delete; alone it moves the branch.
+      return BRANCH_MOVE_OPTIONS.has(name) && !(deletes && name === '--force');
+    }
+    const letters = short(a);
+    return /[mMcCut]/.test(letters) || (letters.includes('f') && !deletes);
+  });
+}
 
 /**
  * Git subcommands that leave a command `settled`: the read-only ones, the
