@@ -21,7 +21,7 @@ import path from 'path';
 import os from 'os';
 import { readSmallFile } from '../utils/read-small-file';
 import { forecastRun } from '../auth/forecast-context';
-import { worktreeState } from './worktree-state';
+import { worktreeState, branchState } from './worktree-state';
 import { scanArgumentSecrets, scanFilePath, detectArgsPii } from '../dlp';
 import {
   runStatelessGates,
@@ -123,6 +123,7 @@ export async function evaluatePolicy(
       isConfiguredRegistry: (host: string, at?: string) => configuredRegistryHosts(at).has(host),
       isGitWorkTreeTop,
       worktreeState,
+      branchState,
       daemonPid: daemonPidFromFile,
     }
   );

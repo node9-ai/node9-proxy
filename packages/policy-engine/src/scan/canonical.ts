@@ -878,6 +878,13 @@ export const LONG_OUTPUT_THRESHOLD_BYTES = 100 * 1024;
 // only the live hook asks the disk whether the worktree is clean
 // (GitFinding.ifWorktreeHasWork).
 export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v47';
+// 2026-12-04, hash bumped with NO version bump (node9Firewall#536, stage 2):
+// shell/git.ts marks a forced branch delete as waiting on the repository
+// (GitFinding.ifBranchHolds) and follows `cd` and exported GIT_* variables to
+// know where the call runs. Only the live hook asks; a scan reads the same
+// finding as before. The same call in two repositories can now be two
+// findings of one rule, and the scan emits one row per rule and command, so
+// its rows are the same.
 // 2026-12-04, hash bumped with NO version bump (node9Firewall#536):
 // dlp/index.ts looksLikeJoinedWords accepts a one-letter word segment. Its
 // only callers are the validators of Assigned Secret, Credential in URL Query
@@ -956,7 +963,7 @@ export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v47';
  * files changed, this hash must change too, and you must consciously
  * decide whether to bump CANONICAL_EXTRACTOR_VERSION."
  */
-export const CANONICAL_EXTRACTOR_HASH = '1387a09af1ed650f';
+export const CANONICAL_EXTRACTOR_HASH = '36bf06f31d15834a';
 
 // Dedupe key length cap — match what scan.ts:502 uses today.
 const DEDUPE_PREVIEW_LEN = 120;

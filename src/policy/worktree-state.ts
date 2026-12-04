@@ -1,16 +1,16 @@
-// What a forced `git worktree remove` would delete (node9Firewall#536).
+// What a forced git removal would delete (node9Firewall#536).
 //
-// `git worktree remove --force <path>` is a destructive git operation in
-// general and a no-op of the flag in the common case: the worktree is clean,
-// and git would remove it without `--force` too. The command line cannot tell
-// the two apart, so the engine marks the finding as waiting on the disk
-// (GitFinding.ifWorktreeHasWork) and this module answers, by asking git the
-// question git itself asks before a plain removal.
+// `git worktree remove --force <path>` and `git branch -D <name>` are
+// destructive git operations in general and lose nothing in the common case:
+// the worktree is clean, the branch's commits live on elsewhere (merged, or
+// rebased and pushed under new ids). The command line cannot tell, so the
+// engine marks the finding as waiting on the disk (GitFinding.
+// ifWorktreeHasWork, ifBranchHolds) and this module answers, by asking git.
 //
-// This is the one place the hook runs a git process. It runs only for that
-// one command shape, reads and never writes, and every doubt (a path that is
-// not a linked worktree, a lock, submodules, an error, a timeout) answers
-// 'unknown', which leaves the finding standing.
+// This is the one place the hook runs a git process. It runs only for those
+// two command shapes, reads and never writes, and every doubt (a path that is
+// not what it should be, a lock, an error, a timeout) answers 'unknown', which
+// leaves the finding standing.
 
 import { spawnSync } from 'child_process';
 import fs from 'fs';
@@ -132,4 +132,111 @@ export function worktreeState(worktree: string): WorktreeState {
   } catch {
     return 'unknown';
   }
+}
+
+/** Variables that send git to another repository than the directory it runs in. */
+const GIT_REDIRECT_ENV = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_NAMESPACE'];
+
+/** A plain local branch name, as the engine passes it. Checked again here. */
+const REF_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,200}$/;
+
+/**
+ * What `git branch -D <branches>` would lose in the repository at `cwd` after
+ * entering `dirs` in order:
+ *
+ *  - 'clean': for every branch, another ref (a branch not being deleted, a
+ *    remote-tracking branch, a tag) contains its tip, or `git cherry` against
+ *    its upstream (the current branch when it has none) lists no commit
+ *    without an equivalent there: the rebase-and-push case.
+ *  - 'work': a branch has commits of its own.
+ *  - 'unknown': anything else, a branch that does not exist included (a
+ *    wrong directory must never read as "nothing to lose"). Never throws.
+ *
+ * `alsoDeleted`: the branches every forced delete of the same command names;
+ * like `branches` themselves, none of them counts as holding a commit.
+ */
+export function branchState(
+  branches: string[],
+  dirs: string[],
+  cwd: string,
+  alsoDeleted: string[] = []
+): WorktreeState {
+  try {
+    if (forecastRun()) return 'unknown';
+    // The command's git will follow these; this read strips them, so the two
+    // would look at different repositories.
+    if (GIT_REDIRECT_ENV.some((k) => process.env[k])) return 'unknown';
+    if (!path.isAbsolute(cwd) || branches.length === 0) return 'unknown';
+    if (branches.some((b) => !REF_NAME_RE.test(b) || b.includes('..'))) return 'unknown';
+    let top = cwd;
+    for (const d of dirs) {
+      if (d === '' || d.includes('\0')) return 'unknown';
+      const expanded = d === '~' || d.startsWith('~/') ? path.join(os.homedir(), d.slice(1)) : d;
+      // A relative `cd` consults CDPATH: where it lands is not known here.
+      if (!path.isAbsolute(expanded) && process.env.CDPATH) return 'unknown';
+      top = path.resolve(top, expanded);
+    }
+    if (!fs.statSync(top).isDirectory()) return 'unknown';
+
+    const deadline = Date.now() + GIT_BUDGET_MS;
+    // Nothing this command deletes counts as holding anything.
+    const doomed = new Set([...branches, ...alsoDeleted].map((b) => `refs/heads/${b}`));
+    let state: WorktreeState = 'clean';
+    for (const branch of branches) {
+      const one = oneBranchState(top, `refs/heads/${branch}`, doomed, deadline);
+      if (one === 'unknown') return 'unknown';
+      if (one === 'work') state = 'work';
+    }
+    return state;
+  } catch {
+    return 'unknown';
+  }
+}
+
+function oneBranchState(
+  top: string,
+  ref: string,
+  doomed: ReadonlySet<string>,
+  deadline: number
+): WorktreeState {
+  const tip = gitRead(top, ['rev-parse', '--verify', '--quiet', `${ref}^{commit}`], deadline);
+  const sha = tip.stdout.trim();
+  if (tip.status !== 0 || !/^[0-9a-f]{40,64}$/.test(sha)) return 'unknown';
+
+  // Held by a ref that stays: its commits are all still reachable.
+  const holders = gitRead(
+    top,
+    ['for-each-ref', '--format=%(refname)', '--contains', sha],
+    deadline
+  );
+  const held = holders.stdout
+    .split('\n')
+    .some((r) => r !== '' && !doomed.has(r) && r !== 'refs/stash' && !r.startsWith('refs/bisect/'));
+  if (held) return 'clean';
+  if (holders.status !== 0) return 'unknown';
+
+  // Not held: rebased and pushed? Compare with the branch's upstream, or with
+  // the branch the repository is on. Never with a detached HEAD, whose
+  // commits nothing keeps, nor with a branch this same call deletes.
+  const upstream = gitRead(
+    top,
+    ['rev-parse', '--symbolic-full-name', '--verify', '--quiet', `${ref}@{upstream}`],
+    deadline
+  );
+  let base = upstream.status === 0 ? upstream.stdout.trim() : '';
+  if (!base.startsWith('refs/')) {
+    const head = gitRead(top, ['symbolic-ref', '-q', 'HEAD'], deadline);
+    if (head.status !== 0) return 'unknown';
+    base = head.stdout.trim();
+  }
+  if (!base.startsWith('refs/') || doomed.has(base)) return 'unknown';
+  // `git cherry` leaves merge commits out, and a merge can carry changes of
+  // its own (a conflict resolved by hand): with one on the branch there is
+  // no telling by patch, so the finding stands.
+  const merges = gitRead(top, ['rev-list', '--count', '--merges', `${base}..${ref}`], deadline);
+  if (merges.status !== 0 || merges.stdout.trim() !== '0') return 'unknown';
+  const cherry = gitRead(top, ['cherry', base, ref], deadline);
+  const own = cherry.stdout.split('\n').some((l) => l.startsWith('+ '));
+  if (own) return 'work';
+  return cherry.status === 0 ? 'clean' : 'unknown';
 }
