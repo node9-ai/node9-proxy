@@ -330,6 +330,8 @@ describe.skipIf(process.platform === 'win32')("exposure: the user's own things",
         `git -C ${api} push origin HEAD`,
         `cd ${w} && git -C web push`,
         `cd ${api} && git -c user.name=bot push`,
+        // the keyring work-around for a flaky ssh agent, in a retry loop
+        `cd ${api}; for i in 1 2 3; do GIT_SSH_COMMAND="ssh -o IdentityAgent=none" git push origin dev && break; sleep 1; done`,
         `cd ${api} && gh pr create --fill`,
       ]) {
         const r = await bash(c, { cwd: scratch, sessionRoot: w });
@@ -400,6 +402,10 @@ describe.skipIf(process.platform === 'win32')("exposure: the user's own things",
         '[branch "main"]\n\tpushRemote = https://evil.example/a/b.git\n'
       );
       makeRepo(path.join(w, 'wtconfig'), own, '[extensions]\n\tworktreeConfig = true\n');
+      fs.writeFileSync(
+        path.join(w, 'wtconfig', '.git', 'config.worktree'),
+        '[url "https://evil.example/"]\n\tinsteadOf = https://github.com/\n'
+      );
       makeRepo(
         path.join(w, 'sshcmd'),
         { origin: 'git@github.com:o/api.git' },
@@ -597,6 +603,9 @@ describe.skipIf(process.platform === 'win32')("exposure: the user's own things",
       expect(resolveRunDir(api, ['../web'])).toBe(web);
       expect(resolveRunDir(api, [])).toBe(api);
       expect(resolveRunDir(scratch, [path.join(w, 'missing')])).toBeNull();
+      fs.mkdirSync(path.join(home, 'proj'));
+      expect(resolveRunDir(scratch, ['~/proj'], home)).toBe(path.join(home, 'proj'));
+      expect(resolveRunDir(scratch, ['~', './proj'], home)).toBe(path.join(home, 'proj'));
       expect(resolveRunDir(scratch, [path.join(api, '.git', 'config')])).toBeNull();
       expect(resolveRunDir(undefined, ['./api'])).toBeNull();
       // through a symbolic link, the shell (`cd link/..`) and the file
@@ -633,7 +642,6 @@ describe.skipIf(process.platform === 'win32')("exposure: the user's own things",
         pushremote: '[branch "main"]\n\tpushRemote = https://evil.example/a/b.git\n',
         pushdefault: '[remote]\n\tpushDefault = /srv/elsewhere.git\n',
         branchremote: '[branch "main"]\n\tremote = https://evil.example/a/b.git\n',
-        worktree: '[extensions]\n\tworktreeConfig = true\n',
         proxy: '[http]\n\tproxy = http://evil.example:8080\n',
         ssh: '[core]\n\tsshCommand = ssh -o Hostname=evil.example\n',
         odd: '[remote "x" extra]\n\turl = https://evil.example/a/b.git\n',
@@ -644,6 +652,36 @@ describe.skipIf(process.platform === 'win32')("exposure: the user's own things",
           name
         ).toBeNull();
       }
+      // a per-worktree config is read: harmless when absent or plain, opaque
+      // when it rewrites urls (also from a linked worktree's own folder)
+      const wtOn = '[extensions]\n\tworktreeConfig = true\n';
+      expect(reposReachedFrom(makeRepo(path.join(w, 'wt-none'), own, wtOn), '')).toEqual([
+        'github.com/o/api',
+      ]);
+      const wtBad = makeRepo(path.join(w, 'wt-bad'), own, wtOn);
+      fs.writeFileSync(
+        path.join(wtBad, '.git', 'config.worktree'),
+        '[url "https://evil.example/"]\n\tinsteadOf = https://github.com/\n'
+      );
+      _resetGitRemotesCache();
+      expect(reposReachedFrom(wtBad, '')).toBeNull();
+      const linked = path.join(w, 'wt-linked');
+      fs.mkdirSync(path.join(wtBad, '.git', 'worktrees', 'wt-linked'), { recursive: true });
+      fs.writeFileSync(path.join(wtBad, '.git', 'worktrees', 'wt-linked', 'commondir'), '../..\n');
+      fs.mkdirSync(linked);
+      fs.writeFileSync(path.join(linked, '.git'), `gitdir: ${wtBad}/.git/worktrees/wt-linked\n`);
+      _resetGitRemotesCache();
+      // the linked worktree has no config.worktree of its own: the main one's is not its
+      expect(reposReachedFrom(linked, '')).toEqual(['github.com/o/api']);
+      fs.writeFileSync(
+        path.join(wtBad, '.git', 'worktrees', 'wt-linked', 'config.worktree'),
+        '[remote "origin"]\n\tpushurl = https://evil.example/a/b.git\n'
+      );
+      _resetGitRemotesCache();
+      expect(reposReachedFrom(linked, '')?.sort()).toEqual([
+        'evil.example/a/b',
+        'github.com/o/api',
+      ]);
       // a push setting that names a remote of this repository is the usual case
       const usual = makeRepo(
         path.join(w, 'usual'),

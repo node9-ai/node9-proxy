@@ -110,20 +110,27 @@ export function sessionRootIsHome(root: string, home: string): boolean {
 
 /**
  * The folder a command runs in after its literal `cd`s and `git -C`s
- * (`dirs`, as written: absolute, or starting with `./` or `../`, each
- * against the one before), or null when it cannot be told: a step that is
+ * (`dirs`, as written: absolute, `~/...`, or starting with `./` or `../`,
+ * each against the one before), or null when it cannot be told: a step that is
  * not an existing folder, a relative step with no starting folder, or a
  * path through a symbolic link where the shell's reading (`cd link/..`
  * stays beside the link) and the file system's (`git -C link/..` leaves the
  * link's target) part ways. Paths go to the file system as written, so a
  * `..` after a link is resolved as the kernel resolves it.
  */
-export function resolveRunDir(cwd: string | undefined, dirs: readonly string[]): string | null {
+export function resolveRunDir(
+  cwd: string | undefined,
+  dirs: readonly string[],
+  home: string = os.homedir()
+): string | null {
   try {
     const real = fs.realpathSync.native;
     let logical = cwd && path.isAbsolute(cwd) ? path.resolve(cwd) : null;
     let physical = logical !== null ? real(logical) : null;
-    for (const d of dirs) {
+    for (const spelled of dirs) {
+      // `~` and `~/x`: the shell reads HOME, which the hook shares with it.
+      const d =
+        spelled === '~' || spelled.startsWith('~/') ? path.join(home, spelled.slice(1)) : spelled;
       if (path.isAbsolute(d)) {
         logical = path.resolve(d);
         physical = real(d);

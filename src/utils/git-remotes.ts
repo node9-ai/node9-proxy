@@ -51,22 +51,28 @@ export function gitRemoteHost(url: string): string | null {
   return null;
 }
 
-/** The text of the config of the repository at or above `dir`: walk up to
- *  the nearest `.git` (a directory or a worktree pointer); with
- *  `walkUp: false`, only `dir` itself. */
-function findGitConfig(dir: string, walkUp = true): string | null {
+/**
+ * The config of the repository at or above `dir`: walk up to the nearest
+ * `.git` (a directory or a worktree pointer); with `walkUp: false`, only
+ * `dir` itself. `own` is the folder of this checkout's own git files (where
+ * `config.worktree` lives): `.git` itself, or the worktree's folder under
+ * the main repository's `.git/worktrees/`.
+ */
+function findGitConfig(dir: string, walkUp = true): { text: string; own: string } | null {
   let cur = path.resolve(dir);
   for (let i = 0; i < (walkUp ? 64 : 1); i++) {
     const dotGit = path.join(cur, '.git');
     const direct = readSmallFile(path.join(dotGit, 'config'), 1_000_000);
-    if (direct !== null) return direct;
+    if (direct !== null) return { text: direct, own: dotGit };
     const pointer = readSmallFile(dotGit, 4096);
     const m = pointer && /^gitdir:\s*(.+?)\s*$/m.exec(pointer);
     if (m) {
-      let gitDir = path.resolve(cur, m[1]);
+      const own = path.resolve(cur, m[1]);
+      let gitDir = own;
       const common = readSmallFile(path.join(gitDir, 'commondir'), 4096);
       if (common !== null) gitDir = path.resolve(gitDir, common.trim());
-      return readSmallFile(path.join(gitDir, 'config'), 1_000_000);
+      const text = readSmallFile(path.join(gitDir, 'config'), 1_000_000);
+      return text === null ? null : { text, own };
     }
     const parent = path.dirname(cur);
     if (parent === cur) return null;
@@ -81,8 +87,8 @@ export interface GitConfigRead {
   remotes: GitRemote[];
   /**
    * The `[remote]` urls do not say where a push from this repository goes:
-   * a `[url]` rewrite (insteadOf), an include of another file, a per-worktree
-   * config (`extensions.worktreeConfig`), a `pushRemote`, `pushDefault` or
+   * a `[url]` rewrite (insteadOf), an include of another file, a
+   * per-worktree config that cannot be read, a `pushRemote`, `pushDefault` or
    * branch `remote` that is not the name of a remote here (git takes a url
    * there too), a remote with its own proxy or helper, or a transport
    * setting (`core.sshCommand`, `http.proxy`).
@@ -93,7 +99,7 @@ export interface GitConfigRead {
 const cache = new Map<string, GitConfigRead>();
 
 /** Sections whose presence alone means the remotes are not the whole story. */
-const OPAQUE_SECTIONS = new Set(['url', 'include', 'includeif', 'extensions']);
+const OPAQUE_SECTIONS = new Set(['url', 'include', 'includeif']);
 /** `section.key` settings that route a push elsewhere than the remote's url. */
 const OPAQUE_KEYS = new Set([
   'core.sshcommand',
@@ -121,7 +127,16 @@ export function readGitConfig(
   if (hit) return hit;
   const out: GitConfigRead = { found: false, remotes: [], rewrites: false };
   try {
-    const cfg = findGitConfig(path.resolve(dir), walkUp);
+    const found = findGitConfig(path.resolve(dir), walkUp);
+    let cfg = found?.text ?? null;
+    // `extensions.worktreeConfig`: this checkout's own `config.worktree`
+    // counts too, read the same way. Git turns it on for linked worktrees.
+    if (found && /^\s*worktreeconfig\s*=\s*(true|yes|on|1)\s*$/im.test(found.text)) {
+      const wt = path.join(found.own, 'config.worktree');
+      const more = readSmallFile(wt, 1_000_000);
+      if (more !== null) cfg = `${found.text}\n${more}`;
+      else if (fs.existsSync(wt)) out.rewrites = true; // there, but not readable as a file
+    }
     if (cfg !== null) {
       out.found = true;
       let section = '';

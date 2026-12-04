@@ -754,12 +754,14 @@ function changesDir(call: unknown): boolean {
 
 /**
  * The folder after moving to `target` from `dir`, or null when it cannot be
- * known. Followed: an absolute path, and a relative one that starts with
- * `./` or `../`. Not followed: `~` (it reads HOME), `~user`, and a bare
- * relative name, which `cd` looks up in CDPATH first.
+ * known. Followed: an absolute path, `~` and `~/...` (the host reads its own
+ * HOME, the one the agent's shell inherited: only a command that can be
+ * followed gets here, and nothing in it sets HOME), and a relative path that
+ * starts with `./` or `../`. Not followed: `~user`, and a bare relative name,
+ * which `cd` looks up in CDPATH first.
  */
 function afterCd(dir: RunDir, target: string): RunDir {
-  if (target.startsWith('/')) return [target];
+  if (target.startsWith('/') || target === '~' || target.startsWith('~/')) return [target];
   if (dir === null || !/^\.\.?(?:\/|$)/.test(target)) return null;
   return [...dir, target];
 }
@@ -787,9 +789,10 @@ function gitRunDir(dir: RunDir, args: (string | null)[]): RunDir {
     if (w === '-C') {
       const v = args[++i];
       // `~` is expanded by the shell from HOME before git reads it.
-      if (typeof v !== 'string' || v === '' || v.startsWith('~')) return null;
+      if (typeof v !== 'string' || v === '' || (v.startsWith('~') && !/^~(?:\/|$)/.test(v)))
+        return null;
       // `-C` is a plain chdir: a bare relative name is not looked up anywhere.
-      cur = afterCd(cur, /^[./]/.test(v) ? v : `./${v}`);
+      cur = afterCd(cur, /^[./~]/.test(v) ? v : `./${v}`);
       continue;
     }
     if (w === '-c') {
@@ -828,11 +831,60 @@ const OPAQUE_HEADS = new Set([
   'local',
 ]);
 
+/** `ssh` options that pick a key or a timeout, never where to connect. */
+const SSH_IDENTITY_OPTIONS = new Set([
+  'identityagent',
+  'identitiesonly',
+  'identityfile',
+  'batchmode',
+  'connecttimeout',
+  'serveraliveinterval',
+  'serveralivecountmax',
+]);
+
+/**
+ * Is `value` a GIT_SSH_COMMAND that only picks the key ssh offers
+ * (`ssh -o IdentityAgent=none`, `ssh -i ~/.ssh/k -o IdentitiesOnly=yes`)?
+ * Such a push still goes to the host its remote names. Anything else
+ * (another program, `-o ProxyCommand`, `-o Hostname`, `-J`, `-F`) may not.
+ */
+function plainSshCommand(value: string | null): boolean {
+  if (value === null) return false;
+  const words = value.trim().split(/\s+/);
+  if (words[0] !== 'ssh' && words[0] !== '/usr/bin/ssh') return false;
+  for (let i = 1; i < words.length; i++) {
+    const w = words[i];
+    if (w === '-i' && i + 1 < words.length && !words[i + 1].startsWith('-')) {
+      i++;
+      continue;
+    }
+    const opt = w === '-o' ? words[++i] : w.startsWith('-o') ? w.slice(2) : null;
+    const key = opt ? /^([A-Za-z]+)[= ]/.exec(opt)?.[1]?.toLowerCase() : undefined;
+    if (!key || !SSH_IDENTITY_OPTIONS.has(key)) return false;
+  }
+  return true;
+}
+
+/** The variables set for this call alone (`X=1 cmd`) that cannot change
+ *  where its send goes: only a GIT_SSH_COMMAND that picks a key. */
+function harmlessCallEnv(call: unknown): boolean {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const assigns: any[] = (call as any).Assigns || [];
+  return assigns.every(
+    (a) =>
+      a?.Name?.Value === 'GIT_SSH_COMMAND' &&
+      !a.Append &&
+      !a.Index &&
+      !a.Array &&
+      plainSshCommand(a.Value ? resolveWordLiteral(a.Value) : null)
+  );
+}
+
 /**
  * Can this command's folder be followed? Not when anything in it may move
  * the shell or set a variable without the classifier seeing where or what:
- * a function, an assignment (`HOME=`, `GIT_DIR=`, `X=1 cmd`), `export` and
- * its kin, a loop variable, arithmetic, `${X:=v}`, `eval`, `source`, `trap`,
+ * a function, an assignment that outlives its call (`HOME=/x;`), `export`
+ * and its kin, a loop variable other than one lowercase letter, arithmetic, `${X:=v}`, `eval`, `source`, `trap`,
  * `alias`, `read`, `printf -v`, or a command word built at run time. Such a
  * command keeps the hook's folder for the calls no `cd` or `-C` moved, as
  * before, and every moved send in it is unresolved.
@@ -840,17 +892,31 @@ const OPAQUE_HEADS = new Set([
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function isPlainCommand(f: any): boolean {
   let plain = true;
+  // Variables set for one call only (`X=1 cmd`): that call is judged with
+  // them (WalkState.strict), the rest of the command does not see them.
+  const perCall = new Set<object>();
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   walk(f, (n: any) => {
     if (!plain || !n) return false;
     switch (n.kind) {
+      case 'Assign':
+        if (perCall.has(n)) return true;
+        plain = false;
+        return false;
+      case 'ForClause': {
+        // `for i in 1 2 3; do ... done`: a retry loop. A loop variable of
+        // one lowercase letter is no variable a program reads (HOME,
+        // GIT_DIR, http_proxy); any other one, or a C-style loop, is.
+        const name = n.Loop?.kind === 'WordIter' ? n.Loop.Name?.Value : undefined;
+        if (typeof name === 'string' && /^[a-z]$/.test(name)) return true;
+        plain = false;
+        return false;
+      }
       case 'FuncDecl':
       case 'DeclClause':
       case 'LetClause':
-      case 'ForClause':
       case 'ArithmCmd':
       case 'ArithmExp':
-      case 'Assign':
       case 'CoprocClause':
         plain = false;
         return false;
@@ -858,7 +924,12 @@ function isPlainCommand(f: any): boolean {
         if (n.Exp) plain = false;
         return plain;
       case 'CallExpr': {
-        if ((n.Args || []).length === 0) return true;
+        // A bare assignment (`X=1;`) holds for the rest of the command.
+        if ((n.Args || []).length === 0) {
+          if ((n.Assigns || []).length > 0) plain = false;
+          return plain;
+        }
+        for (const a of n.Assigns || []) perCall.add(a);
         const c = callWords(n);
         const first = resolveWordLiteral(n.Args[0]);
         if (c === null || first === null) {
@@ -943,8 +1014,14 @@ function runDirs(
         return;
       }
     }
+    // `( cd x && ... )`: a subshell's `cd` ends with it. Its calls run in a
+    // folder not followed here; the command's own folder is unchanged.
+    if (bare && cmd.kind === 'Subshell') {
+      markAll(stmt, dir);
+      return;
+    }
     // Anything else runs where the command stands. A change of folder inside
-    // it (a subshell's included: not followed) leaves the folder unknown.
+    // it (in a pipeline, a loop, an `||` list) leaves the folder unknown.
     if (markAll(stmt, dir)) dir = null;
   };
   for (const stmt of f.Stmts || []) visit(stmt);
@@ -992,7 +1069,11 @@ function walkCalls(command: string, out: ShellExposure, depth: number, state: Wa
     const c = callWords(node);
     if (!c) return true;
     state.dir = dirs.has(node) ? (dirs.get(node) as RunDir) : null;
-    state.strict = !state.plain || c.wrapped || c.env.length > 0 || state.env.size > 0;
+    state.strict =
+      !state.plain ||
+      c.wrapped ||
+      (c.env.length > 0 && !harmlessCallEnv(node)) ||
+      state.env.size > 0;
     if (SHELLS.has(c.head) && depth < MAX_DEPTH) {
       // A shell behind a wrapper or with its own variables: its payload is
       // followed from an unknown folder once anything moved it.
