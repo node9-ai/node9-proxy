@@ -132,12 +132,17 @@ export function registerAgentsCommand(program: Command): void {
       }
 
       const unwired = statuses.filter((s) => s.installed && !s.wired);
-      if (unwired.length > 0) {
+      // `agents add` takes one agent, so every unwired agent gets its own command.
+      if (unwired.length === 1) {
         console.log(
-          chalk.yellow(`  ${unwired.length} agent(s) not yet wired. Run: `) +
+          chalk.yellow('  1 agent not yet wired. Run: ') +
             chalk.white(`node9 agents add ${unwired[0].name}`) +
             '\n'
         );
+      } else if (unwired.length > 1) {
+        console.log(chalk.yellow(`  ${unwired.length} agents not yet wired. Run:`));
+        for (const s of unwired) console.log(chalk.white(`    node9 agents add ${s.name}`));
+        console.log('');
       }
 
       // Gemini CLI consumer/free tiers stop serving 2026-06-18 (replaced
