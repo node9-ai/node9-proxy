@@ -119,6 +119,34 @@ describe('Assigned Secret', () => {
     for (const text of benign) expect(gate({ content: text }), text).toBeNull();
   });
 
+  // node9Firewall#536 item 3: a value made of words, one of them a single
+  // letter (`a`), was read as generated. Assembled at runtime.
+  const WORDS_WITH_A = ['not', 'a', 'real', 'secret', 'node9', 'test'].join('-');
+
+  it('leaves a value made of words alone, a one-letter word included (fw#536)', () => {
+    const texts = [
+      `DEMO_TOKEN=${WORDS_WITH_A}`,
+      `echo "DEMO_TOKEN=${WORDS_WITH_A}"`,
+      `python3 - <<'EOF'\nprint(x.replace('DEMO_TOKEN=${WORDS_WITH_A}','<fake>'))\nEOF`,
+      `api_key: ${['make', 'a', 'cup', 'of', 'tea', 'now'].join('_')}`,
+    ];
+    for (const text of texts) expect(gate({ command: text }), text).toBeNull();
+  });
+
+  it('still reviews generated values with one-letter segments (fw#536)', () => {
+    const texts = [
+      // a word-like prefix in front of generated material
+      `DEMO_TOKEN=not-a-${GENERATED}`,
+      `api_key: ${['Xk9', 'a', 'Qz7Lm2Pw4R'].join('-')}`,
+    ];
+    for (const text of texts)
+      expect(gate({ command: text })?.patternName, text).toBe('Assigned Secret');
+  });
+
+  it('applies the same word rule to a URL query value (fw#536)', () => {
+    expect(gate({ url: `https://api.example.test/v1?token=${WORDS_WITH_A}` })).toBeNull();
+  });
+
   it('does not reverse a checksum decision on a vendor-shaped look-alike', () => {
     // A GitHub token shape with a failing CRC32 is allowed on purpose.
     const lookalike = 'ghp_' + 'A'.repeat(30) + 'bcdef1';

@@ -135,13 +135,23 @@ const CONCATENATION_RE = /^\+[A-Za-z_$][\w$]*\./;
 /** An email address next to a password is the login, not the secret. */
 const EMAIL_VALUE_RE = /^[^@\s]+@[^@\s]+\.[A-Za-z]{2,}$/;
 
-/** `long-random-phrase`, `my_secret_value_2`: joined words in one case, digits aside. */
+/**
+ * `long-random-phrase`, `my_secret_value2`: joined words in one case, digits
+ * inside a word aside (a segment of digits alone is not a word). A one-letter word (`a`, `I`) may stand among them when it is the
+ * whole segment and two other segments are real words: `not-a-real-...` is a
+ * phrase (node9Firewall#536). A letter left over once the digits are removed
+ * (`9e99` in a UUID-shaped key) is not a word.
+ */
 function looksLikeJoinedWords(value: string): boolean {
-  const segments = value.replace(/[0-9]/g, '').split(/[-_.]/);
-  return (
-    segments.length >= 2 &&
-    segments.every((seg) => /^[a-z]{2,}$/.test(seg) || /^[A-Z]{2,}$/.test(seg))
-  );
+  const segments = value.split(/[-_.]/);
+  let words = 0;
+  for (const seg of segments) {
+    const letters = seg.replace(/[0-9]/g, '');
+    if (!/^[a-z]+$/.test(letters) && !/^[A-Z]+$/.test(letters)) return false;
+    if (letters.length >= 2) words++;
+    else if (seg !== letters) return false;
+  }
+  return segments.length >= 2 && words >= 2;
 }
 
 /** `0123456789abcdef`, `ABCDEFGHIJKLMNOP`: eight or more consecutive code points in a row. */
