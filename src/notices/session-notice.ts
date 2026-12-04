@@ -42,6 +42,11 @@ const LEVEL_NAMES: Readonly<Record<Level, string>> = {
 export const SESSION_NOTICE_ASK =
   'Start your next reply to the user with the line above, exactly as written, then continue.';
 
+/** The same ask when the notice has a line about agents node9 does not check
+ *  (node9-proxy#522): two node9 lines, both to be shown. */
+export const SESSION_NOTICE_ASK_LINES =
+  'Start your next reply to the user with the node9 lines above, exactly as written, then continue.';
+
 /** Sent on the user's next prompt: the line is shown and stays out from now on. */
 export const SESSION_NOTICE_DONE =
   'The node9 line was already shown to the user. Do not include it in this reply or any later one. ' +
@@ -124,14 +129,17 @@ export function sessionNoticeOutput(
   daemonDown = false,
   /** A budget line due on the same call (node9Firewall#427), told with it. */
   extraLine: string | null = null,
-  event: 'PreToolUse' | 'SessionStart' = 'PreToolUse'
+  event: 'PreToolUse' | 'SessionStart' = 'PreToolUse',
+  /** Agents installed on the machine that node9 does not check
+   *  (unwired-agent-notice.ts), told once with a session's notice. */
+  agentsLine: string | null = null
 ): string {
   const line = sessionNoticeLine(mode, kind, daemonDown);
-  const shown = extraLine ? `${line}\n${extraLine}` : line;
+  const shown = [line, extraLine, agentsLine].filter(Boolean).join('\n');
   return JSON.stringify({
     hookSpecificOutput: {
       hookEventName: event,
-      additionalContext: `${shown}\n${SESSION_NOTICE_ASK}`,
+      additionalContext: `${shown}\n${agentsLine ? SESSION_NOTICE_ASK_LINES : SESSION_NOTICE_ASK}`,
     },
     systemMessage: shown,
   });

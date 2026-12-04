@@ -115,6 +115,7 @@ import {
   budgetNoticeOutput,
   NO_DAEMON_SUFFIX,
 } from '../../notices/session-notice';
+import { claimUnwiredAgentLine } from '../../notices/unwired-agent-notice';
 
 /**
  * Identify the AI agent running this tool call. Source of truth for the
@@ -960,7 +961,10 @@ export function registerCheckCommand(program: Command): void {
                       kind,
                       daemonStaysDown,
                       null,
-                      'SessionStart'
+                      'SessionStart',
+                      // node9-proxy#522: an agent on this machine that node9
+                      // does not check is named once, with a session's notice.
+                      claimUnwiredAgentLine()
                     ) + '\n'
                   );
                 }
@@ -2000,7 +2004,16 @@ export function registerCheckCommand(program: Command): void {
                 fs.writeSync(
                   1,
                   (notice
-                    ? sessionNoticeOutput(config.settings.mode, notice, daemonStaysDown, budgetLine)
+                    ? sessionNoticeOutput(
+                        config.settings.mode,
+                        notice,
+                        daemonStaysDown,
+                        budgetLine,
+                        'PreToolUse',
+                        // node9-proxy#522: an agent on this machine that node9
+                        // does not check is named once, with a session's notice.
+                        claimUnwiredAgentLine()
+                      )
                     : budgetNoticeOutput(budgetLine!)) + '\n'
                 );
               } catch {

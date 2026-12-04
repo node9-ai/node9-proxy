@@ -21,6 +21,7 @@ import { agentVerdict } from '../agent-verdict';
 import { sendDesktopNotification } from '../ui/native';
 import { getConfig } from '../config';
 import { checkPause } from '../auth/state';
+import { addPendingUnwiredNotice, keepPendingUnwiredNotice } from '../notices/unwired-agent-notice';
 import {
   loadDeclined,
   loadHookBaseline,
@@ -131,10 +132,11 @@ function nudgeNeverWired(
 
   const declined = loadDeclined();
   const nudged = loadUnwiredNudged();
-  const found: AgentWiringRow[] = [];
+  /** Installed, never wired, not declined, and `agents add` is the fix. */
+  const open: AgentWiringRow[] = [];
 
   for (const a of wiring) {
-    if (!a.installed || baseline[a.id] || declined.has(a.id) || nudged.has(a.id)) continue;
+    if (!a.installed || baseline[a.id] || declined.has(a.id)) continue;
     let verdict;
     try {
       verdict = agentVerdict(a, home);
@@ -146,12 +148,23 @@ function nudgeNeverWired(
     // something else, and `node9 doctor` says what.
     if (verdict.protection !== 'not-protected') continue;
     if (verdict.reason !== 'not-set-up' && verdict.reason !== 'hook-missing') continue;
-    found.push(a);
+    open.push(a);
   }
+
+  // The chat line still waiting for a session names only agents it is still
+  // true for: one that was wired by hand or removed from the machine is dropped.
+  keepPendingUnwiredNotice((id) => open.some((a) => a.id === id), home);
+
+  const found = open.filter((a) => !nudged.has(a.id));
   if (found.length === 0) return;
 
   const { title, body } = neverWiredNotification(found);
   sendDesktopNotification(title, body);
+  // The same agents, once, in the next Claude Code or Codex session.
+  addPendingUnwiredNotice(
+    found.map((a) => a.id),
+    home
+  );
   for (const a of found) nudged.add(a.id);
   saveUnwiredNudged(nudged);
 }

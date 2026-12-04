@@ -1,7 +1,8 @@
 // src/daemon/hook-baseline.ts
 // Persistence for agent-hook self-heal (P1). Pure fs — imports nothing from
 // setup/agent-wiring/config, so setup.ts and cli.ts can record/clear the baseline
-// without an import cycle (agent-wiring imports setup).
+// without an import cycle (agent-wiring imports setup). The one import, the
+// pending chat line of notices/unwired-agent-notice.ts, is pure fs as well.
 //
 //  - hooks-baseline.json     — node9's INTENDED governance (which agents it wired).
 //                              Written by setupAgent, cleared by `node9 uninstall`.
@@ -15,6 +16,10 @@
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
+import {
+  clearPendingUnwiredNotice,
+  dropPendingUnwiredNotice,
+} from '../notices/unwired-agent-notice';
 
 const BASELINE_FILE = path.join(os.homedir(), '.node9', 'hooks-baseline.json');
 const NOTIFIED_FILE = path.join(os.homedir(), '.node9', 'hook-heal-notified.json');
@@ -94,6 +99,7 @@ export function clearHookBaseline(): void {
       /* ignore */
     }
   }
+  clearPendingUnwiredNotice();
 }
 
 // ── Dedup set: governed agents already nudged while unwired ───────────────────
@@ -153,6 +159,7 @@ export function recordDeclined(agentId: string): void {
     s.add(agentId);
     saveIdSet(DECLINED_FILE, s);
   }
+  dropPendingUnwiredNotice(agentId);
 }
 
 export function loadUnwiredNudged(): Set<string> {
@@ -170,4 +177,5 @@ export function clearUnwiredMarks(agentId: string): void {
     const s = loadIdSet(file);
     if (s.delete(agentId)) saveIdSet(file, s);
   }
+  dropPendingUnwiredNotice(agentId);
 }
