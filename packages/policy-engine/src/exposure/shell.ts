@@ -752,6 +752,11 @@ function changesDir(call: unknown): boolean {
   return next === null || (next !== undefined && CWD_CHANGERS.has(next));
 }
 
+/** `/x`, and a Windows drive path (`C:/x`, `C:\\x`) as Git Bash spells it. */
+function isAbsoluteDir(target: string): boolean {
+  return target.startsWith('/') || /^[A-Za-z]:[\\/]/.test(target);
+}
+
 /**
  * The folder after moving to `target` from `dir`, or null when it cannot be
  * known. Followed: an absolute path, `~` and `~/...` (the host reads its own
@@ -761,7 +766,7 @@ function changesDir(call: unknown): boolean {
  * which `cd` looks up in CDPATH first.
  */
 function afterCd(dir: RunDir, target: string): RunDir {
-  if (target.startsWith('/') || target === '~' || target.startsWith('~/')) return [target];
+  if (isAbsoluteDir(target) || target === '~' || target.startsWith('~/')) return [target];
   if (dir === null || !/^\.\.?(?:\/|$)/.test(target)) return null;
   return [...dir, target];
 }
@@ -792,7 +797,7 @@ function gitRunDir(dir: RunDir, args: (string | null)[]): RunDir {
       if (typeof v !== 'string' || v === '' || (v.startsWith('~') && !/^~(?:\/|$)/.test(v)))
         return null;
       // `-C` is a plain chdir: a bare relative name is not looked up anywhere.
-      cur = afterCd(cur, /^[./~]/.test(v) ? v : `./${v}`);
+      cur = afterCd(cur, /^[./~]/.test(v) || isAbsoluteDir(v) ? v : `./${v}`);
       continue;
     }
     if (w === '-c') {

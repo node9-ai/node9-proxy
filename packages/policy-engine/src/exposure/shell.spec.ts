@@ -334,6 +334,9 @@ describe('fw#536 row 9: the folder a send runs in', () => {
     expect(e('cd /x && cd /w/api && git push')).toEqual([{ dirs: ['/w/api'], remote: '' }]);
     expect(e('cd /w && cd ./api && git push')).toEqual([{ dirs: ['/w', './api'], remote: '' }]);
     expect(e('cd ../web && git push')).toEqual([{ dirs: ['../web'], remote: '' }]);
+    // a Windows drive path, as Git Bash spells it
+    expect(e('cd C:/w/api && git push')).toEqual([{ dirs: ['C:/w/api'], remote: '' }]);
+    expect(e('git -C D:/w/api push')).toEqual([{ dirs: ['D:/w/api'], remote: '' }]);
   });
 
   it('git -C names the folder, after a cd too', () => {
