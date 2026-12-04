@@ -194,6 +194,19 @@ describe('one wiring registry', () => {
     expect(cursor).toMatch(/✓.*✓.*hooks/);
   });
 
+  /** The commands the table marks with an arrow, one per unwired agent. */
+  const hintedCommands = (stdout: string): string[] =>
+    [...stdout.matchAll(/← (node9 agents add \S+)/g)].map((m) => m[1]);
+  /** The closing block alone: from its first line to the blank line after it
+   *  (the Gemini migration note below it names a command of its own). */
+  const closingBlock = (stdout: string): string => {
+    const from = stdout.indexOf('not yet wired');
+    if (from === -1) return '';
+    const lineStart = stdout.lastIndexOf('\n', from) + 1;
+    const blank = stdout.indexOf('\n\n', from);
+    return stdout.slice(lineStart, blank === -1 ? undefined : blank);
+  };
+
   it('agents list: the closing line gives the command for every unwired agent', () => {
     // Two agents installed and not wired. The machine running the test may
     // add more (a binary on PATH), so the check is against the table itself.
@@ -202,14 +215,34 @@ describe('one wiring registry', () => {
     const r = run(['agents', 'list']);
     expect(r.status).toBe(0);
 
-    const hinted = [...r.stdout.matchAll(/← (node9 agents add \S+)/g)].map((m) => m[1]);
+    const hinted = hintedCommands(r.stdout);
     expect(hinted).toEqual(
       expect.arrayContaining(['node9 agents add codex', 'node9 agents add windsurf'])
     );
-    const summary = r.stdout.slice(r.stdout.indexOf('not yet wired'));
-    expect(r.stdout).toContain(`${hinted.length} agents not yet wired`);
-    for (const cmd of hinted) expect(summary).toContain(cmd);
+    // The count, then one command per line and nothing else.
+    expect(closingBlock(r.stdout).split('\n')).toEqual([
+      `  ${hinted.length} agents not yet wired. Run:`,
+      ...hinted.map((cmd) => `    ${cmd}`),
+    ]);
   });
+
+  it('agents list: one unwired agent gets one line with its command', () => {
+    // At least Codex is installed and not wired. Whatever else is unwired
+    // here (the seeded Claude session, a binary on the PATH of the machine
+    // running the test) is wired with the real command, until one is left.
+    fs.mkdirSync(path.join(home, '.codex'), { recursive: true });
+    let hinted = hintedCommands(run(['agents', 'list']).stdout);
+    expect(hinted.length).toBeGreaterThan(0);
+    for (const cmd of hinted.slice(1)) {
+      // `agents add antigravity` asks a question on a terminal.
+      expect(run(cmd.split(' ').slice(1), { NODE9_NONINTERACTIVE: '1' }).status).toBe(0);
+    }
+    const r = run(['agents', 'list']);
+    expect(r.status).toBe(0);
+    hinted = hintedCommands(r.stdout);
+    expect(hinted).toHaveLength(1);
+    expect(closingBlock(r.stdout)).toBe(`  1 agent not yet wired. Run: ${hinted[0]}`);
+  }, 120_000);
 
   it('claudeDesktopConfigPath resolves under the given home (APPDATA on Windows)', () => {
     const p = claudeDesktopConfigPath(home);

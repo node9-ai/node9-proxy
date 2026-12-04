@@ -12,8 +12,9 @@
 // gateway's forward.
 
 import { appendLocalAudit, appendToLog, HOOK_DEBUG_LOG } from '../audit';
-import { notifySessionExposure } from '../auth/daemon';
+import { notifyOwnRepos, notifySessionExposure } from '../auth/daemon';
 import { markSessionExposed } from './marker';
+import { listOwnRepos } from './own';
 
 export interface ExposureSourceRead {
   /** The tool as node9 names it (canonical, or the gateway's bare name). */
@@ -29,6 +30,12 @@ export interface ExposureSourceRead {
   agentToolName?: string;
   mcpServer?: string;
   hashArgs: boolean;
+  /**
+   * The folders of the session, when the caller is a hook that knows them:
+   * the hook's own folder and the session root the agent host reported. At
+   * the session's first read they name the user's own repositories (fw#536).
+   */
+  folders?: { cwd?: string; sessionRoot?: string };
 }
 
 /** Record a read of outside content; returns the row's eid, or undefined. */
@@ -63,7 +70,7 @@ export async function recordExposureSource(read: ExposureSourceRead): Promise<st
     });
   }
   markSessionExposed(read.sessionId);
-  await notifySessionExposure(
+  const first = await notifySessionExposure(
     read.sessionId,
     {
       tool: read.tool,
@@ -73,5 +80,9 @@ export async function recordExposureSource(read: ExposureSourceRead): Promise<st
     },
     read.destinations
   );
+  // The one directory listing of the session: only at its first read.
+  if (first && read.folders) {
+    await notifyOwnRepos(read.sessionId, listOwnRepos(read.folders.sessionRoot, read.folders.cwd));
+  }
   return eid;
 }

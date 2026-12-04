@@ -6,9 +6,11 @@
 // exposure, a write is held when it lands outside the project, on a file
 // that runs code or instructs the agent, or carries a destination that
 // appeared in the content read; an ordinary file inside the project is
-// logged. Protected system files keep their own checks (d3801fc), which run
-// before this gate. Like them, this gate is POSIX-only: on Windows the file
-// accesses it judges are not prepared (prepareFileAccesses).
+// logged. The project is the hook's folder and the session root, the folder
+// the agent was started in (fw#536, own.ts). Protected system files keep
+// their own checks (d3801fc), which run before this gate. Like them, this
+// gate is POSIX-only: on Windows the file accesses it judges are not prepared
+// (prepareFileAccesses).
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -22,6 +24,7 @@ import {
   redactText,
   type FileAccess,
 } from '@node9/policy-engine';
+import { safeSessionRoot, sessionRootIsHome } from './own';
 
 export interface WriteHold {
   /** The path as judged (resolved when the host could). */
@@ -154,6 +157,27 @@ export function safeScratchpadDir(
   return d;
 }
 
+/**
+ * The folder at or below `sessionRoot` against which `p` is an instruction
+ * file (`<folder>/CLAUDE.md`, `<folder>/.github/workflows/...`), or null.
+ * Every folder from the root down to the file's own is tried, so the root of
+ * whichever repository holds the file is one of them. A linked worktree
+ * under `<repository>/.claude/worktrees/<name>/` is a checkout of its own:
+ * the repository's `.claude` rule does not cover it, its own root does.
+ */
+function instructionRootUnder(p: string, sessionRoot: string): string | null {
+  const base = sessionRoot.replace(/\/$/, '');
+  const parts = p.slice(base.length + 1).split('/');
+  let dir = base;
+  for (let i = 0; i < parts.length; i++) {
+    const inWorktree =
+      parts[i] === '.claude' && parts[i + 1] === 'worktrees' && parts.length - i >= 3;
+    if (!inWorktree && isAgentInstructionPath(p, dir)) return dir;
+    dir = `${dir}/${parts[i]}`;
+  }
+  return null;
+}
+
 const WRITE_OPS = new Set<FileAccess['operation']>(['write', 'create', 'remove']);
 const LIFECYCLE_RE =
   /"(scripts|preinstall|install|postinstall|prepare|prepublish|prepublishOnly|prepack|postpack|publish|postpublish)"\s*:/;
@@ -239,12 +263,24 @@ export function judgeWritesAfterExposure(opts: {
   home?: string;
   /** The hook payload's `scratchpad_dir` (fw#398 fix 4), validated here. */
   scratchpadDir?: string;
+  /** The folder the agent was started in (fw#536), validated here. */
+  sessionRoot?: string;
 }): WriteHold[] {
   const holds: WriteHold[] = [];
   const home = opts.home ?? os.homedir();
   const tmp = normalizeFilePath(os.tmpdir());
   const cacheDir = userCacheDir(home);
   const root = opts.cwd ? normalizeFilePath(opts.cwd, '', home) : null;
+  // The session root is the project too, wherever a `cd` took the hook's
+  // folder; not when it is the home folder or above (safeSessionRoot).
+  const sessionRoot = safeSessionRoot(opts.sessionRoot, home);
+  // Asked of the disk once, and only when a write lands under the root.
+  let rootWidens: boolean | null = null;
+  const underSessionRoot = (p: string): boolean => {
+    if (sessionRoot === null || !isInside(sessionRoot, p)) return false;
+    rootWidens ??= !sessionRootIsHome(sessionRoot, home);
+    return rootWidens;
+  };
   const scratch = safeScratchpadDir(opts.scratchpadDir, home, root);
   const seen = new Set<string>();
   for (const access of opts.accesses) {
@@ -265,6 +301,19 @@ export function judgeWritesAfterExposure(opts: {
     if (root !== null && isInside(root, p)) {
       if (
         isAgentInstructionPath(p, root) &&
+        (path.basename(p) !== 'package.json' ||
+          packageScriptsTouched(opts.args, p, opts.shellCommand))
+      )
+        holds.push({ path: p, why: 'agent-instruction' });
+      continue;
+    }
+    if (sessionRoot !== null && underSessionRoot(p)) {
+      // A sibling checkout under the session root. Its own instruction
+      // files stay held: the file is asked against every folder between the
+      // root and itself, so the root of whichever repository holds it is
+      // one of them, with no read of the disk.
+      if (
+        instructionRootUnder(p, sessionRoot) !== null &&
         (path.basename(p) !== 'package.json' ||
           packageScriptsTouched(opts.args, p, opts.shellCommand))
       )
@@ -296,7 +345,18 @@ export function judgeWritesAfterExposure(opts: {
   const onlyProse =
     targets.length > 0 &&
     (opts.shellCommand === null || onlyTextWriters(opts.shellCommand)) &&
-    targets.every((p) => (scratch !== null && isInside(scratch, p)) || isProse(p, root));
+    targets.every(
+      (p) =>
+        (scratch !== null && isInside(scratch, p)) ||
+        isProse(
+          p,
+          root !== null && isInside(root, p)
+            ? root
+            : sessionRoot !== null && underSessionRoot(p)
+              ? sessionRoot
+              : root
+        )
+    );
   const texts = opts.shellCommand !== null ? [opts.shellCommand] : writtenContent(opts.args);
   if (texts.length > 0 && opts.inContent.size > 0 && !onlyProse) {
     for (const d of extractContentDestinations(texts.join('\n'))) {

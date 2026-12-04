@@ -1314,7 +1314,7 @@ export function startDaemon(): void {
           };
           if (typeof body.sessionId !== 'string' || typeof body.source?.tool !== 'string')
             return json(400, { error: 'sessionId and source.tool are required strings' });
-          sessionExposureStore.mark(
+          const first = sessionExposureStore.mark(
             body.sessionId,
             {
               tool: body.source.tool.slice(0, 200),
@@ -1329,7 +1329,16 @@ export function startDaemon(): void {
             },
             strings(body.destinations)
           );
-          return json(200, { ok: true });
+          // `first`: the hook then reports the user's own repositories.
+          return json(200, { ok: true, first });
+        }
+        if (req.method === 'POST' && pathname === '/session-exposure/own') {
+          const body = JSON.parse(await readBody(req)) as { sessionId?: unknown; repos?: unknown };
+          if (typeof body.sessionId !== 'string')
+            return json(400, { error: 'sessionId must be a string' });
+          return json(200, {
+            ok: sessionExposureStore.setOwnRepos(body.sessionId, strings(body.repos)),
+          });
         }
         if (req.method === 'POST' && pathname === '/session-exposure/user-mentioned') {
           const body = JSON.parse(await readBody(req)) as {

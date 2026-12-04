@@ -99,6 +99,7 @@ export function registerAgentsCommand(program: Command): void {
         installed: a.installed,
         wired: a.isProtected,
         mode: a.installed ? a.protection : null,
+        setupCommand: a.setupCommand,
       }));
       const anyInstalled = statuses.some((s) => s.installed);
 
@@ -115,7 +116,7 @@ export function registerAgentsCommand(program: Command): void {
             ? chalk.green('✓')
             : chalk.yellow('✗');
         const mode = s.mode ? chalk.gray(s.mode) : chalk.gray('—');
-        const hint = s.installed && !s.wired ? chalk.gray(`  ← node9 agents add ${s.name}`) : '';
+        const hint = s.installed && !s.wired ? chalk.gray(`  ← ${s.setupCommand}`) : '';
         // Use fixed-width columns without padEnd on colored strings (escape codes break alignment)
         console.log(`  ${s.label.padEnd(16)}${installed}          ${wired}       ${mode}${hint}`);
       }
@@ -136,12 +137,12 @@ export function registerAgentsCommand(program: Command): void {
       if (unwired.length === 1) {
         console.log(
           chalk.yellow('  1 agent not yet wired. Run: ') +
-            chalk.white(`node9 agents add ${unwired[0].name}`) +
+            chalk.white(unwired[0].setupCommand) +
             '\n'
         );
       } else if (unwired.length > 1) {
         console.log(chalk.yellow(`  ${unwired.length} agents not yet wired. Run:`));
-        for (const s of unwired) console.log(chalk.white(`    node9 agents add ${s.name}`));
+        for (const s of unwired) console.log(chalk.white(`    ${s.setupCommand}`));
         console.log('');
       }
 

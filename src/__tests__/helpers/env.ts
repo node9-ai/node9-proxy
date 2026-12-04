@@ -22,6 +22,9 @@ export function keySafeEnv(
   delete env.NODE9_API_KEY;
   delete env.NODE9_API_URL;
   delete env.NODE9_PROFILE;
+  // The session root an agent host hands its hooks (fw#536): a suite run
+  // from inside an agent must not judge its writes against that folder.
+  delete env.CLAUDE_PROJECT_DIR;
   return { ...env, ...overrides };
 }
 

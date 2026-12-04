@@ -33,7 +33,7 @@ import type { ScanResult } from './scan';
 import { PROXY_VERSION } from '../../version';
 
 /** Bump when the per-file result shape or the parsers' semantics change. */
-export const SCAN_CACHE_VERSION = 3;
+export const SCAN_CACHE_VERSION = 4;
 
 /** Flush the index after this many new entries, or after this long. */
 const FLUSH_EVERY_FILES = 25;

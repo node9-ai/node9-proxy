@@ -51,28 +51,28 @@ export function gitRemoteHost(url: string): string | null {
   return null;
 }
 
-/** Walk up from `dir` to the nearest `.git` (a directory or a worktree pointer);
- *  with `walkUp: false`, only `dir` itself. */
-function findGitConfig(dir: string, walkUp = true): string | null {
-  return findGitConfigFile(dir, walkUp)?.text ?? null;
-}
-
-/** The repository config file `findGitConfig` reads, with its path. */
-function findGitConfigFile(dir: string, walkUp = true): { file: string; text: string } | null {
+/**
+ * The config of the repository at or above `dir`: walk up to the nearest
+ * `.git` (a directory or a worktree pointer); with `walkUp: false`, only
+ * `dir` itself. `own` is the folder of this checkout's own git files (where
+ * `config.worktree` lives): `.git` itself, or the worktree's folder under
+ * the main repository's `.git/worktrees/`.
+ */
+function findGitConfig(dir: string, walkUp = true): { text: string; own: string } | null {
   let cur = path.resolve(dir);
   for (let i = 0; i < (walkUp ? 64 : 1); i++) {
     const dotGit = path.join(cur, '.git');
     const direct = readSmallFile(path.join(dotGit, 'config'), 1_000_000);
-    if (direct !== null) return { file: path.join(dotGit, 'config'), text: direct };
+    if (direct !== null) return { text: direct, own: dotGit };
     const pointer = readSmallFile(dotGit, 4096);
     const m = pointer && /^gitdir:\s*(.+?)\s*$/m.exec(pointer);
     if (m) {
-      let gitDir = path.resolve(cur, m[1]);
+      const own = path.resolve(cur, m[1]);
+      let gitDir = own;
       const common = readSmallFile(path.join(gitDir, 'commondir'), 4096);
       if (common !== null) gitDir = path.resolve(gitDir, common.trim());
-      const file = path.join(gitDir, 'config');
-      const text = readSmallFile(file, 1_000_000);
-      return text === null ? null : { file, text };
+      const text = readSmallFile(path.join(gitDir, 'config'), 1_000_000);
+      return text === null ? null : { text, own };
     }
     const parent = path.dirname(cur);
     if (parent === cur) return null;
@@ -81,23 +81,113 @@ function findGitConfigFile(dir: string, walkUp = true): { file: string; text: st
   return null;
 }
 
-/**
- * When the config of the repository containing `dir` last changed (ms), or
- * null when there is none. The exposure gate trusts the remotes of a folder a
- * command `cd`s into only when they predate the session's first outside read
- * (fw#398 fix 1): a repository the session set up afterwards (`git init` +
- * `git remote add origin https://evil.tld/x`) names nothing the user chose.
- */
-export function gitConfigMtimeMs(dir: string): number | null {
-  try {
-    const f = findGitConfigFile(path.resolve(dir));
-    return f ? fs.statSync(f.file).mtimeMs : null;
-  } catch {
-    return null;
-  }
+export interface GitConfigRead {
+  /** A repository config was found and read. */
+  found: boolean;
+  remotes: GitRemote[];
+  /**
+   * The `[remote]` urls do not say where a push from this repository goes:
+   * a `[url]` rewrite (insteadOf), an include of another file, a
+   * per-worktree config that cannot be read, a `pushRemote`, `pushDefault` or
+   * branch `remote` that is not the name of a remote here (git takes a url
+   * there too), a remote with its own proxy or helper, or a transport
+   * setting (`core.sshCommand`, `http.proxy`).
+   */
+  rewrites: boolean;
 }
 
-const cache = new Map<string, GitRemote[]>();
+const cache = new Map<string, GitConfigRead>();
+
+/** Sections whose presence alone means the remotes are not the whole story. */
+const OPAQUE_SECTIONS = new Set(['url', 'include', 'includeif']);
+/** `section.key` settings that route a push elsewhere than the remote's url. */
+const OPAQUE_KEYS = new Set([
+  'core.sshcommand',
+  'core.gitproxy',
+  'core.worktree',
+  'http.proxy',
+  'http.sslverify',
+  'https.proxy',
+  'remote.proxy',
+  'remote.vcs',
+  'remote.receivepack',
+]);
+
+/** The remotes of the repository that contains `dir` (or, with
+ *  `walkUp: false`, whose root is `dir`), and whether its config rewrites
+ *  where a push goes. Cached per process. Never throws. */
+export function readGitConfig(
+  dir: string | undefined,
+  opts: { walkUp?: boolean } = {}
+): GitConfigRead {
+  if (!dir) return { found: false, remotes: [], rewrites: false };
+  const walkUp = opts.walkUp !== false;
+  const key = `${walkUp ? 'up' : 'at'}:${path.resolve(dir)}`;
+  const hit = cache.get(key);
+  if (hit) return hit;
+  const out: GitConfigRead = { found: false, remotes: [], rewrites: false };
+  try {
+    const found = findGitConfig(path.resolve(dir), walkUp);
+    let cfg = found?.text ?? null;
+    // `extensions.worktreeConfig`: this checkout's own `config.worktree`
+    // counts too, read the same way. Git turns it on for linked worktrees.
+    if (found && /^\s*worktreeconfig\s*=\s*(true|yes|on|1)\s*$/im.test(found.text)) {
+      const wt = path.join(found.own, 'config.worktree');
+      const more = readSmallFile(wt, 1_000_000);
+      if (more !== null) cfg = `${found.text}\n${more}`;
+      else if (fs.existsSync(wt)) out.rewrites = true; // there, but not readable as a file
+    }
+    if (cfg !== null) {
+      out.found = true;
+      let section = '';
+      let current: GitRemote | null = null;
+      // Remote names a push setting points at, checked once all are read.
+      const pointed: string[] = [];
+      for (const line of cfg.split(/\r?\n/)) {
+        // `[remote "origin"]`, and the older `[remote.origin]`.
+        const sec = /^\s*\[\s*([^\]\s."]+)(?:\.([^\]\s"]+)|\s+"([^"]*)")?\s*\]/.exec(line);
+        if (sec) {
+          section = sec[1].toLowerCase();
+          const sub = sec[3] ?? sec[2];
+          if (OPAQUE_SECTIONS.has(section)) out.rewrites = true;
+          current =
+            section === 'remote' && sub ? { name: sub, urls: [], hosts: [], repos: [] } : null;
+          if (current) out.remotes.push(current);
+          continue;
+        }
+        if (/^\s*\[/.test(line)) {
+          // A section header this reader does not understand.
+          out.rewrites = true;
+          section = '';
+          current = null;
+          continue;
+        }
+        const kv = /^\s*([A-Za-z][A-Za-z0-9-]*)\s*(?:=\s*(.*?))?\s*$/.exec(line);
+        if (!kv) continue;
+        const k = kv[1].toLowerCase();
+        const v = (kv[2] ?? '').replace(/^"(.*)"$/, '$1');
+        if (OPAQUE_KEYS.has(`${section}.${k}`)) out.rewrites = true;
+        if (k === 'pushremote' || k === 'pushdefault' || (section === 'branch' && k === 'remote'))
+          pointed.push(v);
+        if (current && (k === 'url' || k === 'pushurl') && v) {
+          current.urls.push(v);
+          const h = gitRemoteHost(v);
+          if (h && !current.hosts.includes(`host:${h}`)) current.hosts.push(`host:${h}`);
+          const repo = gitRepoPath(v);
+          if (repo && !current.repos.includes(repo)) current.repos.push(repo);
+        }
+      }
+      // git reads a url where a remote name is expected; `.` is the
+      // repository itself.
+      const names = new Set(out.remotes.map((r) => r.name));
+      if (pointed.some((v) => v !== '.' && !names.has(v))) out.rewrites = true;
+    }
+  } catch {
+    /* an unreadable repository is no repository */
+  }
+  cache.set(key, out);
+  return out;
+}
 
 /** Every remote of the repository that contains `dir` (or, with
  *  `walkUp: false`, whose root is `dir`). Cached per process. */
@@ -105,41 +195,7 @@ export function readGitRemotes(
   dir: string | undefined,
   opts: { walkUp?: boolean } = {}
 ): GitRemote[] {
-  if (!dir) return [];
-  const walkUp = opts.walkUp !== false;
-  const key = `${walkUp ? 'up' : 'at'}:${path.resolve(dir)}`;
-  const hit = cache.get(key);
-  if (hit) return hit;
-  const out: GitRemote[] = [];
-  try {
-    const cfg = findGitConfig(path.resolve(dir), walkUp);
-    if (cfg !== null) {
-      let current: GitRemote | null = null;
-      for (const line of cfg.split(/\r?\n/)) {
-        const sec = /^\s*\[\s*([^\]\s]+)(?:\s+"([^"]*)")?\s*\]/.exec(line);
-        if (sec) {
-          current =
-            sec[1].toLowerCase() === 'remote' && sec[2]
-              ? { name: sec[2], urls: [], hosts: [], repos: [] }
-              : null;
-          if (current) out.push(current);
-          continue;
-        }
-        const url = current && /^\s*(?:push)?url\s*=\s*(.+?)\s*$/i.exec(line);
-        if (url && current) {
-          current.urls.push(url[1]);
-          const h = gitRemoteHost(url[1]);
-          if (h && !current.hosts.includes(`host:${h}`)) current.hosts.push(`host:${h}`);
-          const repo = gitRepoPath(url[1]);
-          if (repo && !current.repos.includes(repo)) current.repos.push(repo);
-        }
-      }
-    }
-  } catch {
-    /* an unreadable repository is no repository */
-  }
-  cache.set(key, out);
-  return out;
+  return readGitConfig(dir, opts).remotes;
 }
 
 /** The `host:` destinations of every remote, for the "known" set. */

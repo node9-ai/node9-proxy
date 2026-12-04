@@ -34,6 +34,9 @@ beforeAll(async () => {
     path.join(repo, '.git', 'config'),
     '[remote "origin"]\n\turl = https://git.acme.example/acme/app.git\n'
   );
+  // The agent was started in ~/work: at the session's first outside read
+  // the repository under it is listed as the user's own (fw#536).
+  h.env.CLAUDE_PROJECT_DIR = path.join(h.home, 'work');
   scratch = path.join(h.home, 'agent-scratch', 'scratchpad');
   fs.mkdirSync(scratch, { recursive: true });
 }, 20_000);

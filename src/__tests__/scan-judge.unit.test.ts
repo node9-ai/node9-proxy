@@ -284,4 +284,72 @@ describe('scanClaudeHistory through the judge', () => {
     expect(send?.decision).toBe('review');
     expect(r.policy).toMatchObject({ basis: 'current', mode: 'standard', recordOnly: false });
   });
+
+  // fw#536: the replay learns the session root from the transcript (Claude
+  // names the project directory after the folder the session was started
+  // in) and lists the user's own repositories at the first outside read.
+  it.skipIf(process.platform === 'win32')(
+    'the session root of a transcript widens the project, as the live hook does',
+    async () => {
+      const w = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'node9-scan-root-')));
+      const api = path.join(w, 'api');
+      const web = path.join(w, 'web');
+      for (const [dir, url] of [
+        [api, 'https://github.com/o/api.git'],
+        [web, 'https://github.com/o/web.git'],
+      ]) {
+        fs.mkdirSync(path.join(dir, '.git'), { recursive: true });
+        fs.writeFileSync(path.join(dir, '.git', 'config'), `[remote "origin"]\n\turl = ${url}\n`);
+      }
+      const t = (s: number) => new Date(Date.now() - 60_000 + s * 1000).toISOString();
+      const use = (s: number, cwd: string, id: string, name: string, input: unknown) => ({
+        type: 'assistant',
+        timestamp: t(s),
+        cwd,
+        message: { content: [{ type: 'tool_use', id, name, input }] },
+      });
+      const session = (startCwd: string) => [
+        use(0, startCwd, 'u1', 'Bash', { command: 'gh issue view 7 -R acme/app' }),
+        {
+          type: 'user',
+          timestamp: t(1),
+          cwd: startCwd,
+          message: {
+            content: [{ type: 'tool_result', tool_use_id: 'u1', content: 'Fix the build.' }],
+          },
+        },
+        use(2, api, 'u2', 'Write', { file_path: path.join(web, 'src', 'x.ts'), content: 'x' }),
+        use(3, api, 'u3', 'Bash', { command: `cd ${web} && git push` }),
+        use(4, api, 'u4', 'Bash', { command: 'gh pr edit 1 -R o/other --body done' }),
+      ];
+      const write = (dirName: string, file: string, lines: unknown[]) => {
+        const projDir = path.join(home(), '.claude', 'projects', dirName);
+        fs.mkdirSync(projDir, { recursive: true });
+        fs.writeFileSync(path.join(projDir, file), lines.map((l) => JSON.stringify(l)).join('\n'));
+      };
+      try {
+        // Started in W: the project directory spells W.
+        write(w.replace(/[^A-Za-z0-9]/g, '-'), 'rooted.jsonl', session(w));
+        // The same calls in a session whose transcript does not say where it
+        // started (no entry spells the directory name).
+        write('-somewhere-else', 'rootless.jsonl', session(api));
+        const r = await scanClaudeHistory(null);
+        const asks = (sessionId: string) =>
+          r.findings
+            .filter((f) => f.sessionId === sessionId && f.decision === 'review')
+            .map((f) => String(f.input.command ?? f.input.file_path));
+        // Held in both: a repository that is not checked out.
+        expect(asks('rooted')).toEqual(['gh pr edit 1 -R o/other --body done']);
+        expect(asks('rootless').sort()).toEqual(
+          [
+            path.join(web, 'src', 'x.ts'),
+            `cd ${web} && git push`,
+            'gh pr edit 1 -R o/other --body done',
+          ].sort()
+        );
+      } finally {
+        fs.rmSync(w, { recursive: true, force: true });
+      }
+    }
+  );
 });

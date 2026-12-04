@@ -10,6 +10,7 @@
 import type { ToolCallRecord } from '@node9/policy-engine';
 import type { TaintRecord, SessionTaintRecord } from '../daemon/taint-store';
 import type { ExposureSource, SessionExposureRecord } from '../daemon/exposure-store';
+import { listOwnRepos } from '../exposure/own';
 
 const TAINT_TTL_MS = 60 * 60 * 1000;
 const SESSION_TAINT_TTL_MS = 30 * 60 * 1000;
@@ -56,8 +57,17 @@ export class ForecastSessionState {
     });
   }
 
-  /** The session read outside content through `source` (log.ts exposure). */
-  noteOutsideContent(source: ExposureSource, destinations: string[] = []): void {
+  /**
+   * The session read outside content through `source` (log.ts exposure).
+   * At the first read the user's own repositories are listed from `folders`,
+   * as the hook does (fw#536). A replay lists them as they are NOW: it cannot
+   * know the remotes a checkout had when the session ran.
+   */
+  noteOutsideContent(
+    source: ExposureSource,
+    destinations: string[] = [],
+    folders?: { cwd?: string; sessionRoot?: string }
+  ): void {
     const at = source.at;
     if (!this.exposure) {
       this.exposure = {
@@ -66,6 +76,7 @@ export class ForecastSessionState {
         destinations: [],
         userMentioned: [],
         approved: [],
+        ...(folders ? { ownRepos: listOwnRepos(folders.sessionRoot, folders.cwd) } : {}),
         createdAt: at,
         expiresAt: at + EXPOSURE_TTL_MS,
       };
