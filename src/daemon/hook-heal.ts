@@ -13,12 +13,14 @@
 // `node9 init`): the user is told once, with the command that adds node9 to it
 // (node9-proxy#522). Still no writes to agent configs, unless the user turned
 // `settings.agentAutoWire` on: then node9 is added to such an agent, once, by
-// agent-auto-wire.ts, and the user is told what was done.
+// agent-auto-wire.ts, and the user is told what was done. The same switch has
+// the daemon put lost hooks back itself (at most 3 times per agent in 7 days),
+// where the default is the nudge.
 //
 // Mirrors mcp-reconciler.ts (same loop shape + notification channel). Persistence
 // lives in hook-baseline.ts (pure fs) to avoid an import cycle with setup.
 import os from 'os';
-import { AGENT_SPECS, getAgentWiring, type AgentWiringRow } from '../agent-wiring';
+import { AGENT_SPECS, getAgentWiring, hooksFileGroup, type AgentWiringRow } from '../agent-wiring';
 import { agentVerdict } from '../agent-verdict';
 import { sendDesktopNotification } from '../ui/native';
 import { getConfig } from '../config';
@@ -34,16 +36,22 @@ import {
   autoWiredNotification,
   autoWireLeftAloneNotification,
   autoWireStepNotification,
+  hooksKeepBeingRemovedNotification,
+  hooksRestoredNotification,
+  reAddLostHooks,
   type AutoWireOptions,
 } from './agent-auto-wire';
 import {
   declinedIsReadable,
+  hookReaddsAreReadable,
   loadAutoWireAttempts,
   loadDeclined,
+  loadHookReadds,
   recordAutoWireAttempt,
   loadHookBaseline,
   loadNotified,
   loadUnwiredNudged,
+  saveHookReadds,
   saveNotified,
   saveUnwiredNudged,
   seedHookBaselineIfEmpty,
@@ -51,20 +59,23 @@ import {
 
 const DEFAULT_INTERVAL_MIN = 60;
 
-/** True while a pass is still adding node9 to agents (a child process each). */
+/** True while a pass is still changing agent configs (a child process each). */
 let autoWireRunning = false;
 
 /**
  * One detection pass. Exported for tests. Everything it tells the user about is
- * found and said before it returns; the promise is the auto-wire part
- * (`settings.agentAutoWire`), the only part that changes an agent config, and
- * it resolves at once when that is off. It never rejects.
+ * found and said before it returns; the promise is the part that changes an
+ * agent config (`settings.agentAutoWire`: lost hooks put back, node9 added to a
+ * new agent), and it resolves at once when that is off. It never rejects.
  */
 export function runHookHeal(
   home: string = os.homedir(),
   autoWire: AutoWireOptions = {}
 ): Promise<void> {
   if (checkPause().paused) return Promise.resolve(); // respect `node9 pause`
+  // The previous pass is still changing agent configs: what is lost or open is
+  // moving under it, and this pass would report an agent that is being handled.
+  if (autoWireRunning) return Promise.resolve();
 
   const wiring = getAgentWiring(home);
 
@@ -75,14 +86,64 @@ export function runHookHeal(
   const seeded = seedHookBaselineIfEmpty(wiredNow, Date.now());
 
   const baseline = loadHookBaseline();
-  if (!seeded) nudgeLostHooks(wiring, baseline);
-  return handleNeverWired(wiring, baseline, home, autoWire);
+  const on = autoWireIsOn();
+  const declined = loadDeclined();
+  const toReAdd = seeded ? [] : handleLostHooks(wiring, baseline, declined, home, on);
+  const toWire = handleNeverWired(wiring, baseline, declined, home, on);
+  if (toReAdd.length === 0 && toWire.length === 0) return Promise.resolve();
+
+  autoWireRunning = true;
+  const work = async (): Promise<void> => {
+    // Each on its own: a failure in one must not skip the other. The pass never
+    // fails the daemon; the next one reports what is still lost or open.
+    if (toReAdd.length > 0) await reAddAndTell(toReAdd, home, autoWire).catch(() => {});
+    if (toWire.length > 0) await wireAndTell(toWire, home, autoWire).catch(() => {});
+  };
+  return work().finally(() => {
+    autoWireRunning = false;
+  });
 }
 
-/** A governed agent whose node9 hooks went missing: one nudge per episode. */
-function nudgeLostHooks(wiring: AgentWiringRow[], baseline: Record<string, unknown>): void {
+/** A lost agent the daemon restores, and those that get their hooks back with
+ *  it because they load the same hooks file (Copilot CLI and VS Code). */
+interface LostAgent {
+  row: AgentWiringRow;
+  also: AgentWiringRow[];
+}
+
+/** The nudge for agents node9 protects whose hooks are gone. */
+function lostHooksNotification(labels: string[]): { title: string; body: string } {
+  return {
+    title: '⚠️ node9: protection removed',
+    body:
+      `${labels.join(', ')} lost node9's hooks (likely an agent update). ` +
+      `Run: node9 heal  to restore protection.`,
+  };
+}
+
+/**
+ * A governed agent whose node9 hooks went missing. Default: one nudge per
+ * episode, naming `node9 heal`. With `settings.agentAutoWire` on, the agents
+ * returned are the ones the daemon puts the hooks back on itself (the caller
+ * runs that); the nudge is for the rest.
+ */
+function handleLostHooks(
+  wiring: AgentWiringRow[],
+  baseline: Record<string, unknown>,
+  declined: Set<string>,
+  home: string,
+  autoWireOn: boolean
+): LostAgent[] {
+  // A record that cannot be read counts nothing: no re-add on the strength of it.
+  const mayReAdd = autoWireOn && hookReaddsAreReadable();
+  if (mayReAdd) settleInterruptedReadds(wiring);
+  const readds = loadHookReadds();
+  const attempts = loadAutoWireAttempts();
   const notified = loadNotified();
 
+  const toReAdd: LostAgent[] = [];
+  /** One setup run per hooks file, by the ids that load it. */
+  const byHooksFile = new Map<string, LostAgent>();
   const newlyWiped: string[] = [];
   let changed = false;
 
@@ -93,28 +154,171 @@ function nudgeLostHooks(wiring: AgentWiringRow[], baseline: Record<string, unkno
     // have no hooks, so wireState is never 'wired' — without this they'd be a
     // perpetual false candidate.
     const hookSurface = a.hooks.length > 0;
+    const rec = readds[a.id];
 
     if (governed && a.installed && hookSurface && !wired) {
       // Should be governed, the agent is present, but its node9 hooks are gone/
-      // stale/invalid. Nudge ONCE per unwired episode.
+      // stale/invalid.
+      // `mcp-only`: node9 itself added this agent and never got to its hooks.
+      // They are not lost, and the user was told what is open back then.
+      if (mayReAdd && AUTO_WIRE_AGENTS.has(a.id) && attempts[a.id]?.outcome !== 'mcp-only') {
+        // The count, the stop and the user's "no" are per hooks file: what is
+        // on record for any agent that loads the file holds for all of them.
+        const group = hooksFileGroup(a.id, home);
+        const records = group.flatMap((id) => (readds[id] ? [readds[id]] : []));
+        // A re-add of the file is running right now (another daemon): not ours
+        // to start again, and not lost for good yet.
+        if (records.some((r) => r.startedAt !== undefined)) continue;
+        const stopped = records.some((r) => r.failedAt !== undefined || r.gaveUpAt !== undefined);
+        // `node9 agents remove`, for this agent or one that shares the file.
+        // (A removed agent can be back in the baseline: the first pass on an
+        // empty baseline seeds whatever reads as wired.)
+        const refused = group.some((id) => declined.has(id));
+        if (!stopped && !refused) {
+          const key = group.join(' ');
+          const first = byHooksFile.get(key);
+          if (first) {
+            first.also.push(a);
+          } else {
+            const entry: LostAgent = { row: a, also: [] };
+            byHooksFile.set(key, entry);
+            toReAdd.push(entry);
+          }
+          continue;
+        }
+      }
+      // Nudge ONCE per unwired episode.
       if (!notified.has(a.id)) {
         notified.add(a.id);
         newlyWiped.push(a.label);
         changed = true;
       }
-    } else if (wired && notified.has(a.id)) {
-      // Re-wired (user ran init) → clear so a future wipe nudges again.
-      notified.delete(a.id);
-      changed = true;
+    } else if (wired) {
+      if (notified.has(a.id)) {
+        // Re-wired (user ran init) → clear so a future wipe nudges again.
+        notified.delete(a.id);
+        changed = true;
+      }
+      // The hooks are back, however that happened: if they are lost again it is
+      // a new episode, and one failed re-add no longer stands in its way.
+      if (rec?.failedAt !== undefined) {
+        saveHookReadds(a.id, {
+          at: rec.at,
+          ...(rec.startedAt !== undefined ? { startedAt: rec.startedAt } : {}),
+          ...(rec.gaveUpAt !== undefined ? { gaveUpAt: rec.gaveUpAt } : {}),
+        });
+      }
+      // Its hooks are there now (someone added them): from here on, hooks that
+      // go missing on this agent are lost hooks like any other.
+      const attempt = attempts[a.id];
+      if (attempt?.outcome === 'mcp-only') recordAutoWireAttempt(a.id, 'wired', attempt.at);
     }
   }
 
   if (newlyWiped.length > 0) {
-    sendDesktopNotification(
-      '⚠️ node9: protection removed',
-      `${newlyWiped.join(', ')} lost node9's hooks (likely an agent update). ` +
-        `Run: node9 heal  to restore protection.`
+    const { title, body } = lostHooksNotification(newlyWiped);
+    sendDesktopNotification(title, body);
+  }
+  if (changed) saveNotified(notified);
+  return toReAdd;
+}
+
+/**
+ * A re-add still marked as started long after it began: the daemon stopped
+ * while the setup ran. The setup is its own process and may have finished, so
+ * the user is told now what it did. One that did not bring the hooks back is a
+ * failed re-add, and the pass reports the agent like any other.
+ */
+function settleInterruptedReadds(wiring: AgentWiringRow[]): void {
+  const now = Date.now();
+  const restored: AgentWiringRow[] = [];
+  for (const [id, rec] of Object.entries(loadHookReadds())) {
+    if (rec.startedAt === undefined || now - rec.startedAt < INTERRUPTED_AFTER_MS) continue;
+    const row = wiring.find((a) => a.id === id);
+    const back = row?.wireState === 'wired';
+    const kept = rec.gaveUpAt !== undefined ? { gaveUpAt: rec.gaveUpAt } : {};
+    saveHookReadds(id, back ? { at: rec.at, ...kept } : { at: rec.at, ...kept, failedAt: now });
+    if (back && row) restored.push(row);
+  }
+  if (restored.length > 0) {
+    const { title, body } = hooksRestoredNotification(restored);
+    sendDesktopNotification(title, body);
+  }
+}
+
+/** Put the lost hooks back, then say what happened to each agent. */
+async function reAddAndTell(
+  toReAdd: LostAgent[],
+  home: string,
+  autoWire: AutoWireOptions
+): Promise<void> {
+  const results = await reAddLostHooks(
+    toReAdd.map((t) => t.row),
+    home,
+    autoWire
+  );
+  // What is true now for the agents that share a restored file.
+  let wiredNow = new Set<string>();
+  try {
+    wiredNow = new Set(
+      getAgentWiring(home)
+        .filter((a) => a.wireState === 'wired')
+        .map((a) => a.id)
     );
+  } catch {
+    /* only the agent the setup ran for is named */
+  }
+
+  const notified = loadNotified();
+  let changed = false;
+  /** Told once per episode, like the nudge: the same set keeps count. */
+  const firstTime = (rows: AgentWiringRow[]): AgentWiringRow[] => {
+    const fresh = rows.filter((r) => !notified.has(r.id));
+    for (const r of fresh) notified.add(r.id);
+    if (fresh.length > 0) changed = true;
+    return fresh;
+  };
+
+  const back: AgentWiringRow[] = [];
+  const stillLost: AgentWiringRow[] = [];
+  for (const r of results) {
+    const also = toReAdd.find((t) => t.row.id === r.row.id)?.also ?? [];
+    if (r.outcome === 'restored') {
+      const restored = [r.row, ...also.filter((a) => wiredNow.has(a.id))];
+      if (r.step) {
+        const { title, body } = autoWireStepNotification(r.row, r.step, true);
+        sendDesktopNotification(title, body);
+      } else {
+        back.push(...restored);
+      }
+      // An earlier nudge about this episode is over: the next wipe is a new one.
+      for (const a of restored) if (notified.delete(a.id)) changed = true;
+    } else if (r.outcome === 'gave-up') {
+      const all = [r.row, ...also];
+      const { title, body } = hooksKeepBeingRemovedNotification({
+        label: listWords(all.map((a) => a.label)),
+      });
+      sendDesktopNotification(title, body);
+      firstTime(all); // said just now: not also as "protection removed" next pass
+    } else if (r.outcome === 'unparseable') {
+      // Nothing was spent on it: put back on the pass after the file is fixed.
+      if (firstTime([r.row, ...also]).some((a) => a.id === r.row.id)) {
+        const { title, body } = autoWireLeftAloneNotification(r.row, r.file, r.format, home, true);
+        sendDesktopNotification(title, body);
+      }
+    } else {
+      // The setup ran and the hooks are still gone, or it could not run: the
+      // user gets what they would have got with the switch off.
+      stillLost.push(...firstTime([r.row, ...also]));
+    }
+  }
+  if (back.length > 0) {
+    const { title, body } = hooksRestoredNotification(back);
+    sendDesktopNotification(title, body);
+  }
+  if (stillLost.length > 0) {
+    const { title, body } = lostHooksNotification(stillLost.map((a) => a.label));
+    sendDesktopNotification(title, body);
   }
   if (changed) saveNotified(notified);
 }
@@ -143,23 +347,21 @@ export function neverWiredNotification(agents: Array<{ label: string; setupComma
  * left out, and an MCP-only agent with unwrapped servers (Windsurf) is in.
  *
  * Default: one notification per agent, ever, naming the command. With
- * `settings.agentAutoWire` on, node9 is added to the agent instead (one
- * attempt per agent, ever), and the notification says what was done.
+ * `settings.agentAutoWire` on, the agents returned are the ones node9 is added
+ * to instead (one attempt per agent, ever; the caller runs that and says what
+ * was done), and the notification is for the rest.
  */
 function handleNeverWired(
   wiring: AgentWiringRow[],
   baseline: Record<string, unknown>,
+  declined: Set<string>,
   home: string,
-  autoWire: AutoWireOptions
-): Promise<void> {
+  autoWireOn: boolean
+): AgentWiringRow[] {
   // node9 protects no agent on this machine (`init --skip-setup`, or right
   // after `node9 uninstall`): nothing was "left out", so nothing to say or do.
-  if (Object.keys(baseline).length === 0) return Promise.resolve();
-  // The previous pass is still adding node9 to agents: what is open is moving
-  // under it, and this pass would report an agent that is being wired.
-  if (autoWireRunning) return Promise.resolve();
+  if (Object.keys(baseline).length === 0) return [];
 
-  const declined = loadDeclined();
   /** Installed, never wired, not declined, and `agents add` is the fix. */
   const open: AgentWiringRow[] = [];
 
@@ -185,7 +387,7 @@ function handleNeverWired(
 
   // Which of them node9 adds itself to, when the user asked for that.
   let toWire: AgentWiringRow[] = [];
-  if (autoWireIsOn()) {
+  if (autoWireOn) {
     settleInterruptedAttempts(wiring);
     const attempts = loadAutoWireAttempts();
     toWire = open.filter(
@@ -198,16 +400,7 @@ function handleNeverWired(
     open.filter((a) => !toWire.includes(a)),
     home
   );
-  if (toWire.length === 0) return Promise.resolve();
-
-  autoWireRunning = true;
-  return wireAndTell(toWire, home, autoWire)
-    .catch(() => {
-      /* the pass never fails the daemon; the next one reports what is open */
-    })
-    .finally(() => {
-      autoWireRunning = false;
-    });
+  return toWire;
 }
 
 /**
@@ -253,7 +446,9 @@ function settleInterruptedAttempts(wiring: AgentWiringRow[]): void {
     if (attempt.outcome !== 'started' || now - attempt.at < INTERRUPTED_AFTER_MS) continue;
     const row = wiring.find((a) => a.id === id);
     const wired = row?.isProtected === true;
-    recordAutoWireAttempt(id, wired ? 'wired' : 'failed', now);
+    // In the config through its MCP servers only: the hooks never made it.
+    const hooksMissing = row?.protection === 'hooks' && row.wireState !== 'wired';
+    recordAutoWireAttempt(id, !wired ? 'failed' : hooksMissing ? 'mcp-only' : 'wired', now);
     if (wired && row) added.push(row);
   }
   if (added.length > 0) {

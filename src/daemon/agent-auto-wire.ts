@@ -13,6 +13,11 @@
 // back is read from the agent's config after the run, never from the child's
 // exit code alone.
 //
+// Phase 4c, same switch: the same child puts node9's hooks back on an agent
+// node9 already protects when they go missing (reAddLostHooks). A wipe by an
+// update and a deletion by hand look the same, so that is counted: at most
+// READD_LIMIT times per agent in READD_WINDOW_MS, then the daemon stops.
+//
 // The child is the node9 the user set up with, not the one this daemon runs:
 // the node and cli.js the hook shim names. Setup rewrites ~/.node9/bin to
 // whichever node9 runs it, and a daemon may be another install or another Node
@@ -24,7 +29,7 @@ import path from 'path';
 import { spawn, type ChildProcess } from 'child_process';
 import { parse as parseToml } from 'smol-toml';
 import * as yaml from 'yaml';
-import { AGENT_SPECS, getAgentWiring, type AgentWiringRow } from '../agent-wiring';
+import { AGENT_SPECS, getAgentWiring, hooksFileGroup, type AgentWiringRow } from '../agent-wiring';
 import { agentVerdict, type AgentGapReason } from '../agent-verdict';
 import { appendToLog, HOOK_DEBUG_LOG } from '../audit/index.js';
 import { checkPause } from '../auth/state';
@@ -35,8 +40,11 @@ import {
   declinedIsReadable,
   loadAutoWireAttempts,
   loadDeclined,
+  loadHookBaseline,
+  loadHookReadds,
   recordAutoWireAttempt,
   recordHookBaseline,
+  saveHookReadds,
 } from './hook-baseline';
 
 /**
@@ -147,7 +155,8 @@ function runAgentsAdd(
   agentId: string,
   command: { node: string; cli: string },
   home: string,
-  timeoutMs: number
+  timeoutMs: number,
+  restore: boolean
 ): Promise<{ exit: 'ok' | 'failed' | 'timeout'; detail: string }> {
   return new Promise((resolve) => {
     let settled = false;
@@ -169,7 +178,13 @@ function runAgentsAdd(
         cwd: home,
         stdio: ['ignore', 'ignore', 'pipe'],
         detached: process.platform !== 'win32',
-        env: { ...process.env, NODE9_NONINTERACTIVE: '1', NODE9_UNATTENDED: '1' },
+        env: {
+          ...process.env,
+          NODE9_NONINTERACTIVE: '1',
+          NODE9_UNATTENDED: '1',
+          // Lost hooks put back: none of the user's own entries is changed.
+          NODE9_UNATTENDED_RESTORE: restore ? '1' : '',
+        },
       });
     } catch (err) {
       finish('failed', err instanceof Error ? err.message : String(err));
@@ -227,6 +242,38 @@ function hooksOrMcpWired(row: AgentWiringRow): boolean {
 }
 
 /**
+ * Run the setup for one agent and read back, from the agent's own config, what
+ * is true after it. `gap`: node9 is in the config and does not check the agent
+ * yet, with the verdict's reason. `after` is undefined when it cannot be read.
+ */
+async function runSetupAndReadBack(
+  agentId: string,
+  command: { node: string; cli: string },
+  home: string,
+  timeoutMs: number,
+  restore = false
+): Promise<{
+  run: { exit: 'ok' | 'failed' | 'timeout'; detail: string };
+  after: AgentWiringRow | undefined;
+  gap: AgentGapReason | undefined;
+}> {
+  const run = await runAgentsAdd(agentId, command, home, timeoutMs, restore);
+  let after: AgentWiringRow | undefined;
+  let gap: AgentGapReason | undefined;
+  try {
+    after = getAgentWiring(home).find((a) => a.id === agentId);
+    if (after?.isProtected) {
+      const verdict = agentVerdict(after, home);
+      if (verdict.protection === 'not-protected') gap = verdict.reason;
+    }
+  } catch {
+    after = undefined;
+    gap = undefined;
+  }
+  return { run, after, gap };
+}
+
+/**
  * Add node9 to each agent, one at a time. The caller has already left out an
  * agent that is not in AUTO_WIRE_AGENTS, that the user removed node9 from, or
  * that has an attempt on record. A pass can take minutes, so each of those is
@@ -267,24 +314,19 @@ export async function autoWireAgents(
       continue;
     }
 
-    const run = await runAgentsAdd(row.id, command, home, opts.timeoutMs ?? DEFAULT_TIMEOUT_MS);
-
-    // What is true now, read from the agent's own config.
-    let after: AgentWiringRow | undefined;
-    let step: AutoWireStep | undefined;
-    try {
-      after = getAgentWiring(home).find((a) => a.id === row.id);
-      if (after?.isProtected) {
-        const verdict = agentVerdict(after, home);
-        if (!hooksOrMcpWired(after)) step = 'mcp-only';
-        else if (verdict.protection === 'not-protected') step = verdict.reason;
-      }
-    } catch {
-      after = undefined;
-    }
+    const { run, after, gap } = await runSetupAndReadBack(
+      row.id,
+      command,
+      home,
+      opts.timeoutMs ?? DEFAULT_TIMEOUT_MS
+    );
     const wired = after?.isProtected === true;
+    const step: AutoWireStep | undefined =
+      wired && after ? (hooksOrMcpWired(after) ? gap : 'mcp-only') : undefined;
     const outcome = wired ? 'wired' : run.exit === 'timeout' ? 'timeout' : 'failed';
-    recordAutoWireAttempt(row.id, outcome, Date.now());
+    // `mcp-only` on record: this agent never had hooks, so the lost-hooks pass
+    // does not take their absence for hooks an update removed.
+    recordAutoWireAttempt(row.id, step === 'mcp-only' ? 'mcp-only' : outcome, Date.now());
     appendToLog(HOOK_DEBUG_LOG, {
       event: 'agent-auto-wire',
       agent: row.id,
@@ -307,6 +349,132 @@ export async function autoWireAgents(
   return results;
 }
 
+// ── Lost hooks (phase 4c) ─────────────────────────────────────────────────────
+
+/** How often the daemon puts node9's hooks back on one agent by itself. */
+export const READD_LIMIT = 3;
+export const READD_WINDOW_MS = 7 * 24 * 3600_000;
+
+export type ReAddResult =
+  /** The hooks are back. `step`: and one thing is still open (Codex trust). */
+  | { outcome: 'restored'; row: AgentWiringRow; step?: AgentGapReason }
+  /** A config file of the agent cannot be used: nothing was run or written. */
+  | { outcome: 'unparseable'; row: AgentWiringRow; file: string; format: 'JSON' | 'TOML' | 'YAML' }
+  /** The limit was reached just now: nothing was run, and the daemon stops. */
+  | { outcome: 'gave-up'; row: AgentWiringRow }
+  /** The setup ran and the hooks are still gone, or it could not be run. */
+  | { outcome: 'failed' | 'timeout' | 'not-run'; row: AgentWiringRow };
+
+/**
+ * Put node9's hooks back on each agent, one at a time: agents node9 protects
+ * (in the baseline) whose hooks are gone. The caller has already left out an
+ * agent outside AUTO_WIRE_AGENTS and one whose record says stop. Each is asked
+ * again right before its own run, as in autoWireAgents: `node9 pause`, a
+ * `node9 agents remove`, or a re-add another daemon started in the meantime.
+ */
+export async function reAddLostHooks(
+  rows: AgentWiringRow[],
+  home: string = os.homedir(),
+  opts: AutoWireOptions = {}
+): Promise<ReAddResult[]> {
+  const results: ReAddResult[] = [];
+  const command = setupCommand(opts, home);
+  for (const row of rows) {
+    if (!AUTO_WIRE_AGENTS.has(row.id)) {
+      results.push({ outcome: 'not-run', row });
+      continue;
+    }
+    if (checkPause().paused) break; // the rest stay lost for a later pass
+    // `node9 agents remove` since the pass began: no longer node9's to restore.
+    if (!loadHookBaseline()[row.id]) continue;
+    // The user's "no", for this agent or for one that loads the same hooks
+    // file: writing the file would put node9 back there too.
+    const group = hooksFileGroup(row.id, home);
+    if (!declinedIsReadable()) continue;
+    const declined = loadDeclined();
+    if (group.some((id) => declined.has(id))) continue;
+    // Back already: the user did it, or an agent that shares the file was
+    // restored a moment ago in this same pass.
+    try {
+      if (getAgentWiring(home).find((a) => a.id === row.id)?.wireState === 'wired') continue;
+    } catch {
+      continue;
+    }
+
+    // One count per hooks file: the limit is on writes to the file, whichever
+    // of the agents that load it the write was made for.
+    const now = Date.now();
+    const all = loadHookReadds();
+    const records = group.flatMap((id) => (all[id] ? [all[id]] : []));
+    if (
+      records.some(
+        (r) => r.startedAt !== undefined || r.failedAt !== undefined || r.gaveUpAt !== undefined
+      )
+    ) {
+      continue;
+    }
+    const recent = [...new Set(records.flatMap((r) => r.at))]
+      .filter((t) => now - t < READD_WINDOW_MS)
+      .sort((x, y) => x - y);
+    if (recent.length >= READD_LIMIT) {
+      // "Stopped" is said only if it can be remembered: otherwise it would be
+      // said every hour. Then the user gets the plain report instead.
+      if (saveHookReadds(row.id, { at: recent, gaveUpAt: now })) {
+        appendToLog(HOOK_DEBUG_LOG, {
+          event: 'agent-hook-readd',
+          agent: row.id,
+          outcome: 'gave-up',
+        });
+        results.push({ outcome: 'gave-up', row });
+      } else {
+        results.push({ outcome: 'not-run', row });
+      }
+      continue;
+    }
+
+    const broken = unparseableConfig(row.id, home);
+    if (broken) {
+      results.push({ outcome: 'unparseable', row, ...broken });
+      continue;
+    }
+    // On record before anything runs: a re-add that is not counted has no limit.
+    const at = [...recent, now];
+    if (!command || !saveHookReadds(row.id, { at, startedAt: now })) {
+      appendToLog(HOOK_DEBUG_LOG, {
+        event: 'agent-hook-readd',
+        agent: row.id,
+        outcome: 'not-run',
+        error: command ? 're-add could not be recorded' : 'no node9 to run the setup with',
+      });
+      results.push({ outcome: 'not-run', row });
+      continue;
+    }
+
+    const { run, after, gap } = await runSetupAndReadBack(
+      row.id,
+      command,
+      home,
+      opts.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+      true
+    );
+    // Its hooks, not just any trace of node9: that is what was lost.
+    const restored = after?.wireState === 'wired' ? after : undefined;
+    const notRestored = run.exit === 'timeout' ? 'timeout' : 'failed';
+    saveHookReadds(row.id, restored ? { at } : { at, failedAt: Date.now() });
+    appendToLog(HOOK_DEBUG_LOG, {
+      event: 'agent-hook-readd',
+      agent: row.id,
+      outcome: restored ? 'restored' : notRestored,
+      ...(gap ? { step: gap } : {}),
+      ...(run.detail ? { error: run.detail } : {}),
+    });
+    if (restored)
+      results.push({ outcome: 'restored', row: restored, ...(gap ? { step: gap } : {}) });
+    else results.push({ outcome: notRestored, row });
+  }
+  return results;
+}
+
 // ── What the user is told ─────────────────────────────────────────────────────
 
 /** node9 was added, and a restart of the agent turns it on. */
@@ -325,12 +493,49 @@ export function autoWiredNotification(rows: Array<{ id: string; label: string }>
   };
 }
 
-/** node9 was added and does not run yet: the one thing left, by reason. */
+/** node9's lost hooks were put back, and a restart of the agent turns them on. */
+export function hooksRestoredNotification(rows: Array<{ id: string; label: string }>): {
+  title: string;
+  body: string;
+} {
+  const one = rows.length === 1;
+  const names = listWords(rows.map((r) => r.label));
+  return {
+    title: one ? `node9: back on ${names}` : `node9: back on ${rows.length} agents`,
+    body:
+      `${names} had lost node9's hooks (likely an update${one ? ` of ${names}` : ''}), ` +
+      `and node9 put them back. Restart ${one ? names : 'them'} to turn it on. ` +
+      `To stop this: ${rows.map((r) => `node9 agents remove ${r.id}`).join(', ')}`,
+  };
+}
+
+/** The limit was reached: node9 stops putting its hooks back on this agent. */
+export function hooksKeepBeingRemovedNotification(row: { label: string }): {
+  title: string;
+  body: string;
+} {
+  return {
+    title: `⚠️ node9: keeps being removed from ${row.label}`,
+    body:
+      `node9 tried ${READD_LIMIT} times in 7 days to put its hooks back on ${row.label} ` +
+      `and they are gone again. Something on this machine removes them, so node9 stopped. ` +
+      `Run: node9 doctor`,
+  };
+}
+
+/**
+ * node9 is in the agent's config and does not run yet: the one thing left, by
+ * reason. `restored`: its hooks were put back, where the default is a first add.
+ */
 export function autoWireStepNotification(
   row: { label: string },
-  reason: AutoWireStep
+  reason: AutoWireStep,
+  restored = false
 ): { title: string; body: string } {
   const title = `node9: one step left for ${row.label}`;
+  const did = restored
+    ? `node9 put its hooks back on ${row.label}`
+    : `node9 was added to ${row.label}`;
   if (reason === 'mcp-only')
     return {
       title,
@@ -342,34 +547,40 @@ export function autoWireStepNotification(
     return {
       title,
       body:
-        `node9 was added to ${row.label}, but hooks are turned off in ~/.codex/config.toml ` +
+        `${did}, but hooks are turned off in ~/.codex/config.toml ` +
         `([features].hooks = false), so node9 does not run there.`,
     };
   if (reason === 'codex-never-trusted')
     return {
       title,
       body:
-        `node9 was added to ${row.label}. Open ${row.label} and trust node9's hooks: ` +
+        `${did}. Open ${row.label} and trust node9's hooks: ` +
         `until then node9 does not run there.`,
     };
   return {
     title,
-    body: `node9 was added to ${row.label} and does not run there yet. Run: node9 doctor`,
+    body: `${did} and does not run there yet. Run: node9 doctor`,
   };
 }
 
-/** A config file does not parse, so node9 changed nothing. */
+/**
+ * A config file does not parse, so node9 changed nothing. `restoring`: it was
+ * about to put its lost hooks back, where the default is a first add.
+ */
 export function autoWireLeftAloneNotification(
   row: { label: string },
   file: string,
   format: string,
-  home: string
+  home: string,
+  restoring = false
 ): { title: string; body: string } {
   const shown = file.startsWith(home + path.sep) ? `~${file.slice(home.length)}` : file;
   return {
-    title: `⚠️ node9: could not add itself to ${row.label}`,
+    title: restoring
+      ? `⚠️ node9: could not put its hooks back on ${row.label}`
+      : `⚠️ node9: could not add itself to ${row.label}`,
     body:
       `${shown} could not be read as ${format}, so node9 left ${row.label} as it is. ` +
-      `Fix the file and node9 adds itself on its next check.`,
+      `Fix the file and node9 ${restoring ? 'puts its hooks back' : 'adds itself'} on its next check.`,
   };
 }

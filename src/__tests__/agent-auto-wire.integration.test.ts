@@ -542,8 +542,14 @@ describe('hook-heal with agentAutoWire: node9 adds itself to a new agent', () =>
       ],
     ]);
 
-    // The next pass does not call this "hooks an update removed".
-    await runHookHeal(home, { cliScript: CLI });
+    // The next pass does not call this "hooks an update removed", and does not
+    // run the setup a second time to "put them back": one attempt per agent.
+    expect(attempts().cursor.outcome).toBe('mcp-only');
+    const mark = path.join(home, 'ran-again');
+    const tripwire = fakeCli(`require('fs').writeFileSync(${JSON.stringify(mark)}, '1');`);
+    await runHookHeal(home, { cliScript: tripwire });
+    expect(fs.existsSync(mark)).toBe(false);
+    expect(fs.existsSync(node9File('agent-hook-readds.json'))).toBe(false);
     expect(notifications()).toHaveLength(1);
   });
 

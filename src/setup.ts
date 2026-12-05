@@ -45,7 +45,7 @@ import { codexTrustInstruction } from './codex-trust';
 import { establishCodexTrust } from './codex-app-server';
 import * as yaml from 'yaml';
 import { seedMcpPinsIfMissing } from './mcp-pin';
-import { recordHookBaseline, clearUnwiredMarks } from './daemon/hook-baseline';
+import { recordHookBaseline, clearUnwiredMarks, forgetHookReadds } from './daemon/hook-baseline';
 import { renderOpencodeShim } from './setup-opencode-shim';
 import { renderPiShim } from './setup-pi-shim';
 import { atomicWriteSync } from './utils/atomic-write';
@@ -53,6 +53,7 @@ import {
   backupBeforeUnattendedWrite,
   ConfigLeftAloneError,
   isUnattended,
+  isUnattendedRestore,
   readConfigToChange,
   refuseUnparseableInUnattended,
   UNATTENDED_BACKUP_SUFFIX,
@@ -69,6 +70,8 @@ export function isNonInteractive(): boolean {
   return process.env.NODE9_NONINTERACTIVE === '1';
 }
 async function confirm(opts: { message: string; default?: boolean }): Promise<boolean> {
+  // The daemon putting lost hooks back: nothing of the user's own is changed.
+  if (isUnattendedRestore()) return false;
   if (isNonInteractive()) return opts.default ?? false;
   return rawConfirm(opts);
 }
@@ -139,6 +142,11 @@ export async function setupAgent(agent: string): Promise<void> {
   recordHookBaseline(agent, Date.now());
   // Wired now: no longer "removed by the user" or "installed and never wired".
   clearUnwiredMarks(agent);
+  // A person ran this setup (init, heal): the daemon's count of its own re-adds
+  // of this agent's hooks starts over. An agent that shares its hooks file with
+  // this one keeps its own record until it is set up too; init and heal go over
+  // both.
+  if (!isUnattended()) forgetHookReadds(agent);
   moveMcpEntriesToLauncher();
 }
 

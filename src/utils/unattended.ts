@@ -20,6 +20,15 @@ export function isUnattended(): boolean {
   return process.env.NODE9_UNATTENDED === '1';
 }
 
+/**
+ * The unattended run that only puts node9's own hooks back on an agent that
+ * lost them (phase 4c). It changes none of the user's own entries: every
+ * question setup would ask a person ("Wrap these MCP servers?") is answered no.
+ */
+export function isUnattendedRestore(): boolean {
+  return isUnattended() && process.env.NODE9_UNATTENDED_RESTORE === '1';
+}
+
 export const UNATTENDED_BACKUP_SUFFIX = '.node9-auto-bak';
 
 /**

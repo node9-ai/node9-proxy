@@ -29,12 +29,14 @@ import {
   teardownHermes,
   moveMcpEntriesToLauncher,
   runSetupCommand,
+  isUnattended,
   type AgentName,
 } from '../../setup';
-import { getAgentWiring } from '../../agent-wiring';
+import { getAgentWiring, hooksFileGroup } from '../../agent-wiring';
 import {
   clearUnwiredMarks,
   forgetHookBaseline,
+  forgetHookReadds,
   recordDeclined,
   recordHookBaseline,
 } from '../../daemon/hook-baseline';
@@ -182,6 +184,11 @@ export function registerAgentsCommand(program: Command): void {
       if (getAgentWiring().find((a) => a.id === name)?.isProtected) {
         recordHookBaseline(name, Date.now());
         clearUnwiredMarks(name);
+        // A person added node9: the daemon's count of the times it put the
+        // hooks back by itself starts over. Not when the daemon is the one
+        // running this (it is counting exactly these runs).
+        // An agent that loads the same hooks file shares the count.
+        if (!isUnattended()) for (const id of hooksFileGroup(name)) forgetHookReadds(id);
       }
     });
 
