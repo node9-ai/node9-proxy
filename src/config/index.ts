@@ -279,6 +279,11 @@ export interface Config {
       enabled: boolean;
       spotlight: boolean;
       afterExposure: 'ask-once' | 'ask-every-time' | 'log-only';
+      /** node9Firewall#536: after a read of outside content, `carried` holds
+       *  a write to the agent's memory only when its text repeats words or
+       *  names a destination from the content read, or cannot be seen;
+       *  `always` holds every one (what Strict does whatever this says). */
+      memoryWrites: 'carried' | 'always';
       orgDomains: string[];
       roles: Record<string, Record<string, 'source' | 'action' | 'read'>>;
       /** fw#318 2b: destinations the workspace trusts ('email:x@y', 'host:h',
@@ -635,6 +640,7 @@ export const DEFAULT_CONFIG: Config = {
       enabled: true,
       spotlight: true,
       afterExposure: 'ask-once',
+      memoryWrites: 'carried',
       orgDomains: [],
       roles: {},
       trustedRecipients: [],
@@ -2448,6 +2454,13 @@ function applyUntrustedContent(
     !(isProject && AFTER_RANK[uc.afterExposure] < AFTER_RANK[cur.afterExposure])
   )
     cur.afterExposure = uc.afterExposure;
+  // A repository's config may ask for every memory write to be held, never
+  // for fewer than the user's own setting holds.
+  if (
+    (uc.memoryWrites === 'carried' || uc.memoryWrites === 'always') &&
+    !(isProject && uc.memoryWrites === 'carried')
+  )
+    cur.memoryWrites = uc.memoryWrites;
   if (Array.isArray(uc.orgDomains) && !isProject) {
     const domains = uc.orgDomains
       .filter((d): d is string => typeof d === 'string')

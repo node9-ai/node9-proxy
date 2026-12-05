@@ -9,6 +9,19 @@
 // is acceptable for "this session just read something". Refreshed on every
 // read; the daemon never sees a session end, so the TTL is the only clock.
 // Design: docs/roadmap/active/untrusted-content-proxy-code-design.md, 4.1.
+//
+// A record also keeps fingerprints of what was read and of what the user
+// typed (exposure/fingerprint.ts), so a write to the agent's memory is held
+// only when its text repeats a run of the content read (node9Firewall#536).
+// Fingerprints only, in memory only: never the text, never on disk, never in
+// the audit log, never shipped.
+
+import {
+  SessionFingerprints,
+  newFingerprintKey,
+  type CarriedAnswer,
+  type FingerprintKey,
+} from '../exposure/fingerprint';
 
 export interface ExposureSource {
   /** The tool as the hook saw it: 'WebFetch', 'mcp__gmail__get_message', 'Bash'. */
@@ -43,6 +56,16 @@ export interface SessionExposureRecord {
   expiresAt: number;
 }
 
+/** The text of a read or a prompt, as its hook saw it. */
+export interface SeenText {
+  text: string;
+  /** The hook shortened it (its scan bound): the rest was never compared. */
+  cut?: boolean;
+  /** The destinations the hook's own scan of this text found, when it sent
+   *  them: used in place of a second scan. Absent: the text is scanned here. */
+  destinations?: readonly string[];
+}
+
 interface Entry {
   sessionId: string;
   sources: ExposureSource[];
@@ -50,6 +73,12 @@ interface Entry {
   userMentioned: Set<string>;
   approved: Set<string>;
   ownRepos?: string[];
+  /** What was read and typed, as fingerprints; made at the first text. */
+  prints?: SessionFingerprints;
+  /** A read arrived with no text (an older hook): nothing to compare it with. */
+  unseenRead?: boolean;
+  /** The fingerprints were dropped to keep the daemon's memory bounded. */
+  printsDropped?: boolean;
   createdAt: number;
   expiresAt: number;
 }
@@ -62,6 +91,9 @@ export const MAX_VALUES = 200;
 /** Sessions kept at once; the oldest record goes when a new one would exceed it. */
 export const MAX_SESSIONS = 1000;
 const MAX_SESSION_ID = 256;
+/** Bytes all sessions' fingerprints may hold; past it the largest are dropped
+ *  and their sessions ask about memory writes as they did before the rule. */
+export const MAX_FINGERPRINT_BYTES = 96 * 1024 * 1024;
 
 function addCapped(set: Set<string>, values: readonly string[], cap: number): void {
   for (const v of values) {
@@ -72,6 +104,36 @@ function addCapped(set: Set<string>, values: readonly string[], cap: number): vo
 
 export class SessionExposureStore {
   private records = new Map<string, Entry>();
+  // Lives and dies with this process: a filter cannot be tested against
+  // guessed text by anything that does not hold it.
+  private readonly key: FingerprintKey = newFingerprintKey();
+  private readonly maxFingerprintBytes: number;
+
+  constructor(opts: { maxFingerprintBytes?: number } = {}) {
+    this.maxFingerprintBytes = opts.maxFingerprintBytes ?? MAX_FINGERPRINT_BYTES;
+  }
+
+  private prints(e: Entry): SessionFingerprints | null {
+    if (e.printsDropped) return null;
+    e.prints ??= new SessionFingerprints(this.key);
+    return e.prints;
+  }
+
+  /** Keep the fingerprints of all sessions under the bound: the largest go
+   *  first, and a session without them is asked as before this rule. */
+  private trimFingerprints(): void {
+    let total = 0;
+    for (const e of this.records.values()) total += e.prints?.bytes ?? 0;
+    while (total > this.maxFingerprintBytes) {
+      let largest: Entry | null = null;
+      for (const e of this.records.values())
+        if (e.prints && (!largest || e.prints.bytes > largest.prints!.bytes)) largest = e;
+      if (!largest) return;
+      total -= largest.prints!.bytes;
+      largest.prints = undefined;
+      largest.printsDropped = true;
+    }
+  }
 
   private live(sessionId: string): Entry | null {
     if (!sessionId) return null;
@@ -116,11 +178,19 @@ export class SessionExposureStore {
     sessionId: string,
     source: ExposureSource,
     destinations: readonly string[] = [],
-    ttlMs = SESSION_EXPOSURE_TTL_MS
+    ttlMs = SESSION_EXPOSURE_TTL_MS,
+    seen?: SeenText
   ): boolean {
     if (!sessionId || sessionId.length > MAX_SESSION_ID) return false;
     const e = this.ensure(sessionId, ttlMs);
     const first = e.sources.length === 0;
+    // The text of the read, as fingerprints. A read that comes with none
+    // (an older hook) leaves the session with something nobody compared.
+    if (seen === undefined) e.unseenRead = true;
+    else {
+      this.prints(e)?.noteRead(seen.text, seen.cut === true, seen.destinations);
+      this.trimFingerprints();
+    }
     e.sources.push({
       tool: source.tool,
       server: source.server,
@@ -155,11 +225,32 @@ export class SessionExposureStore {
   mention(
     sessionId: string,
     destinations: readonly string[],
-    ttlMs = SESSION_EXPOSURE_TTL_MS
+    ttlMs = SESSION_EXPOSURE_TTL_MS,
+    prompt?: string
   ): void {
-    if (!sessionId || sessionId.length > MAX_SESSION_ID || destinations.length === 0) return;
+    if (!sessionId || sessionId.length > MAX_SESSION_ID) return;
+    if (destinations.length === 0 && !prompt) return;
     const e = this.ensure(sessionId, ttlMs);
     addCapped(e.userMentioned, destinations, MAX_VALUES);
+    // The user's own words: a run they typed is not carried from a read.
+    if (prompt) {
+      this.prints(e)?.notePrompt(prompt);
+      this.trimFingerprints();
+    }
+  }
+
+  /**
+   * Does `text`, about to be written to the agent's memory, repeat a run of
+   * what the session read? Null when the session read nothing. `complete` is
+   * false when the answer cannot say "nothing carried": the caller asks then.
+   */
+  carried(sessionId: string, text: string): CarriedAnswer | null {
+    const e = this.live(sessionId);
+    if (!e || e.sources.length === 0) return null;
+    if (!e.prints || e.printsDropped)
+      return { complete: false, runs: [], repos: [], destinations: [] };
+    const answer = e.prints.carried(text);
+    return e.unseenRead ? { ...answer, complete: false } : answer;
   }
 
   /** An approval cleared these '<tool>|<destination>' keys (ask-once). */

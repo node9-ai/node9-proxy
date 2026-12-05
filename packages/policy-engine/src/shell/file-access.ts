@@ -428,6 +428,65 @@ export function sedSubstitutions(script: string): string[] | null {
   return out.length > 0 ? out : null;
 }
 
+/** `text`, and beside it the same text with its backslash escapes decoded when that differs. */
+function withEscapesDecoded(text: string): string {
+  if (!text.includes('\\')) return text;
+  const decoded = decodeAnsiC(text);
+  return decoded === text ? text : `${text}\n${decoded}`;
+}
+
+/**
+ * The replacement texts of a sed script made only of substitutions, read one
+ * command at a time, so a `;` or a newline inside a pattern or a replacement
+ * does not end the command (`s/a/b; c/`). Null when the script holds anything
+ * else: a command that reads, writes or runs something (`r`, `w`, `e`), the
+ * `w` and `e` flags, a text command (`a`, `i`, `c`), a block. For the
+ * `literal` text of an in-place edit (node9Firewall#536); `sedSubstitutions`
+ * above keeps its own reading for the checks that use `edits`.
+ */
+export function sedLiteralEdits(script: string): string[] | null {
+  const out: string[] = [];
+  const address = /^(?:\d+|\$|\/(?:\\.|[^\\/\n])*\/)(?:,(?:\d+|\$|\/(?:\\.|[^\\/\n])*\/))?/;
+  let i = 0;
+  const skip = (): void => {
+    while (i < script.length && /[\s;]/.test(script[i])) i++;
+  };
+  for (skip(); i < script.length; skip()) {
+    const m = address.exec(script.slice(i));
+    if (m) i += m[0].length;
+    while (script[i] === ' ' || script[i] === '\t') i++;
+    if (script[i] !== 's') return null;
+    const delimiter = script[i + 1];
+    if (delimiter === undefined || /[\\\n\sA-Za-z0-9]/.test(delimiter)) return null;
+    i += 2;
+    const parts: string[] = [];
+    let cur = '';
+    for (; i < script.length && parts.length < 2; i++) {
+      const ch = script[i];
+      if (ch === '\\' && i + 1 < script.length) {
+        cur += ch + script[++i];
+        continue;
+      }
+      if (ch === delimiter) {
+        parts.push(cur);
+        cur = '';
+        continue;
+      }
+      cur += ch;
+    }
+    if (parts.length < 2) return null;
+    // A replacement that builds characters from numbers (GNU `\x41`, `\o101`,
+    // `\d065`, `\cA`) is not the text it spells.
+    if (/\\[xodc]/.test(parts[1])) return null;
+    const flags = /^[gpiImM0-9]*/.exec(script.slice(i))![0];
+    i += flags.length;
+    while (script[i] === ' ' || script[i] === '\t') i++;
+    if (i < script.length && script[i] !== ';' && script[i] !== '\n') return null;
+    out.push(parts[1].replace(/\\n/g, '\n').replace(/\\(.)/g, '$1'));
+  }
+  return out.length > 0 ? out : null;
+}
+
 /** What a walk could not finish: set when a nested payload was left unread
  *  because the payload budget or the nesting bound ran out. A caller that
  *  gates on the result must not read that as "nothing found". */
@@ -689,8 +748,13 @@ export function collectShellFileAccesses(
         } else files.push(token);
       }
       const edits = inplace && !scriptUnknown ? sedSubstitutions(scriptParts.join('\n')) : null;
+      const whole =
+        inplace && !scriptUnknown && !args.some((w) => !w || w.dynamic)
+          ? sedLiteralEdits(scriptParts.join('\n'))
+          : null;
+      const literal = whole ? { literal: whole.join('\n') } : {};
       for (const file of files)
-        add(inplace ? 'write' : 'read', file, state, edits ? { edits } : {});
+        add(inplace ? 'write' : 'read', file, state, { ...(edits ? { edits } : {}), ...literal });
       return;
     }
     if (FS_READ_TOOLS.has(name) && name !== 'dd') {
@@ -878,6 +942,9 @@ export function collectShellFileAccesses(
           recursive: remove && strings.some((s) => /^-[^-]*[rR]/.test(s) || s === '--recursive'),
           ...(append ? { append: true } : {}),
           ...(teed !== null ? { text: teed } : {}),
+          ...(name === 'tee' && currentStdin !== null && !args.some((w) => !w || w.dynamic)
+            ? { literal: currentStdin }
+            : {}),
         });
       }
       return;
@@ -1434,14 +1501,22 @@ export function collectShellFileAccesses(
       substitutions(redir.Word, state, depth);
       for (const word of wordValues(redir.Word, state)) {
         if (ops().WRITES.has(redir.Op)) {
-          if (ops().APPENDS.has(redir.Op)) add('write', word, state, { append: true });
-          else {
-            // Only stdout carries the produced text; `2> hook` truncates the
-            // file with stderr, whatever the command prints.
-            const stdout = redir.N == null || redir.N.Value === '1';
-            if (stdout && produced === undefined) produced = producedText(stmt);
-            add('write', word, state, stdout && produced ? { text: produced } : {});
-          }
+          // Only stdout carries the produced text; `2> hook` truncates the
+          // file with stderr, whatever the command prints.
+          const stdout = redir.N == null || redir.N.Value === '1';
+          if (stdout && produced === undefined) produced = producedText(stmt);
+          // `literal`: all this redirect adds to the file, append or not.
+          // `printf` and `echo -e` decode backslash escapes (`\x69`, `\151`):
+          // both readings are given, so the text compared is also the text
+          // that lands in the file.
+          const literal =
+            stdout && typeof produced === 'string' ? { literal: withEscapesDecoded(produced) } : {};
+          if (ops().APPENDS.has(redir.Op)) add('write', word, state, { append: true, ...literal });
+          else
+            add('write', word, state, {
+              ...(stdout && produced ? { text: produced } : {}),
+              ...literal,
+            });
         }
         if (ops().READS.has(redir.Op)) add('read', word, state, sends ? { upload: true } : {});
         if (redir.Op === ops().DUP_OUT && word.value && !/^\d+$/.test(word.value))

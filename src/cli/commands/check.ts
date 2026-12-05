@@ -11,6 +11,7 @@ import { authorizeHeadless } from '../../auth/orchestrator';
 import { checkPause } from '../../auth/state';
 import { maybeSendDailyActive } from '../../telemetry-switch';
 import { isDaemonRunning, notifyUserMentions } from '../../auth/daemon';
+import { typedByUser } from '../../exposure/fingerprint';
 import {
   beginAnalysisBudget,
   endAnalysisBudget,
@@ -1136,7 +1137,15 @@ export function registerCheckCommand(program: Command): void {
                     ? payload.cwd
                     : undefined;
                 if (sid && getConfig(promptCwd).policy.untrustedContent?.enabled) {
-                  await notifyUserMentions(sid, extractContentDestinations(prompt));
+                  // The prompt's own words too (node9Firewall#536): a run the
+                  // user typed is theirs, not carried from what was read.
+                  // Not what the agent host wrote into the prompt (a
+                  // background agent's report): that is left out.
+                  await notifyUserMentions(
+                    sid,
+                    extractContentDestinations(prompt),
+                    typedByUser(prompt)
+                  );
                 }
               } catch {
                 /* never block the prompt on this */

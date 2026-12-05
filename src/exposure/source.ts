@@ -26,6 +26,14 @@ export interface ExposureSourceRead {
   /** What was read ('web page', 'issue'), when the tool name does not say. */
   word?: string;
   destinations: string[];
+  /**
+   * The text read, as the caller scanned it. The daemon fingerprints it and
+   * drops it, so a later write to the agent's memory can be compared with
+   * what was read (node9Firewall#536). `cut`: the caller's scan bound left
+   * part of the result out. It is never written to the audit row.
+   */
+  text?: string;
+  cut?: boolean;
   agent?: string;
   agentToolName?: string;
   mcpServer?: string;
@@ -78,7 +86,8 @@ export async function recordExposureSource(read: ExposureSourceRead): Promise<st
       ...(read.word ? { word: read.word } : {}),
       ...(eid ? { eid } : {}),
     },
-    read.destinations
+    read.destinations,
+    read.text !== undefined ? { text: read.text, cut: read.cut === true } : undefined
   );
   // The one directory listing of the session: only at its first read.
   if (first && read.folders) {

@@ -234,6 +234,7 @@ export const ConfigFileSchema = z
             enabled: z.boolean().optional(),
             spotlight: z.boolean().optional(),
             afterExposure: z.enum(['ask-once', 'ask-every-time', 'log-only']).optional(),
+            memoryWrites: z.enum(['carried', 'always']).optional(),
             orgDomains: z.array(z.string()).optional(),
             roles: z
               .record(z.string(), z.record(z.string(), z.enum(['source', 'action', 'read'])))

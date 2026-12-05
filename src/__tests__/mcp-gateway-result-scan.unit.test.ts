@@ -158,7 +158,37 @@ describe('scanToolResult — unchanged contract', () => {
   it('returns the input line byte-for-byte when nothing fires', () => {
     const line = '{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"hi"}]}}';
     const s = scanToolResult(line, JSON.parse(line), 't', ON);
-    expect(s).toEqual({ line, changed: false, secrets: [], injection: null, destinations: [] });
+    expect(s).toEqual({
+      line,
+      changed: false,
+      secrets: [],
+      injection: null,
+      destinations: [],
+      // node9Firewall#536: the text read, for the session's fingerprints.
+      text: 'hi',
+      textCut: false,
+    });
+  });
+  it('hands back the text it scanned, and says when part of the result is not in it', () => {
+    const both = {
+      jsonrpc: '2.0',
+      id: 1,
+      result: {
+        content: [
+          { type: 'text', text: 'first part' },
+          { type: 'image', data: 'x' },
+          { type: 'text', text: 'second part' },
+        ],
+        structuredContent: { note: 'structured part' },
+      },
+    };
+    const on = scanToolResult(JSON.stringify(both), both, 't', ON);
+    expect(on.text).toBe('first part\nsecond part\n{"note":"structured part"}');
+    expect(on.textCut).toBe(false);
+    // With the DLP off the structured part is not read: the caller is told.
+    const off = scanToolResult(JSON.stringify(both), both, 't', { ...ON, dlpEnabled: false });
+    expect(off.text).toBe('first part\nsecond part');
+    expect(off.textCut).toBe(true);
   });
   it('ignores responses that are not tool results (tools/list, errors, empty)', () => {
     for (const parsed of [

@@ -18,6 +18,7 @@ const POLICY = {
   enabled: true,
   spotlight: true,
   afterExposure: 'ask-once' as const,
+  memoryWrites: 'carried' as const,
   orgDomains: [] as string[],
   roles: {} as Record<string, Record<string, 'source' | 'action' | 'read'>>,
   trustedRecipients: [] as string[],

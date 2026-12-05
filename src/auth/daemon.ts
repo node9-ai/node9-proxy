@@ -612,6 +612,7 @@ export async function notifyTaintPropagate(
 export type { TaintRecord } from '../daemon/taint-store.js';
 import type { TaintRecord, SessionTaintRecord } from '../daemon/taint-store.js';
 import type { SessionExposureRecord } from '../daemon/exposure-store.js';
+import type { CarriedAnswer } from '../exposure/fingerprint.js';
 
 export interface SessionTaintCheckResult {
   tainted: boolean;
@@ -838,7 +839,17 @@ export interface SessionExposureCheckResult {
   exposed: boolean;
   record?: SessionExposureRecord;
   daemonUnavailable?: boolean;
+  /**
+   * For a check that sent the text of a memory write: what of it the session
+   * read (node9Firewall#536). Absent when the daemon is older than the rule
+   * or the text was not sent; the write is then held as before the rule.
+   */
+  carried?: CarriedAnswer;
 }
+
+/** Characters of a read sent to be fingerprinted; a longer one is cut and
+ *  the session is partial (about 50,000 words: fingerprint.ts). */
+export const MAX_SEEN_TEXT_CHARS = 400_000;
 
 function exposureHeaders(): Record<string, string> {
   return {
@@ -866,18 +877,31 @@ async function exposurePost(route: string, body: unknown, timeoutMs: number): Pr
 export async function notifySessionExposure(
   sessionId: string,
   source: { tool: string; server?: string; word?: string; eid?: string },
-  destinations: readonly string[]
+  destinations: readonly string[],
+  /** The text read, for the daemon to fingerprint (never kept as text). */
+  seen?: { text: string; cut?: boolean }
 ): Promise<boolean> {
   const forecast = forecastRun();
   if (forecast) {
-    forecast.session.noteOutsideContent({ ...source, at: forecast.now }, [...destinations]);
+    forecast.session.noteOutsideContent(
+      { ...source, at: forecast.now },
+      [...destinations],
+      undefined,
+      seen
+    );
     return false;
   }
   if (!sessionId || !isDaemonRunning()) return false;
+  const text =
+    seen === undefined
+      ? {}
+      : seen.text.length > MAX_SEEN_TEXT_CHARS
+        ? { text: seen.text.slice(0, MAX_SEEN_TEXT_CHARS), cut: true }
+        : { text: seen.text, ...(seen.cut ? { cut: true } : {}) };
   try {
     const res = (await exposurePost(
       '/session-exposure',
-      { sessionId, source, destinations },
+      { sessionId, source, destinations, ...text },
       1000
     )) as { first?: unknown };
     return res?.first === true;
@@ -907,7 +931,9 @@ export async function notifyOwnRepos(sessionId: string, repos: readonly string[]
 /** The user named these destinations in a prompt. */
 export async function notifyUserMentions(
   sessionId: string,
-  destinations: readonly string[]
+  destinations: readonly string[],
+  /** The prompt itself: its runs of words are the user's own (fingerprints only). */
+  prompt?: string
 ): Promise<void> {
   const forecast = forecastRun();
   if (forecast) {
@@ -915,11 +941,20 @@ export async function notifyUserMentions(
       for (const d of destinations)
         if (!forecast.session.exposure.userMentioned.includes(d))
           forecast.session.exposure.userMentioned.push(d);
+    if (prompt) forecast.session.notePrompt(prompt);
     return;
   }
-  if (!sessionId || destinations.length === 0 || !isDaemonRunning()) return;
+  if (!sessionId || (destinations.length === 0 && !prompt) || !isDaemonRunning()) return;
   try {
-    await exposurePost('/session-exposure/user-mentioned', { sessionId, destinations }, 1000);
+    await exposurePost(
+      '/session-exposure/user-mentioned',
+      {
+        sessionId,
+        destinations,
+        ...(prompt ? { text: prompt.slice(0, MAX_SEEN_TEXT_CHARS) } : {}),
+      },
+      1000
+    );
   } catch {
     // Best-effort.
   }
@@ -928,18 +963,28 @@ export async function notifyUserMentions(
 /** Fail-open: a daemon blip returns { exposed: false }. No daemon at all says
  *  so (daemonUnavailable), so the gate can record it and Strict can hold
  *  (node9Firewall#445 follow-up). */
-export async function checkSessionExposure(sessionId: string): Promise<SessionExposureCheckResult> {
+export async function checkSessionExposure(
+  sessionId: string,
+  /** The text of a memory write, to be compared with what the session read. */
+  written?: string
+): Promise<SessionExposureCheckResult> {
   const forecast = forecastRun();
   if (forecast) {
     const record = forecast.session.checkExposure(forecast.now);
-    return record ? { exposed: true, record } : { exposed: false };
+    if (!record) return { exposed: false };
+    const carried = written !== undefined ? forecast.session.carried(written) : undefined;
+    return { exposed: true, record, ...(carried ? { carried } : {}) };
   }
   if (!sessionId) return { exposed: false };
   if (!isDaemonRunning()) return { exposed: false, daemonUnavailable: true };
   try {
     return (await exposurePost(
       '/session-exposure/check',
-      { sessionId },
+      // A text too long to send whole is not sent: no answer, held as before.
+      {
+        sessionId,
+        ...(written !== undefined && written.length <= MAX_SEEN_TEXT_CHARS ? { written } : {}),
+      },
       2000
     )) as SessionExposureCheckResult;
   } catch {

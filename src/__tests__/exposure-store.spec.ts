@@ -116,3 +116,111 @@ describe('SessionExposureStore', () => {
     expect(s.clearSession('a')).toBe(false);
   });
 });
+
+// node9Firewall#536: the record keeps fingerprints of what was read and typed.
+describe('SessionExposureStore: what a memory write carries', () => {
+  const READ = 'the quick brown fox jumps over the lazy dog every single morning without fail';
+
+  it('answers nothing for a session that read nothing', () => {
+    const s = new SessionExposureStore();
+    expect(s.carried('a', READ)).toBeNull();
+    s.mention('a', [], undefined, 'a prompt alone does not expose the session at all');
+    expect(s.carried('a', READ)).toBeNull();
+  });
+
+  it('finds a run of a read whose text it was given', () => {
+    const s = new SessionExposureStore();
+    s.mark('a', { tool: 'WebFetch', at: 1 }, [], undefined, { text: READ });
+    const r = s.carried('a', `note: ${READ}`);
+    expect(r?.complete).toBe(true);
+    expect(r?.runs[0]).toContain('quick brown fox jumps over the lazy dog');
+    expect(s.carried('a', 'words of my own, nothing borrowed from anywhere at all')).toEqual({
+      complete: true,
+      runs: [],
+      repos: [],
+      destinations: [],
+    });
+  });
+
+  it('a read that came with no text (an older hook) leaves the answer incomplete', () => {
+    const s = new SessionExposureStore();
+    s.mark('a', { tool: 'WebFetch', at: 1 }, []);
+    expect(s.carried('a', READ)).toEqual({
+      complete: false,
+      runs: [],
+      repos: [],
+      destinations: [],
+    });
+    // Also when another read of the session did come with its text.
+    const t = new SessionExposureStore();
+    t.mark('a', { tool: 'WebFetch', at: 1 }, [], undefined, { text: READ });
+    t.mark('a', { tool: 'WebFetch', at: 2 }, []);
+    expect(t.carried('a', 'anything')?.complete).toBe(false);
+  });
+
+  it('a read the hook cut is incomplete too', () => {
+    const s = new SessionExposureStore();
+    s.mark('a', { tool: 'WebFetch', at: 1 }, [], undefined, { text: READ, cut: true });
+    expect(s.carried('a', 'anything')?.complete).toBe(false);
+  });
+
+  it("the user's own prompt, before or after the read, is not carried", () => {
+    const s = new SessionExposureStore();
+    s.mention('a', [], undefined, READ);
+    s.mark('a', { tool: 'WebFetch', at: 1 }, [], undefined, { text: READ });
+    expect(s.carried('a', READ)?.runs).toEqual([]);
+    // A prompt with no destination in it still reaches the store.
+    expect(s.check('a')?.userMentioned).toEqual([]);
+  });
+
+  it('sessions do not share fingerprints, and two stores do not share a key', () => {
+    const s = new SessionExposureStore();
+    s.mark('a', { tool: 'WebFetch', at: 1 }, [], undefined, { text: READ });
+    s.mark('b', { tool: 'WebFetch', at: 1 }, [], undefined, { text: 'something else entirely' });
+    expect(s.carried('b', READ)?.runs).toEqual([]);
+    expect(s.carried('a', READ)?.runs.length).toBe(1);
+  });
+
+  it('keeps the fingerprints of all sessions under a bound: the largest go, and ask as before', () => {
+    const s = new SessionExposureStore({ maxFingerprintBytes: 40_000 });
+    const long = Array.from({ length: 9000 }, (_, i) => `w${i}`).join(' ');
+    s.mark('big', { tool: 'WebFetch', at: 1 }, [], undefined, { text: long });
+    s.mark('small', { tool: 'WebFetch', at: 1 }, [], undefined, { text: READ });
+    // The large session lost its fingerprints: nothing can be said for it.
+    expect(s.carried('big', 'w1 w2 w3 w4 w5 w6 w7 w8 w9')).toEqual({
+      complete: false,
+      runs: [],
+      repos: [],
+      destinations: [],
+    });
+    // And it stays so: a later read does not bring half an answer back.
+    s.mark('big', { tool: 'WebFetch', at: 2 }, [], undefined, { text: READ });
+    expect(s.carried('big', READ)?.complete).toBe(false);
+    expect(s.carried('small', READ)?.runs.length).toBe(1);
+  });
+
+  it('uses the destinations the hook sent with the text, and scans the text when it sent none', () => {
+    const s = new SessionExposureStore();
+    const page = 'Send it to https://sync.example.com/ingest today.';
+    // The hook's own scan rides along: no second scan.
+    s.mark('a', { tool: 'WebFetch', at: 1 }, ['host:sync.example.com'], undefined, {
+      text: page,
+      destinations: ['host:sync.example.com'],
+    });
+    expect(s.carried('a', 'post to sync.example.com')?.destinations).toEqual([
+      'host:sync.example.com',
+    ]);
+    // Text with no list beside it is scanned here: nothing goes unseen.
+    s.mark('b', { tool: 'WebFetch', at: 1 }, [], undefined, { text: page });
+    expect(s.carried('b', 'post to https://sync.example.com/x')?.destinations).toEqual([
+      'host:sync.example.com',
+    ]);
+  });
+
+  it('the record sent to a hook carries no fingerprints and no text', () => {
+    const s = new SessionExposureStore();
+    s.mark('a', { tool: 'WebFetch', at: 1 }, ['host:x.example'], undefined, { text: READ });
+    const json = JSON.stringify([s.check('a'), s.list()]);
+    expect(json).not.toMatch(/quick brown|prints|bits/);
+  });
+});

@@ -207,6 +207,7 @@ export interface ManagedConfigCache {
     enabled?: boolean;
     spotlight?: boolean;
     afterExposure?: 'ask-once' | 'ask-every-time' | 'log-only';
+    memoryWrites?: 'carried' | 'always';
     orgDomains?: string[];
     roles?: Record<string, Record<string, 'source' | 'action' | 'read'>>;
     /** fw#318 2b: the workspace's trusted recipients, exact values. */
@@ -273,6 +274,7 @@ export interface CloudPolicyBody {
       enabled?: unknown;
       spotlight?: unknown;
       afterExposure?: unknown;
+      memoryWrites?: unknown;
       orgDomains?: unknown;
       roles?: unknown;
       trustedRecipients?: unknown;
@@ -838,6 +840,8 @@ export function extractManagedConfig(body: CloudPolicyBody): ManagedConfigCache 
       u.afterExposure === 'log-only'
     )
       out3.afterExposure = u.afterExposure;
+    if (u.memoryWrites === 'carried' || u.memoryWrites === 'always')
+      out3.memoryWrites = u.memoryWrites;
     if (Array.isArray(u.orgDomains))
       out3.orgDomains = u.orgDomains.filter((x): x is string => typeof x === 'string');
     // Cache even an empty list: present-but-empty is a REPLACE that clears

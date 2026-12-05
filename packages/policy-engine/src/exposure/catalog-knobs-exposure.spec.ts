@@ -59,3 +59,17 @@ describe('commands.node9-disarm is settable like the other built-in rules', () =
     expect(configurableValues('commands.node9-disarm').length).toBeGreaterThan(0);
   });
 });
+
+// node9Firewall#536: whether a memory write is held for what it carries or always.
+describe('behavior.untrusted-content: memoryWrites is a tuning field', () => {
+  it('maps to the policy block and back', () => {
+    const p: Record<string, unknown> = {};
+    expect(
+      tuningToLegacyPolicy(p, { 'behavior.untrusted-content': { memoryWrites: 'always' } })
+    ).toEqual([]);
+    expect(p).toEqual({ untrustedContent: { memoryWrites: 'always' } });
+    expect(tuningFromLegacyPolicy(p)['behavior.untrusted-content']).toEqual({
+      memoryWrites: 'always',
+    });
+  });
+});

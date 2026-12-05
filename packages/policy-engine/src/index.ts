@@ -221,6 +221,7 @@ export {
   isRecordOnly,
   reviewsEveryInline,
   holdsSendsWithoutDaemon,
+  holdsEveryMemoryWrite,
   boostsHandoffAfterExposure,
   isBlockAll,
   levelCheckValue,
@@ -284,7 +285,15 @@ export {
   maskPersonalValue,
 } from './exposure/mask';
 export type { ShellExposure, ShellCall } from './exposure/shell';
-export { classifyShellExposure, classifyShellCalls, onlyTextWriters } from './exposure/shell';
+export {
+  classifyShellExposure,
+  classifyShellCalls,
+  onlyTextWriters,
+  shellCallHeads,
+  shellCallList,
+} from './exposure/shell';
+export type { ShellCallWords } from './exposure/shell';
+export { sedLiteralEdits } from './shell/file-access';
 export type {
   CallFacts,
   CallFactsOptions,

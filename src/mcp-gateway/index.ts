@@ -1031,6 +1031,8 @@ export async function runMcpGateway(
                 sessionId: gatewaySessionId,
                 ...(configName ? { server: configName } : {}),
                 destinations: scan.destinations,
+                text: scan.text,
+                cut: scan.textCut,
                 agent: exec.agent,
                 mcpServer: exec.mcpServer,
                 hashArgs: cfg.settings.auditHashArgs === true,

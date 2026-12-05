@@ -147,6 +147,16 @@ export interface FileAccess {
   /** An in-place edit made only of substitutions (`sed -i 's/a/b/'`): the
    *  replacement texts, judged as an edit tool's new text would be. */
   edits?: string[];
+  /**
+   * A shell write whose every character is text the command itself carries:
+   * a redirect of `echo`, `printf` or `cat` with a heredoc, `tee` fed a
+   * heredoc, `sed -i` made only of substitutions, with no variable or command
+   * substitution the walk could not resolve. Set for an append too (unlike
+   * `text`, which is what the file will hold): it is what this write adds.
+   * Absent when the write may carry anything else (a program's output, a
+   * copied file). node9Firewall#536, memory writes.
+   */
+  literal?: string;
   /** This basename-joined candidate applies only if this operand is a directory. */
   directoryTarget?: string;
   candidates?: string[];

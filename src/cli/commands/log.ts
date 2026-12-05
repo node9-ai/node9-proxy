@@ -743,6 +743,8 @@ export function registerLogCommand(program: Command): void {
                     server: splitMcpToolName(tool)?.server,
                     ...(shellA?.fetches ? { word: wordA } : {}),
                     destinations: extractContentDestinations(result),
+                    // Mode A reads the result whole: nothing is cut.
+                    text: result,
                     agent,
                     agentToolName: rawToolName,
                     hashArgs: config.settings.auditHashArgs === true,
@@ -881,6 +883,8 @@ export function registerLogCommand(program: Command): void {
                       ? { word: shellSourceWord(shellExposure.fetchKinds) }
                       : {}),
                     destinations: extractContentDestinations(toolOutput),
+                    text: toolOutput,
+                    cut: collected.truncated,
                     agent,
                     agentToolName: rawToolName,
                     hashArgs: config.settings.auditHashArgs === true,
