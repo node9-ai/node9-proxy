@@ -6,7 +6,7 @@ import fs from 'fs';
 import path from 'path';
 import os from 'os';
 import { DEFAULT_CONFIG, _resetConfigCache } from '../../config';
-import { setupAgent, detectAgents, node9Version } from '../../setup';
+import { setupAgents, detectAgents, node9Version } from '../../setup';
 import { getMachineId } from '../../machine-id';
 import { atomicWriteSync } from '../../utils/atomic-write';
 import { invalidConfig, isInteractive, isPromptCancellation, SetupError } from '../interactive';
@@ -87,18 +87,22 @@ export function ensureConfig(mode?: string, force = false): { firstInstall: bool
   return { firstInstall };
 }
 
-export async function wireDetectedAgents(): Promise<string[]> {
+/**
+ * Wire every agent found on the machine. `leftAlone` names each agent that was
+ * skipped because one of its config files could not be read (that file is not
+ * changed), with the reason.
+ */
+export async function wireDetectedAgents(): Promise<{ wired: string[]; leftAlone: string[] }> {
   const detected = detectAgents();
   const found = (Object.keys(detected) as Array<keyof typeof detected>).filter((k) => detected[k]);
   const previous = process.env.NODE9_NONINTERACTIVE;
   process.env.NODE9_NONINTERACTIVE = '1';
   try {
-    for (const agent of found) await setupAgent(agent);
+    return await setupAgents(found);
   } finally {
     if (previous === undefined) delete process.env.NODE9_NONINTERACTIVE;
     else process.env.NODE9_NONINTERACTIVE = previous;
   }
-  return found;
 }
 
 export function registerInitCommand(program: Command): void {

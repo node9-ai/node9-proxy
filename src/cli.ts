@@ -13,6 +13,7 @@ import {
 import {
   setupClaude,
   setupGemini,
+  runSetupCommand,
   setupAntigravity,
   setupCopilot,
   setupCursor,
@@ -218,6 +219,30 @@ program
     console.log('');
   });
 
+/**
+ * `node9 addto <target>` and `node9 setup <target>`: the one agent (or the HUD
+ * line) to set up. false: no such target. A config file that could not be read
+ * stops the setup, said in one line with exit code 1 (runSetupCommand).
+ */
+async function setupTarget(target: string): Promise<boolean> {
+  const targets: Record<string, () => Promise<void> | void> = {
+    gemini: setupGemini,
+    antigravity: setupAntigravity,
+    agy: setupAntigravity,
+    copilot: setupCopilot,
+    claude: setupClaude,
+    cursor: setupCursor,
+    codex: setupCodex,
+    windsurf: setupWindsurf,
+    vscode: setupVSCode,
+    hermes: setupHermes,
+    hud: setupHud,
+  };
+  if (!Object.hasOwn(targets, target)) return false;
+  await runSetupCommand(targets[target]);
+  return true;
+}
+
 // 2. ADDTO
 program
   .command('addto', { hidden: true })
@@ -231,16 +256,7 @@ program
     'The agent to protect: claude | antigravity | copilot | gemini | cursor | codex | windsurf | vscode | hud'
   )
   .action(async (target: string) => {
-    if (target === 'gemini') return await setupGemini();
-    if (target === 'antigravity' || target === 'agy') return await setupAntigravity();
-    if (target === 'copilot') return await setupCopilot();
-    if (target === 'claude') return await setupClaude();
-    if (target === 'cursor') return await setupCursor();
-    if (target === 'codex') return await setupCodex();
-    if (target === 'windsurf') return await setupWindsurf();
-    if (target === 'vscode') return await setupVSCode();
-    if (target === 'hermes') return setupHermes();
-    if (target === 'hud') return setupHud();
+    if (await setupTarget(target)) return;
     console.error(
       chalk.red(
         `Unknown target: "${target}". Supported: claude, antigravity, copilot, gemini, cursor, codex, windsurf, vscode, hermes, hud`
@@ -267,17 +283,7 @@ program
       await runSetupWizard({ version });
       return;
     }
-    const t = target.toLowerCase();
-    if (t === 'gemini') return await setupGemini();
-    if (t === 'antigravity' || t === 'agy') return await setupAntigravity();
-    if (t === 'copilot') return await setupCopilot();
-    if (t === 'claude') return await setupClaude();
-    if (t === 'cursor') return await setupCursor();
-    if (t === 'codex') return await setupCodex();
-    if (t === 'windsurf') return await setupWindsurf();
-    if (t === 'vscode') return await setupVSCode();
-    if (t === 'hermes') return setupHermes();
-    if (t === 'hud') return setupHud();
+    if (await setupTarget(target.toLowerCase())) return;
     console.error(
       chalk.red(
         `Unknown target: "${target}". Supported: claude, antigravity, copilot, gemini, cursor, codex, windsurf, vscode, hermes, hud`

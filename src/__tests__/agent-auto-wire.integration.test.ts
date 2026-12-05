@@ -622,7 +622,9 @@ describe('hook-heal with agentAutoWire: node9 adds itself to a new agent', () =>
     const result = cli(['agents', 'add', 'cursor'], { NODE9_UNATTENDED: '1' }, false);
 
     expect(result.status).not.toBe(0);
-    expect(result.stderr).toContain('does not parse, so it was left alone');
+    expect(result.stderr).toContain(
+      '~/.cursor/mcp.json could not be read as JSON, so node9 left it alone'
+    );
     expect(fs.readFileSync(cursorMcp(), 'utf-8')).toBe(broken);
   });
 

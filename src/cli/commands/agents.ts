@@ -28,6 +28,7 @@ import {
   teardownPi,
   teardownHermes,
   moveMcpEntriesToLauncher,
+  runSetupCommand,
   type AgentName,
 } from '../../setup';
 import { getAgentWiring } from '../../agent-wiring';
@@ -172,8 +173,9 @@ export function registerAgentsCommand(program: Command): void {
         console.error(chalk.red(`Unknown agent: "${agent}". Supported: ${AGENT_NAMES.join(', ')}`));
         process.exit(1);
       }
-      await fn();
-      moveMcpEntriesToLauncher();
+      // A config file that could not be read stops the setup and is said
+      // (exit code 1). What follows still runs: it reads what is on disk now.
+      if (await runSetupCommand(fn)) moveMcpEntriesToLauncher();
       // The same bookkeeping `node9 init` does (setupAgent), and only when the
       // agent really ended up wired: the daemon then reports its hooks if they
       // are lost, and stops treating it as removed or never wired.
