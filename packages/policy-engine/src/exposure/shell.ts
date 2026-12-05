@@ -1214,6 +1214,46 @@ export function onlyTextWriters(command: string): boolean {
   }
 }
 
+/** One call of a command: its program and its words (null: not literal). */
+export interface ShellCallWords {
+  head: string;
+  args: (string | null)[];
+}
+
+/**
+ * Every call in `command`: its program, lower case and without its folder
+ * (`/usr/bin/python3` is `python3`), wrappers removed (`sudo`, `env`,
+ * `timeout`), and its arguments. Null when the command does not parse or a
+ * call's program is not literal (`$CMD args`, `$(which x)`): then nobody can
+ * say what runs.
+ */
+export function shellCallList(command: string): ShellCallWords[] | null {
+  try {
+    const f = parseShared(command);
+    if (typeof f === 'symbol' || !f) return null;
+    const heads: ShellCallWords[] = [];
+    let ok = true;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    walk(f, (node: any) => {
+      if (!ok || !node) return false;
+      if (node.kind !== 'CallExpr') return true;
+      if ((node.Args || []).length === 0) return true;
+      const c = callWords(node);
+      if (!c) ok = false;
+      else heads.push({ head: c.head, args: c.args });
+      return true;
+    });
+    return ok ? heads : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The program of every call in `command` (shellCallList), or null. */
+export function shellCallHeads(command: string): string[] | null {
+  return shellCallList(command)?.map((c) => c.head) ?? null;
+}
+
 /** Classify a shell command as a source, a sink, both or neither. Never throws. */
 export function classifyShellExposure(command: string): ShellExposure {
   const out = fresh();

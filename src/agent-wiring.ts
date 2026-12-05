@@ -422,6 +422,17 @@ function shimIsCurrent(file: string, check: ((text: string) => boolean) | undefi
 }
 
 /**
+ * The agents that load the same hooks file as `agentId`, itself included and
+ * in registry order (Copilot CLI and VS Code both read
+ * ~/.copilot/hooks/node9.json). Writing that file for one writes it for all.
+ */
+export function hooksFileGroup(agentId: string, home: string = os.homedir()): string[] {
+  const file = AGENT_SPECS.find((s) => s.id === agentId)?.hookFile?.(home);
+  if (!file) return [agentId];
+  return AGENT_SPECS.filter((s) => s.hookFile?.(home) === file).map((s) => s.id);
+}
+
+/**
  * Resolve, for every agent in the registry, its install + hook + MCP wiring.
  * One `detectAgents()` call; pure (fs reads only). Deterministic given `home`.
  */

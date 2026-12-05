@@ -49,6 +49,7 @@ export interface LegacyPolicyKnobs {
     spotlight?: boolean;
     afterExposure?: string;
     orgDomains?: string[];
+    memoryWrites?: string;
   };
 }
 
@@ -127,6 +128,13 @@ export const TUNING_FIELDS: readonly TuningField[] = [
     checkId: 'behavior.untrusted-content',
     name: 'orgDomains',
     legacy: ['untrustedContent', 'orgDomains'],
+  },
+  // node9Firewall#536: `carried` holds a memory write only for what it
+  // carries from the content read; `always` holds every one.
+  {
+    checkId: 'behavior.untrusted-content',
+    name: 'memoryWrites',
+    legacy: ['untrustedContent', 'memoryWrites'],
   },
 ];
 

@@ -24,6 +24,7 @@ import { DEFAULT_CONFIG, getConfig } from '../../config';
 // shell-call COUNT only; the judgement reads the user's own configuration.
 const toolInspectionMap: ToolInspection = DEFAULT_CONFIG.policy.toolInspection;
 import { BUILTIN_SHIELDS, APP_SHIELD_NAMES, resolveShellInput } from '@node9/policy-engine';
+import { typedByUser } from '../../exposure/fingerprint';
 import { HistoryJudge, findingDedupKey, dlpDedupKey, type ScanPolicy } from './scan-judge';
 import { ScanCache, configHashOf, fileStamp, flushScanCaches } from './scan-cache';
 import { decodeProjectDirName } from '../../costSync';
@@ -170,6 +171,14 @@ export interface LoopFinding {
 interface JournalEntry {
   type: string;
   timestamp?: string;
+  /** A line the agent host wrote itself (a command's output, a reminder), not the user. */
+  isMeta?: boolean;
+  /** A line of a subagent's own conversation: its "user" is the agent that briefed it. */
+  isSidechain?: boolean;
+  /** The summary that replaced an earlier part of the conversation. */
+  isCompactSummary?: boolean;
+  /** Who wrote a user-role line, on agent hosts that say: `human`, `task-notification`. */
+  origin?: { kind?: string };
   /** Working directory of the call; Claude Code writes it on every line. */
   cwd?: string;
   message?: {
@@ -1090,6 +1099,34 @@ async function processClaudeFile(
     // ── User prompt DLP scan ───────────────────────────────────────────
     if (entry.type === 'user') {
       const content = entry.message?.content;
+      // The user's own words, as the UserPromptSubmit hook hands them to the
+      // daemon: a memory write that repeats them carries nothing from a read
+      // (node9Firewall#536). A prompt is a plain string or text blocks; a
+      // line the host wrote itself, a subagent's brief and a background
+      // agent's report are not the user's. Where the transcript names the
+      // writer it decides; the text is still read for the host's own marks.
+      // A line that carries a tool result is the tool's, text blocks and all.
+      const human = entry.origin?.kind === undefined || entry.origin.kind === 'human';
+      const carriesResult = Array.isArray(content) && content.some((b) => b.type === 'tool_result');
+      if (
+        !entry.isMeta &&
+        !entry.isSidechain &&
+        !entry.isCompactSummary &&
+        human &&
+        !carriesResult
+      ) {
+        const typed =
+          typeof content === 'string'
+            ? (content as string)
+            : Array.isArray(content)
+              ? content
+                  .filter((b) => b.type === 'text')
+                  .map((b) => String((b as Record<string, unknown>)['text'] ?? ''))
+                  .join('\n')
+              : '';
+        const own = typedByUser(typed);
+        if (own.trim()) judge.noteUserPrompt(sessionId, own, entry.cwd);
+      }
       if (Array.isArray(content)) {
         const text = content
           .filter((b) => b.type === 'text')

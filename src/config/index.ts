@@ -131,6 +131,15 @@ export interface Config {
     /** Auto-wire reconciler (P3 2.6): when true, a newly-detected ungoverned MCP
      *  server is auto-wrapped through the gateway; default (false) = nudge only. */
     mcpAutoWrap?: boolean;
+    /** node9-proxy#522 phase 4: when true, the daemon adds node9 to an agent
+     *  that was installed after node9 (what `node9 agents add <id>` does), once,
+     *  and says so; default (false) = it only tells the user. Read from the
+     *  user's own config only, never from a project file. */
+    agentAutoWire?: boolean;
+    /** True when the "on" came from the workspace (managedConfig in the policy
+     *  sync). Computed at load time, never read from a file. The workspace can
+     *  only turn it on: its absence leaves the machine's own value alone. */
+    agentAutoWireManaged?: boolean;
     /** Reconcile scan cadence in minutes (default 60, clamp 5-1440). A managed
      *  value from the dashboard overrides this. */
     mcpReconcileIntervalMinutes?: number;
@@ -279,6 +288,11 @@ export interface Config {
       enabled: boolean;
       spotlight: boolean;
       afterExposure: 'ask-once' | 'ask-every-time' | 'log-only';
+      /** node9Firewall#536: after a read of outside content, `carried` holds
+       *  a write to the agent's memory only when its text repeats words or
+       *  names a destination from the content read, or cannot be seen;
+       *  `always` holds every one (what Strict does whatever this says). */
+      memoryWrites: 'carried' | 'always';
       orgDomains: string[];
       roles: Record<string, Record<string, 'source' | 'action' | 'read'>>;
       /** fw#318 2b: destinations the workspace trusts ('email:x@y', 'host:h',
@@ -635,6 +649,7 @@ export const DEFAULT_CONFIG: Config = {
       enabled: true,
       spotlight: true,
       afterExposure: 'ask-once',
+      memoryWrites: 'carried',
       orgDomains: [],
       roles: {},
       trustedRecipients: [],
@@ -1144,6 +1159,10 @@ export function getConfig(cwd?: string): Config {
     if (s.cloudSyncIntervalHours !== undefined)
       mergedSettings.cloudSyncIntervalHours = s.cloudSyncIntervalHours;
     if (s.mcpAutoWrap !== undefined) mergedSettings.mcpAutoWrap = s.mcpAutoWrap === true;
+    // Not from a project file: a daemon started by a hook runs in that project's
+    // folder, and a repository must not make node9 write into agent configs.
+    if (s.agentAutoWire !== undefined && !isProject)
+      mergedSettings.agentAutoWire = s.agentAutoWire === true;
     if (s.mcpReconcileIntervalMinutes !== undefined)
       mergedSettings.mcpReconcileIntervalMinutes = s.mcpReconcileIntervalMinutes;
     if (s.mcpStaleAfterDays !== undefined) mergedSettings.mcpStaleAfterDays = s.mcpStaleAfterDays;
@@ -1541,6 +1560,7 @@ export function getConfig(cwd?: string): Config {
           appPermissions?: unknown;
           appLinks?: unknown;
           addons?: unknown;
+          agentAutoWire?: unknown;
           locked?: unknown;
         };
         const locked: string[] = Array.isArray(mc.locked)
@@ -1707,6 +1727,17 @@ export function getConfig(cwd?: string): Config {
         if (mc.reviewChannel === 'ask' || mc.reviewChannel === 'approver') {
           mergedSettings.reviewChannel = mc.reviewChannel;
           mergedSettings.reviewChannelManaged = true;
+        }
+        // node9-proxy#522 phase 4b: the workspace's "add node9 to new agents
+        // automatically". Only `true` means anything: the workspace turns it
+        // on and never off, so a machine's own switch stays its own.
+        // And only on a machine that is in the workspace right now (`keyed`):
+        // the cache outlives a `node9 logout`, and a `login --local` machine
+        // was promised its own policy. Neither gets node9 written into its
+        // agents, or a `node9 agents remove` overridden, by a workspace.
+        if (mc.agentAutoWire === true && keyed) {
+          mergedSettings.agentAutoWire = true;
+          mergedSettings.agentAutoWireManaged = true;
         }
         // Require a POSITIVE timeout. 0 is rejected (not "wait forever"): the
         // daemon's pending-card timer is `setTimeout(deny, ms ?? DEFAULT)`, so a
@@ -2448,6 +2479,13 @@ function applyUntrustedContent(
     !(isProject && AFTER_RANK[uc.afterExposure] < AFTER_RANK[cur.afterExposure])
   )
     cur.afterExposure = uc.afterExposure;
+  // A repository's config may ask for every memory write to be held, never
+  // for fewer than the user's own setting holds.
+  if (
+    (uc.memoryWrites === 'carried' || uc.memoryWrites === 'always') &&
+    !(isProject && uc.memoryWrites === 'carried')
+  )
+    cur.memoryWrites = uc.memoryWrites;
   if (Array.isArray(uc.orgDomains) && !isProject) {
     const domains = uc.orgDomains
       .filter((d): d is string => typeof d === 'string')

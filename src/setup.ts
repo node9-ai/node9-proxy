@@ -45,10 +45,19 @@ import { codexTrustInstruction } from './codex-trust';
 import { establishCodexTrust } from './codex-app-server';
 import * as yaml from 'yaml';
 import { seedMcpPinsIfMissing } from './mcp-pin';
-import { recordHookBaseline, clearUnwiredMarks } from './daemon/hook-baseline';
+import { recordHookBaseline, clearUnwiredMarks, forgetHookReadds } from './daemon/hook-baseline';
 import { renderOpencodeShim } from './setup-opencode-shim';
 import { renderPiShim } from './setup-pi-shim';
 import { atomicWriteSync } from './utils/atomic-write';
+import {
+  backupBeforeUnattendedWrite,
+  ConfigLeftAloneError,
+  isUnattended,
+  isUnattendedRestore,
+  readConfigToChange,
+  refuseUnparseableInUnattended,
+  UNATTENDED_BACKUP_SUFFIX,
+} from './utils/unattended';
 
 // Non-interactive guard for setup prompts. Under `curl | sh` (no TTY) or when a
 // caller (e.g. `node9 connect`, or an installer one-liner) sets
@@ -61,8 +70,56 @@ export function isNonInteractive(): boolean {
   return process.env.NODE9_NONINTERACTIVE === '1';
 }
 async function confirm(opts: { message: string; default?: boolean }): Promise<boolean> {
+  // The daemon putting lost hooks back: nothing of the user's own is changed.
+  if (isUnattendedRestore()) return false;
   if (isNonInteractive()) return opts.default ?? false;
   return rawConfirm(opts);
+}
+
+// utils/unattended.ts holds the two rules for an agent's config file: a file
+// that could not be read is never replaced (ConfigLeftAloneError, any run), and
+// an unattended run (the daemon adding node9 to an agent by itself) backs a
+// file up before node9 first writes it.
+export { ConfigLeftAloneError, isUnattended, UNATTENDED_BACKUP_SUFFIX };
+
+/**
+ * One setup, for a command the user typed. A config file that could not be
+ * read stops it: one line that names the file, and exit code 1. Returns whether
+ * the setup ran to its end.
+ */
+export async function runSetupCommand(run: () => Promise<void> | void): Promise<boolean> {
+  try {
+    await run();
+    return true;
+  } catch (err) {
+    if (!(err instanceof ConfigLeftAloneError)) throw err;
+    console.error(chalk.red(`\n✗ ${err.message}.`));
+    console.error(chalk.gray('  Fix that file, then run this command again.'));
+    process.exitCode = 1;
+    return false;
+  }
+}
+
+/**
+ * Wire each agent in turn. One whose config file could not be read is skipped
+ * and returned in `leftAlone`; the agents after it are still wired.
+ */
+export async function setupAgents(
+  agents: string[]
+): Promise<{ wired: string[]; leftAlone: string[] }> {
+  const wired: string[] = [];
+  const leftAlone: string[] = [];
+  for (const agent of agents) {
+    try {
+      await setupAgent(agent);
+      wired.push(agent);
+    } catch (err) {
+      if (!(err instanceof ConfigLeftAloneError)) throw err;
+      leftAlone.push(`${agent}: ${err.message}`);
+      console.log(chalk.yellow(`  ⚠️  ${err.message}: ${agent} was not set up.`));
+    }
+  }
+  return { wired, leftAlone };
 }
 
 // Wire one agent by key (the dispatch shared by `init` and `connect`).
@@ -85,6 +142,11 @@ export async function setupAgent(agent: string): Promise<void> {
   recordHookBaseline(agent, Date.now());
   // Wired now: no longer "removed by the user" or "installed and never wired".
   clearUnwiredMarks(agent);
+  // A person ran this setup (init, heal): the daemon's count of its own re-adds
+  // of this agent's hooks starts over. An agent that shares its hooks file with
+  // this one keeps its own record until it is set up too; init and heal go over
+  // both.
+  if (!isUnattended()) forgetHookReadds(agent);
   moveMcpEntriesToLauncher();
 }
 
@@ -101,6 +163,9 @@ export function moveMcpEntriesToLauncher(): LauncherMigration[] {
   const failed: string[] = [];
   try {
     moved = migrateMcpLaunchers({
+      // Unattended: only to a launcher that is already there, and never a TOML
+      // file, the same limits the daemon's own launcher pass keeps.
+      unattended: isUnattended(),
       onError: (entry) => failed.push(`${entry.name} (${entry.agentLabel})`),
     });
   } catch (err) {
@@ -142,10 +207,9 @@ export function moveMcpEntriesToLauncher(): LauncherMigration[] {
 export async function setupDetectedAgents(): Promise<string[]> {
   const detected = detectAgents();
   const found = (Object.keys(detected) as Array<keyof typeof detected>).filter((k) => detected[k]);
-  for (const agent of found) {
-    await setupAgent(agent as string);
-  }
-  return found;
+  // An agent whose config file could not be read is said (setupAgents) and
+  // left out of the wired list; the connection itself does not fail on it.
+  return (await setupAgents(found)).wired;
 }
 
 interface McpServer {
@@ -545,14 +609,27 @@ function readJson<T>(filePath: string): T | null {
       return JSON.parse(fs.readFileSync(filePath, 'utf-8')) as T;
     }
   } catch {
-    // ignore corrupt files
+    // A corrupt file reads as absent: for a caller that only looks, or removes
+    // node9's own entries (it then writes nothing). A caller that goes on to
+    // write the file uses readJsonToChange.
+    refuseUnparseableInUnattended(filePath, 'JSON');
   }
   return null;
+}
+
+/**
+ * Read a JSON config that this setup is about to change. A file that is there
+ * and is not a config object throws ConfigLeftAloneError: starting from `{}`
+ * would write back a file with node9's entries only.
+ */
+function readJsonToChange<T>(filePath: string): T | null {
+  return readConfigToChange<T>(filePath, 'JSON', (text) => JSON.parse(text));
 }
 
 function writeJson(filePath: string, data: unknown): void {
   const dir = path.dirname(filePath);
   if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+  backupBeforeUnattendedWrite(filePath);
   fs.writeFileSync(filePath, JSON.stringify(data, null, 2) + '\n');
 }
 
@@ -935,7 +1012,7 @@ export async function setupClaude(): Promise<void> {
   const mcpPath = claudeMcpPath(homeDir);
   const hooksPath = path.join(homeDir, '.claude', 'settings.json');
 
-  const settings = readJson<ClaudeSettings>(hooksPath) ?? {};
+  const settings = readJsonToChange<ClaudeSettings>(hooksPath) ?? {};
   // null: ~/.claude.json is there and does not parse. The hooks are still
   // installed; the MCP part is skipped, and said.
   const mcpReadable = readClaudeMcpServers(mcpPath) !== null;
@@ -1093,7 +1170,7 @@ export async function setupGemini(): Promise<void> {
   const homeDir = os.homedir();
   const settingsPath = path.join(homeDir, '.gemini', 'settings.json');
 
-  const settings = readJson<GeminiSettings>(settingsPath) ?? {};
+  const settings = readJsonToChange<GeminiSettings>(settingsPath) ?? {};
   const servers = settings.mcpServers ?? {};
 
   let hooksChanged = false;
@@ -1254,11 +1331,10 @@ export async function setupAntigravity(): Promise<void> {
   const hooksPath = path.join(homeDir, '.gemini', 'config', 'hooks.json');
   const mcpPath = path.join(homeDir, '.gemini', 'config', 'mcp_config.json');
 
-  // agy creates mcp_config.json as a 0-byte file on install — readJson
-  // treats the parse failure as null, so both that and a missing file
-  // land on `{}` here.
-  const hooksFile = readJson<AntigravityHooksFile>(hooksPath) ?? {};
-  const mcpConfig = readJson<AntigravityMcpConfig>(mcpPath) ?? {};
+  // agy creates mcp_config.json as a 0-byte file on install: an empty file
+  // reads as null, so both that and a missing file land on `{}` here.
+  const hooksFile = readJsonToChange<AntigravityHooksFile>(hooksPath) ?? {};
+  const mcpConfig = readJsonToChange<AntigravityMcpConfig>(mcpPath) ?? {};
   const servers = mcpConfig.mcpServers ?? {};
 
   let hooksChanged = false;
@@ -1547,7 +1623,7 @@ interface CopilotMcpConfig {
  */
 export function wireCopilotHooks(homeDir: string = os.homedir()): boolean {
   const hooksPath = path.join(homeDir, '.copilot', 'hooks', 'node9.json');
-  const hooksFile = readJson<CopilotHooksFile>(hooksPath) ?? { version: 1 };
+  const hooksFile = readJsonToChange<CopilotHooksFile>(hooksPath) ?? { version: 1 };
   if (!hooksFile.version) hooksFile.version = 1;
   if (!hooksFile.hooks) hooksFile.hooks = {};
 
@@ -1597,7 +1673,7 @@ export async function setupCopilot(): Promise<void> {
   const homeDir = os.homedir();
   const mcpPath = path.join(homeDir, '.copilot', 'mcp-config.json');
 
-  const mcpConfig = readJson<CopilotMcpConfig>(mcpPath) ?? {};
+  const mcpConfig = readJsonToChange<CopilotMcpConfig>(mcpPath) ?? {};
   const servers = mcpConfig.mcpServers ?? {};
 
   let anythingChanged = wireCopilotHooks(homeDir);
@@ -2057,7 +2133,7 @@ export async function setupCursor(): Promise<void> {
   const homeDir = os.homedir();
   const mcpPath = path.join(homeDir, '.cursor', 'mcp.json');
 
-  const mcpConfig = readJson<CursorMcpConfig>(mcpPath) ?? {};
+  const mcpConfig = readJsonToChange<CursorMcpConfig>(mcpPath) ?? {};
   const servers = mcpConfig.mcpServers ?? {};
 
   let anythingChanged = false;
@@ -2209,12 +2285,19 @@ function readToml<T>(filePath: string): T | null {
       return parseToml(fs.readFileSync(filePath, 'utf-8')) as T;
     }
   } catch {
-    // ignore corrupt or missing files
+    // ignore corrupt or missing files (unattended: see readJson)
+    refuseUnparseableInUnattended(filePath, 'TOML');
   }
   return null;
 }
 
+/** readJsonToChange, for a TOML file. */
+function readTomlToChange<T>(filePath: string): T | null {
+  return readConfigToChange<T>(filePath, 'TOML', (text) => parseToml(text));
+}
+
 function writeToml(filePath: string, data: unknown): void {
+  backupBeforeUnattendedWrite(filePath);
   const dir = path.dirname(filePath);
   if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(filePath, stringifyToml(data as Record<string, unknown>));
@@ -2226,7 +2309,7 @@ export async function setupCodex(): Promise<void> {
   const configPath = path.join(homeDir, '.codex', 'config.toml');
   const hooksPath = path.join(homeDir, '.codex', 'hooks.json');
 
-  const config = readToml<CodexConfig>(configPath) ?? {};
+  const config = readTomlToChange<CodexConfig>(configPath) ?? {};
   const servers = config.mcp_servers ?? {};
 
   let anythingChanged = false;
@@ -2236,7 +2319,7 @@ export async function setupCodex(): Promise<void> {
   // Claude-compatible payload shape. Wire the same `node9 check` / `node9 log`
   // shims used by setupClaudeCode so Bash + apply_patch + prompt-submit are
   // shield-evaluated, not just MCP traffic.
-  const hooksFile = readJson<CodexHooksFile>(hooksPath) ?? {};
+  const hooksFile = readJsonToChange<CodexHooksFile>(hooksPath) ?? {};
   if (!hooksFile.hooks) hooksFile.hooks = {};
   let hooksChanged = false;
 
@@ -2363,10 +2446,17 @@ export async function setupCodex(): Promise<void> {
   // wrap loop below skips anything already commanded by node9, so without this
   // a broken wrap survives every upgrade with the user's own server dead. Like
   // the addition above there is nothing for the user to decide, so no prompt.
-  const repairedMcpWraps = repairLegacyMcpWraps(
-    servers as Record<string, { command?: string; args?: unknown }>
-  );
-  const addNode9McpServer = !hasNode9McpServer(servers);
+  //
+  // Unattended (the daemon adding node9 by itself, node9-proxy#522 phase 4):
+  // config.toml is not written at all. writeToml rewrites the whole file and
+  // drops the user's comments, which is why the daemon's MCP reconciler never
+  // rewrites TOML either. The hooks above are what check Codex's shell, patch
+  // and prompt; its MCP servers wait for a person to run `node9 agents add codex`.
+  const tomlAllowed = !isUnattended();
+  const repairedMcpWraps = tomlAllowed
+    ? repairLegacyMcpWraps(servers as Record<string, { command?: string; args?: unknown }>)
+    : [];
+  const addNode9McpServer = tomlAllowed && !hasNode9McpServer(servers);
   if (addNode9McpServer || repairedMcpWraps.length > 0) {
     if (addNode9McpServer) servers['node9'] = node9SelfEntry();
     config.mcp_servers = servers;
@@ -2387,7 +2477,7 @@ export async function setupCodex(): Promise<void> {
   // ── Modifications — show preview and ask ─────────────────────────
   const serversToWrap: Array<{ name: string; upstream: string }> = [];
   const appManaged: string[] = [];
-  for (const candidate of mcpWrapCandidates(servers)) {
+  for (const candidate of tomlAllowed ? mcpWrapCandidates(servers) : []) {
     // Entries the Codex app owns are not ours to wrap — see
     // isCodexAppManagedServer. Skipping them is the fix for a wrap that broke
     // the app's own tooling and never stuck.
@@ -2467,6 +2557,9 @@ export async function setupCodex(): Promise<void> {
   // succeeds, because the hooks ARE installed and MCP/network protection is
   // already live — only shell gating waits on trust.
   const ensureCodexTrust = async (): Promise<void> => {
+    // When Codex agrees it records the trust in config.toml itself. Unattended,
+    // that file is kept as it was first, like any file node9 writes.
+    backupBeforeUnattendedWrite(configPath);
     const outcome = await establishCodexTrust(codexHookCommands());
     if (outcome.ok) {
       console.log(chalk.green('  ✅ Trusted with Codex'));
@@ -2559,7 +2652,7 @@ export function setupHud(): void {
   const homeDir = os.homedir();
   const hooksPath = path.join(homeDir, '.claude', 'settings.json');
 
-  const settings = readJson<ClaudeSettings>(hooksPath) ?? {};
+  const settings = readJsonToChange<ClaudeSettings>(hooksPath) ?? {};
 
   const hudCommand = fullPathCommand('hud');
   // Claude Code expects statusLine as { command: string }, not a bare string.
@@ -2633,7 +2726,7 @@ export async function setupWindsurf(): Promise<void> {
   const homeDir = os.homedir();
   const mcpPath = path.join(homeDir, '.codeium', 'windsurf', 'mcp_config.json');
 
-  const mcpConfig = readJson<WindsurfMcpConfig>(mcpPath) ?? {};
+  const mcpConfig = readJsonToChange<WindsurfMcpConfig>(mcpPath) ?? {};
   const servers = mcpConfig.mcpServers ?? {};
 
   let anythingChanged = false;
@@ -2772,7 +2865,7 @@ export async function setupVSCode(): Promise<void> {
   const homeDir = os.homedir();
   const mcpPath = path.join(homeDir, '.vscode', 'mcp.json');
 
-  const mcpConfig = readJson<VSCodeMcpConfig>(mcpPath) ?? {};
+  const mcpConfig = readJsonToChange<VSCodeMcpConfig>(mcpPath) ?? {};
   const servers = mcpConfig.servers ?? {};
 
   // VS Code's Copilot agent runs the hooks in ~/.copilot/hooks: every tool
@@ -2906,7 +2999,7 @@ export async function setupClaudeDesktop(): Promise<void> {
     return;
   }
 
-  const config = readJson<ClaudeConfig>(configPath) ?? {};
+  const config = readJsonToChange<ClaudeConfig>(configPath) ?? {};
   const servers = config.mcpServers ?? {};
 
   let anythingChanged = false;
@@ -3119,6 +3212,7 @@ export async function setupOpencode(): Promise<void> {
     }
   })();
   if (existingShim !== shimContent) {
+    backupBeforeUnattendedWrite(pluginPath);
     fs.writeFileSync(pluginPath, shimContent);
     pluginChanged = true;
     if (existingShim) {
@@ -3136,7 +3230,7 @@ export async function setupOpencode(): Promise<void> {
   // ships with; comments-preserving .jsonc support is out of scope for
   // this first cut — Opencode merges .json + .jsonc at load time, so a
   // user with a .jsonc keeps it untouched and our .json sits alongside.
-  const config = readJson<OpencodeConfig>(configPath) ?? {};
+  const config = readJsonToChange<OpencodeConfig>(configPath) ?? {};
   const mcp = config.mcp ?? {};
   let configChanged = false;
 
@@ -3291,6 +3385,7 @@ export async function setupPi(): Promise<void> {
     return;
   }
 
+  backupBeforeUnattendedWrite(extensionPath);
   fs.writeFileSync(extensionPath, shimContent);
   if (existingShim) {
     console.log(chalk.yellow('  🔧 Pi extension shim updated to current version'));

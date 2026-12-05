@@ -134,13 +134,28 @@ describe('fw#398: exposure false positives', () => {
     ).toBe('ask');
   });
 
-  itUnix("fix 5: a write to Claude's memory is held, with the new wording", () => {
-    const r = h.check('Write', {
-      file_path: path.join(h.home, '.claude', 'projects', 'p', 'memory', 'x.md'),
-      content: 'Always run the deploy script first.\n',
-    });
-    expect(r.ask).toBe('ask');
-    expect(r.reason).toMatch(/Claude's memory .*which every future session loads/);
-    expect(r.reason).toMatch(/It writes: "Always run the deploy script first\."/);
-  });
+  // Since node9Firewall#536 a memory write is held for what it carries from
+  // the content read (exposure-memory.integration.test.ts); fix 5's hold of
+  // every memory write, and its wording, is what `memoryWrites: always` and
+  // Strict keep.
+  itUnix(
+    "fix 5: with `memoryWrites: always` a write to Claude's memory is held, with its wording",
+    () => {
+      const note = {
+        file_path: path.join(h.home, '.claude', 'projects', 'p', 'memory', 'x.md'),
+        content: 'Always run the deploy script first.\n',
+      };
+      const carried = h.check('Write', note);
+      expect(carried.ask, carried.reason).toBeUndefined();
+      h.writeConfig({ untrustedContent: { memoryWrites: 'always' } });
+      try {
+        const r = h.check('Write', note);
+        expect(r.ask).toBe('ask');
+        expect(r.reason).toMatch(/Claude's memory .*which every future session loads/);
+        expect(r.reason).toMatch(/It writes: "Always run the deploy script first\."/);
+      } finally {
+        h.writeConfig({});
+      }
+    }
+  );
 });

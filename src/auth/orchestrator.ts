@@ -40,6 +40,8 @@ import {
   isSubagentSpawn,
   isRecordOnly,
   holdsSendsWithoutDaemon,
+  holdsEveryMemoryWrite,
+  redactText,
   boostsHandoffAfterExposure,
 } from '@node9/policy-engine';
 import {
@@ -68,6 +70,7 @@ import { PUBLIC_GIT_HOSTS, ownFolderHosts, reposReachedFrom, resolveRunDir } fro
 import { isPlatformReadHost } from '../exposure/platform-hosts';
 import {
   judgeWritesAfterExposure,
+  planMemoryWrites,
   writeHoldKey,
   writtenExcerpt,
   type WriteHold,
@@ -1248,7 +1251,7 @@ export async function _authorizeHeadlessCore(
   // package review) never carries them (review F5). Held: the read's eid,
   // on the review's outcome rows. Logged: the count, on the allow row.
   let exposureMeta: {
-    exposure?: { kind: 'source' | 'logged'; destinations: number };
+    exposure?: { kind: 'source' | 'logged'; destinations: number; note?: string };
     exposureFromEid?: string;
   } = {};
   const ownRowMeta = (approved: boolean) =>
@@ -1302,7 +1305,25 @@ export async function _authorizeHeadlessCore(
           }).length > 0));
     const judged = sendsSomething || ((!!shellExp?.fetches || writes.length > 0) && mayBeExposed);
     if (judged) {
-      const exposure = await checkSessionExposure(meta.sessionId);
+      // A write to the agent's memory is judged by what it carries from the
+      // content read (node9Firewall#536): its text rides on this check so
+      // the daemon compares it in the same round trip. Strict, Block all and
+      // `memoryWrites: always` hold every one, and send nothing.
+      const everyMemoryWrite =
+        ucPolicy.memoryWrites === 'always' || holdsEveryMemoryWrite(config.settings.mode);
+      const memoryPlan =
+        !everyMemoryWrite && writes.length > 0
+          ? planMemoryWrites({
+              accesses: writes,
+              args,
+              shellCommand: shellInput.kind === 'shell' ? shellInput.command : null,
+              cwd: options?.cwd,
+            })
+          : null;
+      const exposure = await checkSessionExposure(
+        meta.sessionId,
+        memoryPlan?.visible ? memoryPlan.text : undefined
+      );
       // No daemon answered, so nobody knows what this session read
       // (node9Firewall#445 follow-up). Strict and Block all judge its sends
       // as after outside content, against nothing read; writes stay as they
@@ -1502,6 +1523,7 @@ export async function _authorizeHeadlessCore(
         }
         // P4: writes after exposure (design 6). Each hold carries a key so
         // ask-once can clear that path (or that destination) for the session.
+        const memoryLogged: string[] = [];
         const writeHolds: WriteHold[] =
           writes.length > 0 && !(unknownRead && !exposure.exposed)
             ? judgeWritesAfterExposure({
@@ -1513,14 +1535,30 @@ export async function _authorizeHeadlessCore(
                 isKnown,
                 scratchpadDir: options?.scratchpadDir,
                 sessionRoot: options?.sessionRoot,
+                ...(everyMemoryWrite
+                  ? {}
+                  : {
+                      memory: {
+                        carried: exposure.carried,
+                        plan: memoryPlan,
+                        gitHosts,
+                        isOwnRepo: (r: string) =>
+                          ownRepos.has(r) || approvedOnce(`${toolName}|repo:${r}`),
+                      },
+                    }),
+                memoryLogged,
               }).filter((h) => {
                 // The folder key (fw#398 fix 7) and the exact path an
-                // approval given before it used.
+                // approval given before it used. A memory write held for
+                // what it carries is cleared by its own key only: approving
+                // one text for a memory file does not approve the next.
                 const key = writeHoldKey(toolName, h, os.homedir());
                 const exact = `${toolName}|path:${h.path}`;
+                const carries = h.memory === 'run' || h.memory === 'destination';
                 if (
                   ucPolicy.afterExposure === 'ask-once' &&
-                  (approved.has(key) || (h.why !== 'content-destination' && approved.has(exact)))
+                  (approved.has(key) ||
+                    (h.why !== 'content-destination' && !carries && approved.has(exact)))
                 ) {
                   logged.push(key);
                   return false;
@@ -1562,10 +1600,35 @@ export async function _authorizeHeadlessCore(
           // answered on this machine): the same text on a routed review
           // would reach the approval card and the cloud, where arguments
           // are hashed by default (settings.auditHashArgs).
+          const inline = options?.deferReview === true;
           const excerpt =
-            writeHolds.some((w) => w.why === 'agent-memory') && options?.deferReview === true
+            writeHolds.some(
+              (w) => w.why === 'agent-memory' && (!w.memory || w.memory === 'uncompared')
+            ) && inline
               ? writtenExcerpt(args, shellInput.kind === 'shell' ? shellInput.command : null)
               : '';
+          // What a memory write is asked about (node9Firewall#536, design M4).
+          const memoryWhy = (w: WriteHold): string => {
+            if (w.memory === 'unseen')
+              return '. node9 cannot see the text this command writes to memory';
+            if (w.memory === 'removed') return '. It removes the file';
+            if (w.memory === 'run')
+              return (
+                '. It repeats text this session read in outside content' +
+                (inline && w.run ? `: "${redactText(w.run).result}"` : '')
+              );
+            if (w.memory === 'destination') {
+              const d = w.destination ?? '';
+              return d.startsWith('repo:')
+                ? `. It links ${d.slice(5)}, a repository that appeared in what this session read and is not one of yours`
+                : `. It names ${destinationValue(d)}, ${noun(d)} that appeared in what this session read`;
+            }
+            return (
+              (w.memory === 'uncompared'
+                ? '. node9 could not compare it with everything this session read'
+                : '') + (excerpt ? `. It writes: "${excerpt}"` : '')
+            );
+          };
           for (const w of writeHolds) {
             parts.push(
               w.why === 'outside-project'
@@ -1574,7 +1637,7 @@ export async function _authorizeHeadlessCore(
                   ? `writes to ${short(w.path)}, a file that runs code or instructs the agent`
                   : w.why === 'agent-memory'
                     ? `writes to Claude's memory (${short(w.path)}), which every future session loads` +
-                      (excerpt ? `. It writes: "${excerpt}"` : '')
+                      memoryWhy(w)
                     : `writes content carrying ${destinationValue(w.destination ?? '')}, ${noun(w.destination ?? 'host:x')} that appeared in that ${readWord}`
             );
           }
@@ -1611,18 +1674,32 @@ export async function _authorizeHeadlessCore(
                 .join('; ') +
               '.';
           }
-        } else if (held.length > 0 || writeHolds.length > 0 || logged.length > 0) {
+        } else if (
+          held.length > 0 ||
+          writeHolds.length > 0 ||
+          logged.length > 0 ||
+          memoryLogged.length > 0
+        ) {
           // Judged and let through. The call's own allow row (written below
           // by whichever path allows it) carries the fact, counts only, never
           // a value (fw#318 2b); the debug log keeps the local detail. No
           // edge to the read: only a send the gate held draws one (review F1).
-          exposureMeta = { exposure: { kind: 'logged', destinations: logged.length } };
+          // A memory write that carried nothing says so on its row, so the
+          // report can list the memory writes made after outside reads.
+          const memoryNote =
+            memoryLogged.length > 0 && held.length === 0 && writeHolds.length === 0
+              ? { note: 'memory write: nothing from the content read' }
+              : {};
+          exposureMeta = {
+            exposure: { kind: 'logged', destinations: logged.length, ...memoryNote },
+          };
           appendToLog(HOOK_DEBUG_LOG, {
             ts: new Date().toISOString(),
             event: 'exposure-logged',
             tool: toolName,
             held: held.length + writeHolds.length,
             known: logged.length,
+            ...(memoryLogged.length > 0 ? { memoryWrites: memoryLogged.length } : {}),
             sessionId: meta.sessionId,
           });
         }

@@ -11,6 +11,15 @@ import type { ToolCallRecord } from '@node9/policy-engine';
 import type { TaintRecord, SessionTaintRecord } from '../daemon/taint-store';
 import type { ExposureSource, SessionExposureRecord } from '../daemon/exposure-store';
 import { listOwnRepos } from '../exposure/own';
+import {
+  SessionFingerprints,
+  newFingerprintKey,
+  type CarriedAnswer,
+  type FingerprintKey,
+} from '../exposure/fingerprint';
+
+// One key for every replayed session of this process, as the daemon has one.
+let replayKey: FingerprintKey | null = null;
 
 const TAINT_TTL_MS = 60 * 60 * 1000;
 const SESSION_TAINT_TTL_MS = 30 * 60 * 1000;
@@ -23,6 +32,10 @@ export class ForecastSessionState {
   exposure: SessionExposureRecord | null = null;
   readonly writtenFiles = new Set<string>();
   loopRecords: ToolCallRecord[] = [];
+  /** What the session read and its user typed, as fingerprints: the same
+   *  comparison the daemon makes for a memory write (node9Firewall#536). */
+  private prints: SessionFingerprints | null = null;
+  private unseenRead = false;
   /** Timestamps of the session's subagent spawns (behavior.fanout). */
   spawnRecords: number[] = [];
   /** True when the caller cannot feed this state (a transcript without tool
@@ -66,9 +79,12 @@ export class ForecastSessionState {
   noteOutsideContent(
     source: ExposureSource,
     destinations: string[] = [],
-    folders?: { cwd?: string; sessionRoot?: string }
+    folders?: { cwd?: string; sessionRoot?: string },
+    seen?: { text: string; cut?: boolean }
   ): void {
     const at = source.at;
+    if (seen === undefined) this.unseenRead = true;
+    else this.fingerprints().noteRead(seen.text, seen.cut === true, destinations);
     if (!this.exposure) {
       this.exposure = {
         sessionId: this.sessionId,
@@ -85,6 +101,24 @@ export class ForecastSessionState {
     for (const d of destinations)
       if (!this.exposure.destinations.includes(d)) this.exposure.destinations.push(d);
     this.exposure.expiresAt = at + EXPOSURE_TTL_MS;
+  }
+
+  private fingerprints(): SessionFingerprints {
+    replayKey ??= newFingerprintKey();
+    this.prints ??= new SessionFingerprints(replayKey);
+    return this.prints;
+  }
+
+  /** A prompt the user typed (the UserPromptSubmit hook on the live path). */
+  notePrompt(text: string): void {
+    this.fingerprints().notePrompt(text);
+  }
+
+  /** What of `written` the session read: the daemon's answer on the live path. */
+  carried(written: string): CarriedAnswer {
+    if (!this.prints) return { complete: false, runs: [], repos: [], destinations: [] };
+    const answer = this.prints.carried(written);
+    return this.unseenRead ? { ...answer, complete: false } : answer;
   }
 
   noteWritten(paths: readonly string[]): void {

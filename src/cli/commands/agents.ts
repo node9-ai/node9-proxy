@@ -28,12 +28,15 @@ import {
   teardownPi,
   teardownHermes,
   moveMcpEntriesToLauncher,
+  runSetupCommand,
+  isUnattended,
   type AgentName,
 } from '../../setup';
-import { getAgentWiring } from '../../agent-wiring';
+import { getAgentWiring, hooksFileGroup } from '../../agent-wiring';
 import {
   clearUnwiredMarks,
   forgetHookBaseline,
+  forgetHookReadds,
   recordDeclined,
   recordHookBaseline,
 } from '../../daemon/hook-baseline';
@@ -172,14 +175,20 @@ export function registerAgentsCommand(program: Command): void {
         console.error(chalk.red(`Unknown agent: "${agent}". Supported: ${AGENT_NAMES.join(', ')}`));
         process.exit(1);
       }
-      await fn();
-      moveMcpEntriesToLauncher();
+      // A config file that could not be read stops the setup and is said
+      // (exit code 1). What follows still runs: it reads what is on disk now.
+      if (await runSetupCommand(fn)) moveMcpEntriesToLauncher();
       // The same bookkeeping `node9 init` does (setupAgent), and only when the
       // agent really ended up wired: the daemon then reports its hooks if they
       // are lost, and stops treating it as removed or never wired.
       if (getAgentWiring().find((a) => a.id === name)?.isProtected) {
         recordHookBaseline(name, Date.now());
         clearUnwiredMarks(name);
+        // A person added node9: the daemon's count of the times it put the
+        // hooks back by itself starts over. Not when the daemon is the one
+        // running this (it is counting exactly these runs).
+        // An agent that loads the same hooks file shares the count.
+        if (!isUnattended()) for (const id of hooksFileGroup(name)) forgetHookReadds(id);
       }
     });
 

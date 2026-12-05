@@ -321,7 +321,15 @@ export async function runLocalSetup(opts: {
   let agents: string[] = [];
   if (!opts.skipSetup) {
     try {
-      agents = await wireDetectedAgents();
+      const result = await wireDetectedAgents();
+      agents = result.wired;
+      if (result.leftAlone.length > 0) {
+        applied.push({
+          key: 'agents',
+          ok: false,
+          detail: `${result.leftAlone.join('; ')}. Fix ${result.leftAlone.length === 1 ? 'that file' : 'those files'}, then run: node9 init`,
+        });
+      }
     } catch (error) {
       applied.push({ key: 'agents', ok: false, detail: safeMessage(error) });
     }

@@ -1311,6 +1311,8 @@ export function startDaemon(): void {
             sessionId?: unknown;
             source?: { tool?: unknown; server?: unknown; word?: unknown; eid?: unknown };
             destinations?: unknown;
+            text?: unknown;
+            cut?: unknown;
           };
           if (typeof body.sessionId !== 'string' || typeof body.source?.tool !== 'string')
             return json(400, { error: 'sessionId and source.tool are required strings' });
@@ -1327,7 +1329,19 @@ export function startDaemon(): void {
               eid: typeof body.source.eid === 'string' ? body.source.eid.slice(0, 64) : undefined,
               at: Date.now(),
             },
-            strings(body.destinations)
+            strings(body.destinations),
+            undefined,
+            // The text read, fingerprinted and dropped (node9Firewall#536): a
+            // hook that sends none leaves the session's memory writes held.
+            typeof body.text === 'string'
+              ? {
+                  text: body.text,
+                  cut: body.cut === true,
+                  ...(Array.isArray(body.destinations)
+                    ? { destinations: strings(body.destinations) }
+                    : {}),
+                }
+              : undefined
           );
           // `first`: the hook then reports the user's own repositories.
           return json(200, { ok: true, first });
@@ -1344,18 +1358,34 @@ export function startDaemon(): void {
           const body = JSON.parse(await readBody(req)) as {
             sessionId?: unknown;
             destinations?: unknown;
+            text?: unknown;
           };
           if (typeof body.sessionId !== 'string')
             return json(400, { error: 'sessionId must be a string' });
-          sessionExposureStore.mention(body.sessionId, strings(body.destinations));
+          sessionExposureStore.mention(
+            body.sessionId,
+            strings(body.destinations),
+            undefined,
+            typeof body.text === 'string' ? body.text : undefined
+          );
           return json(200, { ok: true });
         }
         if (req.method === 'POST' && pathname === '/session-exposure/check') {
-          const body = JSON.parse(await readBody(req)) as { sessionId?: unknown };
+          const body = JSON.parse(await readBody(req)) as {
+            sessionId?: unknown;
+            written?: unknown;
+          };
           if (typeof body.sessionId !== 'string')
             return json(400, { error: 'sessionId must be a string' });
           const record = sessionExposureStore.check(body.sessionId);
-          return json(200, record ? { exposed: true, record } : { exposed: false });
+          if (!record) return json(200, { exposed: false });
+          // `written`: the text of a memory write, compared with what the
+          // session read. The answer names runs of the caller's own text.
+          const carried =
+            typeof body.written === 'string'
+              ? sessionExposureStore.carried(body.sessionId, body.written)
+              : null;
+          return json(200, { exposed: true, record, ...(carried ? { carried } : {}) });
         }
         if (req.method === 'POST' && pathname === '/session-exposure/approve') {
           const body = JSON.parse(await readBody(req)) as { sessionId?: unknown; keys?: unknown };

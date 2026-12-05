@@ -127,6 +127,9 @@ export const ConfigFileSchema = z
         // Auto-wire reconciler (P3 2.6): auto-wrap new ungoverned MCP servers vs
         // nudge-only (default), and the scan cadence in minutes.
         mcpAutoWrap: z.boolean().optional(),
+        // node9-proxy#522 phase 4: add node9 to a newly installed agent (the
+        // daemon runs `agents add`) vs only telling the user (default).
+        agentAutoWire: z.boolean().optional(),
         mcpReconcileIntervalMinutes: z.number().positive().optional(),
         mcpStaleAfterDays: z.number().min(0).optional(),
         cloudSyncIntervalHours: z.number().positive().optional(),
@@ -234,6 +237,7 @@ export const ConfigFileSchema = z
             enabled: z.boolean().optional(),
             spotlight: z.boolean().optional(),
             afterExposure: z.enum(['ask-once', 'ask-every-time', 'log-only']).optional(),
+            memoryWrites: z.enum(['carried', 'always']).optional(),
             orgDomains: z.array(z.string()).optional(),
             roles: z
               .record(z.string(), z.record(z.string(), z.enum(['source', 'action', 'read'])))

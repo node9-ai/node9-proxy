@@ -11,6 +11,12 @@
 // their own checks (d3801fc), which run before this gate. Like them, this
 // gate is POSIX-only: on Windows the file accesses it judges are not prepared
 // (prepareFileAccesses).
+//
+// A write to the agent's memory is held by what it carries (node9Firewall#536):
+// when node9 sees all the text that lands in memory, and that text repeats no
+// run of words and names no destination from the content read, the write is
+// logged. Strict, and a caller with no comparison to offer, hold every one.
+import crypto from 'crypto';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -22,9 +28,13 @@ import {
   normalizeFilePath,
   onlyTextWriters,
   redactText,
+  sedLiteralEdits,
+  shellCallList,
   type FileAccess,
+  type ShellCallWords,
 } from '@node9/policy-engine';
 import { safeSessionRoot, sessionRootIsHome } from './own';
+import type { CarriedAnswer } from './fingerprint';
 
 export interface WriteHold {
   /** The path as judged (resolved when the host could). */
@@ -32,6 +42,18 @@ export interface WriteHold {
   why: 'outside-project' | 'agent-instruction' | 'agent-memory' | 'content-destination';
   /** For content-destination: the destination found in the written content. */
   destination?: string;
+  /**
+   * For agent-memory, why this write is asked (node9Firewall#536). Absent:
+   * every memory write is held (Strict, or the policy says `always`).
+   *  - `unseen`: node9 cannot see all the text the call writes
+   *  - `removed`: the call removes the file
+   *  - `uncompared`: the session's reads could not all be compared
+   *  - `run`: the text repeats a run of words from a read (`run`)
+   *  - `destination`: the text names a destination a read named (`destination`)
+   */
+  memory?: 'unseen' | 'removed' | 'uncompared' | 'run' | 'destination';
+  /** For memory `run`: the words repeated, as compared (lower case). */
+  run?: string;
 }
 
 /**
@@ -106,10 +128,19 @@ function inUserCache(p: string, cacheDir: string): boolean {
  * project is approved for its folder, so the next file the same job writes
  * there does not ask again; a file right under HOME or `/` keeps its exact
  * path (approving ~/foo is not approving ~/.bashrc). Instruction and memory
- * holds keep the exact path; a content hold is keyed on its destination.
+ * holds keep the exact path; a content hold is keyed on its destination, and
+ * a memory write held for what it carries on that: approving one text for a
+ * memory file is not approving the next text for it.
  */
 export function writeHoldKey(toolName: string, h: WriteHold, home: string): string {
   if (h.why === 'content-destination') return `${toolName}|${h.destination}`;
+  if (h.why === 'agent-memory' && h.memory === 'destination') return `${toolName}|${h.destination}`;
+  if (h.why === 'agent-memory' && h.memory === 'run')
+    return `${toolName}|memory-run:${crypto
+      .createHash('sha256')
+      .update(h.run ?? '')
+      .digest('hex')
+      .slice(0, 16)}`;
   if (h.why === 'outside-project') {
     const parent = path.posix.dirname(h.path);
     const hm = normalizeFilePath(home);
@@ -219,6 +250,181 @@ export function writtenExcerpt(args: unknown, shellCommand: string | null): stri
   return lines.length > 240 ? lines.slice(0, 240) + '...' : lines;
 }
 
+// Programs that write a file only where the shell walk sees it (a redirect,
+// an operand of `tee`, `sed -i`, `cp`, `rm`) or that only print. With any
+// other program in the command (an interpreter, a script, `xargs`, `sort -o`),
+// node9 cannot say that the text it sees is all that lands in memory. Short
+// on purpose: a program missing here costs one question, never a miss.
+const SEEN_WRITERS = new Set([
+  'cd',
+  'pushd',
+  'popd',
+  'echo',
+  'printf',
+  'cat',
+  'tee',
+  'sed',
+  'mkdir',
+  'touch',
+  'rm',
+  'cp',
+  'mv',
+  'ln',
+  'true',
+  'false',
+  ':',
+  'test',
+  '[',
+  'pwd',
+  'ls',
+  'wc',
+  'head',
+  'tail',
+  'grep',
+  'egrep',
+  'fgrep',
+  'rg',
+  'cut',
+  'date',
+  'sleep',
+  'basename',
+  'dirname',
+  'git',
+  'gh',
+]);
+
+// `git` and `gh` are in most real commands (a status, a push, a comment),
+// and some of their subcommands write files the walk does not model: only
+// the ones that leave the working tree alone count as seen.
+const GIT_SEEN = new Set([
+  'status',
+  'log',
+  'diff',
+  'show',
+  'add',
+  'commit',
+  'push',
+  'fetch',
+  'rev-parse',
+  'branch',
+  'tag',
+  'remote',
+  'ls-files',
+  'describe',
+]);
+const GIT_VALUE_FLAGS = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace']);
+const GH_WRITES = new Set(['download', 'clone', 'cp', 'extension', 'codespace', 'attestation']);
+// A sed that prints or deletes lines: `sed -n 175p`, `sed 1,3d`.
+const SED_PRINTS = /^(?:\d+|\$)?(?:,(?:\d+|\$))?[pdq=]$/;
+
+/** Does this call write files only where the shell walk sees them? */
+function seenWriter(call: ShellCallWords): boolean {
+  if (!SEEN_WRITERS.has(call.head)) return false;
+  if (call.head !== 'git' && call.head !== 'gh' && call.head !== 'sed') return true;
+  if (call.args.some((a) => a === null)) return false;
+  const args = call.args as string[];
+  if (call.head === 'gh') return !args.some((a) => GH_WRITES.has(a));
+  if (call.head === 'git') {
+    for (let i = 0; i < args.length; i++) {
+      if (GIT_VALUE_FLAGS.has(args[i])) i++;
+      else if (!args[i].startsWith('-')) return GIT_SEEN.has(args[i]);
+    }
+    return false;
+  }
+  // sed: an in-place edit is a write the walk sees, with its text or without.
+  // Any other sed may write a file from its script (`w file`, `s///w file`):
+  // only a script that prints, deletes or substitutes is known not to.
+  if (args.some((a) => /^-[A-Za-z]*i|^--in-place/.test(a))) return true;
+  const scripts: string[] = [];
+  let scriptSeen = false;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === '-e' || a === '--expression') {
+      scriptSeen = true;
+      scripts.push(args[++i] ?? '');
+    } else if (a.startsWith('--expression=')) {
+      scriptSeen = true;
+      scripts.push(a.slice(13));
+    } else if (a.startsWith('-')) {
+      // A script file, or a script glued to its flag: not read here.
+      if (/^--file|^-[A-Za-z]*[fe]/.test(a)) return false;
+    } else if (!scriptSeen) {
+      scriptSeen = true;
+      scripts.push(a);
+    }
+  }
+  return scripts.every((s) => SED_PRINTS.test(s.trim()) || sedLiteralEdits(s) !== null);
+}
+
+/** What one call is about to do to the agent's memory files. */
+export interface MemoryWritePlan {
+  /** The memory files written, as judged. */
+  paths: string[];
+  /** The call removes one of them. */
+  removed: boolean;
+  /** node9 sees all the text that lands in them (design M1). */
+  visible: boolean;
+  /** That text, for the comparison with what the session read: the new
+   *  strings of a file tool, or the shell command and its literal texts. */
+  text: string;
+}
+
+/**
+ * The memory writes among `accesses` (write operations only), or null when
+ * the call writes no memory file. A shell write is visible when every write
+ * to a memory file carries its own text (`echo`, `printf`, `cat` or `tee`
+ * with a heredoc, `sed -i` made of substitutions; no variable or command
+ * substitution the walk could not resolve) and no program in the command
+ * could write a file unseen.
+ */
+export function planMemoryWrites(opts: {
+  accesses: readonly FileAccess[];
+  args: unknown;
+  shellCommand: string | null;
+  cwd: string | undefined;
+  home?: string;
+}): MemoryWritePlan | null {
+  const home = opts.home ?? os.homedir();
+  const h = normalizeFilePath(home);
+  const paths = new Set<string>();
+  const literals: string[] = [];
+  let removed = false;
+  let allLiteral = true;
+  for (const access of opts.accesses) {
+    if (!WRITE_OPS.has(access.operation)) continue;
+    const p =
+      access.candidates?.[0] ?? normalizeFilePath(access.path, access.cwd ?? opts.cwd ?? '', home);
+    if (!isAgentMemoryPath(p, h)) continue;
+    paths.add(p);
+    if (access.operation === 'remove') removed = true;
+    // `touch` makes an empty file: nothing is written into it.
+    else if (access.operation === 'create') continue;
+    else if (typeof access.literal === 'string') literals.push(access.literal);
+    else allLiteral = false;
+  }
+  if (paths.size === 0) return null;
+  if (opts.shellCommand === null) {
+    const texts = writtenContent(opts.args);
+    return {
+      paths: [...paths],
+      removed,
+      visible: !removed && texts.length > 0,
+      text: texts.join('\n'),
+    };
+  }
+  const calls = shellCallList(opts.shellCommand);
+  const seenWriters = calls !== null && calls.every(seenWriter);
+  return {
+    paths: [...paths],
+    removed,
+    visible: !removed && allLiteral && seenWriters,
+    // The whole command is compared, as the review shows it, and each
+    // write's own text beside it: `printf 'a\nb'` writes two lines that the
+    // command spells as one word.
+    text: [opts.shellCommand, ...literals].join('\n'),
+  };
+}
+
 /** Does this edit or write of package.json touch its scripts? */
 function packageScriptsTouched(
   args: unknown,
@@ -248,6 +454,43 @@ function packageScriptsTouched(
 }
 
 /**
+ * The memory writes of one call (node9Firewall#536, design M1 and M2): held
+ * when the caller compares nothing, when node9 cannot see all the text, or
+ * when the text carries a run of words or a destination from the content
+ * read; otherwise logged (`memoryLogged`).
+ */
+function judgeMemoryWrites(
+  opts: Parameters<typeof judgeWritesAfterExposure>[0],
+  home: string
+): WriteHold[] {
+  const plan =
+    opts.memory?.plan !== undefined ? opts.memory.plan : planMemoryWrites({ ...opts, home });
+  if (!plan) return [];
+  const hold = (extra: Partial<WriteHold> = {}): WriteHold[] =>
+    plan.paths.map((p) => ({ path: p, why: 'agent-memory', ...extra }));
+  const m = opts.memory;
+  if (!m) return hold();
+  if (plan.removed) return hold({ memory: 'removed' });
+  if (!plan.visible) return hold({ memory: 'unseen' });
+  const c = m.carried;
+  if (!c || !c.complete) return hold({ memory: 'uncompared' });
+  if (c.runs.length > 0) return hold({ memory: 'run', run: c.runs[0] });
+  // A destination the content named and nobody vouched for. On a git host
+  // the repository decides, not the host (own.ts): a link to the user's own
+  // repository is theirs, a link to another that the content named is carried.
+  for (const d of c.destinations) {
+    if (m.gitHosts.has(d)) continue;
+    if (!opts.isKnown(d)) return hold({ memory: 'destination', destination: d });
+  }
+  for (const r of c.repos) {
+    if (m.gitHosts.has(`host:${r.split('/')[0]}`) && !m.isOwnRepo(r))
+      return hold({ memory: 'destination', destination: `repo:${r}` });
+  }
+  opts.memoryLogged?.push(...plan.paths);
+  return [];
+}
+
+/**
  * Judge the writes of one call after exposure. `known` holds destinations
  * the session may send to; `inContent` the destinations read. Returns the
  * holds; an empty list means every write is logged.
@@ -265,6 +508,23 @@ export function judgeWritesAfterExposure(opts: {
   scratchpadDir?: string;
   /** The folder the agent was started in (fw#536), validated here. */
   sessionRoot?: string;
+  /**
+   * How a write to the agent's memory is judged by what it carries
+   * (node9Firewall#536). Absent: every memory write is held.
+   */
+  memory?: {
+    /** The comparison of planMemoryWrites().text with the session's reads;
+     *  undefined when nobody made one (an older daemon). */
+    carried?: CarriedAnswer;
+    /** The plan the caller already made for this call (and compared). */
+    plan?: MemoryWritePlan | null;
+    /** `host:<h>` of the git hosts: there the repository is the destination. */
+    gitHosts: ReadonlySet<string>;
+    /** A repository (`host/owner/name`) that is the user's own or approved. */
+    isOwnRepo: (repo: string) => boolean;
+  };
+  /** Receives the memory files whose write carried nothing and is logged. */
+  memoryLogged?: string[];
 }): WriteHold[] {
   const holds: WriteHold[] = [];
   const home = opts.home ?? os.homedir();
@@ -293,11 +553,9 @@ export function judgeWritesAfterExposure(opts: {
     if (p === '/dev' || p.startsWith('/dev/')) continue;
     // A protected system or startup file (d3801fc) was judged before this
     // gate: its review or block already holds the call, so no second reason.
-    // Claude's memory first: it is held wherever the project is, HOME too.
-    if (isAgentMemoryPath(p, normalizeFilePath(home))) {
-      holds.push({ path: p, why: 'agent-memory' });
-      continue;
-    }
+    // Claude's memory first: it is judged wherever the project is, HOME too,
+    // and for the call as a whole (below), not file by file.
+    if (isAgentMemoryPath(p, normalizeFilePath(home))) continue;
     if (root !== null && isInside(root, p)) {
       if (
         isAgentInstructionPath(p, root) &&
@@ -332,13 +590,19 @@ export function judgeWritesAfterExposure(opts: {
     if (scratch !== null && isInside(scratch, p)) continue;
     holds.push({ path: p, why: 'outside-project' });
   }
+  holds.push(...judgeMemoryWrites(opts, home));
   // Content: a destination from the content read, written into a file inside
   // the project (a config, a script), is the same exfiltration one step later.
   // Not when every file written is prose or scratch (fw#398 fix 4): a PR body
   // in the scratchpad carries the `claude.com` footer of the issue it read,
   // and the send that follows is judged on its own. Instruction files and
   // memory are held above by path, whatever their extension.
-  const targets = [...seen].filter((p) => p !== '/dev' && !p.startsWith('/dev/'));
+  // A memory file is judged above, by what it carries and with the
+  // repository rule for git hosts: it is not a target of this rule.
+  const homeDir = normalizeFilePath(home);
+  const stored = [...seen].filter((p) => p !== '/dev' && !p.startsWith('/dev/'));
+  const targets = stored.filter((p) => !isAgentMemoryPath(p, homeDir));
+  const onlyMemory = stored.length > 0 && targets.length === 0;
   // A shell command counts only when every program in it just writes the
   // text it was given: `python3 -c ... > notes.md` may also write a script
   // the host does not see.
@@ -358,10 +622,10 @@ export function judgeWritesAfterExposure(opts: {
         )
     );
   const texts = opts.shellCommand !== null ? [opts.shellCommand] : writtenContent(opts.args);
-  if (texts.length > 0 && opts.inContent.size > 0 && !onlyProse) {
+  if (texts.length > 0 && opts.inContent.size > 0 && !onlyMemory && !onlyProse) {
     for (const d of extractContentDestinations(texts.join('\n'))) {
       if (opts.inContent.has(d) && !opts.isKnown(d)) {
-        const target = [...seen][0] ?? '';
+        const target = targets[0] ?? [...seen][0] ?? '';
         if (!holds.some((h) => h.why === 'content-destination' && h.destination === d))
           holds.push({ path: target, why: 'content-destination', destination: d });
       }

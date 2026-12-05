@@ -37,6 +37,12 @@ export interface ResultScan {
   injection: InjectionMatch | null;
   /** fw#318: destination-like values in the result text (emails, hosts, IBANs). */
   destinations: string[];
+  /** The result's text as it was scanned (secrets redacted), for the session's
+   *  fingerprints of what it read (node9Firewall#536). Empty for no text. */
+  text: string;
+  /** Part of the result is not in `text` (structured content, read only when
+   *  the DLP is on): the session then holds something nobody compared. */
+  textCut: boolean;
 }
 
 const CONFIDENCE_RANK: Record<InjectionConfidence, number> = { low: 0, medium: 1, high: 2 };
@@ -72,6 +78,8 @@ export function scanToolResult(
     secrets: [],
     injection: null,
     destinations: [],
+    text: '',
+    textCut: false,
   };
   if (typeof parsed !== 'object' || parsed === null) return unchanged;
   const result = (parsed as { result?: unknown }).result;
@@ -140,9 +148,11 @@ export function scanToolResult(
     }
   }
 
-  const destinations = texts.length > 0 ? extractContentDestinations(texts.join('\n')) : [];
+  const text = texts.join('\n');
+  const destinations = texts.length > 0 ? extractContentDestinations(text) : [];
   if (spotlight !== undefined && texts.length > 0) mutated = true;
-  if (!mutated) return { ...unchanged, destinations };
+  const textCut = res.structuredContent !== undefined && !cfg.dlpEnabled;
+  if (!mutated) return { ...unchanged, destinations, text, textCut };
 
   // A fresh random boundary per result (utils/untrusted-frame.ts): content
   // that writes a footer of its own cannot close a frame it cannot name.
@@ -188,5 +198,7 @@ export function scanToolResult(
     secrets: [...secrets],
     injection,
     destinations,
+    text,
+    textCut,
   };
 }

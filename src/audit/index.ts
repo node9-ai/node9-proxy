@@ -355,7 +355,14 @@ export function appendLocalAudit(
     /** fw#318 2b: a read of outside content (an informational row beside
      *  the call's own allow row) or a send let through after one; counts
      *  only, never a value. */
-    exposure?: { kind: 'source' | 'logged'; destinations: number };
+    exposure?: {
+      kind: 'source' | 'logged';
+      destinations: number;
+      /** Why a judged call was let through, when that is worth a line: a
+       *  memory write that carried nothing from the content read
+       *  (node9Firewall#536). Local row only; the shipper sends the counts. */
+      note?: string;
+    };
     /** fw#318 2b: on a send held after exposure, the eid of the read it
      *  followed (the session graph's edge, like taintFromEid). */
     exposureFromEid?: string;

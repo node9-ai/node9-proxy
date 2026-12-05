@@ -70,6 +70,13 @@ const KNOWN_CHECKED_BY = new Set([
   // AUTO_ALLOWED; carries mcpToolCount / mcpResponseBytes in riskMetadata.
   'mcp-discovered',
   'mcp-large-response',
+  // node9-proxy#522 phase 4: what the daemon did to an agent's config by
+  // itself (daemon/hook-heal.ts). Informational, like the two above: node9
+  // added itself to a new agent, put its lost hooks back, or stopped putting
+  // them back after they kept being removed.
+  'agent-auto-wired',
+  'agent-hooks-restored',
+  'agent-hooks-keep-removed',
 ]);
 
 /**

@@ -13,9 +13,17 @@
 //  - unwired-agents-nudged.json — installed agents node9 never wired that the
 //                              daemon already told the user about, once each
 //                              (node9-proxy#522).
+//  - agent-auto-wire.json    — agents the daemon tried to add node9 to by itself
+//                              (settings.agentAutoWire), with the outcome. One
+//                              attempt per agent, so node9 never fights a person
+//                              or another tool over an agent's config.
+//  - agent-hook-readds.json  — when the daemon put node9's lost hooks back on an
+//                              agent by itself (same switch): at most 3 times
+//                              in 7 days per agent, then it stops and says so.
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
+import { atomicWriteSync } from '../utils/atomic-write';
 import {
   clearPendingUnwiredNotice,
   dropPendingUnwiredNotice,
@@ -25,6 +33,8 @@ const BASELINE_FILE = path.join(os.homedir(), '.node9', 'hooks-baseline.json');
 const NOTIFIED_FILE = path.join(os.homedir(), '.node9', 'hook-heal-notified.json');
 const DECLINED_FILE = path.join(os.homedir(), '.node9', 'hooks-declined.json');
 const UNWIRED_NUDGED_FILE = path.join(os.homedir(), '.node9', 'unwired-agents-nudged.json');
+const AUTO_WIRE_FILE = path.join(os.homedir(), '.node9', 'agent-auto-wire.json');
+const READD_FILE = path.join(os.homedir(), '.node9', 'agent-hook-readds.json');
 
 export type HookBaseline = Record<string, { wiredAt: number }>;
 
@@ -88,11 +98,19 @@ export function forgetHookBaseline(agentId: string): void {
   }
   const notified = loadNotified();
   if (notified.delete(agentId)) saveNotified(notified);
+  forgetHookReadds(agentId);
 }
 
 /** Forget ALL intended governance — called from `node9 uninstall` (all-agent teardown). */
 export function clearHookBaseline(): void {
-  for (const f of [BASELINE_FILE, NOTIFIED_FILE, DECLINED_FILE, UNWIRED_NUDGED_FILE]) {
+  for (const f of [
+    BASELINE_FILE,
+    NOTIFIED_FILE,
+    DECLINED_FILE,
+    UNWIRED_NUDGED_FILE,
+    AUTO_WIRE_FILE,
+    READD_FILE,
+  ]) {
     try {
       fs.rmSync(f, { force: true });
     } catch {
@@ -143,6 +161,25 @@ export function loadDeclined(): Set<string> {
   return loadIdSet(DECLINED_FILE);
 }
 
+/**
+ * Can the declined list be trusted to be complete? Absent is yes (nobody
+ * declined). A file that is there and is not the list is no: it reads as
+ * empty, and node9 must not add itself to an agent on the strength of that.
+ */
+export function declinedIsReadable(): boolean {
+  let text: string;
+  try {
+    text = fs.readFileSync(DECLINED_FILE, 'utf-8');
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'ENOENT';
+  }
+  try {
+    return Array.isArray(JSON.parse(text));
+  } catch {
+    return false;
+  }
+}
+
 /** `node9 agents remove <id>`: the user chose not to have node9 on this agent. */
 export function recordDeclined(agentId: string): void {
   const s = loadDeclined();
@@ -169,4 +206,164 @@ export function clearUnwiredMarks(agentId: string): void {
     if (s.delete(agentId)) saveIdSet(file, s);
   }
   dropPendingUnwiredNotice(agentId);
+}
+
+// ── Auto-wire attempts (node9-proxy#522 phase 4) ──────────────────────────────
+// `started` is written before the setup runs: a daemon that dies in the middle
+// has still made its one attempt, and does not start over on every restart.
+// `mcp-only`: node9 reached the agent's MCP servers and not its hooks. The
+// agent is protected and in the baseline, and it never had hooks to lose.
+export type AutoWireOutcome = 'started' | 'wired' | 'mcp-only' | 'failed' | 'timeout';
+export type AutoWireAttempts = Record<string, { at: number; outcome: AutoWireOutcome }>;
+
+const AUTO_WIRE_OUTCOMES: ReadonlySet<string> = new Set([
+  'started',
+  'wired',
+  'mcp-only',
+  'failed',
+  'timeout',
+]);
+
+/** The attempts made so far; a file that is not this shape reads as none. */
+export function loadAutoWireAttempts(): AutoWireAttempts {
+  const out: AutoWireAttempts = {};
+  try {
+    const raw = JSON.parse(fs.readFileSync(AUTO_WIRE_FILE, 'utf-8')) as unknown;
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+    for (const [id, v] of Object.entries(raw as Record<string, unknown>)) {
+      const rec = v as { at?: unknown; outcome?: unknown } | null;
+      if (!rec || typeof rec !== 'object') continue;
+      if (typeof rec.at !== 'number' || typeof rec.outcome !== 'string') continue;
+      if (!AUTO_WIRE_OUTCOMES.has(rec.outcome)) continue;
+      out[id] = { at: rec.at, outcome: rec.outcome as AutoWireOutcome };
+    }
+  } catch {
+    /* absent or unreadable: no attempts */
+  }
+  return out;
+}
+
+/**
+ * Can the attempts be trusted to be complete? Absent is yes (none was made). A
+ * file that is there and is not the record is no: it reads as no attempts, and
+ * node9 would add itself again to every agent it already tried.
+ */
+export function autoWireAttemptsAreReadable(): boolean {
+  let text: string;
+  try {
+    text = fs.readFileSync(AUTO_WIRE_FILE, 'utf-8');
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'ENOENT';
+  }
+  try {
+    const raw = JSON.parse(text) as unknown;
+    return !!raw && typeof raw === 'object' && !Array.isArray(raw);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Record the attempt for `agentId`. Returns false when it could not be written:
+ * the caller then makes no attempt, since one it cannot remember could repeat.
+ */
+export function recordAutoWireAttempt(
+  agentId: string,
+  outcome: AutoWireOutcome,
+  now: number
+): boolean {
+  try {
+    const all = loadAutoWireAttempts();
+    all[agentId] = { at: now, outcome };
+    // Never half a file: this record is what makes "one attempt per agent,
+    // ever" true, and what keeps a second `agents remove` a removal under the
+    // workspace switch.
+    atomicWriteSync(AUTO_WIRE_FILE, JSON.stringify(all, null, 2), { mode: 0o600 });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// ── Lost hooks put back by the daemon (node9-proxy#522 phase 4c) ──────────────
+// A wipe by an agent update and a deletion by hand look the same, so the daemon
+// keeps count. `at`: when it started a re-add, the last 7 days only.
+// `startedAt`: one is running (or the daemon died while it ran). `failedAt`:
+// the last one did not bring the hooks back; no other is started until they
+// are seen back. `gaveUpAt`: the limit was reached and the user was told; it
+// stays until a person adds node9 to the agent again.
+export interface HookReadds {
+  at: number[];
+  startedAt?: number;
+  failedAt?: number;
+  gaveUpAt?: number;
+}
+
+/** The re-adds on record; a file or an entry that is not this shape reads as none. */
+export function loadHookReadds(): Record<string, HookReadds> {
+  const out: Record<string, HookReadds> = {};
+  try {
+    const raw = JSON.parse(fs.readFileSync(READD_FILE, 'utf-8')) as unknown;
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+    for (const [id, v] of Object.entries(raw as Record<string, unknown>)) {
+      const rec = v as Record<string, unknown> | null;
+      if (!rec || typeof rec !== 'object' || !Array.isArray(rec.at)) continue;
+      const entry: HookReadds = { at: rec.at.filter((t): t is number => typeof t === 'number') };
+      for (const key of ['startedAt', 'failedAt', 'gaveUpAt'] as const) {
+        const value = rec[key];
+        if (typeof value === 'number') entry[key] = value;
+      }
+      out[id] = entry;
+    }
+  } catch {
+    /* absent or unreadable: none */
+  }
+  return out;
+}
+
+/** Can the record be trusted? Absent is yes. A file that is there and is not
+ *  the record is no: it reads as empty, and the count would start over. */
+export function hookReaddsAreReadable(): boolean {
+  let text: string;
+  try {
+    text = fs.readFileSync(READD_FILE, 'utf-8');
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'ENOENT';
+  }
+  try {
+    const raw = JSON.parse(text) as unknown;
+    return !!raw && typeof raw === 'object' && !Array.isArray(raw);
+  } catch {
+    return false;
+  }
+}
+
+function writeHookReadds(all: Record<string, HookReadds>): boolean {
+  try {
+    // Never half a file: one that does not parse turns the re-adds off
+    // (hookReaddsAreReadable) until someone deletes it.
+    atomicWriteSync(READD_FILE, JSON.stringify(all, null, 2), { mode: 0o600 });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Replace the record of `agentId`. Returns false when it could not be written:
+ * the caller then starts nothing, since a re-add it cannot count has no limit.
+ */
+export function saveHookReadds(agentId: string, rec: HookReadds): boolean {
+  const all = loadHookReadds();
+  all[agentId] = rec;
+  return writeHookReadds(all);
+}
+
+/** A person added node9 to the agent, or removed it: the count starts over. */
+export function forgetHookReadds(agentId: string): void {
+  if (!fs.existsSync(READD_FILE)) return;
+  const all = loadHookReadds();
+  if (!(agentId in all)) return;
+  delete all[agentId];
+  writeHookReadds(all);
 }

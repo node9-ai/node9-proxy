@@ -18,6 +18,7 @@ import {
   type Node9LaunchForm,
 } from './mcp-entry';
 import { mcpLauncherArgv, readyLauncherArgv, readShimTargets } from './node9-shim';
+import { backupBeforeUnattendedWrite } from './utils/unattended';
 export type { McpServer, McpFormat } from './agent-wiring';
 export { tokenize } from './mcp-cmd';
 
@@ -310,6 +311,9 @@ export function updateMcpServers(
       // Backup already present; never overwrite it.
     }
   }
+  // An unattended run keeps its own copy as well: the `.node9-bak` above is
+  // from node9's FIRST write to this file, which may be months old.
+  backupBeforeUnattendedWrite(mcpFile);
   root[key] = servers;
   const serialized = format === 'toml' ? stringifyToml(root) : JSON.stringify(root, null, 2);
   const tmp = `${mcpFile}.${process.pid}.tmp`;

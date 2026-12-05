@@ -6,6 +6,7 @@
 import os from 'os';
 import { getAgentWiring, type AgentWiringRow } from '../agent-wiring';
 import { agentVerdict, type AgentGapReason, type AgentProtection } from '../agent-verdict';
+import { loadDeclined } from '../daemon/hook-baseline';
 
 export interface AddonAgent {
   /** The AGENT_SPECS id: 'claude', 'codex', 'cursor', 'vscode', ... */
@@ -16,6 +17,9 @@ export interface AddonAgent {
   reason?: AgentGapReason;
   /** 'hooks' (hooks or a plugin file) or 'mcp' (MCP calls only). */
   via: 'hooks' | 'mcp';
+  /** The user ran `node9 agents remove` for it on this machine, and node9 is
+   *  still off it. The dashboard then says "removed", not "never added". */
+  declined?: true;
 }
 
 const MAX_AGENTS = 20;
@@ -30,6 +34,7 @@ export function collectAgents(
   wiring: (home: string) => AgentWiringRow[] = getAgentWiring
 ): AddonAgent[] {
   const out: AddonAgent[] = [];
+  const declined = loadDeclined();
   for (const row of wiring(home)) {
     let verdict;
     try {
@@ -47,6 +52,9 @@ export function collectAgents(
         verdict.protection !== 'not-protected' && !verdict.anyHookWired && row.mcpProtected
           ? 'mcp'
           : row.protection,
+      ...(declined.has(row.id) && verdict.protection === 'not-protected'
+        ? { declined: true as const }
+        : {}),
     });
   }
   return out.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)).slice(0, MAX_AGENTS);

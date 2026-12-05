@@ -50,6 +50,14 @@ export function reviewsEveryAgentFileWrite(mode: string | undefined): boolean {
   return level === 'strict' || level === 'block-all';
 }
 
+/** Strict and Block all hold every write to the agent's memory after the
+ *  session read outside content; Standard only one that carries something
+ *  from the content read, or whose text node9 cannot see (node9Firewall#536). */
+export function holdsEveryMemoryWrite(mode: string | undefined): boolean {
+  const level = levelOf(mode);
+  return level === 'strict' || level === 'block-all';
+}
+
 /** Strict and Block all hold a send to an unknown destination while the
  *  daemon is down, since nobody knows what the session read; Standard records
  *  it only (node9Firewall#445 follow-up). */

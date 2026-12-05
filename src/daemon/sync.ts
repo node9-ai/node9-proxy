@@ -158,6 +158,10 @@ export interface RulesCache {
   fetchedAt: string; // ISO-8601
   rules: unknown[];
   etag?: string;
+  /** The node9 version that wrote this cache. What a version keeps of a sync
+   *  body is that version's (extractManagedConfig knows only its own fields),
+   *  so its ETag vouches for nothing a later version reads. */
+  writtenBy?: string;
   panicMode?: boolean;
   shadowMode?: boolean;
   syncIntervalHours?: number;
@@ -207,6 +211,7 @@ export interface ManagedConfigCache {
     enabled?: boolean;
     spotlight?: boolean;
     afterExposure?: 'ask-once' | 'ask-every-time' | 'log-only';
+    memoryWrites?: 'carried' | 'always';
     orgDomains?: string[];
     roles?: Record<string, Record<string, 'source' | 'action' | 'read'>>;
     /** fw#318 2b: the workspace's trusted recipients, exact values. */
@@ -230,6 +235,10 @@ export interface ManagedConfigCache {
   appLinks?: Record<string, string>;
   /** node9Firewall#376 item 6 phase 3: the approved list of add-ons. */
   addons?: AddonPolicy;
+  /** node9-proxy#522 phase 4b: the workspace has machines add node9 to new
+   *  agents by themselves. Only ever `true`: the workspace never turns a
+   *  machine's own switch off. */
+  agentAutoWire?: true;
   locked: string[];
 }
 
@@ -273,6 +282,7 @@ export interface CloudPolicyBody {
       enabled?: unknown;
       spotlight?: unknown;
       afterExposure?: unknown;
+      memoryWrites?: unknown;
       orgDomains?: unknown;
       roles?: unknown;
       trustedRecipients?: unknown;
@@ -294,6 +304,7 @@ export interface CloudPolicyBody {
     appPermissions?: unknown;
     appLinks?: unknown;
     addons?: unknown;
+    agentAutoWire?: unknown;
     locked?: unknown;
   }; // M2 settings
   /** Phase 3a: `{ version: "2", checks, tuning, packs, approvals }`. */
@@ -341,6 +352,28 @@ export function readCachedEtag(): string | undefined {
   try {
     const raw = JSON.parse(fs.readFileSync(rulesCacheFile(), 'utf-8')) as Record<string, unknown>;
     return typeof raw.etag === 'string' ? raw.etag : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The ETag to send as `If-None-Match`: the cached one, unless another node9
+ * version wrote the cache. A version stores only the fields of the body it
+ * knows, under the ETag of the whole body. After an upgrade a 304 would keep
+ * that thinner cache for good: a setting the old version dropped (the
+ * workspace's agentAutoWire, node9-proxy#522) would never arrive until some
+ * other policy change moved the ETag. So the first sync of a new version is a
+ * full one.
+ */
+export function etagForNextSync(
+  version: string | undefined = safeNode9Version()
+): string | undefined {
+  try {
+    const raw = JSON.parse(fs.readFileSync(rulesCacheFile(), 'utf-8')) as Record<string, unknown>;
+    if (typeof raw.etag !== 'string') return undefined;
+    const writtenBy = typeof raw.writtenBy === 'string' ? raw.writtenBy : undefined;
+    return writtenBy === version ? raw.etag : undefined;
   } catch {
     return undefined;
   }
@@ -838,6 +871,8 @@ export function extractManagedConfig(body: CloudPolicyBody): ManagedConfigCache 
       u.afterExposure === 'log-only'
     )
       out3.afterExposure = u.afterExposure;
+    if (u.memoryWrites === 'carried' || u.memoryWrites === 'always')
+      out3.memoryWrites = u.memoryWrites;
     if (Array.isArray(u.orgDomains))
       out3.orgDomains = u.orgDomains.filter((x): x is string => typeof x === 'string');
     // Cache even an empty list: present-but-empty is a REPLACE that clears
@@ -938,6 +973,10 @@ export function extractManagedConfig(body: CloudPolicyBody): ManagedConfigCache 
   // has none (or its plan lost it): the cache then holds none either.
   const addons = parseAddonPolicy(mc.addons);
   if (addons) out.addons = addons;
+  // node9-proxy#522 phase 4b. Absent from the body means off (or a plan
+  // without it): the cache then holds nothing, and the machine's own switch
+  // decides again at this sync.
+  if (mc.agentAutoWire === true) out.agentAutoWire = true;
   // Nothing actually managed → omit entirely.
   return out.mode !== undefined ||
     out.egress !== undefined ||
@@ -958,7 +997,8 @@ export function extractManagedConfig(body: CloudPolicyBody): ManagedConfigCache 
     out.trustedHosts !== undefined ||
     out.appPermissions !== undefined ||
     out.appLinks !== undefined ||
-    out.addons !== undefined
+    out.addons !== undefined ||
+    out.agentAutoWire !== undefined
     ? out
     : undefined;
 }
@@ -1053,6 +1093,7 @@ export function cacheFromSyncBody(body: CloudPolicyBody, etag?: string): RulesCa
     fetchedAt: new Date().toISOString(),
     rules: extractRules(body),
     etag,
+    writtenBy: safeNode9Version(),
     panicMode: body.panicMode,
     shadowMode: body.shadowMode,
     syncIntervalHours: body.syncIntervalHours,
@@ -1073,7 +1114,7 @@ async function syncOnce(): Promise<void> {
   if (!creds) return; // No API key configured — silent no-op
 
   try {
-    const result = await fetchCloudPolicy(creds.apiKey, creds.apiUrl, readCachedEtag());
+    const result = await fetchCloudPolicy(creds.apiKey, creds.apiUrl, etagForNextSync());
     if (result.kind === 'unchanged') {
       // 304 — keep existing cache as-is. Server confirmed nothing changed.
       recordSyncHealth({ ok: true });
@@ -1464,7 +1505,7 @@ export async function runCloudSync(): Promise<
   // the daemon loop (syncOnce): a manual sync that also walked the agent
   // history could stall for minutes after a detector upgrade.
   try {
-    const result = await fetchCloudPolicy(creds.apiKey, creds.apiUrl, readCachedEtag());
+    const result = await fetchCloudPolicy(creds.apiKey, creds.apiUrl, etagForNextSync());
     if (result.kind === 'unchanged') {
       // 304 — keep existing cache. Report success against the cached
       // counts so the CLI still tells the user how many rules are active.

@@ -19,7 +19,7 @@ import { toolRole } from '../../exposure/roles';
 import { shellFetch } from '../../exposure/shell-fetch';
 import { extractContentDestinations } from '@node9/policy-engine';
 import { configHashOf } from './scan-cache';
-import { scanArgs } from '../../dlp';
+import { scanArgs, DLP_SCAN_LIMITS } from '../../dlp';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -176,8 +176,21 @@ export class HistoryJudge {
         at: clockOf(timestamp),
       },
       read.output ? extractContentDestinations(read.output) : [],
-      { cwd, sessionRoot: this.roots.get(sessionId) }
+      { cwd, sessionRoot: this.roots.get(sessionId) },
+      // The text read, fingerprinted as the daemon does it, with the hook's
+      // own bound: a longer result is cut there, and the session is partial.
+      read.output === undefined
+        ? undefined
+        : read.output.length > DLP_SCAN_LIMITS.maxStringBytes
+          ? { text: read.output.slice(0, DLP_SCAN_LIMITS.maxStringBytes), cut: true }
+          : { text: read.output }
     );
+  }
+
+  /** A prompt the user typed: its words are the user's own (the prompt hook). */
+  noteUserPrompt(sessionId: string, text: string, cwd?: string): void {
+    if (!this.configFor(cwd).policy.untrustedContent?.enabled) return;
+    this.session(sessionId).notePrompt(text);
   }
 
   async judge(call: HistoricalCall, result: ScanResult, dedup: ScanDedup): Promise<JudgedCall> {
