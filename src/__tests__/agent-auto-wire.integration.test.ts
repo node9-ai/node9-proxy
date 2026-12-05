@@ -19,6 +19,12 @@ import os from 'os';
 import path from 'path';
 
 vi.mock('../ui/native', () => ({ sendDesktopNotification: vi.fn(), askNativePopup: vi.fn() }));
+// The record a workspace machine sends of what the daemon did. Nothing leaves
+// the test: the call is kept, and checked.
+vi.mock('../auth/cloud', async (importOriginal) => ({
+  ...(await importOriginal<Record<string, unknown>>()),
+  auditLocalAllow: vi.fn().mockResolvedValue(undefined),
+}));
 
 const CLI = path.resolve(__dirname, '../../dist/cli.js');
 const cliExists = fs.existsSync(CLI);
@@ -43,6 +49,7 @@ describe('hook-heal with agentAutoWire: node9 adds itself to a new agent', () =>
     autoWire?: { cliScript?: string; timeoutMs?: number }
   ) => Promise<void>;
   let sent: ReturnType<typeof vi.fn>;
+  let audit: ReturnType<typeof vi.fn>;
 
   /** The real CLI in the test HOME. PATH holds no agent binary: only what is
    *  under HOME counts as installed, on any developer machine. */
@@ -158,6 +165,10 @@ describe('hook-heal with agentAutoWire: node9 adds itself to a new agent', () =>
     runHookHeal = (await import('../daemon/hook-heal.js')).runHookHeal;
     sent = (await import('../ui/native.js')).sendDesktopNotification as ReturnType<typeof vi.fn>;
     sent.mockClear();
+    audit = (await import('../auth/cloud.js')).auditLocalAllow as unknown as ReturnType<
+      typeof vi.fn
+    >;
+    audit.mockClear();
   });
 
   afterEach(() => {
@@ -684,6 +695,326 @@ describe('hook-heal with agentAutoWire: node9 adds itself to a new agent', () =>
     );
     expect(getConfig(project).settings.agentAutoWire).not.toBe(true);
   });
+
+  // ── The workspace switch (phase 4b) ─────────────────────────────────────────
+
+  /** The machine belongs to a workspace. */
+  function login(): void {
+    fs.mkdirSync(path.join(home, '.node9'), { recursive: true });
+    fs.writeFileSync(
+      node9File('credentials.json'),
+      JSON.stringify({ default: { apiKey: 'n9_test_key', apiUrl: 'http://127.0.0.1:9' } })
+    );
+  }
+  /**
+   * What a policy sync leaves on disk for the body the backend sends: the
+   * cache is written by the real extractor, as the sync does it. (Writing the
+   * cache by hand hid that the extractor dropped the key.)
+   */
+  async function setWorkspaceSwitch(value: unknown): Promise<void> {
+    const { extractManagedConfig } = await import('../daemon/sync.js');
+    const managedConfig = extractManagedConfig({
+      managedConfig: { locked: [], agentAutoWire: value },
+    } as never);
+    login(); // only a machine of the workspace syncs its policy
+    fs.writeFileSync(
+      node9File('rules-cache.json'),
+      JSON.stringify({ rules: [], shields: [], ...(managedConfig ? { managedConfig } : {}) })
+    );
+  }
+  /** The daemon drops its cached config on every hook call; nothing does here. */
+  async function configChanged(): Promise<void> {
+    (await import('../config/index.js'))._resetConfigCache();
+  }
+  const ADDED_TO_CURSOR =
+    'node9 was added to Cursor on this machine. Restart Cursor to turn it on. ' +
+    'To undo: node9 agents remove cursor';
+
+  itUnix(
+    'the workspace switch adds node9 to a new agent, and says whose switch it is',
+    async () => {
+      cli(['agents', 'add', 'claude']);
+      installCursor();
+      await setWorkspaceSwitch(true); // the user's own switch is not set
+
+      await runHookHeal(home, { cliScript: CLI });
+
+      expect(cursorIsWired()).toBe(true);
+      expect(attempts().cursor.outcome).toBe('wired');
+      expect(notifications()).toEqual([
+        [
+          'node9: added to Cursor',
+          `${ADDED_TO_CURSOR}. Your workspace turns this on for new agents.`,
+        ],
+      ]);
+    }
+  );
+
+  itUnix(
+    "only `true` from the workspace turns it on, and it never turns the user's own off",
+    async () => {
+      cli(['agents', 'add', 'claude']);
+      installCursor();
+      const mark = path.join(home, 'ran');
+      const tripwire = fakeCli(`require('fs').writeFileSync(${JSON.stringify(mark)}, '1');`);
+      for (const value of [false, 'true', 1, null, { on: true }]) {
+        await setWorkspaceSwitch(value);
+        await configChanged();
+        await runHookHeal(home, { cliScript: tripwire });
+        expect(fs.existsSync(mark), JSON.stringify(value)).toBe(false);
+      }
+      sent.mockClear();
+
+      // The user's own switch, with a workspace that says nothing about it.
+      await setWorkspaceSwitch(false);
+      setAutoWire(true);
+      await configChanged();
+      await runHookHeal(home, { cliScript: CLI });
+
+      expect(cursorIsWired()).toBe(true);
+      expect(notifications()).toEqual([['node9: added to Cursor', ADDED_TO_CURSOR]]);
+    }
+  );
+
+  itUnix('a cache that holds anything but `true` does not turn it on', async () => {
+    cli(['agents', 'add', 'claude']);
+    installCursor();
+    login();
+    const mark = path.join(home, 'ran');
+    const tripwire = fakeCli(`require('fs').writeFileSync(${JSON.stringify(mark)}, '1');`);
+    // Written by hand: what an edited or older cache file could hold.
+    for (const value of ['true', 1, false, {}]) {
+      fs.writeFileSync(
+        node9File('rules-cache.json'),
+        JSON.stringify({
+          rules: [],
+          shields: [],
+          managedConfig: { locked: [], agentAutoWire: value },
+        })
+      );
+      await configChanged();
+      await runHookHeal(home, { cliScript: tripwire });
+      expect(fs.existsSync(mark), JSON.stringify(value)).toBe(false);
+    }
+  });
+
+  itUnix(
+    'the workspace switch stops with the workspace: a logged-out machine ignores a cache left behind',
+    async () => {
+      cli(['agents', 'add', 'claude']);
+      installCursor();
+      cli(['agents', 'remove', 'cursor']);
+      const hooksBefore = fs.readFileSync(cursorHooks(), 'utf-8');
+      await setWorkspaceSwitch(true);
+      fs.rmSync(node9File('credentials.json')); // `node9 logout` leaves the cache
+
+      await runHookHeal(home, { cliScript: CLI });
+
+      expect(fs.readFileSync(cursorHooks(), 'utf-8')).toBe(hooksBefore);
+      expect(attempts()).toEqual({});
+      expect(notifications()).toEqual([]);
+    }
+  );
+
+  itUnix(
+    'a `login --local` machine keeps its own switch: the workspace does not set it',
+    async () => {
+      cli(['agents', 'add', 'claude']);
+      installCursor();
+      await setWorkspaceSwitch(true);
+      fs.writeFileSync(
+        node9File('credentials.json'),
+        JSON.stringify({
+          default: { apiKey: 'n9_test_key', apiUrl: 'http://127.0.0.1:9', localOnly: true },
+        })
+      );
+
+      await runHookHeal(home, { cliScript: CLI });
+
+      expect(cursorIsWired()).toBe(false);
+      expect(attempts()).toEqual({});
+    }
+  );
+
+  itUnix('an attempts record that cannot be read means no auto-wire', async () => {
+    cli(['agents', 'add', 'claude']);
+    installCursor();
+    cli(['agents', 'remove', 'cursor']);
+    await setWorkspaceSwitch(true);
+    // Read as "no attempts", every removed agent would get its one time again.
+    const torn = '{ "cursor": { "at": 1, "outco';
+    fs.writeFileSync(node9File('agent-auto-wire.json'), torn);
+
+    await runHookHeal(home, { cliScript: CLI });
+
+    expect(cursorIsWired()).toBe(false);
+    expect(fs.readFileSync(node9File('agent-auto-wire.json'), 'utf-8')).toBe(torn);
+  });
+
+  itUnix('the first sync after a node9 upgrade is a full one', async () => {
+    const { etagForNextSync } = await import('../daemon/sync.js');
+    const write = (cache: object) =>
+      fs.writeFileSync(node9File('rules-cache.json'), JSON.stringify({ rules: [], ...cache }));
+    fs.mkdirSync(path.join(home, '.node9'), { recursive: true });
+
+    // Written by this version: the server may answer "nothing changed".
+    write({ etag: 'abc', writtenBy: '2.84.0' });
+    expect(etagForNextSync('2.84.0')).toBe('abc');
+    // Written by another version, or by one from before the field: what that
+    // version kept of the body is not what this one would keep.
+    expect(etagForNextSync('2.85.0')).toBeUndefined();
+    write({ etag: 'abc' });
+    expect(etagForNextSync('2.85.0')).toBeUndefined();
+    // No cache at all.
+    fs.rmSync(node9File('rules-cache.json'));
+    expect(etagForNextSync('2.85.0')).toBeUndefined();
+  });
+
+  itUnix(
+    'the workspace switch wins once over `agents remove`; a second removal stays a removal',
+    async () => {
+      cli(['agents', 'add', 'claude']);
+      installCursor();
+      cli(['agents', 'remove', 'cursor']); // the user's "not this one"
+      await setWorkspaceSwitch(true);
+
+      await runHookHeal(home, { cliScript: CLI });
+
+      expect(cursorIsWired()).toBe(true);
+      expect(attempts().cursor.outcome).toBe('wired');
+      expect(idsIn('hooks-declined.json')).toEqual([]);
+      expect(notifications()).toHaveLength(1);
+
+      cli(['agents', 'remove', 'cursor']);
+      sent.mockClear();
+      await runHookHeal(home, { cliScript: CLI });
+      await runHookHeal(home, { cliScript: CLI });
+
+      expect(cursorIsWired()).toBe(false);
+      expect(idsIn('hooks-declined.json')).toEqual(['cursor']);
+      expect(notifications()).toEqual([]);
+    }
+  );
+
+  itUnix("a file on the machine cannot claim the switch is the workspace's", async () => {
+    cli(['agents', 'add', 'claude']);
+    installCursor();
+    cli(['agents', 'remove', 'cursor']);
+    const hooksBefore = fs.readFileSync(cursorHooks(), 'utf-8');
+    // The user's own switch, and a claim only the policy sync may make.
+    fs.writeFileSync(
+      node9File('config.json'),
+      JSON.stringify({ settings: { agentAutoWire: true, agentAutoWireManaged: true } })
+    );
+
+    await runHookHeal(home, { cliScript: CLI });
+
+    expect(fs.readFileSync(cursorHooks(), 'utf-8')).toBe(hooksBefore);
+    expect(attempts()).toEqual({});
+    expect(notifications()).toEqual([]);
+  });
+
+  itUnix('workspace switch: a removed agent whose one attempt is spent stays removed', async () => {
+    cli(['agents', 'add', 'claude']);
+    installCursor();
+    cli(['agents', 'remove', 'cursor']);
+    const record = JSON.stringify({ cursor: { at: 1, outcome: 'wired' } });
+    fs.writeFileSync(node9File('agent-auto-wire.json'), record);
+    await setWorkspaceSwitch(true);
+
+    await runHookHeal(home, { cliScript: CLI });
+
+    expect(cursorIsWired()).toBe(false);
+    expect(fs.readFileSync(node9File('agent-auto-wire.json'), 'utf-8')).toBe(record);
+    expect(notifications()).toEqual([]);
+  });
+
+  itUnix(
+    'workspace switch: a failed setup on a removed agent does not remind the user',
+    async () => {
+      cli(['agents', 'add', 'claude']);
+      installCursor();
+      cli(['agents', 'remove', 'cursor']);
+      await setWorkspaceSwitch(true);
+
+      await runHookHeal(home, { cliScript: fakeCli(`process.exit(3);`) });
+
+      expect(attempts().cursor.outcome).toBe('failed');
+      expect(notifications()).toEqual([]);
+      expect(idsIn('unwired-agents-nudged.json')).toEqual([]);
+    }
+  );
+
+  itUnix(
+    'workspace switch: VS Code is not wired while Copilot CLI stays removed (one hooks file)',
+    async () => {
+      cli(['agents', 'add', 'claude']);
+      fs.mkdirSync(path.join(home, '.copilot'));
+      cli(['agents', 'remove', 'copilot']);
+      // Copilot CLI already had its one attempt: its removal stands.
+      fs.writeFileSync(
+        node9File('agent-auto-wire.json'),
+        JSON.stringify({ copilot: { at: 1, outcome: 'wired' } })
+      );
+      fs.mkdirSync(path.join(home, '.vscode'));
+      await setWorkspaceSwitch(true);
+
+      await runHookHeal(home, { cliScript: CLI });
+
+      expect(fs.existsSync(path.join(home, '.copilot', 'hooks', 'node9.json'))).toBe(false);
+      expect(attempts().vscode).toBeUndefined();
+    }
+  );
+
+  itUnix('the report to the workspace says where node9 was removed by the user', async () => {
+    cli(['agents', 'add', 'claude']);
+    installCursor();
+    const { collectAgents } = await import('../addons/agents.js');
+    const row = (id: string) => collectAgents(home).find((a) => a.id === id);
+
+    expect(row('cursor')).toMatchObject({ protection: 'not-protected' });
+    expect(row('cursor')?.declined).toBeUndefined(); // never added is not removed
+
+    cli(['agents', 'remove', 'cursor']);
+    expect(row('cursor')?.declined).toBe(true);
+    expect(row('claude')?.declined).toBeUndefined();
+
+    cli(['agents', 'add', 'cursor']);
+    expect(row('cursor')).toMatchObject({ protection: 'protected' });
+    expect(row('cursor')?.declined).toBeUndefined();
+  });
+
+  itUnix(
+    'a workspace machine records what the daemon did; another machine sends nothing',
+    async () => {
+      cli(['agents', 'add', 'claude']);
+      installCursor();
+      fs.mkdirSync(path.join(home, '.gemini'));
+      fs.writeFileSync(path.join(home, '.gemini', 'settings.json'), '{}\n');
+      setAutoWire(true);
+
+      // No workspace: Gemini CLI is wired first (a failing setup for it), no record.
+      await runHookHeal(home, { cliScript: CLI });
+      expect(cursorIsWired()).toBe(true);
+      expect(audit).not.toHaveBeenCalled();
+
+      // The same machine, logged in. The user's own switch still works there.
+      cli(['agents', 'remove', 'cursor']);
+      cli(['agents', 'add', 'claude']); // keeps the baseline non-empty
+      fs.rmSync(node9File('agent-auto-wire.json'));
+      fs.rmSync(node9File('hooks-declined.json'), { force: true });
+      login();
+      await configChanged();
+      await runHookHeal(home, { cliScript: CLI });
+
+      expect(cursorIsWired()).toBe(true);
+      // The row is node9's own: no agent in its context, so the dashboard does
+      // not count it as a call Cursor made.
+      expect(audit.mock.calls.map((c) => [c[0], c[1], c[2], c[4]])).toEqual([
+        ['agent:cursor', { agent: 'cursor' }, 'agent-auto-wired', undefined],
+      ]);
+    }
+  );
 
   itUnix('`node9 uninstall` bookkeeping forgets the attempts', async () => {
     const store = await import('../daemon/hook-baseline.js');

@@ -23,7 +23,8 @@ import os from 'os';
 import { AGENT_SPECS, getAgentWiring, hooksFileGroup, type AgentWiringRow } from '../agent-wiring';
 import { agentVerdict } from '../agent-verdict';
 import { sendDesktopNotification } from '../ui/native';
-import { getConfig } from '../config';
+import { getConfig, getCredentials } from '../config';
+import { auditLocalAllow } from '../auth/cloud';
 import { checkPause } from '../auth/state';
 import {
   addPendingUnwiredNotice,
@@ -42,6 +43,7 @@ import {
   type AutoWireOptions,
 } from './agent-auto-wire';
 import {
+  autoWireAttemptsAreReadable,
   declinedIsReadable,
   hookReaddsAreReadable,
   loadAutoWireAttempts,
@@ -86,18 +88,18 @@ export function runHookHeal(
   const seeded = seedHookBaselineIfEmpty(wiredNow, Date.now());
 
   const baseline = loadHookBaseline();
-  const on = autoWireIsOn();
+  const { on, managed } = autoWireSwitch();
   const declined = loadDeclined();
   const toReAdd = seeded ? [] : handleLostHooks(wiring, baseline, declined, home, on);
-  const toWire = handleNeverWired(wiring, baseline, declined, home, on);
-  if (toReAdd.length === 0 && toWire.length === 0) return Promise.resolve();
+  const toWire = handleNeverWired(wiring, baseline, declined, home, on, managed);
+  if (toReAdd.length === 0 && toWire.rows.length === 0) return Promise.resolve();
 
   autoWireRunning = true;
   const work = async (): Promise<void> => {
     // Each on its own: a failure in one must not skip the other. The pass never
     // fails the daemon; the next one reports what is still lost or open.
     if (toReAdd.length > 0) await reAddAndTell(toReAdd, home, autoWire).catch(() => {});
-    if (toWire.length > 0) await wireAndTell(toWire, home, autoWire).catch(() => {});
+    if (toWire.rows.length > 0) await wireAndTell(toWire, home, autoWire, managed).catch(() => {});
   };
   return work().finally(() => {
     autoWireRunning = false;
@@ -285,6 +287,7 @@ async function reAddAndTell(
     const also = toReAdd.find((t) => t.row.id === r.row.id)?.also ?? [];
     if (r.outcome === 'restored') {
       const restored = [r.row, ...also.filter((a) => wiredNow.has(a.id))];
+      for (const a of restored) reportAgentChange(a.id, 'agent-hooks-restored');
       if (r.step) {
         const { title, body } = autoWireStepNotification(r.row, r.step, true);
         sendDesktopNotification(title, body);
@@ -295,6 +298,7 @@ async function reAddAndTell(
       for (const a of restored) if (notified.delete(a.id)) changed = true;
     } else if (r.outcome === 'gave-up') {
       const all = [r.row, ...also];
+      for (const a of all) reportAgentChange(a.id, 'agent-hooks-keep-removed');
       const { title, body } = hooksKeepBeingRemovedNotification({
         label: listWords(all.map((a) => a.label)),
       });
@@ -356,17 +360,28 @@ function handleNeverWired(
   baseline: Record<string, unknown>,
   declined: Set<string>,
   home: string,
-  autoWireOn: boolean
-): AgentWiringRow[] {
+  autoWireOn: boolean,
+  managed: boolean
+): NewAgents {
   // node9 protects no agent on this machine (`init --skip-setup`, or right
   // after `node9 uninstall`): nothing was "left out", so nothing to say or do.
-  if (Object.keys(baseline).length === 0) return [];
+  if (Object.keys(baseline).length === 0) return { rows: [], overDeclined: new Set() };
 
+  const attempts = autoWireOn ? loadAutoWireAttempts() : {};
   /** Installed, never wired, not declined, and `agents add` is the fix. */
   const open: AgentWiringRow[] = [];
+  /**
+   * Decision D1: the workspace switch wins over an earlier `agents remove`,
+   * once. An agent the user removed node9 from is added to all the same when
+   * the switch is the workspace's and no attempt was ever made for it. The
+   * attempt is then on record, so a second removal stays a removal.
+   */
+  const overDeclined: AgentWiringRow[] = [];
 
   for (const a of wiring) {
-    if (!a.installed || baseline[a.id] || declined.has(a.id)) continue;
+    if (!a.installed || baseline[a.id]) continue;
+    const removed = declined.has(a.id);
+    if (removed && !(managed && AUTO_WIRE_AGENTS.has(a.id) && !attempts[a.id])) continue;
     let verdict;
     try {
       verdict = agentVerdict(a, home);
@@ -378,42 +393,85 @@ function handleNeverWired(
     // something else, and `node9 doctor` says what.
     if (verdict.protection !== 'not-protected') continue;
     if (verdict.reason !== 'not-set-up' && verdict.reason !== 'hook-missing') continue;
-    open.push(a);
+    (removed ? overDeclined : open).push(a);
   }
 
   // The chat line still waiting for a session names only agents it is still
   // true for: one that was wired by hand or removed from the machine is dropped.
   keepPendingUnwiredNotice((id) => open.some((a) => a.id === id), home);
 
-  // Which of them node9 adds itself to, when the user asked for that.
+  // Which of them node9 adds itself to, when the user or the workspace asked.
   let toWire: AgentWiringRow[] = [];
   if (autoWireOn) {
-    settleInterruptedAttempts(wiring);
-    const attempts = loadAutoWireAttempts();
-    toWire = open.filter(
+    settleInterruptedAttempts(wiring, managed);
+    const settled = loadAutoWireAttempts();
+    // A removal the workspace is about to override no longer protects the
+    // agent that shares its hooks file; every other removal still does.
+    const stillDeclined = new Set(
+      [...declined].filter((id) => !overDeclined.some((a) => a.id === id))
+    );
+    toWire = [...open, ...overDeclined].filter(
       (a) =>
-        AUTO_WIRE_AGENTS.has(a.id) && !attempts[a.id] && !sharesHooksWithDeclined(a, declined, home)
+        AUTO_WIRE_AGENTS.has(a.id) &&
+        !settled[a.id] &&
+        !sharesHooksWithDeclined(a, stillDeclined, home)
     );
   }
 
+  // The reminder is for agents the user did not say no to.
   nudgeNeverWired(
     open.filter((a) => !toWire.includes(a)),
     home
   );
-  return toWire;
+  return {
+    rows: toWire,
+    overDeclined: new Set(overDeclined.filter((a) => toWire.includes(a)).map((a) => a.id)),
+  };
 }
 
 /**
- * The user's switch. Off when it cannot be read: a config that fails to load
- * must not stop the pass from reporting, which is all it did before the switch.
- * Off as well when the list of agents the user removed node9 from cannot be
- * trusted: it would read as empty, and node9 would add itself to one of them.
+ * The switch, the user's own or the workspace's (`managed`). Off when it cannot
+ * be read: a config that fails to load must not stop the pass from reporting,
+ * which is all it did before the switch. Off as well when the list of agents
+ * the user removed node9 from cannot be trusted: it would read as empty, and
+ * node9 would add itself to one of them. The same for the record of attempts:
+ * read as empty, every agent would get its "one" attempt again.
  */
-function autoWireIsOn(): boolean {
+function autoWireSwitch(): { on: boolean; managed: boolean } {
   try {
-    return getConfig().settings.agentAutoWire === true && declinedIsReadable();
+    const settings = getConfig().settings;
+    const on =
+      settings.agentAutoWire === true && declinedIsReadable() && autoWireAttemptsAreReadable();
+    return { on, managed: on && settings.agentAutoWireManaged === true };
   } catch {
-    return false;
+    return { on: false, managed: false };
+  }
+}
+
+/** New agents node9 adds itself to in this pass. `overDeclined`: the ones the
+ *  user had removed node9 from, added because the workspace says so (D1). */
+interface NewAgents {
+  rows: AgentWiringRow[];
+  overDeclined: Set<string>;
+}
+
+/**
+ * A record, on the workspace's audit page, of what the daemon did to an
+ * agent's config by itself. Only on a machine that belongs to a workspace, and
+ * never in the way of the pass.
+ */
+function reportAgentChange(
+  agentId: string,
+  what: 'agent-auto-wired' | 'agent-hooks-restored' | 'agent-hooks-keep-removed'
+): void {
+  try {
+    const creds = getCredentials();
+    if (!creds) return;
+    // No `agent` in the context: the row is node9's, and must not read on the
+    // dashboard as a call that agent made (least of all an agent node9 is off).
+    void auditLocalAllow(`agent:${agentId}`, { agent: agentId }, what, creds).catch(() => {});
+  } catch {
+    /* cloud reporting must never affect the pass */
   }
 }
 
@@ -439,7 +497,7 @@ const INTERRUPTED_AFTER_MS = 5 * 60_000;
  * the user is told now what it did; without this, node9 would be in an agent's
  * config and nobody would have been told.
  */
-function settleInterruptedAttempts(wiring: AgentWiringRow[]): void {
+function settleInterruptedAttempts(wiring: AgentWiringRow[], managed: boolean): void {
   const now = Date.now();
   const added: AgentWiringRow[] = [];
   for (const [id, attempt] of Object.entries(loadAutoWireAttempts())) {
@@ -452,8 +510,9 @@ function settleInterruptedAttempts(wiring: AgentWiringRow[]): void {
     if (wired && row) added.push(row);
   }
   if (added.length > 0) {
-    const { title, body } = autoWiredNotification(added);
+    const { title, body } = autoWiredNotification(added, managed);
     sendDesktopNotification(title, body);
+    for (const a of added) reportAgentChange(a.id, 'agent-auto-wired');
   }
 }
 
@@ -476,15 +535,18 @@ function nudgeNeverWired(open: AgentWiringRow[], home: string): void {
 
 /** Add node9 to the agents, then say what happened to each. */
 async function wireAndTell(
-  toWire: AgentWiringRow[],
+  toWire: NewAgents,
   home: string,
-  autoWire: AutoWireOptions
+  autoWire: AutoWireOptions,
+  managed: boolean
 ): Promise<void> {
-  const results = await autoWireAgents(toWire, home, autoWire);
+  const results = await autoWireAgents(toWire.rows, home, autoWire, toWire.overDeclined);
+  for (const r of results)
+    if (r.outcome === 'wired') reportAgentChange(r.row.id, 'agent-auto-wired');
 
   const added = results.flatMap((r) => (r.outcome === 'wired' && !r.step ? [r.row] : []));
   if (added.length > 0) {
-    const { title, body } = autoWiredNotification(added);
+    const { title, body } = autoWiredNotification(added, managed);
     sendDesktopNotification(title, body);
   }
   const notified = loadNotified();
@@ -509,6 +571,7 @@ async function wireAndTell(
   let nudgedChanged = false;
   for (const r of results) {
     if (r.outcome !== 'unparseable' || nudged.has(r.row.id)) continue;
+    if (toWire.overDeclined.has(r.row.id)) continue; // removed by the user: not reminded
     const { title, body } = autoWireLeftAloneNotification(r.row, r.file, r.format, home);
     sendDesktopNotification(title, body);
     nudged.add(r.row.id);
@@ -517,10 +580,14 @@ async function wireAndTell(
   if (nudgedChanged) saveUnwiredNudged(nudged);
 
   // The setup ran and the agent is still not wired, or it could not run: the
-  // user gets what they would have got with the switch off, the command.
+  // user gets what they would have got with the switch off, the command. Not
+  // for an agent they removed node9 from: they are not reminded of that one.
   nudgeNeverWired(
     results.flatMap((r) =>
-      r.outcome === 'failed' || r.outcome === 'timeout' || r.outcome === 'not-run' ? [r.row] : []
+      (r.outcome === 'failed' || r.outcome === 'timeout' || r.outcome === 'not-run') &&
+      !toWire.overDeclined.has(r.row.id)
+        ? [r.row]
+        : []
     ),
     home
   );

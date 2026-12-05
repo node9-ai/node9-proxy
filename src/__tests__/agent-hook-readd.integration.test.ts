@@ -23,6 +23,11 @@ import os from 'os';
 import path from 'path';
 
 vi.mock('../ui/native', () => ({ sendDesktopNotification: vi.fn(), askNativePopup: vi.fn() }));
+// The record a workspace machine sends of what the daemon did: kept, not sent.
+vi.mock('../auth/cloud', async (importOriginal) => ({
+  ...(await importOriginal<Record<string, unknown>>()),
+  auditLocalAllow: vi.fn().mockResolvedValue(undefined),
+}));
 
 const CLI = path.resolve(__dirname, '../../dist/cli.js');
 const cliExists = fs.existsSync(CLI);
@@ -56,6 +61,7 @@ describe('hook-heal with agentAutoWire: node9 puts its lost hooks back', () => {
     autoWire?: { cliScript?: string; timeoutMs?: number }
   ) => Promise<void>;
   let sent: ReturnType<typeof vi.fn>;
+  let audit: ReturnType<typeof vi.fn>;
 
   function cli(args: string[], extraEnv: Record<string, string> = {}) {
     const result = spawnSync(process.execPath, [CLI, ...args], {
@@ -187,6 +193,10 @@ describe('hook-heal with agentAutoWire: node9 puts its lost hooks back', () => {
     runHookHeal = (await import('../daemon/hook-heal.js')).runHookHeal;
     sent = (await import('../ui/native.js')).sendDesktopNotification as ReturnType<typeof vi.fn>;
     sent.mockClear();
+    audit = (await import('../auth/cloud.js')).auditLocalAllow as unknown as ReturnType<
+      typeof vi.fn
+    >;
+    audit.mockClear();
   });
 
   afterEach(() => {
@@ -724,6 +734,34 @@ describe('hook-heal with agentAutoWire: node9 puts its lost hooks back', () => {
     expect(fs.readFileSync(node9File('agent-hook-readds.json'), 'utf-8')).toBe(record);
     expect(notifications()).toEqual([]);
   });
+
+  itUnix(
+    'a workspace machine records a re-add and a stop; another machine sends nothing',
+    async () => {
+      cursorWiredByHand();
+      setAutoWire(true);
+      updateWipesCursorHooks();
+      await runHookHeal(home, { cliScript: CLI });
+      expect(audit).not.toHaveBeenCalled(); // no workspace
+
+      fs.writeFileSync(
+        node9File('credentials.json'),
+        JSON.stringify({ default: { apiKey: 'n9_test_key', apiUrl: 'http://127.0.0.1:9' } })
+      );
+      updateWipesCursorHooks();
+      await runHookHeal(home, { cliScript: CLI });
+      updateWipesCursorHooks();
+      await runHookHeal(home, { cliScript: CLI });
+      updateWipesCursorHooks(); // the fourth in 7 days
+      await runHookHeal(home, { cliScript: CLI });
+
+      expect(audit.mock.calls.map((c) => [c[0], c[2]])).toEqual([
+        ['agent:cursor', 'agent-hooks-restored'],
+        ['agent:cursor', 'agent-hooks-restored'],
+        ['agent:cursor', 'agent-hooks-keep-removed'],
+      ]);
+    }
+  );
 
   itUnix('`node9 uninstall` bookkeeping forgets the re-adds', async () => {
     const store = await import('../daemon/hook-baseline.js');

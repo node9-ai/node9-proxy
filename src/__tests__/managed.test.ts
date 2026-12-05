@@ -304,6 +304,24 @@ describe('extractManagedConfig — the SSRF floor knobs survive the cache seam',
   });
 });
 
+describe('extractManagedConfig: the workspace agents switch survives the cache seam (#522 phase 4b)', () => {
+  // The body the backend sends when the switch is on and nothing else is
+  // managed (be/src/policy-sync/sync.service.ts: appended last).
+  it('keeps agentAutoWire: true, also as the only managed thing', () => {
+    expect(
+      extractManagedConfig({ managedConfig: { locked: [], agentAutoWire: true } } as never)
+    ).toEqual({ locked: [], agentAutoWire: true });
+  });
+
+  it('keeps nothing for any other value: the workspace only turns it on', () => {
+    for (const value of [false, 'true', 1, null, { on: true }]) {
+      expect(
+        extractManagedConfig({ managedConfig: { locked: [], agentAutoWire: value } } as never)
+      ).toBeUndefined();
+    }
+  });
+});
+
 describe('extractManagedConfig — reviewChannel + approvalTimeoutMs (Preferences v2)', () => {
   it('keeps a valid reviewChannel + numeric timeout', () => {
     const out = extractManagedConfig({

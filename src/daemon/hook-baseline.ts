@@ -244,6 +244,26 @@ export function loadAutoWireAttempts(): AutoWireAttempts {
 }
 
 /**
+ * Can the attempts be trusted to be complete? Absent is yes (none was made). A
+ * file that is there and is not the record is no: it reads as no attempts, and
+ * node9 would add itself again to every agent it already tried.
+ */
+export function autoWireAttemptsAreReadable(): boolean {
+  let text: string;
+  try {
+    text = fs.readFileSync(AUTO_WIRE_FILE, 'utf-8');
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'ENOENT';
+  }
+  try {
+    const raw = JSON.parse(text) as unknown;
+    return !!raw && typeof raw === 'object' && !Array.isArray(raw);
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Record the attempt for `agentId`. Returns false when it could not be written:
  * the caller then makes no attempt, since one it cannot remember could repeat.
  */
@@ -255,9 +275,10 @@ export function recordAutoWireAttempt(
   try {
     const all = loadAutoWireAttempts();
     all[agentId] = { at: now, outcome };
-    const dir = path.dirname(AUTO_WIRE_FILE);
-    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(AUTO_WIRE_FILE, JSON.stringify(all, null, 2), { mode: 0o600 });
+    // Never half a file: this record is what makes "one attempt per agent,
+    // ever" true, and what keeps a second `agents remove` a removal under the
+    // workspace switch.
+    atomicWriteSync(AUTO_WIRE_FILE, JSON.stringify(all, null, 2), { mode: 0o600 });
     return true;
   } catch {
     return false;

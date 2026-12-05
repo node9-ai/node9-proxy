@@ -204,4 +204,27 @@ describe('F4: cloud shipper normalises an unknown checkedBy (auth/cloud.ts KNOWN
     ) as { checkedBy: string };
     expect(body.checkedBy).toBe('dlp-canary-block');
   });
+
+  // Found by the real run of node9-proxy#522 phase 4b: the daemon's records
+  // reached the workspace as 'unknown', so nothing could name them.
+  it.each(['agent-auto-wired', 'agent-hooks-restored', 'agent-hooks-keep-removed'])(
+    '%s passes through the shipper',
+    async (tag) => {
+      const fetchSpy = vi.fn(async () => ({ ok: true, status: 200 }) as Response);
+      vi.stubGlobal('fetch', fetchSpy);
+      await auditLocalAllow(
+        'agent:cursor',
+        { agent: 'cursor' },
+        tag,
+        { apiKey: 'k', apiUrl: 'http://127.0.0.1:0' },
+        { agent: 'cursor' }
+      );
+      const body = JSON.parse(
+        ((fetchSpy.mock.calls[0] as unknown[])[1] as { body: string }).body
+      ) as { checkedBy: string; toolName: string; args: unknown };
+      expect(body.checkedBy).toBe(tag);
+      expect(body.toolName).toBe('agent:cursor');
+      expect(body.args).toEqual({ agent: 'cursor' });
+    }
+  );
 });

@@ -283,7 +283,10 @@ async function runSetupAndReadBack(
 export async function autoWireAgents(
   rows: AgentWiringRow[],
   home: string = os.homedir(),
-  opts: AutoWireOptions = {}
+  opts: AutoWireOptions = {},
+  /** Agents the user removed node9 from that the workspace switch adds it to
+   *  all the same, once (decision D1): their removal is not asked again here. */
+  overDeclined: ReadonlySet<string> = new Set()
 ): Promise<AutoWireResult[]> {
   const results: AutoWireResult[] = [];
   const command = setupCommand(opts, home);
@@ -293,7 +296,8 @@ export async function autoWireAgents(
       continue;
     }
     if (checkPause().paused) break; // the rest stay open for a later pass
-    if (!declinedIsReadable() || loadDeclined().has(row.id)) continue;
+    if (!declinedIsReadable()) continue;
+    if (loadDeclined().has(row.id) && !overDeclined.has(row.id)) continue;
     if (loadAutoWireAttempts()[row.id]) continue;
 
     const broken = unparseableConfig(row.id, home);
@@ -477,8 +481,17 @@ export async function reAddLostHooks(
 
 // ── What the user is told ─────────────────────────────────────────────────────
 
-/** node9 was added, and a restart of the agent turns it on. */
-export function autoWiredNotification(rows: Array<{ id: string; label: string }>): {
+/** Said after what was done, when the switch is the workspace's and not the user's. */
+const FROM_WORKSPACE = ' Your workspace turns this on for new agents.';
+
+/**
+ * node9 was added, and a restart of the agent turns it on. `managed`: the
+ * switch came from the workspace, so the user did not ask for this themselves.
+ */
+export function autoWiredNotification(
+  rows: Array<{ id: string; label: string }>,
+  managed = false
+): {
   title: string;
   body: string;
 } {
@@ -489,7 +502,8 @@ export function autoWiredNotification(rows: Array<{ id: string; label: string }>
     body:
       `node9 was added to ${names} on this machine. ` +
       `Restart ${one ? names : 'them'} to turn it on. ` +
-      `To undo: ${rows.map((r) => `node9 agents remove ${r.id}`).join(', ')}`,
+      `To undo: ${rows.map((r) => `node9 agents remove ${r.id}`).join(', ')}` +
+      (managed ? `.${FROM_WORKSPACE}` : ''),
   };
 }
 

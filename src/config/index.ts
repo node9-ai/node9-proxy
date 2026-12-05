@@ -136,6 +136,10 @@ export interface Config {
      *  and says so; default (false) = it only tells the user. Read from the
      *  user's own config only, never from a project file. */
     agentAutoWire?: boolean;
+    /** True when the "on" came from the workspace (managedConfig in the policy
+     *  sync). Computed at load time, never read from a file. The workspace can
+     *  only turn it on: its absence leaves the machine's own value alone. */
+    agentAutoWireManaged?: boolean;
     /** Reconcile scan cadence in minutes (default 60, clamp 5-1440). A managed
      *  value from the dashboard overrides this. */
     mcpReconcileIntervalMinutes?: number;
@@ -1556,6 +1560,7 @@ export function getConfig(cwd?: string): Config {
           appPermissions?: unknown;
           appLinks?: unknown;
           addons?: unknown;
+          agentAutoWire?: unknown;
           locked?: unknown;
         };
         const locked: string[] = Array.isArray(mc.locked)
@@ -1722,6 +1727,17 @@ export function getConfig(cwd?: string): Config {
         if (mc.reviewChannel === 'ask' || mc.reviewChannel === 'approver') {
           mergedSettings.reviewChannel = mc.reviewChannel;
           mergedSettings.reviewChannelManaged = true;
+        }
+        // node9-proxy#522 phase 4b: the workspace's "add node9 to new agents
+        // automatically". Only `true` means anything: the workspace turns it
+        // on and never off, so a machine's own switch stays its own.
+        // And only on a machine that is in the workspace right now (`keyed`):
+        // the cache outlives a `node9 logout`, and a `login --local` machine
+        // was promised its own policy. Neither gets node9 written into its
+        // agents, or a `node9 agents remove` overridden, by a workspace.
+        if (mc.agentAutoWire === true && keyed) {
+          mergedSettings.agentAutoWire = true;
+          mergedSettings.agentAutoWireManaged = true;
         }
         // Require a POSITIVE timeout. 0 is rejected (not "wait forever"): the
         // daemon's pending-card timer is `setTimeout(deny, ms ?? DEFAULT)`, so a
