@@ -1860,6 +1860,9 @@ export async function _authorizeHeadlessCore(
       packageCheck?.enabled && !isManual
         ? runPackageCheck(toolName, args, packageCheck, options?.cwd, {
             offline: !!forecast && forecast.onlinePackages !== true,
+            // A forecast reads a call long after it ran: the file on disk now
+            // is not the file the call met.
+            fileUnknown: !!forecast,
           })
         : Promise.resolve(null),
   });

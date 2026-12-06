@@ -147,7 +147,11 @@ export {
 // Package-install extraction (supply-chain check; the host does the lookups).
 export {
   extractPackageInstalls,
+  extractMcpLaunchInstalls,
+  mcpLaunchCommandLine,
+  mcpServerLaunches,
   normalizePyPiName,
+  type McpLaunch,
   type PackageInstallRequest,
   type PackageEcosystem,
 } from './shell/package-install';
