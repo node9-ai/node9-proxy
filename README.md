@@ -163,6 +163,14 @@ node9 login      # optional: adds this machine to a shared dashboard
 
 Requires Node.js 22+.
 
+On Windows: if PowerShell says `npm` is not recognized, install Node.js from
+[nodejs.org](https://nodejs.org) and open a new terminal. If it says
+`running scripts is disabled on this system`, run this once and try again:
+
+```powershell
+Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy RemoteSigned
+```
+
 On a new interactive terminal, `node9` guides you through setup. Local protection
 needs no account. The checklist shows recommended shields, DLP/PII, optional
 network egress review, and the background service. The summary lists configured
