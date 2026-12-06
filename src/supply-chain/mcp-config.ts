@@ -96,16 +96,31 @@ function absolute(p: string, cwd: string | undefined): string | null {
   return cwd && path.isAbsolute(cwd) ? path.resolve(cwd, v) : null;
 }
 
-/** The file as it is on disk; null when absent, unreadable or a directory, and
- *  'too-large' past the cap. */
+/** Never wait on a FIFO the path may name; 0 where the flag does not exist. */
+const OPEN_FLAGS = fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0);
+
+/** The file as it is on disk; null when absent, unreadable or not a regular
+ *  file, and 'too-large' past the cap. Opened once and judged on that handle:
+ *  a stat by name, then a read by name, could look at two different files. */
 function readCapped(file: string): string | null | 'too-large' {
+  let fd: number | undefined;
   try {
-    const st = fs.statSync(file);
+    fd = fs.openSync(file, OPEN_FLAGS);
+    const st = fs.fstatSync(fd);
     if (!st.isFile()) return null;
     if (st.size > MAX_FILE_BYTES) return 'too-large';
-    return fs.readFileSync(file, 'utf8');
+    const text = fs.readFileSync(fd, 'utf8');
+    // It may have grown since the stat.
+    return Buffer.byteLength(text, 'utf8') > MAX_FILE_BYTES ? 'too-large' : text;
   } catch {
     return null; // absent or unreadable: the call is judged on what it writes
+  } finally {
+    if (fd !== undefined)
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // already closed: nothing to release
+      }
   }
 }
 

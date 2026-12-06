@@ -3,6 +3,7 @@
 // the call's arguments, in the shapes the agents' write tools send.
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fs from 'fs';
+import { spawnSync } from 'child_process';
 import os from 'os';
 import path from 'path';
 import { fragmentLaunches, mcpConfigInstalls, stripJsonComments } from '../mcp-config';
@@ -650,5 +651,37 @@ describe('mcpConfigInstalls: a history scan does not read the file', () => {
         { fileUnknown: true }
       ).requests.map((r) => r.name)
     ).toEqual(['b']);
+  });
+});
+
+// The file is opened once and judged on that handle (CodeQL js/file-system-race
+// on node9-ai/node9-proxy#526): a stat by name and a read by name could see two
+// different files. The open must still never wait on a pipe or read a directory.
+describe('mcpConfigInstalls: what the read opens', () => {
+  const edit = (file: string) =>
+    mcpConfigInstalls('Edit', { file_path: file, old_string: 'x', new_string: 'y' }, dir);
+
+  it.skipIf(process.platform === 'win32')('a named pipe is not waited on', () => {
+    const fifo = path.join(dir, '.mcp.json');
+    const made = spawnSync('mkfifo', [fifo]);
+    expect(made.error).toBeUndefined();
+    expect(made.status).toBe(0);
+    const start = Date.now();
+    expect(edit(fifo).requests).toEqual([]);
+    expect(Date.now() - start).toBeLessThan(2000);
+  });
+
+  it('a directory is not read', () => {
+    const d = path.join(dir, '.mcp.json');
+    fs.mkdirSync(d);
+    expect(edit(d)).toMatchObject({ requests: [], misses: [] });
+  });
+
+  it('a file past the cap is said, not read', () => {
+    const file = put('.mcp.json', servers('a@1.0.0'));
+    fs.truncateSync(file, 16 * 1024 * 1024 + 1);
+    const got = edit(file);
+    expect(got.requests).toEqual([]);
+    expect(got.misses.join(' ')).toMatch(/over 16 MB/);
   });
 });

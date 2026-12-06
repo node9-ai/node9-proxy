@@ -378,8 +378,13 @@ function flagValues(
 
 // ── PyPI ────────────────────────────────────────────────────────────────────
 // PEP 508 name, optional extras, optional version specifier.
-const PY_SPEC_RE = /^([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)(?:\[[^\]]*\])?\s*(.*)$/;
-const PY_EXACT_RE = /^===?\s*v?(\d+(?:\.\d+)*(?:[a-zA-Z0-9.+!-]*))$/;
+const PY_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*/;
+const ALNUM_RE = /[A-Za-z0-9]/;
+const LINE_BREAK_RE = /[\n\r\u2028\u2029]/;
+// A digit, then anything a version may carry. Written as one class after the
+// digit: `\d+(?:\.\d+)*[...]*` matched the same words and backtracked
+// quadratically on a long pin that fails at its last character.
+const PY_EXACT_RE = /^===?\s*v?(\d[a-zA-Z0-9.+!-]*)$/;
 /** PEP 503 normalisation: lowercase, runs of `-_.` collapse to `-`. */
 export function normalizePyPiName(name: string): string {
   return name.toLowerCase().replace(/[-_.]+/g, '-');
@@ -389,11 +394,33 @@ function parsePySpec(raw: string): { name: string; version?: string } | null {
   if (!raw || raw.startsWith('-') || NON_REGISTRY_RE.test(raw)) return null;
   // `pkg @ https://…` direct references are URLs, not registry packages.
   if (/\s@\s|@https?:/.test(raw)) return null;
-  const m = PY_SPEC_RE.exec(raw.trim());
-  if (!m) return null;
-  const name = normalizePyPiName(m[1]);
-  const exact = PY_EXACT_RE.exec(m[2].trim());
+  const spec = splitPySpec(raw.trim());
+  if (!spec) return null;
+  const name = normalizePyPiName(spec.name);
+  const exact = PY_EXACT_RE.exec(spec.rest.trim());
   return { name, version: exact ? exact[1] : undefined };
+}
+
+/**
+ * `name[extras] specifier` split by hand, not by one pattern: a pattern with a
+ * name that must end on a letter, optional space and then anything backtracks
+ * quadratically on a crafted word. Same reading as that pattern: the name ends
+ * on a letter or digit, extras count only right after it, and a specifier that
+ * runs onto a second line is not a package.
+ */
+function splitPySpec(s: string): { name: string; rest: string } | null {
+  const head = PY_NAME_RE.exec(s);
+  if (!head) return null;
+  let end = head[0].length;
+  while (!ALNUM_RE.test(s[end - 1])) end--;
+  let rest = s.slice(end);
+  if (end === head[0].length && rest.startsWith('[')) {
+    const close = rest.indexOf(']');
+    if (close >= 0) rest = rest.slice(close + 1);
+  }
+  rest = rest.trimStart();
+  if (LINE_BREAK_RE.test(rest)) return null;
+  return { name: s.slice(0, end), rest };
 }
 
 // ── Other ecosystems (node9Firewall#360) ───────────────────────────────────
@@ -974,7 +1001,10 @@ function fromCall(words: (string | null)[], out: PackageInstallRequest[], depth:
           i++;
           continue;
         }
-        if (/^-[a-z]*c[a-z]*$/i.test(w) && !w.startsWith('--')) {
+        // A cluster of short options that includes c: -c, -lc, -xc. Tested
+        // as letters, then for the c: one pattern for both backtracked
+        // quadratically on a long cluster.
+        if (/^-[a-z]+$/i.test(w) && /c/i.test(w)) {
           script = words[i + 1] ?? null;
           break;
         }
@@ -1285,13 +1315,15 @@ export function mcpServerLaunches(
   const strings = (v: unknown): string[] =>
     Array.isArray(v) ? v.filter((a): a is string => typeof a === 'string') : [];
   const launch = (command: string, args: unknown, env: unknown): McpLaunch => {
-    const vars: Record<string, string> = {};
+    // A Map, then fromEntries: a key from the config (`__proto__` included)
+    // stays an own property and never reaches a prototype.
+    const vars = new Map<string, string>();
     if (env && typeof env === 'object' && !Array.isArray(env))
-      for (const [k, x] of Object.entries(env)) if (typeof x === 'string') vars[k] = x;
+      for (const [k, x] of Object.entries(env)) if (typeof x === 'string') vars.set(k, x);
     return {
       command,
       args: strings(args),
-      ...(Object.keys(vars).length > 0 ? { env: vars } : {}),
+      ...(vars.size > 0 ? { env: Object.fromEntries(vars) } : {}),
     };
   };
   const visit = (v: unknown, inServers: boolean, depth: number): void => {
@@ -1409,10 +1441,13 @@ function stepOverLauncher(words: (string | null)[]): (string | null)[] | null {
     const rest = words.slice(i);
     if (rest.length === 0 || rest.some((w) => w === null)) return null;
     // One script: `& npx -y pkg` (the call operator) or `{ npx -y pkg }`.
-    const script = rest
-      .join(' ')
-      .replace(/^\s*[&{]\s*/, '')
-      .replace(/\s*}\s*$/, '');
+    // Trimmed by hand: `/\s*}\s*$/` backtracked quadratically on a long run
+    // of spaces.
+    let script = rest.join(' ');
+    const lead = script.trimStart();
+    if (lead.startsWith('&') || lead.startsWith('{')) script = lead.slice(1).trimStart();
+    const tail = script.trimEnd();
+    if (tail.endsWith('}')) script = tail.slice(0, -1).trimEnd();
     return script ? [script] : null;
   }
   return null;
