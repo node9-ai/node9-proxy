@@ -175,17 +175,67 @@ export function normalizeIpLiteral(host: string): string | null {
 
 // ── Tiers ───────────────────────────────────────────────────────────────────
 
-/** Tier 1, non-overridable: exact cloud metadata addresses. */
+/**
+ * Tier 1, non-overridable: exact cloud metadata addresses.
+ *
+ * Every entry is taken from the provider's own documentation (the page is
+ * named beside it), never from a list of attack strings: an address here can
+ * never be allowlisted, so it has to be one a provider says is its metadata
+ * or credential endpoint. Spelled in the canonical form normalizeIpLiteral
+ * returns (IPv6 lowercase, RFC 5952).
+ *
+ * An address inside 169.254.0.0/16 or fe80::/10 is blocked as link-local with
+ * or without a line here; naming it only makes the reason say what it is. The
+ * ones that NEED a line are those outside every tier: 192.0.0.192, the Alibaba
+ * address inside 100.64/10, and the IPv6 endpoints inside fc00::/7, which is
+ * deliberately not a tier.
+ */
 const METADATA_ADDRESSES = new Set([
-  '169.254.169.254', // AWS / Azure / DigitalOcean / OpenStack IMDS
-  '169.254.170.2', // AWS ECS task role
-  '168.63.129.16', // Azure WireServer
-  'fd00:ec2::254', // AWS IMDS over IPv6 (inside fc00::/7, which is NOT a tier)
+  // The shared IMDS address: AWS, Google Cloud, Azure, Oracle Cloud,
+  // DigitalOcean, OpenStack, IBM Cloud, Hetzner, Vultr, UpCloud, Exoscale,
+  // Huawei Cloud, Linode.
+  '169.254.169.254',
+  // AWS. EC2 IMDS over IPv6; the ECS task metadata and credentials endpoint;
+  // the EKS Pod Identity agent, both families.
+  // docs.aws.amazon.com/AWSEC2/latest/UserGuide/instancedata-data-retrieval.html
+  // docs.aws.amazon.com/AmazonECS/latest/developerguide/task-metadata-endpoint-v2.html
+  // docs.aws.amazon.com/eks/latest/userguide/pod-id-agent-setup.html
+  'fd00:ec2::254',
+  '169.254.170.2',
+  '169.254.170.23',
+  'fd00:ec2::23',
+  // Google Cloud, IPv6-only instances.
+  // cloud.google.com/compute/docs/metadata/querying-metadata
+  'fd20:ce::254',
+  // Azure WireServer.
+  // learn.microsoft.com/azure/virtual-network/what-is-ip-address-168-63-129-16
+  '168.63.129.16',
+  // Oracle Cloud Infrastructure on an IPv6-only VNIC, and Compute Classic,
+  // whose address is in no private or link-local range at all.
+  // docs.oracle.com/en-us/iaas/Content/Compute/Tasks/gettingmetadata.htm
+  // docs.oracle.com/en/cloud/iaas-classic/compute-iaas-cloud/stcsg/retrieving-instance-metadata.html
+  'fd00:c1::a9fe:a9fe',
+  '192.0.0.192',
   // Alibaba Cloud IMDS. It sits INSIDE 100.64/10, so before this line it was
   // classified as cgnat and therefore exemptable: one ssrfAllow entry opened a
   // live credential endpoint. It has to be named here, above the range check,
   // and it is the reason relaxing cgnat is safe.
+  // alibabacloud.com/help/en/ecs/user-guide/view-instance-metadata
   '100.100.100.200',
+  // Tencent Cloud (the addresses metadata.tencentyun.com stands for).
+  // cloud.tencent.com/document/product/248/44702
+  '169.254.0.23',
+  '169.254.10.10',
+  // Scaleway, both families.
+  // github.com/scaleway/docs-content: pages/instances/how-to/use-cloud-init.mdx
+  '169.254.42.42',
+  'fd00:42::42',
+  // Linode (Akamai) over IPv6.
+  // techdocs.akamai.com/cloud-computing/docs/access-the-metadata-service-api
+  'fd00:a9fe:a9fe::1',
+  // OpenStack over IPv6.
+  // docs.openstack.org/nova/latest/user/metadata.html
+  'fe80::a9fe:a9fe',
 ]);
 
 /** The tiers the `ssrfStrict` knob governs. A tier outside this set blocks on
@@ -209,8 +259,37 @@ export function ssrfReason(m: SsrfMatch, asWritten: string): string {
   );
 }
 
-/** Tier 1, non-overridable: the metadata names node9 cannot resolve to an address. */
-const METADATA_HOSTNAMES = new Set(['metadata.google.internal', 'metadata.goog', 'metadata']);
+/**
+ * Tier 1, non-overridable: the metadata names node9 cannot resolve to an
+ * address. Exact names only, each from the provider's own documentation or
+ * the provider's own code: a name here cannot be allowlisted, so a generic one
+ * that a project could use for a service of its own (CloudStack's
+ * `data-server`) is left out.
+ */
+const METADATA_HOSTNAMES = new Set([
+  // Google Cloud. cloud.google.com/compute/docs/metadata/querying-metadata
+  'metadata.google.internal',
+  'metadata.goog',
+  'metadata',
+  // Tencent Cloud. tencentcloud.com/document/product/213/4934
+  'metadata.tencentyun.com',
+  // Exoscale. community.exoscale.com/documentation/compute/cloud-init/
+  'metadata.exoscale.com',
+  // IBM Cloud VPC. cloud.ibm.com/docs/vpc?topic=vpc-imd-about
+  'api.metadata.cloud.ibm.com',
+  // Equinix Metal, and the name it had as Packet (the provider's own client:
+  // github.com/packethost/packngo, metadata/metadata.go at v0.2.0).
+  // docs.equinix.com/metal/server-metadata/metadata
+  'metadata.platformequinix.com',
+  'metadata.packet.net',
+  // AWS: the two names for the EC2 metadata service. Not in the EC2 user
+  // guide; AWS's own tooling lists them beside 169.254.169.254 as metadata
+  // hosts to refuse (github.com/aws/agentcore-cli, boxProfile.ts).
+  'instance-data',
+  'instance-data.ec2.internal',
+  // Rancher 1.x. rancher.com/docs/rancher/v1.6/en/rancher-services/metadata-service/
+  'rancher-metadata',
+]);
 
 const v4Octets = (a: string): number[] | null => {
   const p = a.split('.');
