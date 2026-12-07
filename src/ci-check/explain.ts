@@ -66,6 +66,23 @@ export interface WorkflowFacts {
   reusable: boolean;
 }
 
+/** Stranger-written events that run in the base repository, with its secrets and token. The
+ *  review events of a fork pull request run like `pull_request` (no secrets), so they are not here. */
+const BASE_CONTEXT_EVENT_RE = /^(?:issues|issue_comment|discussion|discussion_comment)$/;
+
+/** "An issue, a comment or a discussion": the base-context events among the triggers. */
+function baseContextStarts(triggers: string[]): string {
+  const acts: string[] = [];
+  const add = (a: string) => acts.includes(a) || acts.push(a);
+  for (const t of triggers) {
+    if (t === 'issues') add('an issue');
+    else if (t === 'issue_comment' || t === 'discussion_comment') add('a comment');
+    else if (t === 'discussion') add('a discussion');
+  }
+  const s = sentence(acts);
+  return s.charAt(0).toUpperCase() + s.slice(1);
+}
+
 /** What starts it, as a stranger does it: "a pull request", "an issue", "a comment". */
 function strangerAction(triggers: string[]): string {
   const acts: string[] = [];
@@ -197,6 +214,21 @@ export function explainWorkflow(f: WorkflowFacts): Explain {
       saw,
       fix: [
         'Nothing urgent. Before giving the agent more tools, let only people with write access start it.',
+      ],
+    };
+  // An issue, comment or discussion event next to `pull_request` runs in this repository with its
+  // secrets and token, whoever writes the text (2026-12-07): not the pull-request note.
+  if (
+    f.triggers.includes('pull_request') &&
+    !f.secretTriggers.length &&
+    f.triggers.some((t) => BASE_CONTEXT_EVENT_RE.test(t))
+  )
+    return {
+      headline: 'Strangers can start this AI agent, but what they write does not reach it',
+      happens: `${baseContextStarts(f.triggers)} starts it with this repository's secrets and token. Nothing a stranger writes reaches the agent today. If that changes, they could steer ${wouldBe}.`,
+      saw,
+      fix: [
+        'Nothing urgent. Before handing the agent the text of issues or comments, let only people with write access start it.',
       ],
     };
   if (f.triggers.includes('pull_request') && !f.secretTriggers.length)

@@ -958,6 +958,15 @@ function collectTools(steps: Step[]): string {
     // T.2a: skipping permissions makes any allow list moot: an unrestricted shell.
     if (PERMISSION_BYPASS_RE.test(args) || /^danger-full-access$/i.test(str(w['sandbox'])))
       s += ' Bash';
+    // A wrapper that takes the agent's permission mode as an input (acpx `approve-all`, the
+    // Claude CLI's `bypassPermissions`): every tool call is approved, a shell included. The
+    // repository-local action it runs is not read, so the input is all the scan sees.
+    if (
+      st.uses &&
+      isWrapperAgent(st) &&
+      APPROVE_ALL_MODE_RE.test(str(w['permission_mode'] ?? w['permission-mode']).trim())
+    )
+      s += ' Bash';
     if (st.run && isRunAgent(st)) {
       s += ' ' + allowedToolsFromArgs(st.run);
       if (PERMISSION_BYPASS_RE.test(st.run)) s += ' Bash';
@@ -972,6 +981,7 @@ function collectTools(steps: Step[]): string {
 
 const LEGACY_BASH_ALL_RE = /(^|["'\s,\[])Bash:\*(?=["'\s,\]]|$)/g;
 
+const APPROVE_ALL_MODE_RE = /^(?:approve-all|bypassPermissions)$/i;
 const PERMISSION_BYPASS_RE =
   /--dangerously-skip-permissions|--permission-mode[=\s]+["']?bypassPermissions|--dangerously-bypass-approvals-and-sandbox|--allow-all-tools|--yolo\b|(?:\s-s|--sandbox)[=\s]+["']?danger-full-access/i;
 
@@ -1309,6 +1319,13 @@ function downloadsRunArtifacts(st: Step): boolean {
   return RUN_ARTIFACT_RE.test(str(st.run) + ' ' + str(st.with?.['script']));
 }
 const STEP_OUTPUT_REF_RE = /steps\.([\w-]{1,100})\.outputs\./g;
+// An earlier step's output named as the triggering item's text. The step that sets it often
+// reads the event file without naming it (`node tools/read-event.js` reads GITHUB_EVENT_PATH),
+// so the name is what the workflow shows. Same job only (`steps.`): a later job's input
+// (`needs.<job>.outputs.body`) may be held by an authorization step the scan cannot read.
+// Output names take `-` too: the name must end there (`body-hash` is not item text).
+const ITEM_TEXT_OUTPUT_REF_RE =
+  /steps\.([\w-]{1,100})\.outputs\.(?:body|title|comment|comment[_-]body|request|request_text|(?:issue|pr|pull_request|comment|trigger)_(?:body|text|title))(?![\w-])/gi;
 
 type ItemRead = 'tool' | 'handle' | 'prompt-file' | 'artifact' | 'step-output';
 
@@ -1362,6 +1379,18 @@ function jobReadsUntrustedItem(job: Job): ItemRead | null {
       const src = steps.slice(0, i).find((p) => p.id === id);
       if (src && PAYLOAD_TEXT_RE.test(str(src.run) + ' ' + str(src.with) + ' ' + str(src.env)))
         return 'step-output';
+    }
+    // Any input or env of the agent that takes an earlier non-agent step's item-text output.
+    // Each id once (an id repeated K times must not cost K agent tests of a large step); ids
+    // compared without case, as GitHub does.
+    const textIds = new Set<string>();
+    for (const m of (str(st.with) + ' ' + str(st.env)).matchAll(ITEM_TEXT_OUTPUT_REF_RE))
+      textIds.add(m[1].toLowerCase());
+    for (const id of textIds) {
+      const src = steps
+        .slice(0, i)
+        .find((p) => typeof p.id === 'string' && p.id.toLowerCase() === id);
+      if (src && !isAgentStep(src)) return 'step-output';
     }
   }
   return null;
@@ -3690,7 +3719,14 @@ function analyzeWorkflowInner(
   // An open job whose agent is a `run:` step has no `uses:` to point at: the first agent action
   // in the file stays the anchor, as before.
   const hasUses = (st: Step) => typeof st.uses === 'string';
-  const anchor = powerSteps.find(hasUses) ?? agentSteps.find(hasUses);
+  // A step handed only a model key (a provider resolver) also counts as an agent; the one that
+  // takes the prompt is the agent the reader looks for.
+  const takesPrompt = (st: Step) => Object.keys(st.with ?? {}).some((k) => PROMPT_INPUT_RE.test(k));
+  const anchor =
+    powerSteps.find((st) => hasUses(st) && takesPrompt(st)) ??
+    powerSteps.find(hasUses) ??
+    agentSteps.find((st) => hasUses(st) && takesPrompt(st)) ??
+    agentSteps.find(hasUses);
   const agentUses = anchor?.uses;
   const nth = anchor ? steps.filter((st) => st.uses === agentUses).indexOf(anchor) : 0;
   const line =
@@ -3770,11 +3806,12 @@ function analyzeWorkflowInner(
 //   routine start + outsider content + strong reach (a shell, code write, a PAT or App token
 //   with a code tool, the PR's own code run next to secrets)       = high;
 //   routine start + outsider content + write reach (text or a token behind narrow tools) = medium;
-//   non-routine start (a push to the PR branch, ready for review, a re-run) + outsider
-//   content + strong or write reach                                = medium.
+//   non-routine start (a push to the PR branch, ready for review, a re-run, a merge) +
+//   outsider content + strong or write reach                       = medium.
 // Never critical: a maintainer still has to act. Plain `pull_request` is left out (a fork's run
-// gets a read-only token and no secrets), and so are push, schedule, dispatch, an `opened`
-// event (the actor is the author) and merge-time readers (the trusted-reader rule).
+// gets a read-only token and no secrets), and so are push, schedule, dispatch and an `opened`
+// event (the actor is the author). A merge (2026-12-07): `pull_request_target: closed` behind the
+// S7 merged gate reads the merged pull request, whose title, body and diff its author wrote.
 
 const MAINTAINER_COMMENT_EVENTS = new Set([
   'issue_comment',
@@ -3785,7 +3822,7 @@ const MAINTAINER_COMMENT_EVENTS = new Set([
 // The default activity types of `pull_request_target` when `types:` is absent.
 const PR_TARGET_DEFAULT_TYPES = ['opened', 'synchronize', 'reopened'];
 
-type SteerStart = 'comment' | 'label' | 'assign' | 'push' | 'ready' | 'rerun';
+type SteerStart = 'comment' | 'label' | 'assign' | 'push' | 'ready' | 'rerun' | 'merge';
 type SteerContent = 'code' | 'thread' | 'text' | 'artifact';
 export interface Steered {
   severity: 'high' | 'medium';
@@ -3818,6 +3855,9 @@ function maintainerStarts(job: Job, wf: Workflow, raw: Record<string, unknown>):
       if (key === 'pull_request_target') {
         if (types.includes('synchronize')) other.add('push');
         if (types.includes('ready_for_review')) other.add('ready');
+        // A maintainer merges (or closes) an outsider's pull request: the merged gate holds who
+        // starts the agent, not what it reads. Not routine: medium at most.
+        if (types.includes('closed')) other.add('merge');
       }
     } else if (key === 'workflow_run' && !upstreamRunTrusted(wf, raw)) other.add('rerun');
   }
@@ -3930,6 +3970,7 @@ const STEER_START_TEXT: Record<SteerStart, string> = {
   push: "a maintainer's push to the pull request branch",
   ready: 'a maintainer marking the pull request ready for review',
   rerun: "a maintainer's re-run",
+  merge: 'a maintainer merging or closing the pull request',
 };
 const STEER_CONTENT_TEXT: Record<SteerContent, string> = {
   code: "the outsider's pull request code",
