@@ -51,6 +51,7 @@ import { resolveInstalled, LOCAL_FIRST_MANAGERS } from './local-resolve';
 import { configuredRegistryHosts } from './registries';
 import { describeNearMiss, nearMiss } from './lookalike';
 import { endpoints } from './net';
+import { mcpConfigInstalls } from './mcp-config';
 
 export interface PackageCheckConfig {
   enabled: boolean;
@@ -134,7 +135,9 @@ const KIND: Record<PackageEcosystem, string> = {
 };
 
 function label(p: PackageInstallRequest, version?: string): string {
-  return `${KIND[p.ecosystem]} "${p.name}${version ? `@${version}` : ''}"`;
+  const named = `${KIND[p.ecosystem]} "${p.name}${version ? `@${version}` : ''}"`;
+  // Not run by this call: the agent's host starts it with the MCP server.
+  return p.via === 'mcp-server' ? `MCP server's ${named}` : named;
 }
 
 const REGISTRY_NAME: Partial<Record<PackageEcosystem, string>> = { npm: 'npm', PyPI: 'PyPI' };
@@ -583,8 +586,9 @@ function vouched(
 }
 
 /**
- * Run the package check for one tool call. Fast exit (no I/O) when the call
- * is not a shell command or installs nothing.
+ * Run the package check for one tool call. Fast exit when the call is neither
+ * a shell command that installs or runs a package nor a file write that adds an
+ * MCP server (the write reads at most the one file it names).
  */
 export async function runPackageCheck(
   toolName: string,
@@ -595,19 +599,33 @@ export async function runPackageCheck(
   /** No request leaves the machine: the local OSV index and node_modules only.
    *  A forecast over history runs this way; what the index cannot answer is a
    *  miss, never an allow. */
-  opts: { offline?: boolean } = {}
+  opts: {
+    offline?: boolean;
+    /** The file a write names is not read: it is not the file the call met
+     *  (a history scan). Everything the write names then counts as added. */
+    fileUnknown?: boolean;
+  } = {}
 ): Promise<PackageCheckResult> {
   if (!cfg.enabled) return ALLOW;
   try {
     const command = commandOf(toolName, args);
-    if (!command) return ALLOW;
+    // Not a shell command: a file write that adds an MCP server names the
+    // package that server will run (mcp-config.ts). Anything else is nothing.
+    const written = command
+      ? null
+      : mcpConfigInstalls(toolName, args, cwd, { fileUnknown: opts.fileUnknown });
+    const named = command ? extractPackageInstalls(command) : (written?.requests ?? []);
+    // What the write reader could not read is recorded even when nothing else is found.
+    const unread = written?.misses ?? [];
+    const nothing = unread.length > 0 ? { ...ALLOW, misses: unread } : ALLOW;
+    if (named.length === 0) return nothing;
     const isAllowed = cfg.allow.length > 0 ? picomatch(cfg.allow) : () => false;
-    const requests = extractPackageInstalls(command).filter((p) => !isAllowed(p.name));
-    if (requests.length === 0) return ALLOW;
+    const requests = named.filter((p) => !isAllowed(p.name));
+    if (requests.length === 0) return nothing;
 
-    const misses: string[] = [];
+    const misses: string[] = [...unread];
     const checked = requests;
-    const ctx = contextFor(command, cwd);
+    const ctx = contextFor(command ?? written?.commandLine ?? '', cwd);
     const settled = await Promise.allSettled(
       checked.map((p, i) =>
         checkOne(p, cfg, misses, opts.offline === true || i >= MAX_NETWORK_PACKAGES, ctx)

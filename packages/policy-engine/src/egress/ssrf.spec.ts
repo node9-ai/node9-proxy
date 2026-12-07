@@ -125,6 +125,44 @@ const B: Array<[string, string, string | null, boolean, string]> = [
   ['B32', '8.8.8.8', null, false, 'address'],
   ['B33', 'example.com', null, false, 'hostname'],
   ['B34', '169.254.169.254.nip.io', null, false, 'hostname'],
+  // The metadata endpoints of the other providers, each from the provider's
+  // own documentation (node9Firewall#514). The IPv6 ones sit in fc00::/7,
+  // which is not a tier, and 192.0.0.192 in no range at all: without a line
+  // of their own they were reachable.
+  ['B35', '192.0.0.192', 'metadata', false, 'address'], // Oracle Compute Classic
+  ['B36', 'fd00:c1::a9fe:a9fe', 'metadata', false, 'address'], // Oracle Cloud, IPv6
+  ['B37', 'fd20:ce::254', 'metadata', false, 'address'], // Google Cloud, IPv6
+  ['B38', 'fd00:ec2::23', 'metadata', false, 'address'], // AWS EKS Pod Identity, IPv6
+  ['B39', '169.254.170.23', 'metadata', false, 'address'], // AWS EKS Pod Identity
+  ['B40', 'fd00:42::42', 'metadata', false, 'address'], // Scaleway, IPv6
+  ['B41', '169.254.42.42', 'metadata', false, 'address'], // Scaleway
+  ['B42', 'fd00:a9fe:a9fe::1', 'metadata', false, 'address'], // Linode, IPv6
+  ['B43', '169.254.0.23', 'metadata', false, 'address'], // Tencent Cloud
+  ['B44', '169.254.10.10', 'metadata', false, 'address'], // Tencent Cloud
+  ['B45', 'fe80::a9fe:a9fe', 'metadata', false, 'address'], // OpenStack, IPv6
+  ['B46', 'metadata.tencentyun.com', 'metadata', false, 'hostname'],
+  ['B47', 'metadata.exoscale.com', 'metadata', false, 'hostname'],
+  ['B48', 'api.metadata.cloud.ibm.com', 'metadata', false, 'hostname'],
+  ['B49', 'metadata.platformequinix.com', 'metadata', false, 'hostname'],
+  ['B50', 'rancher-metadata', 'metadata', false, 'hostname'],
+  ['B50a', 'metadata.packet.net', 'metadata', false, 'hostname'],
+  ['B50b', 'instance-data', 'metadata', false, 'hostname'],
+  ['B50c', 'instance-data.ec2.internal', 'metadata', false, 'hostname'],
+  // Spellings: case, a root dot, brackets, an uncompressed or mapped form.
+  ['B51', 'Metadata.TencentYun.com.', 'metadata', false, 'hostname'],
+  ['B52', '[FD00:C1:0:0:0:0:A9FE:A9FE]', 'metadata', false, 'address'],
+  ['B53', '0xc00000c0', 'metadata', false, 'address'], // 192.0.0.192 as one hex integer
+  ['B54', '::ffff:192.0.0.192', 'metadata', false, 'address'],
+  // Neighbours stay what they were: no range was added, only exact endpoints.
+  ['B55', '192.0.0.193', null, false, 'address'],
+  ['B56', '192.0.0.1', null, false, 'address'],
+  ['B57', 'fd00:c1::a9fe:a9ff', null, false, 'address'],
+  ['B58', 'fd20:ce::255', null, false, 'address'],
+  ['B59', 'metadata.example.com', null, false, 'hostname'],
+  ['B60', 'api.metadata.cloud.ibm.com.attacker.example', null, false, 'hostname'],
+  ['B61', 'my-rancher-metadata', null, false, 'hostname'],
+  ['B62', 'instance-data.example.com', null, false, 'hostname'],
+  ['B63', 'data-server', null, false, 'hostname'], // generic: deliberately not listed
 ];
 
 describe('B. classifySsrf tiers', () => {

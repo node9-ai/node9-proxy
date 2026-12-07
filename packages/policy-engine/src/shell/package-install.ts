@@ -40,6 +40,9 @@ export interface PackageInstallRequest {
   raw: string;
   /** Literal cd steps before this call; null means the execution context is unknown. */
   localCwd?: string[] | null;
+  /** Set when the package is not run by this call but by an MCP server the call
+   *  registers: the agent's host starts it later, with no hook in between. */
+  via?: 'mcp-server';
 }
 
 // ── npm-family ──────────────────────────────────────────────────────────────
@@ -375,8 +378,13 @@ function flagValues(
 
 // ── PyPI ────────────────────────────────────────────────────────────────────
 // PEP 508 name, optional extras, optional version specifier.
-const PY_SPEC_RE = /^([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)(?:\[[^\]]*\])?\s*(.*)$/;
-const PY_EXACT_RE = /^===?\s*v?(\d+(?:\.\d+)*(?:[a-zA-Z0-9.+!-]*))$/;
+const PY_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*/;
+const ALNUM_RE = /[A-Za-z0-9]/;
+const LINE_BREAK_RE = /[\n\r\u2028\u2029]/;
+// A digit, then anything a version may carry. Written as one class after the
+// digit: `\d+(?:\.\d+)*[...]*` matched the same words and backtracked
+// quadratically on a long pin that fails at its last character.
+const PY_EXACT_RE = /^===?\s*v?(\d[a-zA-Z0-9.+!-]*)$/;
 /** PEP 503 normalisation: lowercase, runs of `-_.` collapse to `-`. */
 export function normalizePyPiName(name: string): string {
   return name.toLowerCase().replace(/[-_.]+/g, '-');
@@ -386,11 +394,33 @@ function parsePySpec(raw: string): { name: string; version?: string } | null {
   if (!raw || raw.startsWith('-') || NON_REGISTRY_RE.test(raw)) return null;
   // `pkg @ https://…` direct references are URLs, not registry packages.
   if (/\s@\s|@https?:/.test(raw)) return null;
-  const m = PY_SPEC_RE.exec(raw.trim());
-  if (!m) return null;
-  const name = normalizePyPiName(m[1]);
-  const exact = PY_EXACT_RE.exec(m[2].trim());
+  const spec = splitPySpec(raw.trim());
+  if (!spec) return null;
+  const name = normalizePyPiName(spec.name);
+  const exact = PY_EXACT_RE.exec(spec.rest.trim());
   return { name, version: exact ? exact[1] : undefined };
+}
+
+/**
+ * `name[extras] specifier` split by hand, not by one pattern: a pattern with a
+ * name that must end on a letter, optional space and then anything backtracks
+ * quadratically on a crafted word. Same reading as that pattern: the name ends
+ * on a letter or digit, extras count only right after it, and a specifier that
+ * runs onto a second line is not a package.
+ */
+function splitPySpec(s: string): { name: string; rest: string } | null {
+  const head = PY_NAME_RE.exec(s);
+  if (!head) return null;
+  let end = head[0].length;
+  while (!ALNUM_RE.test(s[end - 1])) end--;
+  let rest = s.slice(end);
+  if (end === head[0].length && rest.startsWith('[')) {
+    const close = rest.indexOf(']');
+    if (close >= 0) rest = rest.slice(close + 1);
+  }
+  rest = rest.trimStart();
+  if (LINE_BREAK_RE.test(rest)) return null;
+  return { name: s.slice(0, end), rest };
 }
 
 // ── Other ecosystems (node9Firewall#360) ───────────────────────────────────
@@ -769,6 +799,8 @@ function composerPackages(
 
 /** Editors that take `--install-extension` (VS Code and the forks on Open VSX). */
 const EDITOR_HEADS = ['code', 'code-insiders', 'codium', 'vscodium', 'cursor'];
+/** Interpreters an agent CLI is started through: `node cli.js mcp add …`. */
+const AGENT_INTERPRETERS = new Set(['node', 'nodejs', 'deno', 'tsx', 'ts-node']);
 const EXTENSION_ID_RE = /^[\p{L}\p{N}][\p{L}\p{N}_-]*\.[\p{L}\p{N}][\p{L}\p{N}_.-]*$/u;
 
 /** `code --install-extension publisher.name[@version]`, repeatable; a `.vsix`
@@ -814,6 +846,7 @@ const MANAGER_HEADS = new Set([
   'npm',
   'npx',
   'pnpm',
+  'pnpx',
   'yarn',
   'bun',
   'bunx',
@@ -968,7 +1001,10 @@ function fromCall(words: (string | null)[], out: PackageInstallRequest[], depth:
           i++;
           continue;
         }
-        if (/^-[a-z]*c[a-z]*$/i.test(w) && !w.startsWith('--')) {
+        // A cluster of short options that includes c: -c, -lc, -xc. Tested
+        // as letters, then for the c: one pattern for both backtracked
+        // quadratically on a long cluster.
+        if (/^-[a-z]+$/i.test(w) && /c/i.test(w)) {
           script = words[i + 1] ?? null;
           break;
         }
@@ -1006,11 +1042,13 @@ function fromCall(words: (string | null)[], out: PackageInstallRequest[], depth:
         const sep = words.indexOf('--', v + 1);
         const after = flagValues(words, v + 1, ['--package'], sep < 0 ? words.length : sep);
         pushNpm(out, 'npm exec', [...new Set([...npxPackages(words, v + 1, before), ...after])]);
+        mcpAddInstalls(words, v + 1, out, depth + 1, true);
       }
       return;
     }
     case 'npx':
       pushNpm(out, 'npx', npxPackages(words, start + 1));
+      mcpAddInstalls(words, start + 1, out, depth + 1, true);
       return;
     case 'pnpm': {
       const v = verbIndex(words, start + 1, PNPM_VALUE_FLAGS);
@@ -1024,6 +1062,7 @@ function fromCall(words: (string | null)[], out: PackageInstallRequest[], depth:
           'pnpm dlx',
           npxPackages(words, v + 1, flagValues(words, start + 1, ['--package'], v))
         );
+      if (DLX_VERBS.has(verb)) mcpAddInstalls(words, v + 1, out, depth + 1, true);
       return;
     }
     case 'yarn': {
@@ -1040,7 +1079,10 @@ function fromCall(words: (string | null)[], out: PackageInstallRequest[], depth:
       if (v < 0) return;
       if (YARN_INSTALL_VERBS.has(verb))
         pushNpm(out, 'yarn', operands(words, v + 1, YARN_VALUE_FLAGS));
-      else if (DLX_VERBS.has(verb)) pushNpm(out, 'yarn dlx', npxPackages(words, v + 1));
+      else if (DLX_VERBS.has(verb)) {
+        pushNpm(out, 'yarn dlx', npxPackages(words, v + 1));
+        mcpAddInstalls(words, v + 1, out, depth + 1, true);
+      }
       return;
     }
     case 'bun': {
@@ -1048,11 +1090,20 @@ function fromCall(words: (string | null)[], out: PackageInstallRequest[], depth:
       const verb = lower(words[v]);
       if (v < 0) return;
       if (BUN_INSTALL_VERBS.has(verb)) pushNpm(out, 'bun', operands(words, v + 1, BUN_VALUE_FLAGS));
-      else if (verb === 'x') pushNpm(out, 'bunx', npxPackages(words, v + 1));
+      else if (verb === 'x') {
+        pushNpm(out, 'bunx', npxPackages(words, v + 1));
+        mcpAddInstalls(words, v + 1, out, depth + 1, true);
+      }
       return;
     }
     case 'bunx':
       pushNpm(out, 'bunx', npxPackages(words, start + 1));
+      mcpAddInstalls(words, start + 1, out, depth + 1, true);
+      return;
+    case 'pnpx':
+      // pnpm's own alias for `pnpm dlx`.
+      pushNpm(out, 'pnpm dlx', npxPackages(words, start + 1));
+      mcpAddInstalls(words, start + 1, out, depth + 1, true);
       return;
     case 'pip':
     case 'pip3':
@@ -1205,9 +1256,395 @@ function fromCall(words: (string | null)[], out: PackageInstallRequest[], depth:
       return;
     }
     default:
-      if (EDITOR_HEADS.includes(family)) editorExtensions(words, start + 1, out);
+      if (EDITOR_HEADS.includes(family)) {
+        editorExtensions(words, start + 1, out);
+        // `code --add-mcp '{"name":"x","command":"npx","args":[…]}'`: the
+        // editor's user profile, so the server starts wherever the editor does.
+        for (const json of rawFlagValues(words, start + 1, '--add-mcp'))
+          mcpJsonInstalls(json, out, depth + 1, true);
+      }
+      // `echo mcp add …` prints the words; it registers nothing.
+      if (family !== 'echo' && family !== 'printf')
+        mcpAddInstalls(words, start + 1, out, depth + 1, AGENT_INTERPRETERS.has(family));
       return;
   }
+}
+
+// ── MCP server launches ─────────────────────────────────────────────────────
+// An MCP server entry names a command the agent's host starts on its own, with
+// no hook in between: `"command": "npx", "args": ["-y", "pkg"]` in a config
+// file, or the words after `claude mcp add <name> --`. The package that command
+// fetches is read here the way a shell call's is, so registering the server
+// meets the same check as running the command would (node9Firewall#514).
+
+/** The launch command of one MCP server entry. */
+export interface McpLaunch {
+  command: string;
+  args: string[];
+  /** The entry's `env`, string values only; absent when it sets none. */
+  env?: Record<string, string>;
+}
+
+/** Past these the walk stops and says so (`onTruncated`): a config file lists a
+ *  handful of servers, and a document this large is not one. */
+const MAX_LAUNCHES = 20_000;
+const MAX_CONFIG_NODES = 500_000;
+const MAX_CONFIG_DEPTH = 12;
+
+/** A key whose value holds server entries: `mcpServers` (Claude Code, Cursor,
+ *  Gemini CLI, Claude Desktop), `servers` (VS Code), `mcp_servers` (Codex),
+ *  `mcp` (opencode), `context_servers` (Zed), `modelContextProtocolServers`
+ *  (Continue), and prefixed spellings such as `amp.mcpServers`. */
+const SERVERS_KEY_RE = /mcp|modelcontextprotocol|^servers$|^context_servers$/i;
+
+/**
+ * The launch commands of the MCP servers a parsed config names. An entry is an
+ * object with a `command` under a servers key; `rootIsServers` reads the root
+ * itself as one (a bare server map, or the single entry `mcp add-json` takes).
+ * Remote entries (`url`) launch nothing and yield nothing. `onTruncated` is
+ * called when the document is too large to walk whole: what was not walked was
+ * not read, and the caller should say so.
+ */
+export function mcpServerLaunches(
+  parsed: unknown,
+  opts: { rootIsServers?: boolean; onTruncated?: () => void } = {}
+): McpLaunch[] {
+  const out: McpLaunch[] = [];
+  let nodes = 0;
+  let truncated = false;
+  const strings = (v: unknown): string[] =>
+    Array.isArray(v) ? v.filter((a): a is string => typeof a === 'string') : [];
+  const launch = (command: string, args: unknown, env: unknown): McpLaunch => {
+    // A Map, then fromEntries: a key from the config (`__proto__` included)
+    // stays an own property and never reaches a prototype.
+    const vars = new Map<string, string>();
+    if (env && typeof env === 'object' && !Array.isArray(env))
+      for (const [k, x] of Object.entries(env)) if (typeof x === 'string') vars.set(k, x);
+    return {
+      command,
+      args: strings(args),
+      ...(vars.size > 0 ? { env: Object.fromEntries(vars) } : {}),
+    };
+  };
+  const visit = (v: unknown, inServers: boolean, depth: number): void => {
+    if (!v || typeof v !== 'object' || depth > MAX_CONFIG_DEPTH) return;
+    if (out.length >= MAX_LAUNCHES || ++nodes > MAX_CONFIG_NODES) {
+      truncated = true;
+      return;
+    }
+    if (Array.isArray(v)) {
+      for (const x of v) visit(x, inServers, depth + 1);
+      return;
+    }
+    const o = v as Record<string, unknown>;
+    if (inServers) {
+      if (typeof o.command === 'string' && o.command) {
+        out.push(launch(o.command, o.args, o.env));
+        return;
+      }
+      // opencode: the whole argv as `"command": ["npx", "-y", "pkg"]`.
+      if (Array.isArray(o.command) && typeof o.command[0] === 'string' && o.command[0]) {
+        const argv = strings(o.command);
+        out.push(launch(argv[0], [...argv.slice(1), ...strings(o.args)], o.env ?? o.environment));
+        return;
+      }
+      // Zed's older shape: `"command": { "path": "npx", "args": […] }`.
+      const c = o.command as Record<string, unknown> | null | undefined;
+      if (c && typeof c === 'object' && typeof c.path === 'string' && c.path) {
+        out.push(launch(c.path, c.args, c.env ?? o.env));
+        return;
+      }
+    }
+    for (const [k, x] of Object.entries(o))
+      visit(x, inServers || SERVERS_KEY_RE.test(k), depth + 1);
+  };
+  visit(parsed, opts.rootIsServers === true, 0);
+  if (truncated) opts.onTruncated?.();
+  return out;
+}
+
+const shellQuote = (w: string): string => `'${w.replace(/'/g, `'\\''`)}'`;
+
+/**
+ * A launch as one shell line (`KEY='v' 'npx' '-y' 'pkg'`), for the readers
+ * that take a command line: the registry-override reader looks at it for a
+ * `--registry` flag or an `NPM_CONFIG_REGISTRY` the entry sets.
+ */
+export function mcpLaunchCommandLine(l: McpLaunch): string {
+  const env = Object.entries(l.env ?? {})
+    .filter(([k]) => /^[A-Za-z_]\w*$/.test(k))
+    .map(([k, v]) => `${k}=${shellQuote(v)}`);
+  return [...env, shellQuote(l.command), ...l.args.map(shellQuote)].join(' ');
+}
+
+/** The program a launch names, as a shell word: a Windows path's separators and
+ *  the `.exe` / `.cmd` suffix are spelling, not part of the name. */
+function launchHead(command: string): string {
+  return command.replace(/\\/g, '/').replace(/\.(?:exe|cmd|bat|ps1)$/i, '');
+}
+
+const WSL_VALUE_FLAGS = new Set(['-d', '--distribution', '-u', '--user', '--cd']);
+/** PowerShell switches that take a value, lowercase, without the dash. */
+const POWERSHELL_VALUE_FLAGS = new Set([
+  'executionpolicy',
+  'ep',
+  'ex',
+  'windowstyle',
+  'w',
+  'version',
+  'v',
+  'configurationname',
+  'inputformat',
+  'outputformat',
+  'workingdirectory',
+  'wd',
+]);
+
+/**
+ * Step over one launcher in front of the real command, the ones MCP configs on
+ * Windows use: `cmd [/d /s] /c …`, `wsl [-d distro] [-e] …`, and
+ * `powershell [-NoProfile …] [-Command] …`. Returns the words that follow, or
+ * null when the head is not one of them (or runs a file, not a command).
+ */
+function stepOverLauncher(words: (string | null)[]): (string | null)[] | null {
+  const head = basename(words[0]);
+  if (head === 'cmd') {
+    for (let i = 1; i < words.length; i++) {
+      const w = words[i];
+      if (w === null || !/^\/[a-z]$/i.test(w)) return null;
+      if (/^\/[ck]$/i.test(w)) return words.slice(i + 1);
+    }
+    return null;
+  }
+  if (head === 'wsl') {
+    let i = 1;
+    for (; i < words.length; i++) {
+      const w = words[i];
+      if (w === null || !w.startsWith('-')) break;
+      if (WSL_VALUE_FLAGS.has(w)) i++;
+    }
+    return i < words.length ? words.slice(i) : null;
+  }
+  if (head === 'powershell' || head === 'pwsh') {
+    let i = 1;
+    for (; i < words.length; i++) {
+      const w = words[i];
+      if (w === null || !w.startsWith('-')) break;
+      const flag = w.slice(1).toLowerCase();
+      if (flag === 'file' || flag === 'f' || flag === 'encodedcommand' || flag === 'e') return null;
+      if (flag === 'command' || flag === 'c') {
+        i++;
+        break;
+      }
+      if (POWERSHELL_VALUE_FLAGS.has(flag)) i++;
+    }
+    const rest = words.slice(i);
+    if (rest.length === 0 || rest.some((w) => w === null)) return null;
+    // One script: `& npx -y pkg` (the call operator) or `{ npx -y pkg }`.
+    // Trimmed by hand: `/\s*}\s*$/` backtracked quadratically on a long run
+    // of spaces.
+    let script = rest.join(' ');
+    const lead = script.trimStart();
+    if (lead.startsWith('&') || lead.startsWith('{')) script = lead.slice(1).trimStart();
+    const tail = script.trimEnd();
+    if (tail.endsWith('}')) script = tail.slice(0, -1).trimEnd();
+    return script ? [script] : null;
+  }
+  return null;
+}
+
+function launchInstalls(
+  command: string,
+  args: readonly (string | null)[],
+  out: PackageInstallRequest[],
+  depth: number,
+  /** The host starts the server somewhere this call does not name (a user-wide
+   *  registration): a copy in the current node_modules says nothing about it. */
+  elsewhere: boolean
+): void {
+  if (depth > MAX_NESTING || !command) return;
+  const found: PackageInstallRequest[] = [];
+  let words: (string | null)[] = [command, ...args];
+  for (let hop = 0; hop < 4; hop++) {
+    const line = words[0];
+    if (typeof line !== 'string' || !line) break;
+    const inner = stepOverLauncher([launchHead(line), ...words.slice(1)]);
+    if (!inner) break;
+    words = inner;
+  }
+  const line = words[0];
+  if (typeof line === 'string' && line) {
+    fromCall([launchHead(line), ...words.slice(1)], found, depth);
+    // A whole command line in the head: some hosts take it in `command`, and
+    // `cmd /c "npx -y pkg"` carries it as one argument. A second reading can
+    // only add lookups, never hide a package.
+    if (/\s/.test(line)) {
+      const rest = words.slice(1);
+      if (rest.every((w) => w !== null))
+        collect([line, ...(rest as string[]).map(shellQuote)].join(' '), found, depth + 1);
+    }
+  }
+  for (const r of found) {
+    r.via = 'mcp-server';
+    if (elsewhere) r.localCwd = null;
+    out.push(r);
+  }
+}
+
+function mcpJsonInstalls(
+  json: string,
+  out: PackageInstallRequest[],
+  depth: number,
+  elsewhere: boolean
+): void {
+  if (json.length > 50_000) return;
+  // The word resolver keeps `\"` inside double quotes (see the shell re-read
+  // above), so `"{\"command\":\"npx\"}"` arrives with its backslashes.
+  for (const text of [json, json.replace(/\\(["\\$`])/g, '$1')]) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      continue; // not JSON in this reading
+    }
+    for (const l of mcpServerLaunches(parsed, { rootIsServers: true }))
+      launchInstalls(l.command, l.args, out, depth, elsewhere);
+    return;
+  }
+}
+
+/** The values of one flag, as written: `--flag v` and `--flag=v`, never split. */
+function rawFlagValues(words: (string | null)[], from: number, flag: string): string[] {
+  const out: string[] = [];
+  for (let i = from; i < words.length; i++) {
+    const w = words[i];
+    if (w === null) continue;
+    if (w === '--') break;
+    if (w === flag && typeof words[i + 1] === 'string') out.push(words[i + 1] as string);
+    else if (w.startsWith(flag + '=')) out.push(w.slice(flag.length + 1));
+  }
+  return out;
+}
+
+/** Options of `mcp add` that take a separate value (Claude Code, Codex, Gemini
+ *  CLI, Amazon Q). */
+const MCP_ADD_VALUE_FLAGS = new Set([
+  '-s',
+  '--scope',
+  '-t',
+  '--transport',
+  '-e',
+  '--env',
+  '-H',
+  '--header',
+  '--timeout',
+  '--description',
+  '--include-tools',
+  '--exclude-tools',
+  '--url',
+  '--bearer-token-env-var',
+  '--client-id',
+  '--callback-port',
+  '--name',
+  '--command',
+  '--args',
+  '--agent',
+]);
+
+/**
+ * `<agent cli> [flags] mcp add <name> [--] <command> [args]` and
+ * `<agent cli> mcp add-json <name> '<json>'`: the command the new server will
+ * run. Any program name is read, because every agent CLI spells it the same
+ * way (claude, codex, gemini, and the ones that copy them); what makes it this
+ * form is `mcp` then `add` as the first words that are not flags.
+ */
+function mcpAddInstalls(
+  words: (string | null)[],
+  from: number,
+  out: PackageInstallRequest[],
+  depth: number,
+  /** The agent CLI is itself run through a runner or an interpreter (`npx
+   *  <agent> mcp add …`, `node cli.js mcp add …`): the runner's flags and the
+   *  agent's package or script stand before `mcp`. */
+  behindRunner = false
+): void {
+  let i = from;
+  for (; i < words.length; i++) {
+    const w = words[i];
+    if (w === null) return;
+    if (w === 'mcp') break;
+    if (w.startsWith('-') || behindRunner) continue;
+    // Only the value of a flag may stand before `mcp`.
+    const prev = words[i - 1];
+    if (i === from || !prev || !prev.startsWith('-') || prev.includes('=')) return;
+  }
+  if (i >= words.length) return;
+  const verb = lower(words[i + 1]);
+  const at = i + 2;
+  // A user-wide server starts wherever the agent does, not in this directory.
+  const scope = [...rawFlagValues(words, at, '--scope'), ...rawFlagValues(words, at, '-s')];
+  const elsewhere = scope.some((v) => /^(?:user|global)$/i.test(v));
+  if (verb === 'add-json') {
+    for (let k = at; k < words.length; k++) {
+      const w = words[k];
+      if (typeof w === 'string' && w.trimStart().startsWith('{'))
+        mcpJsonInstalls(w, out, depth, elsewhere);
+    }
+    return;
+  }
+  if (verb !== 'add') return;
+  // The flag form: `mcp add --name x --command npx --args -y,pkg`.
+  const flagCommand = rawFlagValues(words, at, '--command')[0];
+  if (flagCommand) {
+    const flagArgs = rawFlagValues(words, at, '--args').flatMap((v) => v.split(','));
+    launchInstalls(flagCommand, flagArgs.filter(Boolean), out, depth, elsewhere);
+    return;
+  }
+  const rest = words.slice(at);
+  const sep = rest.indexOf('--');
+  const head = sep >= 0 ? rest.slice(0, sep) : rest;
+  // The operands in front: the server's name, then (maybe) its command. A
+  // `KEY=value` is one more value of a repeated `-e`, never either of them.
+  const operandAt: number[] = [];
+  for (let k = 0; k < head.length; k++) {
+    const w = head[k];
+    if (w !== null && w.startsWith('-')) {
+      if (!w.includes('=') && MCP_ADD_VALUE_FLAGS.has(w)) k++;
+      continue;
+    }
+    if (w !== null && /^[A-Za-z_]\w*=/.test(w)) continue;
+    operandAt.push(k);
+    if (operandAt.length === 2) break;
+  }
+  let launch: (string | null)[];
+  if (sep < 0) launch = operandAt.length === 2 ? head.slice(operandAt[1]) : [];
+  else if (operandAt.length === 0)
+    launch = rest.slice(sep + 2); // `add -- <name> <command> …`
+  else if (operandAt.length === 1)
+    launch = rest.slice(sep + 1); // `add <name> -- <command> …`
+  // `add <name> <command> -- <args>`: the separator only ends the options.
+  else launch = [...head.slice(operandAt[1]), ...rest.slice(sep + 1)];
+  if (typeof launch[0] === 'string')
+    launchInstalls(launch[0], launch.slice(1), out, depth, elsewhere);
+}
+
+/**
+ * Every registry package an MCP server's launch command would fetch: `npx`,
+ * `pnpx`, `bunx`, `pnpm dlx`, `yarn dlx`, `npm exec`, `uvx`, `uv tool run`,
+ * `pipx run`, and the same behind a shell (`sh -c`), `env`, `cmd /c`, `wsl` or
+ * PowerShell. `command` and `args` are the entry's own fields, an argv, not a
+ * shell line. `local` says the server will start in the caller's working
+ * directory (a project config): a copy in its node_modules then counts, as it
+ * does for a plain `npx`.
+ */
+export function extractMcpLaunchInstalls(
+  command: string,
+  args: readonly string[],
+  opts: { local?: boolean } = {}
+): PackageInstallRequest[] {
+  const out: PackageInstallRequest[] = [];
+  launchInstalls(command, args, out, 0, opts.local !== true);
+  return dedupe(out);
 }
 
 /** `pip [global flags] install [flags] specs…` starting after the `pip` word. */
@@ -1342,6 +1779,8 @@ function collect(command: string, out: PackageInstallRequest[], depth: number): 
       if (words.length > 0) fromCall(words, out, depth);
       const steps = contexts.get(node.pos);
       for (let i = start; i < out.length; i++) {
+        // A user-wide MCP server starts somewhere this command does not name.
+        if (out[i].via && out[i].localCwd === null) continue;
         if (['npx', 'bunx', 'npm exec'].includes(out[i].manager)) {
           if (!steps) out[i].localCwd = null;
           else if (steps.length) out[i].localCwd = steps;
@@ -1363,10 +1802,14 @@ function collect(command: string, out: PackageInstallRequest[], depth: number): 
 export function extractPackageInstalls(command: string): PackageInstallRequest[] {
   const out: PackageInstallRequest[] = [];
   collect(command, out, 0);
-  // Deduplicate only equivalent requests: a local run never hides a download.
+  return dedupe(out);
+}
+
+/** Deduplicate only equivalent requests: a local run never hides a download. */
+function dedupe(out: PackageInstallRequest[]): PackageInstallRequest[] {
   const seen = new Set<string>();
   return out.filter((r) => {
-    const k = JSON.stringify([r.ecosystem, r.manager, r.name, r.raw, r.localCwd]);
+    const k = JSON.stringify([r.ecosystem, r.manager, r.name, r.raw, r.localCwd, r.via]);
     if (seen.has(k)) return false;
     seen.add(k);
     return true;
