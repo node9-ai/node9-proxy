@@ -319,6 +319,10 @@ The source for every cell: [node9.ai/compare/repo-scanning](https://node9.ai/com
 
 ### What maintainers say
 
+> "node9 told us our render-deploy skill still carried guidance Render had withdrawn months earlier, down to the files and lines. It took a few minutes to fix."
+>
+> Daniel Ávila, maintainer of [claude-code-templates](https://github.com/davila7/claude-code-templates)
+
 > "node9 flagged a security gap in our AI agent workflow, with a clear explanation. We've closed it."
 >
 > Michael Geers, maintainer of [evcc](https://github.com/evcc-io/evcc)
@@ -326,6 +330,10 @@ The source for every cell: [node9.ai/compare/repo-scanning](https://node9.ai/com
 > "node9 pointed us to stale vendor guidance in a skill we bundle, with the exact files and lines. We fixed it within days."
 >
 > Arihant, [Aletheore](https://www.aletheore.com)
+
+> "The node9 scanner helped us find a gap in how our AI agent workflow handled outside issues, with a clear explanation. We closed it the same day."
+>
+> Avi Fenesh, maintainer of [agnix](https://github.com/agent-sh/agnix)
 
 <details>
 <summary>Inputs</summary>
