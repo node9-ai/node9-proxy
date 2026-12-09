@@ -61,6 +61,7 @@ import { registerDaemonCommand } from './cli/commands/daemon-cmd';
 import { registerStatusCommand } from './cli/commands/status';
 import { registerInitCommand } from './cli/commands/init';
 import { registerTelemetryCommand } from './cli/commands/telemetry';
+import { existingInstall, personAtTerminal, showTelemetryNoticeToPerson } from './telemetry-switch';
 import { registerHealCommand } from './cli/commands/heal';
 import { registerConnectCommand } from './cli/commands/connect';
 import { registerUndoCommand } from './cli/commands/undo';
@@ -1017,6 +1018,15 @@ program.hook('preAction', (_thisCommand, actionCommand) => {
   // `node9 telemetry ping` is started by the hook (fw#503) and runs beside
   // other hooks: the same rule applies.
   if (name === 'ping' && actionCommand.parent?.name() === 'telemetry') return;
+  // An install that never recorded a usage-count choice is told once, when a
+  // person runs a command at a terminal (fw#503 B1). Not before `node9
+  // telemetry ...`: someone whose first command is `telemetry off` must not
+  // be turned on first.
+  // A new machine is left to the wizard, init and login, which show the
+  // first-run notice.
+  if (name !== 'telemetry' && actionCommand.parent?.name() !== 'telemetry') {
+    showTelemetryNoticeToPerson(personAtTerminal() && existingInstall());
+  }
   autoMigrateLocalConfig();
 });
 
