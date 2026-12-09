@@ -1,0 +1,26 @@
+# Only a longer name carries the PR head (`head_ref`); the `ref` output the checkout reads is
+# the default branch.
+name: review on request
+on:
+  issue_comment:
+    types: [created]
+jobs:
+  review:
+    if: >
+      github.event.issue.pull_request &&
+      github.event.comment.author_association == 'MEMBER'
+    runs-on: ubuntu-latest
+    steps:
+      - id: pick
+        env:
+          NUMBER: ${{ github.event.issue.number }}
+        run: |
+          echo "head_ref=refs/pull/$NUMBER/head" >> "$GITHUB_OUTPUT"
+          echo "ref=${{ github.event.repository.default_branch }}" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.pick.outputs.ref }}
+      - uses: anthropics/claude-code-action@v1
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          prompt: Review the diff of this pull request.

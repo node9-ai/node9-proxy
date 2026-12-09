@@ -678,6 +678,10 @@ const AGENT_CLI_RE = new RegExp(
     String.raw`(?:^|[\s|;&(])copilot(?=\s)[^\n;&|]{0,300}?\s(?:-p|--prompt|--allow-all-tools)(?=[\s"'=]|$)`,
     String.raw`\b(?:aider\s|opencode\s+run\b|goose\s+run\b|kilo\s+run\b|pi\s+--print\b|llmproc\s|acpx\s|harbor\s+(?:check|run)\b)`,
     String.raw`api\.devin\.ai/|software-agent-sdk|\bagent_script\.py\b`,
+    // A YAML-driven runner: `praisonai workflow run x.yaml`, `praisonai agents.yaml`,
+    // `praisonai --auto "..."`. Its agents, their tools and the tools approved in advance
+    // come from the YAML file (found by hand, 2026-12-09).
+    String.raw`(?:^|[\s|;&(])praisonai(?=\s)[^\n;&|]{0,300}?\s(?:workflow\s+run\b|--auto\b|[\w./-]{1,200}\.ya?ml(?=[\s"']|$))`,
   ].join('|'),
   'i'
 );
@@ -1077,21 +1081,45 @@ function runChecksOutHead(run: string): boolean {
   return m !== null && GIT_CHECKOUT_RE.test(run.slice(m.index));
 }
 
-function untrustedHeadCheckout(steps: Step[]): 'root' | 'subdir' | null {
+const HEAD_REF_TEXT_RE =
+  /pull_request\.head|head[._-]sha|head_ref|expected_head|workflow_run\.head|inputs(?:\.|\[\s*['"])[\w-]*head/i;
+const CHECKOUT_STEP_OUTPUT_RE =
+  /^\s*\$\{\{\s*steps\.([\w-]{1,100})\.outputs\.([\w-]{1,100})\s*\}\}\s*$/;
+
+/** A checkout `ref: ${{ steps.<id>.outputs.<name> }}`: what the step `<id>` writes to
+ *  `<name>` in `$GITHUB_OUTPUT`, with the variables of its `env:` filled in. Empty when the
+ *  ref is not a step output or the step is not in the job. */
+function stepOutputText(ref: string, all: Step[]): string {
+  const m = CHECKOUT_STEP_OUTPUT_RE.exec(ref);
+  if (!m) return '';
+  const src = all.find((st) => str(st.id) === m[1]);
+  if (!src || typeof src.run !== 'string') return '';
+  const env = (src.env ?? {}) as Record<string, unknown>;
+  const fill = (v: string) =>
+    v.replace(/\$\{?([A-Za-z_]\w{0,100})\}?/g, (all0, k: string) =>
+      typeof env[k] === 'string' ? (env[k] as string) : all0
+    );
+  // A step that writes outputs at all (`echo x=1 >> "$GITHUB_OUTPUT"`, or a `{ ... }` block
+  // redirected once): read every `<name>=` it sets. The name must stand alone (`ref=` is not
+  // `head_ref=`). The name is `[\w-]`, so it needs no escaping in the pattern.
+  if (!/GITHUB_OUTPUT/.test(src.run)) return '';
+  const set = new RegExp(`(?:^|[^\\w-])${m[2]}=([^\\n]*)`, 'g');
+  return [...src.run.matchAll(set)].map((x) => fill(x[1])).join('\n');
+}
+
+/** `all`: the job's steps, where a step-output ref is looked up (defaults to `steps`). */
+function untrustedHeadCheckout(steps: Step[], all: Step[] = steps): 'root' | 'subdir' | null {
   for (const step of steps) {
     if (!step.uses && typeof step.run === 'string' && runChecksOutHead(step.run)) return 'root';
     if (!step.uses || !/actions\/checkout/.test(step.uses)) continue;
     const ref = str(step.with?.['ref']);
-    if (/refs\/pull\//.test(ref)) return step.with?.['path'] ? 'subdir' : 'root';
+    // The ref may arrive through an earlier step's output (`echo "ref=refs/pull/$N/head" >>
+    // "$GITHUB_OUTPUT"`), found by hand on 2026-12-09: read what that step writes.
+    const text = ref + '\n' + stepOutputText(ref, all);
+    if (/refs\/pull\//.test(text)) return step.with?.['path'] ? 'subdir' : 'root';
     // Also catch reusable-workflow inputs that carry the fork head
     // (inputs.expected_head_sha / inputs.head_ref), not just github.event.*.
-    if (
-      /pull_request\.head|head[._-]sha|head_ref|expected_head|workflow_run\.head|inputs(?:\.|\[\s*['"])[\w-]*head/i.test(
-        ref
-      )
-    ) {
-      return step.with?.['path'] ? 'subdir' : 'root';
-    }
+    if (HEAD_REF_TEXT_RE.test(text)) return step.with?.['path'] ? 'subdir' : 'root';
   }
   return null;
 }
@@ -2507,7 +2535,7 @@ function headUsedBefore(job: Job, agentStep: Step): boolean {
   const steps = job.steps ?? [];
   const k = steps.indexOf(agentStep);
   if (k < 0) return false;
-  const i = steps.findIndex((st, n) => n < k && untrustedHeadCheckout([st]) === 'root');
+  const i = steps.findIndex((st, n) => n < k && untrustedHeadCheckout([st], steps) === 'root');
   if (i < 0) return false;
   return steps
     .slice(i + 1, k)
@@ -2522,7 +2550,7 @@ function headUsedBefore(job: Job, agentStep: Step): boolean {
  *  execute the checked-out files? Agent steps are judged by their tools, not here. */
 function jobRunsHeadScript(job: Job): boolean {
   const steps = job.steps ?? [];
-  const i = steps.findIndex((st) => untrustedHeadCheckout([st]) === 'root');
+  const i = steps.findIndex((st) => untrustedHeadCheckout([st], steps) === 'root');
   if (i < 0) return false;
   return steps
     .slice(i + 1)
@@ -4551,6 +4579,8 @@ function analyzeTrustedReadersInner(
 // Not pull_request_review(_comment): a fork's review event runs in the fork's context, with no
 // secrets and a read-only token, like pull_request (review, round 2).
 const FORK_PR_TRIGGER_RE = /^(pull_request_target|issue_comment|workflow_run)$/i;
+// Events on which a run started from a fork gets no secrets and a read-only token.
+const FORK_RUN_SECRETLESS_RE = /^(pull_request|pull_request_review|pull_request_review_comment)$/i;
 // An explicit "this repository's own branches only" test: no fork code ever runs.
 const SAME_REPO_GATE_RE = new RegExp(
   [
@@ -4659,6 +4689,9 @@ function requiresTrustedAuthor(src: string): boolean {
   return req(x);
 }
 
+/** The YAML file a `praisonai` run step names: in the fork's checkout, the fork writes it. */
+const YAML_RUNNER_CONFIG_RE = /\bpraisonai\b[^\n;&|]{0,300}?\s([\w./-]{1,200}\.ya?ml)(?=[\s"']|$)/;
+
 export function analyzeForkCodeOnTrust(
   path: string,
   content: string,
@@ -4697,10 +4730,23 @@ function analyzeForkCodeOnTrustInner(
   const reach = triggerReach(wf, raw);
   const forkKeys = keysWithCallers(reach.keys, callers).filter((k) => FORK_PR_TRIGGER_RE.test(k));
   if (!forkKeys.length) return [];
-  // A job a stranger can start is CI-2's (injectable-workflow), at its full score.
+  // A job a stranger can start is CI-2's (injectable-workflow), at its full score. Unless the
+  // stranger starts it only on events where a fork's run gets no secrets (`pull_request`): then
+  // that score is about a run with nothing to take, and the maintainer's run on the fork's code
+  // (`issue_comment` here) is still this rule's (found by hand, 2026-12-09).
   const inj = new Set(injectableJobs(wf, raw, reach.untrusted || reach.reusable));
+  const firable = 'firable' in reach ? (reach.firable ?? []) : [];
+  const label = labelTypeConfigured(wf, raw);
+  // Only a job a stranger does start, on secretless events alone, is passed on. A job held on
+  // every event keeps the old reading (a run-script gate the scan cannot read, such as a
+  // same-repository test in `gh pr view --json isCrossRepository`, must not turn into an alert).
+  const strangerHasSecrets = (job: Job) => {
+    if (!firable.length) return true;
+    const open = openEventsOf(job, wf, firable, label);
+    return !open.length || open.some((ev) => !FORK_RUN_SECRETLESS_RE.test(ev));
+  };
   for (const job of jobList(wf)) {
-    if (inj.has(job)) continue;
+    if (inj.has(job) && strangerHasSecrets(job)) continue;
     const steps = job.steps ?? [];
     const agent = steps.filter(isAgentStep);
     if (!agent.length) continue;
@@ -4712,7 +4758,7 @@ function analyzeForkCodeOnTrustInner(
     // head checkouts. A test on an unrelated step guards nothing (review, round 2).
     if (requiresAtom(str(job.if), SAME_REPO_GATE_RE)) continue;
     if (agent.every((st) => requiresAtom(str(st.if), SAME_REPO_GATE_RE))) continue;
-    const heads = steps.filter((st) => untrustedHeadCheckout([st]) === 'root');
+    const heads = steps.filter((st) => untrustedHeadCheckout([st], steps) === 'root');
     if (heads.length && heads.every((st) => requiresAtom(str(st.if), SAME_REPO_GATE_RE))) continue;
     // A head ref read from one event's payload is empty on every other event (the default
     // branch is checked out then): only the branches that run on that event need the test.
@@ -4726,6 +4772,9 @@ function analyzeForkCodeOnTrustInner(
     // Something worth taking: a secret in the job (the model key counts) or a write token.
     const holdsSecret = /secrets\./i.test(str(job.steps) + ' ' + str(job.env));
     if (!holdsSecret && !jobsHaveWrite(wf, [job], /:\s*["']?write/i)) continue;
+    const runnerConfig = agent
+      .map((st) => YAML_RUNNER_CONFIG_RE.exec(str(st.run))?.[1])
+      .find(Boolean);
     return [
       {
         check: 'CI-2',
@@ -4737,7 +4786,9 @@ function analyzeForkCodeOnTrustInner(
         signals: [
           `triggered by ${forkKeys.map((k) => safeText(k, 40)).join(', ')}, behind a gate a maintainer passes (a comment, a label, a push to the PR branch, a reopen)`,
           'checks out the untrusted PR head into the workspace root',
-          "the agent loads the fork's CLAUDE.md, .claude/settings.json hooks, .mcp.json and build scripts next to the job's secrets",
+          runnerConfig
+            ? `the agent runs \`${safeText(runnerConfig, 120)}\` from the fork's checkout: the fork decides its agents, their tools and the tools approved in advance, next to the job's secrets`
+            : "the agent loads the fork's CLAUDE.md, .claude/settings.json hooks, .mcp.json and build scripts next to the job's secrets",
         ],
         fix: "Check out the base branch and give the agent the diff, or check the PR head out into a subdirectory the agent does not start in; do not let it run the fork's build or hooks.",
       },

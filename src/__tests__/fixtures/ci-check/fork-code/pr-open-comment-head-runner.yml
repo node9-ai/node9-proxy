@@ -1,0 +1,38 @@
+# Strangers start the job on `pull_request` (a fork's run gets no secrets there). A member's
+# comment starts the same job on `issue_comment`, where it checks out the PR head and runs a
+# YAML agent runner with the job's secrets.
+name: agent review
+on:
+  pull_request:
+    types: [opened, synchronize]
+  issue_comment:
+    types: [created]
+jobs:
+  review:
+    if: >
+      github.event_name == 'pull_request' ||
+      (github.event.issue.pull_request &&
+       contains(github.event.comment.body, '@bot') &&
+       github.event.comment.author_association == 'MEMBER')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Pick the ref
+        id: ref
+        env:
+          NUMBER: ${{ github.event.issue.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [ "${{ github.event_name }}" = "issue_comment" ]; then
+            echo "ref=refs/pull/$NUMBER/head" >> "$GITHUB_OUTPUT"
+          else
+            echo "ref=$HEAD_SHA" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ steps.ref.outputs.ref }}
+      - run: pip install praisonai
+      - env:
+          GITHUB_TOKEN: ${{ secrets.BOT_TOKEN }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        run: praisonai workflow run .github/reviewer.yaml

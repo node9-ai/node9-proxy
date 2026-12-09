@@ -1,0 +1,41 @@
+# A member's comment on a bot's own pull request re-runs an agent on its branch. The plan job
+# is held to members, and its script refuses a pull request from another repository before it
+# writes the head sha; the agent job only runs after it.
+name: revise
+on:
+  schedule:
+    - cron: "0 6 * * 1"
+  issue_comment:
+    types: [created]
+jobs:
+  plan:
+    if: >-
+      github.event_name != 'issue_comment' || (
+        github.event.issue.pull_request != null &&
+        contains(github.event.comment.body, '@bot revise') &&
+        contains(fromJSON('["OWNER","MEMBER"]'), github.event.comment.author_association))
+    runs-on: ubuntu-latest
+    outputs:
+      head_sha: ${{ steps.pr.outputs.head_sha }}
+    steps:
+      - id: pr
+        if: github.event_name == 'issue_comment'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ github.event.issue.number }}
+        run: |
+          PR=$(gh pr view "$NUMBER" --json headRefOid,isCrossRepository)
+          [ "$(jq -r .isCrossRepository <<< "$PR")" = "false" ] || exit 1
+          echo "head_sha=$(jq -r .headRefOid <<< "$PR")" >> "$GITHUB_OUTPUT"
+  update:
+    needs: plan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.head_sha || github.sha }}
+          persist-credentials: false
+      - uses: anthropics/claude-code-base-action@v1
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          prompt: Update the dependencies.
