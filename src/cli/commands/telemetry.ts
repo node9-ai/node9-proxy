@@ -6,7 +6,8 @@ const REASON: Record<string, string> = {
   env: 'off: NODE9_NO_TELEMETRY or DO_NOT_TRACK is set',
   ci: 'off: running in CI',
   off: 'off: turned off with node9 telemetry off',
-  'never-shown': 'off: this install predates the usage notice. Turn on with: node9 telemetry on',
+  'never-shown':
+    'off: no choice was recorded on this machine (the usage notice was never shown). Turn on with: node9 telemetry on',
 };
 
 export function registerTelemetryCommand(program: Command): void {
