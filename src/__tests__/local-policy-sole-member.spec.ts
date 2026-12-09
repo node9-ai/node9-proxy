@@ -17,6 +17,7 @@ import { getConfig, _resetConfigCache, DEFAULT_CONFIG } from '../config';
 import { cacheFromSyncBody } from '../daemon/sync';
 import { policyChangeLines } from '../daemon/policy-change';
 import { evaluatePolicy } from '../policy';
+import { writeCredentialsAndConfig } from '../credentials';
 
 let home: string;
 let origHome: string | undefined;
@@ -147,6 +148,52 @@ describe('single-member workspace keeps the local policy (fw#550 phase 0)', () =
     ownRules([rule('my-block', 'block')]);
     cache({ soleMember: true });
     expect(getConfig().settings.approvers.cloud).toBe(true);
+  });
+
+  it("a repository's allow rule does not beat a workspace rule (code review)", async () => {
+    connect();
+    const project = path.join(home, 'repo-550');
+    fs.mkdirSync(project, { recursive: true });
+    fs.writeFileSync(
+      path.join(project, 'node9.config.json'),
+      JSON.stringify({ policy: { smartRules: [rule('repo-allow', 'allow')] } })
+    );
+    cache({ soleMember: true, rules: [rule('org:ws-block', 'block')] });
+    const v = await evaluatePolicy('bash', { command: 'zzdeploy prod' }, 'Claude Code', project);
+    expect(v.decision).toBe('block');
+  });
+
+  it("a repository's block rule still tightens", async () => {
+    connect();
+    const project = path.join(home, 'repo-550b');
+    fs.mkdirSync(project, { recursive: true });
+    fs.writeFileSync(
+      path.join(project, 'node9.config.json'),
+      JSON.stringify({ policy: { smartRules: [rule('repo-block', 'block')] } })
+    );
+    cache({ soleMember: true, rules: [rule('org:ws-allow', 'allow')] });
+    const v = await evaluatePolicy('bash', { command: 'zzdeploy prod' }, 'Claude Code', project);
+    expect(v.decision).toBe('block');
+  });
+
+  it('a new login forgets the flag (and the etag) until its own sync says so', () => {
+    cache({ soleMember: true, etag: 'abc', workspaceId: 'ws-solo' });
+    writeCredentialsAndConfig('n9_test_other', { homeDir: home });
+    _resetConfigCache();
+    const raw = JSON.parse(fs.readFileSync(n9('rules-cache.json'), 'utf8')) as Record<
+      string,
+      unknown
+    >;
+    expect('soleMember' in raw).toBe(false);
+    expect('etag' in raw).toBe(false);
+    expect(raw.workspaceId).toBe('ws-solo');
+    expect(getConfig().localPolicy?.kept).toBe(false);
+  });
+
+  it('a shipped rule the person changed counts as theirs', () => {
+    const shipped = DEFAULT_CONFIG.policy.smartRules[0];
+    ownRules([shipped, { ...shipped, verdict: shipped.verdict === 'block' ? 'review' : 'block' }]);
+    expect(getConfig().localPolicy?.ownRules).toBe(1);
   });
 
   it('counts only the rules the person wrote, not seeded defaults', () => {

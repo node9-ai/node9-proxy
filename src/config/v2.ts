@@ -32,7 +32,7 @@ import {
 export { configurableValues } from '@node9/policy-engine';
 import type { z } from 'zod';
 import type { ConfigFileSchema } from '../config-schema';
-import { DEFAULT_CONFIG, type SmartRule } from './index';
+import { DEFAULT_CONFIG, userRulesOf, type SmartRule } from './index';
 
 export type LegacyFile = z.infer<typeof ConfigFileSchema>;
 type LegacySettings = NonNullable<LegacyFile['settings']>;
@@ -318,12 +318,7 @@ export function legacyToV2(
   // `node9 init` wrote the shipped rules into the file too. A rule that is
   // byte-for-byte a shipped one is not the user's; a same-named rule the user
   // changed is kept (it replaces the shipped one at load, as it always did).
-  const shipped = new Map(
-    DEFAULT_CONFIG.policy.smartRules.map((r) => [r.name, JSON.stringify(r)] as const)
-  );
-  const userRules = (policy.smartRules ?? []).filter(
-    (r) => !(r.name && shipped.get(r.name) === JSON.stringify(r))
-  );
+  const userRules = userRulesOf(policy.smartRules ?? []);
   if (userRules.length) out.rules = userRules as SmartRule[];
 
   const tools: NonNullable<ConfigFileV2['tools']> = {};

@@ -1062,7 +1062,7 @@ function writeCache(cache: RulesCache): string[] {
   atomicWriteSync(rulesCacheFile(), data, 'utf-8');
   recordPolicyChange(changes);
   // fw#550 phase 0: the local policy just stopped (or started) applying.
-  recordSoleMemberChange(previous, cache.soleMember === true);
+  recordSoleMemberChange(previous, cache.soleMember === true, cache.workspaceId);
   // Keep a last-known-good copy alongside the primary. If the primary is later
   // corrupted by anything OTHER than our (atomic) writer — a disk fault, a crash
   // during an external edit — getConfig falls back to this instead of silently

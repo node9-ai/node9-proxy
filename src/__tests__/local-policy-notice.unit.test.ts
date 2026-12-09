@@ -65,24 +65,31 @@ describe('the one-time notice', () => {
   const file = () => localPolicyNoticePath(home);
 
   it('is recorded when the flag goes from on to off', () => {
-    recordSoleMemberChange({ soleMember: true }, false, home);
+    recordSoleMemberChange({ soleMember: true }, false, undefined, home);
     expect(fs.existsSync(file())).toBe(true);
   });
 
   it('is not recorded for a machine that never had the flag', () => {
-    recordSoleMemberChange({}, false, home);
-    recordSoleMemberChange(null, false, home);
+    recordSoleMemberChange({}, false, undefined, home);
+    recordSoleMemberChange(null, false, undefined, home);
     expect(fs.existsSync(file())).toBe(false);
   });
 
+  it('a login to another workspace is not "another member"', () => {
+    recordSoleMemberChange({ soleMember: true, workspaceId: 'ws-a' }, false, 'ws-b', home);
+    expect(fs.existsSync(file())).toBe(false);
+    recordSoleMemberChange({ soleMember: true, workspaceId: 'ws-a' }, false, 'ws-a', home);
+    expect(fs.existsSync(file())).toBe(true);
+  });
+
   it('is cleared when the flag comes back', () => {
-    recordSoleMemberChange({ soleMember: true }, false, home);
-    recordSoleMemberChange({}, true, home);
+    recordSoleMemberChange({ soleMember: true }, false, undefined, home);
+    recordSoleMemberChange({}, true, undefined, home);
     expect(fs.existsSync(file())).toBe(false);
   });
 
   it('prints once to a person, then never again', () => {
-    recordSoleMemberChange({ soleMember: true }, false, home);
+    recordSoleMemberChange({ soleMember: true }, false, undefined, home);
     const out: string[] = [];
     showLocalPolicyOffNotice(
       true,
@@ -101,7 +108,7 @@ describe('the one-time notice', () => {
   });
 
   it('a command without a person keeps it pending and never reads the config', () => {
-    recordSoleMemberChange({ soleMember: true }, false, home);
+    recordSoleMemberChange({ soleMember: true }, false, undefined, home);
     let read = false;
     showLocalPolicyOffNotice(
       false,
@@ -117,7 +124,7 @@ describe('the one-time notice', () => {
   });
 
   it('nothing to say without own rules, and the record is cleared', () => {
-    recordSoleMemberChange({ soleMember: true }, false, home);
+    recordSoleMemberChange({ soleMember: true }, false, undefined, home);
     const out: string[] = [];
     showLocalPolicyOffNotice(
       true,

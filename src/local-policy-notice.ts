@@ -60,11 +60,18 @@ export function localRulesInertLine(lp: LocalPolicyState | undefined): string | 
 export function recordSoleMemberChange(
   previous: Record<string, unknown> | null,
   soleMemberNow: boolean,
+  workspaceNow: string | undefined,
   home: string = os.homedir()
 ): void {
   try {
     const file = localPolicyNoticePath(home);
-    if (soleMemberNow) {
+    // On, or a different workspace than the one that set the flag (a login
+    // elsewhere is not "your workspace has another member"): nothing pending.
+    const otherWorkspace =
+      typeof previous?.workspaceId === 'string' &&
+      typeof workspaceNow === 'string' &&
+      previous.workspaceId !== workspaceNow;
+    if (soleMemberNow || otherWorkspace) {
       fs.rmSync(file, { force: true });
       return;
     }
@@ -80,8 +87,9 @@ export function recordSoleMemberChange(
 /**
  * Called before CLI commands (not the hooks). Prints the notice once, to
  * stderr, when a person is at the terminal and a change is pending (the rule
- * count is read only then: it loads the config). The pending record is removed FIRST: a machine that cannot remove it is never
- * told again on every command. Nothing to say when the person wrote no rules.
+ * count is read only then: it loads the config). The pending record is
+ * removed FIRST: a machine that cannot remove it is never told again on every
+ * command. Nothing to say when the person wrote no rules.
  */
 export function showLocalPolicyOffNotice(
   person: boolean,

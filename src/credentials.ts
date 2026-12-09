@@ -4,6 +4,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { DEFAULT_CONFIG } from './config';
 import { DEFAULT_API_URL } from './auth/api-url';
+import { atomicWriteSync } from './utils/atomic-write';
 
 // Shared credential + config writer — used by both `node9 login` and the
 // onboarding `node9 connect`. Writes ~/.node9/credentials.json (profile-merged,
@@ -48,6 +49,10 @@ export function writeCredentialsAndConfig(
   fs.writeFileSync(credPath, JSON.stringify(existingCreds, null, 2), {
     mode: 0o600,
   });
+  // fw#550: the cache outlives a logout, and its single-member flag belongs to
+  // the workspace that synced it. A new key may be another (team) workspace:
+  // until the first sync of THIS key says so, the machine is not single-member.
+  forgetSoleMember(home);
 
   // The approvers block lives on the default profile only.
   let effectiveCloud: boolean | null = null;
@@ -91,4 +96,24 @@ export function writeCredentialsAndConfig(
   }
 
   return { profileName, effectiveCloud };
+}
+
+/** Drop the single-member flag from the policy cache and its backup. Never throws. */
+export function forgetSoleMember(home: string = os.homedir()): void {
+  for (const name of ['rules-cache.json', 'rules-cache.last-good.json']) {
+    const file = path.join(home, '.node9', name);
+    try {
+      const raw = JSON.parse(fs.readFileSync(file, 'utf-8')) as unknown;
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+      const cache = raw as Record<string, unknown>;
+      if (!('soleMember' in cache)) continue;
+      delete cache.soleMember;
+      // The etag vouches for a body that had the flag: without dropping it the
+      // next sync gets a 304 and the flag never comes back for a solo owner.
+      delete cache.etag;
+      atomicWriteSync(file, JSON.stringify(cache, null, 2) + '\n');
+    } catch {
+      /* absent or unreadable: nothing to forget */
+    }
+  }
 }

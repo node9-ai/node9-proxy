@@ -911,6 +911,52 @@ export function getActiveEnvironment(config: Config): EnvironmentConfig | null {
   return config.environments[env] ?? null;
 }
 
+// Shipped rules by name, as JSON, built once (the hook calls getConfig per call).
+let shippedRuleJson: Map<string | undefined, string> | null = null;
+
+/**
+ * The rules in `rules` that are the user's: `node9 init` wrote the shipped
+ * rules into the file too, so a rule that is byte-for-byte a shipped one is not
+ * the user's; a same-named rule the user changed is (it replaces the shipped
+ * one at load). One definition for the v2 file writer and fw#550's count.
+ */
+export function userRulesOf<T>(rules: T[]): T[] {
+  shippedRuleJson ??= new Map(
+    DEFAULT_CONFIG.policy.smartRules.map((r) => [r.name, ruleIdentity(r)] as const)
+  );
+  const shipped = shippedRuleJson;
+  return rules.filter((r) => {
+    const name = (r as { name?: unknown } | null)?.name;
+    return !(typeof name === 'string' && shipped.get(name) === ruleIdentity(r));
+  });
+}
+
+/** A rule's content for that comparison: keys sorted (a loaded file comes back
+ *  in schema order), and without the marks the host sets (`builtin`, `pinned`),
+ *  which a rule read from a file never carries. */
+function ruleIdentity(rule: unknown): string {
+  const stable = (v: unknown): unknown => {
+    if (Array.isArray(v)) return v.map(stable);
+    if (v && typeof v === 'object')
+      return Object.fromEntries(
+        Object.keys(v)
+          .sort()
+          .map((k) => [k, stable((v as Record<string, unknown>)[k])])
+      );
+    return v;
+  };
+  const rest: Record<string, unknown> = { ...((rule ?? {}) as Record<string, unknown>) };
+  delete rest.builtin;
+  delete rest.pinned;
+  return JSON.stringify(stable(rest));
+}
+
+/** fw#550: how many rules a config layer holds that the person wrote. */
+export function ownRuleCount(layer: Record<string, unknown> | null): number {
+  const rules = (layer?.policy as { smartRules?: unknown } | undefined)?.smartRules;
+  return Array.isArray(rules) ? userRulesOf(rules).length : 0;
+}
+
 /**
  * Read + parse rules-cache.json defensively.
  *
@@ -928,21 +974,6 @@ export function getActiveEnvironment(config: Config): EnvironmentConfig | null {
  * guard every field (`Array.isArray(raw.rules)` etc.), so `{}` is a safe
  * "no cloud layer" without special-casing.
  */
-/**
- * The rules a person wrote in a config file: its smartRules minus the shipped
- * defaults (a file seeded by an older `node9 init` repeats them by name).
- * fw#550: the number the login and status lines report.
- */
-export function ownRuleCount(layer: Record<string, unknown> | null): number {
-  const rules = (layer?.policy as { smartRules?: unknown } | undefined)?.smartRules;
-  if (!Array.isArray(rules)) return 0;
-  const shipped = new Set(DEFAULT_CONFIG.policy.smartRules.map((r) => r.name).filter(Boolean));
-  return rules.filter((r) => {
-    const name = (r as { name?: unknown } | null)?.name;
-    return !(typeof name === 'string' && shipped.has(name));
-  }).length;
-}
-
 export function readRulesCacheResilient(cacheFile: string): Record<string, unknown> {
   let existed = false;
   let sawReadError = false;
@@ -1159,7 +1190,13 @@ export function getConfig(cwd?: string): Config {
   // The cloud cache is read once, here, because whether the local layers
   // apply depends on it (fw#550 phase 0). The cloud layer below reuses it.
   const rulesCacheFile = path.join(os.homedir(), '.node9', 'rules-cache.json');
-  const rulesCacheRaw = readRulesCacheResilient(rulesCacheFile);
+  let rulesCacheRaw: Record<string, unknown> = {};
+  try {
+    rulesCacheRaw = readRulesCacheResilient(rulesCacheFile);
+  } catch {
+    /* as before the move: an unexpected read failure skips the cloud layer
+       (and keeps the fork: no flag), it never fails the call */
+  }
   // fw#550 phase 0: when the machine's owner is the workspace's only member
   // (the server says so in the sync answer), there is no admin policy to
   // protect from a local override, so the local layers stay in force next to
@@ -1180,6 +1217,8 @@ export function getConfig(cwd?: string): Config {
   // The rule objects the local layers (global and project files) added, so
   // the cloud layer can order around them on a single-member machine.
   const localRuleSet = new Set<SmartRule>();
+  // The subset a repository's node9.config.json added.
+  const projectRuleSet = new Set<SmartRule>();
 
   const applyLayer = (
     source: Record<string, unknown> | null,
@@ -1279,13 +1318,20 @@ export function getConfig(cwd?: string): Config {
         const current = mergedPolicy.smartRules.filter(
           (r) => !r.name || !userRuleNames.has(r.name) || localRuleSet.has(r)
         );
-        const own = current.filter((r) => localRuleSet.has(r));
+        // A repository's node9.config.json is not the owner's: it travels
+        // with the code and an agent can write it. Its review/allow rules stay
+        // AFTER the workspace rules, as on `login --local`; its block rules
+        // only tighten, so they keep their place.
+        const repoLoosening = (r: SmartRule) => projectRuleSet.has(r) && r.verdict !== 'block';
+        const own = current.filter((r) => localRuleSet.has(r) && !repoLoosening(r));
+        const repoAfter = current.filter(repoLoosening);
         const shipped = current.filter((r) => !localRuleSet.has(r));
         mergedPolicy.smartRules = [
           ...shipped.filter((r) => r.verdict === 'block'),
           ...pinnedCloud,
           ...own,
           ...otherCloud,
+          ...repoAfter,
           ...shipped.filter((r) => r.verdict !== 'block'),
         ];
       } else {
@@ -1294,7 +1340,11 @@ export function getConfig(cwd?: string): Config {
           (r) => !r.name || !userRuleNames.has(r.name)
         );
         mergedPolicy.smartRules = [...filteredBlocks, ...localRules, ...filteredNonBlocks];
-        if (!isCloud) for (const r of localRules) localRuleSet.add(r);
+        if (!isCloud)
+          for (const r of localRules) {
+            localRuleSet.add(r);
+            if (isProject) projectRuleSet.add(r);
+          }
       }
     }
     if (p.dlp) {
