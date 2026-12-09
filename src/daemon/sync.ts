@@ -40,6 +40,7 @@ import { getMachineId } from '../machine-id.js';
 import { createSyncTrigger } from './sync-trigger';
 import { createPushSoon } from './push-soon';
 import { policyChangeLines, recordPolicyChange } from './policy-change';
+import { recordSoleMemberChange } from '../local-policy-notice';
 
 // One row per session delta sent on /scan/report. The BE stores
 // these in ScanSessionSignals using INSERT-ON-CONFLICT INCREMENT, so
@@ -174,6 +175,9 @@ export interface RulesCache {
    *  server derived from the same columns as `managedConfig`. Absent from an
    *  older server. */
   config?: WorkspaceConfigCache;
+  /** fw#550 phase 0: the server says this machine's owner is the workspace's
+   *  only member, so the local policy stays in force (config/index.ts). */
+  soleMember?: true;
 }
 
 export interface WorkspaceConfigCache {
@@ -249,6 +253,8 @@ export interface ManagedConfigCache {
 type FetchResult = { kind: 'fresh'; body: CloudPolicyBody; etag?: string } | { kind: 'unchanged' };
 
 export interface CloudPolicyBody {
+  /** fw#550 phase 0. Only a literal `true` is kept. */
+  soleMember?: unknown;
   policies?: unknown[];
   rules?: unknown[]; // legacy field name from older /api/v1/policy responses
   panicMode?: boolean;
@@ -1046,13 +1052,17 @@ function writeCache(cache: RulesCache): string[] {
   // What this sync changes, read before the old cache is replaced
   // (policy-change.ts). Never fails the write.
   let changes: string[] = [];
+  let previous: Record<string, unknown> | null = null;
   try {
-    changes = policyChangeLines(readPolicyCacheRaw(), cache as unknown as Record<string, unknown>);
+    previous = readPolicyCacheRaw();
+    changes = policyChangeLines(previous, cache as unknown as Record<string, unknown>);
   } catch {
     /* an unreadable old cache has nothing to compare with */
   }
   atomicWriteSync(rulesCacheFile(), data, 'utf-8');
   recordPolicyChange(changes);
+  // fw#550 phase 0: the local policy just stopped (or started) applying.
+  recordSoleMemberChange(previous, cache.soleMember === true);
   // Keep a last-known-good copy alongside the primary. If the primary is later
   // corrupted by anything OTHER than our (atomic) writer — a disk fault, a crash
   // during an external edit — getConfig falls back to this instead of silently
@@ -1101,6 +1111,7 @@ export function cacheFromSyncBody(body: CloudPolicyBody, etag?: string): RulesCa
     shields: extractShields(body),
     managedConfig: extractManagedConfig(body),
     config: extractWorkspaceConfig(body),
+    ...(body.soleMember === true ? { soleMember: true as const } : {}),
   };
 }
 

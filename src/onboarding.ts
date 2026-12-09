@@ -8,7 +8,8 @@ import { confirm } from '@inquirer/prompts';
 import { isInteractive, isCI, mayChangeService, isPromptCancellation } from './cli/interactive';
 import { isDaemonRunning } from './auth/daemon';
 import { isTestingMode } from './cli/daemon-starter';
-import { getConfig } from './config';
+import { getConfig, _resetConfigCache } from './config';
+import { localPolicyLoginLine } from './local-policy-notice';
 
 // THE machine-onboarding routine (login-v2 design §2.1 step 8). Every way a
 // machine gets connected to the cloud ends here: `node9 connect` (token),
@@ -188,6 +189,16 @@ export function renderOnboardOutcome(
   }
   if (!out.ok) {
     lines.push(chalk.yellow('   Fix the failed step, then verify with: node9 sync'));
+  } else {
+    // fw#550 phase 0: whether the person's own rules still apply. Read fresh:
+    // the login just wrote credentials and the policy cache.
+    try {
+      _resetConfigCache();
+      const line = localPolicyLoginLine(getConfig().localPolicy);
+      if (line) lines.push(`   ${line}`);
+    } catch {
+      /* a status line must never fail a login */
+    }
   }
   return lines.join('\n');
 }

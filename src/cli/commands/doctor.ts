@@ -10,6 +10,7 @@ import { isDaemonRunning, probeDaemonHealth, DAEMON_PORT, DAEMON_HOST } from '..
 import { CURRENT_BUILD, buildIdString, describeBuildDrift } from '../../daemon/build-id';
 import { readRefreshStamp } from '../../daemon/refresh-stamp';
 import { getConfig } from '../../config';
+import { localRulesInertLine } from '../../local-policy-notice';
 import { getAgentWiring } from '../../agent-wiring';
 import { agentVerdict } from '../../agent-verdict';
 import { codexTrustInstruction } from '../../codex-trust';
@@ -120,10 +121,17 @@ export function registerDoctorCommand(program: Command, version: string): void {
       // I3: name the policy source first — every "found and valid" line below
       // is about a file that a workspace-governed machine does NOT read for
       // policy, and doctor must not imply otherwise.
-      const wsGoverned = getConfig().policySource === 'workspace';
+      const doctorConfig = getConfig();
+      const wsGoverned = doctorConfig.policySource === 'workspace';
       if (wsGoverned) {
         pass(
           'Policy source: workspace config (app.node9.ai) — local config files govern operational settings only'
+        );
+        const inert = localRulesInertLine(doctorConfig.localPolicy);
+        if (inert) warn(inert, 'They apply again after: node9 logout');
+      } else if (doctorConfig.localPolicy?.kept) {
+        pass(
+          'Policy source: your local config + workspace rules (you are the only member of the workspace)'
         );
       }
       const globalConfigPath = path.join(homeDir, '.node9', 'config.json');
