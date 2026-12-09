@@ -30,7 +30,13 @@ import {
   telemetryTarget,
   writeTelemetryChoice,
 } from '../telemetry';
-import { maybeSendDailyActive } from '../telemetry-switch';
+import {
+  TELEMETRY_UPGRADE_NOTICE,
+  existingInstall,
+  maybeSendDailyActive,
+  personAtTerminal,
+  showTelemetryNoticeToPerson,
+} from '../telemetry-switch';
 import { getMachineId } from '../machine-id';
 
 let home = '';
@@ -262,5 +268,77 @@ describe('maybeSendDailyActive', () => {
       throw new Error('EMFILE');
     });
     expect(() => maybeSendDailyActive(day)).not.toThrow();
+  });
+});
+
+describe('showTelemetryNoticeToPerson (an install that never recorded a choice, fw#503 B1)', () => {
+  it('records on and prints the notice once, for a person at a terminal', () => {
+    const print = vi.fn();
+    showTelemetryNoticeToPerson(true, print);
+    showTelemetryNoticeToPerson(true, print);
+    expect(print).toHaveBeenCalledTimes(1);
+    expect(print).toHaveBeenCalledWith(TELEMETRY_UPGRADE_NOTICE);
+    expect(telemetryStatus()).toEqual({ on: true });
+  });
+  it('does nothing when no person is at the terminal (a coding agent runs the command)', () => {
+    const print = vi.fn();
+    showTelemetryNoticeToPerson(false, print);
+    expect(print).not.toHaveBeenCalled();
+    expect(readTelemetryChoice()).toBeNull();
+  });
+  it('never overrides an earlier off or on', () => {
+    writeTelemetryChoice('off');
+    const print = vi.fn();
+    showTelemetryNoticeToPerson(true, print);
+    expect(readTelemetryChoice()).toBe('off');
+    writeTelemetryChoice('on');
+    showTelemetryNoticeToPerson(true, print);
+    expect(print).not.toHaveBeenCalled();
+  });
+  it.each([
+    ['DO_NOT_TRACK', '1'],
+    ['NODE9_NO_TELEMETRY', '1'],
+    ['CI', 'true'],
+  ])('records nothing under %s=%s', (k, v) => {
+    vi.stubEnv(k, v);
+    const print = vi.fn();
+    showTelemetryNoticeToPerson(true, print);
+    expect(print).not.toHaveBeenCalled();
+    expect(readTelemetryChoice()).toBeNull();
+  });
+  it('does not claim on when the choice cannot be stored', () => {
+    // ~/.node9 is a file, so telemetry.json cannot be written under it.
+    fs.writeFileSync(path.join(home, '.node9'), 'not a directory');
+    const print = vi.fn();
+    showTelemetryNoticeToPerson(true, print);
+    expect(print).not.toHaveBeenCalled();
+  });
+  it('says what is sent and how to turn it off, without an em dash', () => {
+    expect(TELEMETRY_UPGRADE_NOTICE).toContain('node9 telemetry off');
+    expect(TELEMETRY_UPGRADE_NOTICE).toContain('NODE9_NO_TELEMETRY=1');
+    expect(TELEMETRY_UPGRADE_NOTICE).toContain('No code, commands or paths');
+    expect(TELEMETRY_UPGRADE_NOTICE).not.toContain('\u2014');
+  });
+});
+
+describe('personAtTerminal', () => {
+  it('needs both stdin and stderr to be terminals', () => {
+    expect(personAtTerminal({ isTTY: true }, { isTTY: true })).toBe(true);
+    expect(personAtTerminal({ isTTY: false }, { isTTY: true })).toBe(false);
+    expect(personAtTerminal({ isTTY: true }, {})).toBe(false);
+    expect(personAtTerminal({}, {})).toBe(false);
+  });
+});
+
+describe('existingInstall', () => {
+  it('is false on a new machine, true with a config or a stored login', () => {
+    expect(existingInstall(home)).toBe(false);
+    fs.mkdirSync(path.join(home, '.node9'), { recursive: true });
+    expect(existingInstall(home)).toBe(false);
+    fs.writeFileSync(path.join(home, '.node9', 'credentials.json'), '{}');
+    expect(existingInstall(home)).toBe(true);
+    fs.rmSync(path.join(home, '.node9', 'credentials.json'));
+    fs.writeFileSync(path.join(home, '.node9', 'config.json'), '{}');
+    expect(existingInstall(home)).toBe(true);
   });
 });

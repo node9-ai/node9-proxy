@@ -9,10 +9,13 @@
 // for `wizard_started`, the path chosen (local or dashboard). Never a path, a
 // command, a repository name, a hostname or account data.
 //
-// When it is on: only after this machine has shown the first-run notice (or
-// the user ran `node9 telemetry on`). An install that predates the notice has
-// no recorded choice and stays off: the old stats question never stored its
-// answer, so treating it as off is the only way a "no" there stays a "no".
+// When it is on: only after this machine has shown a notice (or the user ran
+// `node9 telemetry on`). A new machine sees the first-run notice in the wizard,
+// `node9 init` or `node9 login`. An install with no recorded choice (mostly
+// from before 2.79.0, whose old stats question never stored its answer) sees
+// TELEMETRY_UPGRADE_NOTICE the next time a person runs a node9 command at a
+// terminal (telemetry-switch.ts); until then it stays off. Founder decision
+// 2026-12-09 (fw#503 B1): opt-out for existing installs too, with a notice.
 //
 // Always off with NODE9_NO_TELEMETRY=1, DO_NOT_TRACK=1, under NODE9_TESTING,
 // and in CI. `node9 telemetry off|on` records the choice in

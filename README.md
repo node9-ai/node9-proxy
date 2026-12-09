@@ -119,7 +119,9 @@ On a new machine the first run prints one line about the anonymous usage count:
 a random install ID, the OS, the node9 version and the detected agents, sent when
 setup starts and once a day node9 runs. No code, commands or paths. Turn it off
 with `node9 telemetry off`, `NODE9_NO_TELEMETRY=1` or `DO_NOT_TRACK=1`; it is
-never sent in CI. `node9 telemetry status` shows what this machine does.
+never sent in CI. A machine set up before this notice (2.79.0) prints it once
+the next time you run a node9 command in a terminal, and sends nothing before
+that. `node9 telemetry status` shows what this machine does.
 
 Run `node9 setup` to revisit setup, or `node9 setup <target>` to configure one agent.
 Once configured, bare `node9` shows help. `node9 init` remains available; for

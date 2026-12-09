@@ -60,6 +60,66 @@ export function telemetryStatus(env: NodeJS.ProcessEnv = process.env): Telemetry
   return { on: false, reason: choice === 'off' ? 'off' : 'never-shown' };
 }
 
+// The notice for an install that never saw one (fw#503, B1)
+
+/**
+ * Printed once to a person at a terminal on a machine with no recorded choice:
+ * mostly installs from before the first-run notice (2.79.0), which otherwise
+ * stayed off for good. No em dash: it is product copy.
+ */
+export const TELEMETRY_UPGRADE_NOTICE =
+  'node9 now sends anonymous usage counts once a day it runs: a random install ID, OS, version and detected agents. No code, commands or paths. Turn off: node9 telemetry off, or set NODE9_NO_TELEMETRY=1';
+
+/**
+ * Whether a person is at this process's terminal: stdin and stderr both TTYs.
+ * A coding agent runs commands without a TTY, and what it reads is not what
+ * the person read, so an agent's run must never count as having shown the
+ * notice. stderr, not stdout: the notice goes there, and `node9 x | less`
+ * still has a person in front of it.
+ */
+export function personAtTerminal(
+  stdin: { isTTY?: boolean } = process.stdin,
+  stderr: { isTTY?: boolean } = process.stderr
+): boolean {
+  return !!stdin.isTTY && !!stderr.isTTY;
+}
+
+/**
+ * Whether this machine was set up before: a config file or a stored login.
+ * A machine with neither is new, and the wizard, `node9 init` and `node9
+ * login` show it the first-run notice instead (same rule as readFirstRunEnv).
+ */
+export function existingInstall(home: string = os.homedir()): boolean {
+  const dir = path.join(home, '.node9');
+  return (
+    fs.existsSync(path.join(dir, 'config.json')) ||
+    fs.existsSync(path.join(dir, 'credentials.json'))
+  );
+}
+
+/**
+ * Called before every CLI command except the hooks and `node9 telemetry`.
+ * When a person is at the terminal and this machine never recorded a choice,
+ * records `on` and prints the notice once (to stderr, so stdout stays clean
+ * for JSON and MCP output). An earlier `off`, the env off switches and CI win.
+ * The choice is written FIRST, so a machine that cannot store it is never told
+ * it is on. Never throws.
+ */
+export function showTelemetryNoticeToPerson(
+  person: boolean,
+  print: (line: string) => void = (line) => console.error(line),
+  env: NodeJS.ProcessEnv = process.env
+): void {
+  try {
+    if (!person || telemetryDisabled(env) || isCI(env)) return;
+    if (readTelemetryChoice() !== null) return;
+    writeTelemetryChoice('on');
+    print(TELEMETRY_UPGRADE_NOTICE);
+  } catch {
+    /* a notice must never stop a command */
+  }
+}
+
 // daily_active, from the hook
 
 const DAY_STAMP = 'telemetry-day';
