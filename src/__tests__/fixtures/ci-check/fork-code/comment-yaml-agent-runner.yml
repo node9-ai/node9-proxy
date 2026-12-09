@@ -1,0 +1,24 @@
+# A maintainer's comment starts a YAML-driven agent runner on the PR head. The runner reads its
+# agents, their tools and the tools approved in advance from a file in the checkout.
+name: agent review
+on:
+  issue_comment:
+    types: [created]
+jobs:
+  review:
+    if: >
+      github.event.issue.pull_request &&
+      contains(github.event.comment.body, '@bot') &&
+      github.event.comment.author_association == 'COLLABORATOR'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/pull/${{ github.event.issue.number }}/head
+          persist-credentials: false
+      - run: pip install praisonai
+      - name: Review
+        env:
+          GITHUB_TOKEN: ${{ secrets.BOT_TOKEN }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        run: praisonai workflow run .github/reviewer.yaml

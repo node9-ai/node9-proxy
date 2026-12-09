@@ -1,0 +1,28 @@
+# The head ref is written in a `{ ... }` block redirected once to $GITHUB_OUTPUT, next to a
+# base ref whose name ends in the same word.
+name: review on request
+on:
+  issue_comment:
+    types: [created]
+jobs:
+  review:
+    if: >
+      github.event.issue.pull_request &&
+      github.event.comment.author_association == 'MEMBER'
+    runs-on: ubuntu-latest
+    steps:
+      - id: pick
+        env:
+          NUMBER: ${{ github.event.issue.number }}
+        run: |
+          {
+            echo "base_ref=main"
+            echo "ref=refs/pull/$NUMBER/head"
+          } >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.pick.outputs.ref }}
+      - uses: anthropics/claude-code-action@v1
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          prompt: Review this pull request.

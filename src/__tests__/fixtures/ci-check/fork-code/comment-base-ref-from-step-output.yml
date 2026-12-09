@@ -1,0 +1,24 @@
+# The same shape as comment-head-ref-from-step-output.yml, but the step output is the default
+# branch: no fork code reaches the workspace.
+name: review on request
+on:
+  issue_comment:
+    types: [created]
+jobs:
+  review:
+    if: >
+      github.event.issue.pull_request &&
+      contains(github.event.comment.body, '@reviewer') &&
+      github.event.comment.author_association == 'OWNER'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Pick the ref
+        id: pick
+        run: echo "ref=${{ github.event.repository.default_branch }}" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.pick.outputs.ref }}
+      - uses: anthropics/claude-code-action@v1
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          prompt: Review the diff of this pull request.

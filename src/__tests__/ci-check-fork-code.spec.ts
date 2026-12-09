@@ -48,3 +48,45 @@ describe('T.7 — what stays as it is', () => {
     expect(rules('base-checkout.yml')).toEqual(['CI-2.injectable-workflow:medium']);
   });
 });
+
+// Two misses found by hand on a public repository (2026-12-09): the PR head ref reached the
+// checkout through a step output, and the agent was a YAML-driven runner (`praisonai workflow
+// run`) the scan did not know. Both are the T.7 shape, counted at the same level.
+describe('T.7 — the head reached through a step output, and a YAML agent runner', () => {
+  it.each([
+    'comment-head-ref-from-step-output.yml',
+    'comment-yaml-agent-runner.yml',
+    'pr-open-comment-head-runner.yml',
+    'comment-head-ref-block-output.yml',
+  ])('%s: counted', (f) => {
+    expect(rules(f)).toContain('CI-2.fork-code-on-trust:advisory');
+  });
+
+  it('comment-base-ref-suffix-output.yml: `head_ref=` is not the `ref` output', () => {
+    expect(rules('comment-base-ref-suffix-output.yml')).not.toContain(
+      'CI-2.fork-code-on-trust:advisory'
+    );
+  });
+
+  it('comment-base-ref-from-step-output.yml: a step output that names the default branch is not the head', () => {
+    expect(rules('comment-base-ref-from-step-output.yml')).not.toContain(
+      'CI-2.fork-code-on-trust:advisory'
+    );
+  });
+
+  // The A/B run on 780 clones: a job held on every event keeps the old reading, so a
+  // same-repository test in a run script (which the scan cannot read) does not become an alert.
+  it('comment-held-same-repo-in-script.yml: a job held on every event is not passed on', () => {
+    expect(rules('comment-held-same-repo-in-script.yml')).not.toContain(
+      'CI-2.fork-code-on-trust:advisory'
+    );
+  });
+
+  it("says that the runner's own config comes from the fork", () => {
+    const f = scanTree(tree('comment-yaml-agent-runner.yml')).findings.find(
+      (x) => x.rule === 'CI-2.fork-code-on-trust'
+    );
+    expect(f?.signals.join(' ')).toMatch(/\.github\/reviewer\.yaml/);
+    expect(f?.signals.join(' ')).toMatch(/tools/);
+  });
+});

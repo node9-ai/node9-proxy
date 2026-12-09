@@ -6,6 +6,7 @@ import fs from 'fs';
 import path from 'path';
 import os from 'os';
 import { getCredentials, getConfig, checkPause } from '../../core';
+import { localRulesInertLine } from '../../local-policy-notice';
 import { isDaemonRunning, probeDaemonHealth, DAEMON_PORT } from '../../auth/daemon';
 import { CURRENT_BUILD, describeBuildDrift } from '../../daemon/build-id';
 import { getAgentWiring } from '../../agent-wiring';
@@ -64,7 +65,15 @@ export function registerStatusCommand(program: Command): void {
 
       // ── Policy authority ────────────────────────────────────────────────────
       if (creds && settings.approvers.cloud) {
-        console.log(chalk.green('  ● Agent mode') + chalk.gray(' — cloud team policy enforced'));
+        console.log(
+          chalk.green('  ● Agent mode') +
+            chalk.gray(
+              mergedConfig.localPolicy?.kept
+                ? // fw#550 phase 0: the owner is the workspace's only member.
+                  ' · your local policy + workspace rules enforced'
+                : ' — cloud team policy enforced'
+            )
+        );
         // Policy-sync freshness: a stale/failing sync means this machine may be
         // enforcing an out-of-date cloud policy. Surfacing it is the whole point
         // of the sync-health fix (policy-sync-fix-spec.md D3).
@@ -162,8 +171,16 @@ export function registerStatusCommand(program: Command): void {
       // I1: on a keyed machine the local config files are present but INERT
       // for policy — saying "Active" here would be a lie the user acts on.
       const wsGoverned = mergedConfig.policySource === 'workspace';
+      const localPolicy = mergedConfig.localPolicy;
       if (wsGoverned) {
         console.log(`  Policy:  ${chalk.cyan('Workspace config (app.node9.ai)')}`);
+        const inert = localRulesInertLine(localPolicy);
+        if (inert) console.log(`           ${chalk.yellow(inert)}`);
+      } else if (localPolicy?.kept) {
+        // fw#550 phase 0: the owner is the workspace's only member.
+        console.log(
+          `  Policy:  ${chalk.cyan('Your local config + workspace rules (you are the only member)')}`
+        );
       }
       const ignoredLabel = chalk.gray('Present — ignored (workspace config governs)');
       const projectConfig = path.join(process.cwd(), 'node9.config.json');

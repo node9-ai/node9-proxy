@@ -347,6 +347,12 @@ export interface Config {
    *  workspace decision, and an org-managed unkeyed machine showed an org
    *  decision as a local one. */
   ssrfStrictSource: 'workspace' | 'local' | 'default';
+  /** fw#550 phase 0, computed at load time. `connected`: the machine is in a
+   *  workspace (not `--local`). `kept`: its local policy still applies,
+   *  because its owner is the workspace's only member. `ownRules`: the rules
+   *  in ~/.node9/config.json that are not shipped defaults (a seeded file
+   *  repeats the defaults), counted whether or not they apply. */
+  localPolicy?: { connected: boolean; kept: boolean; ownRules: number };
 }
 
 // Default Enterprise Posture
@@ -380,7 +386,11 @@ export const DANGEROUS_WORDS: string[] = [...BUILTIN_DANGEROUS_WORDS];
  * every run. They are never honored from a file: a local machine must not be
  * able to claim workspace-managed policy.
  */
-export const RUNTIME_ONLY_CONFIG_KEYS = ['policySource', 'ssrfStrictSource'] as const;
+export const RUNTIME_ONLY_CONFIG_KEYS = [
+  'policySource',
+  'ssrfStrictSource',
+  'localPolicy',
+] as const;
 
 // 2. The Master Default Config
 export const DEFAULT_CONFIG: Config = {
@@ -901,6 +911,52 @@ export function getActiveEnvironment(config: Config): EnvironmentConfig | null {
   return config.environments[env] ?? null;
 }
 
+// Shipped rules by name, as JSON, built once (the hook calls getConfig per call).
+let shippedRuleJson: Map<string | undefined, string> | null = null;
+
+/**
+ * The rules in `rules` that are the user's: `node9 init` wrote the shipped
+ * rules into the file too, so a rule that is byte-for-byte a shipped one is not
+ * the user's; a same-named rule the user changed is (it replaces the shipped
+ * one at load). One definition for the v2 file writer and fw#550's count.
+ */
+export function userRulesOf<T>(rules: T[]): T[] {
+  shippedRuleJson ??= new Map(
+    DEFAULT_CONFIG.policy.smartRules.map((r) => [r.name, ruleIdentity(r)] as const)
+  );
+  const shipped = shippedRuleJson;
+  return rules.filter((r) => {
+    const name = (r as { name?: unknown } | null)?.name;
+    return !(typeof name === 'string' && shipped.get(name) === ruleIdentity(r));
+  });
+}
+
+/** A rule's content for that comparison: keys sorted (a loaded file comes back
+ *  in schema order), and without the marks the host sets (`builtin`, `pinned`),
+ *  which a rule read from a file never carries. */
+function ruleIdentity(rule: unknown): string {
+  const stable = (v: unknown): unknown => {
+    if (Array.isArray(v)) return v.map(stable);
+    if (v && typeof v === 'object')
+      return Object.fromEntries(
+        Object.keys(v)
+          .sort()
+          .map((k) => [k, stable((v as Record<string, unknown>)[k])])
+      );
+    return v;
+  };
+  const rest: Record<string, unknown> = { ...((rule ?? {}) as Record<string, unknown>) };
+  delete rest.builtin;
+  delete rest.pinned;
+  return JSON.stringify(stable(rest));
+}
+
+/** fw#550: how many rules a config layer holds that the person wrote. */
+export function ownRuleCount(layer: Record<string, unknown> | null): number {
+  const rules = (layer?.policy as { smartRules?: unknown } | undefined)?.smartRules;
+  return Array.isArray(rules) ? userRulesOf(rules).length : 0;
+}
+
 /**
  * Read + parse rules-cache.json defensively.
  *
@@ -1129,7 +1185,26 @@ export function getConfig(cwd?: string): Config {
   // their OPERATIONAL settings and then stop. localOnly keys (`login
   // --local`, named profiles) keep the local promise and stay unkeyed here.
   const pr2Creds = getCredentials();
-  const keyed = !!pr2Creds?.apiKey && pr2Creds.localOnly !== true;
+  // `connected`: this machine is in a workspace (approvals, audit, sync).
+  const connected = !!pr2Creds?.apiKey && pr2Creds.localOnly !== true;
+  // The cloud cache is read once, here, because whether the local layers
+  // apply depends on it (fw#550 phase 0). The cloud layer below reuses it.
+  const rulesCacheFile = path.join(os.homedir(), '.node9', 'rules-cache.json');
+  let rulesCacheRaw: Record<string, unknown> = {};
+  try {
+    rulesCacheRaw = readRulesCacheResilient(rulesCacheFile);
+  } catch {
+    /* as before the move: an unexpected read failure skips the cloud layer
+       (and keeps the fork: no flag), it never fails the call */
+  }
+  // fw#550 phase 0: when the machine's owner is the workspace's only member
+  // (the server says so in the sync answer), there is no admin policy to
+  // protect from a local override, so the local layers stay in force next to
+  // the workspace rules, as on `node9 login --local`. Only a literal `true`
+  // counts: a missing or junk value keeps the fork below.
+  const localPolicyKept = connected && rulesCacheRaw.soleMember === true;
+  // `keyed`: policy comes from the workspace only (THE FORK below).
+  const keyed = connected && !localPolicyKept;
   // Provenance for the one field a status screen attributes out loud.
   let ssrfStrictSource: Config['ssrfStrictSource'] = 'default';
   // Phase 3a: checks the workspace stated, from the cache's `config` block.
@@ -1138,6 +1213,12 @@ export function getConfig(cwd?: string): Config {
   // the managed config states, so the level leaves them to the org.
   const managedStatedChecks = new Set<string>();
   const managedStatedSignals = new Set<string>();
+
+  // The rule objects the local layers (global and project files) added, so
+  // the cloud layer can order around them on a single-member machine.
+  const localRuleSet = new Set<SmartRule>();
+  // The subset a repository's node9.config.json added.
+  const projectRuleSet = new Set<SmartRule>();
 
   const applyLayer = (
     source: Record<string, unknown> | null,
@@ -1223,11 +1304,48 @@ export function getConfig(cwd?: string): Config {
       // survives a future schema change (a `.passthrough()` or an added field).
       const localRules = p.smartRules.map(({ pinned: _pinned, ...r }) => r);
       const userRuleNames = new Set(localRules.filter((r) => r.name).map((r) => r.name));
-      const filteredBlocks = defaultBlocks.filter((r) => !r.name || !userRuleNames.has(r.name));
-      const filteredNonBlocks = defaultNonBlocks.filter(
-        (r) => !r.name || !userRuleNames.has(r.name)
-      );
-      mergedPolicy.smartRules = [...filteredBlocks, ...localRules, ...filteredNonBlocks];
+      if (isCloud && localPolicyKept) {
+        // fw#550 phase 0, founder decision 1: on a single-member machine the
+        // owner's own rules win over the workspace's, except a rule the owner
+        // PINNED in the dashboard. `pinned` itself is stripped above (the
+        // cache is writable here), so the win is by order: first match wins.
+        // Order: shipped blocks, pinned workspace rules, the owner's local
+        // rules (as the local layers left them), the other workspace rules,
+        // then the shipped review/allow rules.
+        const wasPinned = p.smartRules.map((r) => (r as { pinned?: unknown }).pinned === true);
+        const pinnedCloud = localRules.filter((_, i) => wasPinned[i]);
+        const otherCloud = localRules.filter((_, i) => !wasPinned[i]);
+        const current = mergedPolicy.smartRules.filter(
+          (r) => !r.name || !userRuleNames.has(r.name) || localRuleSet.has(r)
+        );
+        // A repository's node9.config.json is not the owner's: it travels
+        // with the code and an agent can write it. Its review/allow rules stay
+        // AFTER the workspace rules, as on `login --local`; its block rules
+        // only tighten, so they keep their place.
+        const repoLoosening = (r: SmartRule) => projectRuleSet.has(r) && r.verdict !== 'block';
+        const own = current.filter((r) => localRuleSet.has(r) && !repoLoosening(r));
+        const repoAfter = current.filter(repoLoosening);
+        const shipped = current.filter((r) => !localRuleSet.has(r));
+        mergedPolicy.smartRules = [
+          ...shipped.filter((r) => r.verdict === 'block'),
+          ...pinnedCloud,
+          ...own,
+          ...otherCloud,
+          ...repoAfter,
+          ...shipped.filter((r) => r.verdict !== 'block'),
+        ];
+      } else {
+        const filteredBlocks = defaultBlocks.filter((r) => !r.name || !userRuleNames.has(r.name));
+        const filteredNonBlocks = defaultNonBlocks.filter(
+          (r) => !r.name || !userRuleNames.has(r.name)
+        );
+        mergedPolicy.smartRules = [...filteredBlocks, ...localRules, ...filteredNonBlocks];
+        if (!isCloud)
+          for (const r of localRules) {
+            localRuleSet.add(r);
+            if (isProject) projectRuleSet.add(r);
+          }
+      }
     }
     if (p.dlp) {
       const d = p.dlp as Partial<Config['policy']['dlp']>;
@@ -1431,7 +1549,7 @@ export function getConfig(cwd?: string): Config {
   // and dashboard approvals on every keyed machine whose workspace never
   // set approvers. Keyed default = cloud approvals ON; the managed
   // approvers block below still replaces per-field if the org says so.
-  if (keyed) {
+  if (connected) {
     mergedSettings.approvers = { ...mergedSettings.approvers, cloud: true };
   }
 
@@ -1483,11 +1601,10 @@ export function getConfig(cwd?: string): Config {
   let cloudMandatesEnforcement = false;
   let cloudMandatesAppPerm = false;
   {
-    const cacheFile = path.join(os.homedir(), '.node9', 'rules-cache.json');
     try {
-      // Resilient read: retries a torn read and, on a present-but-corrupt
-      // cache, logs instead of silently dropping cloud enforcement (fail-open).
-      const raw = readRulesCacheResilient(cacheFile);
+      // Resilient read (above): retries a torn read and, on a present-but-
+      // corrupt cache, logs instead of silently dropping cloud enforcement.
+      const raw = rulesCacheRaw;
       if (Array.isArray(raw.rules) && raw.rules.length > 0) {
         applyLayer({ policy: { smartRules: raw.rules } }, false, /* isCloud */ true);
       }
@@ -1731,11 +1848,13 @@ export function getConfig(cwd?: string): Config {
         // node9-proxy#522 phase 4b: the workspace's "add node9 to new agents
         // automatically". Only `true` means anything: the workspace turns it
         // on and never off, so a machine's own switch stays its own.
-        // And only on a machine that is in the workspace right now (`keyed`):
-        // the cache outlives a `node9 logout`, and a `login --local` machine
-        // was promised its own policy. Neither gets node9 written into its
-        // agents, or a `node9 agents remove` overridden, by a workspace.
-        if (mc.agentAutoWire === true && keyed) {
+        // And only on a machine that is in the workspace right now
+        // (`connected`): the cache outlives a `node9 logout`, and a `login
+        // --local` machine was promised its own policy. Neither gets node9
+        // written into its agents, or a `node9 agents remove` overridden, by a
+        // workspace. A single-member machine (fw#550) is connected: the switch
+        // was set by its own owner.
+        if (mc.agentAutoWire === true && connected) {
           mergedSettings.agentAutoWire = true;
           mergedSettings.agentAutoWireManaged = true;
         }
@@ -2384,6 +2503,7 @@ export function getConfig(cwd?: string): Config {
     // A keyed machine drops the local policy layers wholesale, so a 'local'
     // provenance recorded before the fork cannot survive into the result.
     ssrfStrictSource: resolvedSsrfStrictSource,
+    localPolicy: { connected, kept: localPolicyKept, ownRules: ownRuleCount(globalConfig) },
   };
 
   // Only populate the cache when using the ambient cwd — explicit cwd calls are

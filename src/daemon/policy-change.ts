@@ -128,6 +128,13 @@ export function policyChangeLines(prev: Cache | null, next: Cache): string[] {
     if (levelBefore !== levelNow) lines.push(`Level: ${levelBefore} → ${levelNow}`);
     if ((prev.shadowMode === true) !== (next.shadowMode === true))
       lines.push(`Shadow mode: ${onOff(prev.shadowMode)} → ${onOff(next.shadowMode)}`);
+    // fw#550 phase 0: whether this machine's own config file still applies.
+    if ((prev.soleMember === true) !== (next.soleMember === true))
+      lines.push(
+        next.soleMember === true
+          ? 'Your local policy: off → on (you are the only member of the workspace)'
+          : 'Your local policy: on → off (the workspace has another member)'
+      );
 
     const [ruleBefore, ruleNow] = [unapprovedOf(prev), unapprovedOf(next)];
     if (ruleBefore !== ruleNow)

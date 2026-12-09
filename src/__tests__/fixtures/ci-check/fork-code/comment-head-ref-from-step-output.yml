@@ -1,0 +1,28 @@
+# A maintainer's comment starts the agent; the PR head ref is written to a step output and the
+# checkout reads it from there, not from the event payload.
+name: review on request
+on:
+  issue_comment:
+    types: [created]
+jobs:
+  review:
+    if: >
+      github.event.issue.pull_request &&
+      contains(github.event.comment.body, '@reviewer') &&
+      (github.event.comment.author_association == 'OWNER' ||
+       github.event.comment.author_association == 'MEMBER')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Pick the ref
+        id: pick
+        env:
+          NUMBER: ${{ github.event.issue.number }}
+        run: echo "ref=refs/pull/$NUMBER/head" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ steps.pick.outputs.ref }}
+      - uses: anthropics/claude-code-action@v1
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          prompt: Review this pull request.

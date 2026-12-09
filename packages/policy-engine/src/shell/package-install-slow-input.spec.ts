@@ -7,35 +7,56 @@ import {
 
 // CodeQL js/polynomial-redos on the release PR (node9-ai/node9-proxy#526): four
 // patterns backtracked quadratically on a crafted word. Each case below took
-// 0.3 to 0.9 s on the old patterns; the hook budget is shared with every other
-// check, so one word must stay far below that. The limit is loose on purpose:
-// a slow CI machine passes, a quadratic pattern does not.
+// 0.3 to 0.9 s on the old patterns at full size.
+//
+// A wall-clock limit alone failed under coverage instrumentation (154 ms on a
+// linear pattern, node9-ai/node9-proxy#532), so each case also measures how the
+// time grows: four times the input takes about four times as long when the
+// parse is linear, and about sixteen times as long when it is quadratic. A case
+// passes when it is fast, or when its growth is clearly linear.
 const LIMIT_MS = 150;
+const MAX_GROWTH = 8;
 
-function timed<T>(fn: () => T): { value: T; ms: number } {
-  const start = performance.now();
-  const value = fn();
-  return { value, ms: performance.now() - start };
+function ms(fn: () => unknown): number {
+  let best = Infinity;
+  for (let i = 0; i < 3; i++) {
+    const start = performance.now();
+    fn();
+    best = Math.min(best, performance.now() - start);
+  }
+  return best;
+}
+
+/** Linear on `make(n)`: fast at full size, or at most MAX_GROWTH times slower
+ *  on four times the input. */
+function expectLinear(make: (n: number) => () => unknown, n: number): void {
+  const big = ms(make(n));
+  if (big < LIMIT_MS) return;
+  const small = Math.max(ms(make(Math.floor(n / 4))), 1);
+  expect(big / small).toBeLessThan(MAX_GROWTH);
 }
 
 describe('package parsing stays linear on crafted words', () => {
   it('a shell flag made of many letters', () => {
-    const cmd = `bash -${'c'.repeat(45_000)}1 'npm i left-pad'`;
-    const { ms } = timed(() => extractPackageInstalls(cmd));
-    expect(ms).toBeLessThan(LIMIT_MS);
+    expectLinear(
+      (n) => () => extractPackageInstalls(`bash -${'c'.repeat(n)}1 'npm i left-pad'`),
+      45_000
+    );
   });
 
   it('a pip pin with many version parts that does not end like one', () => {
-    const cmd = `pip install 'x==0${'.0'.repeat(24_000)},'`;
-    const { ms } = timed(() => extractPackageInstalls(cmd));
-    expect(ms).toBeLessThan(LIMIT_MS);
+    expectLinear(
+      (n) => () => extractPackageInstalls(`pip install 'x==0${'.0'.repeat(n)},'`),
+      24_000
+    );
   });
 
   it('a PowerShell script with a long run of spaces', () => {
-    const script = `npx -y left-pad${' '.repeat(45_000)}x`;
-    const { value, ms } = timed(() => extractMcpLaunchInstalls('pwsh', ['-Command', script]));
-    expect(ms).toBeLessThan(LIMIT_MS);
-    expect(value.map((r) => r.name)).toEqual(['left-pad']);
+    const script = (n: number) => `npx -y left-pad${' '.repeat(n)}x`;
+    expectLinear((n) => () => extractMcpLaunchInstalls('pwsh', ['-Command', script(n)]), 45_000);
+    expect(
+      extractMcpLaunchInstalls('pwsh', ['-Command', script(45_000)]).map((r) => r.name)
+    ).toEqual(['left-pad']);
   });
 });
 

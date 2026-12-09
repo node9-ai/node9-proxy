@@ -62,6 +62,7 @@ import { registerStatusCommand } from './cli/commands/status';
 import { registerInitCommand } from './cli/commands/init';
 import { registerTelemetryCommand } from './cli/commands/telemetry';
 import { existingInstall, personAtTerminal, showTelemetryNoticeToPerson } from './telemetry-switch';
+import { showLocalPolicyOffNotice } from './local-policy-notice';
 import { registerHealCommand } from './cli/commands/heal';
 import { registerConnectCommand } from './cli/commands/connect';
 import { registerUndoCommand } from './cli/commands/undo';
@@ -1027,6 +1028,9 @@ program.hook('preAction', (_thisCommand, actionCommand) => {
   if (name !== 'telemetry' && actionCommand.parent?.name() !== 'telemetry') {
     showTelemetryNoticeToPerson(personAtTerminal() && existingInstall());
   }
+  // fw#550 phase 0: the workspace gained a member and the local rules went
+  // inert at the last sync. Said once, to a person, never from the hooks.
+  showLocalPolicyOffNotice(personAtTerminal(), () => getConfig().localPolicy?.ownRules ?? 0);
   autoMigrateLocalConfig();
 });
 
