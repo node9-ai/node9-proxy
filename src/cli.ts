@@ -149,11 +149,16 @@ program
           process.exitCode = 1;
           return;
         }
+        // Before the login writes credentials: a fresh machine sees the usage
+        // notice here, as it would in the wizard (fw#503).
+        const { startLoginTelemetry } = await import('./cli/first-run.js');
+        const telemetrySent = startLoginTelemetry();
         const result = await loginViaBrowser({
           apiUrl: options.apiUrl,
           noBrowser: options.browser === false,
           cliVersion: version,
         });
+        await telemetrySent;
         if (result.kind === 'failed' || result.kind === 'cancelled') {
           console.error(chalk.red(`✗ ${safeMessage(result.reason)}`));
           process.exitCode = 1;

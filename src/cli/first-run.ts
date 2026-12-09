@@ -33,6 +33,25 @@ export function readFirstRunEnv(): FirstRunEnv {
 export function shouldOfferFirstRun(env: FirstRunEnv): boolean {
   return env.stdinTTY && env.stdoutTTY && !env.ci && !env.hasConfig && !env.hasCredentials;
 }
+
+/**
+ * The usage notice and the dashboard-path ping for a plain `node9 login`, the
+ * command the home page gives after `npm install -g node9-ai`. Without this, a
+ * machine set up that way never saw the notice and stayed off for good, its
+ * daily count included (fw#503, measured 2026-12-09). Same rule as the wizard:
+ * only a fresh machine (no config, no stored login) is turned on, and only a
+ * fresh machine counts as a new dashboard start. Call it BEFORE the login
+ * writes credentials, or every machine reads as not fresh. The returned
+ * promise is capped at 1.5 s and never rejects.
+ */
+export function startLoginTelemetry(
+  env: Pick<FirstRunEnv, 'hasConfig' | 'hasCredentials'> = readFirstRunEnv(),
+  print: (line: string) => void = console.log
+): Promise<void> {
+  const fresh = !env.hasConfig && !env.hasCredentials;
+  showTelemetryNoticeOnce(fresh, print);
+  return fresh ? sendTelemetry('wizard_started', 'dashboard') : Promise.resolve();
+}
 export function unwiredAgentHint(): string {
   const unwired = getAgentWiring().filter((a) => a.installed && !a.isProtected);
   return unwired.length

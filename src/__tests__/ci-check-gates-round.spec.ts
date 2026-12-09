@@ -312,8 +312,13 @@ ${o.token ? `          github_token: \${{ secrets.${o.token} }}\n` : ''}${o.prom
 const CONTENTS_WRITE = '      contents: write\n      issues: write\n      pull-requests: write';
 
 describe('B: a gated agent an outsider steers through a maintainer', () => {
-  it('a mention in tag mode with contents: write is high', () => {
-    const f = ci2(gated({ prompt: null, perms: CONTENTS_WRITE }))!;
+  it('a mention in tag mode with contents: write is high on a pin that may push any branch', () => {
+    // From v1.0.273 the plain template is medium: ci-check-mention-template.spec.ts.
+    const wf = gated({ prompt: null, perms: CONTENTS_WRITE }).replace(
+      'claude-code-action@v1',
+      'claude-code-action@v1.0.250'
+    );
+    const f = ci2(wf)!;
     expect(f.severity).toBe('high');
     expect(f.signals.join(' ')).toMatch(
       /comment command or mention starts the agent.*issue or pull request and its comments/

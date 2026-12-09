@@ -2987,6 +2987,35 @@ function jobPerms(wf: Workflow, job: Job): string {
   return job.permissions != null ? str(job.permissions) : str(wf.permissions);
 }
 
+/** Does the official claude-code-action in `agents` mint its own GitHub App token? With no
+ *  `github_token` input it exchanges the job's OIDC token (so it needs `id-token: write`) for a
+ *  Claude App installation token with contents, pull-requests and issues write (action source
+ *  src/github/token.ts, DEFAULT_PERMISSIONS). The job's `permissions:` block does not limit that
+ *  token, so `contents: read` there does not make the agent read-only. (2026-12-09.) */
+function claudeMintsAppToken(wf: Workflow, job: Job, agents: Step[]): boolean {
+  return (
+    hasIdTokenWrite(wf, [job]) &&
+    agents.some(
+      (s) => !!claudeActionBuild(s.uses)?.official && !str(s.with?.['github_token']).trim()
+    )
+  );
+}
+
+// claude-code-action v1.0.273 (#2006, 2026-11-12): tag mode's git push wrapper refuses every
+// branch but the session's own. From v1.0.72 to v1.0.272 the wrapper pushed any branch name.
+const BRANCH_PIN_MIN: [number, number, number] = [1, 0, 273];
+
+/** Can this claude-code-action step push only to its own session branch? A floating `v1`
+ *  follows the latest release; an exact pin must be v1.0.273 or newer. `@beta` (2025-08), a
+ *  commit SHA (its release is not visible in the file) or a branch name are not known to. */
+function pushPinnedToOwnBranch(st: Step): boolean {
+  const b = claudeActionBuild(st.uses);
+  if (!b?.official) return false;
+  const ref = b.ref.trim();
+  if (/^v1$/i.test(ref)) return true;
+  return /^v?\d+\.\d+\.\d+$/.test(ref) && !pinnedBelow(str(st.uses), BRANCH_PIN_MIN);
+}
+
 /** Does any of `jobs` hold a write scope matching `rx` under its EFFECTIVE (job-override-
  *  aware) permissions? GitHub's `permissions: write-all` shorthand grants WRITE to every
  *  scope, so it satisfies every per-scope write check too — matching only the literal
@@ -3828,8 +3857,9 @@ export interface Steered {
   severity: 'high' | 'medium';
   start: SteerStart;
   content: SteerContent;
-  /** What the agent can do with it: a shell, code write, or text with a write token. */
-  reach: 'shell' | 'code' | 'write';
+  /** What the agent can do with it: a shell, code write, a push to its own branch only, or text
+   *  with a write token. */
+  reach: 'shell' | 'code' | 'branch' | 'write';
 }
 
 /** How a person with write access starts this job: routine starts first. */
@@ -3905,9 +3935,20 @@ function steerReach(wf: Workflow, job: Job): Steered['reach'] | null {
   const tag = agents.some(claudeTagMode);
   const codeTool = CODE_TOOL_RE.test(tools) || tag;
   const pat = usesPatIn([job]);
-  const app = stepsHoldAppToken(job, agents);
+  const app = stepsHoldAppToken(job, agents) || claudeMintsAppToken(wf, job, agents);
   const codePerm = hasCodeWritePerm(wf, [job]);
-  if (codeTool && (pat || app || codePerm)) return 'code';
+  if (codeTool && (pat || app || codePerm)) {
+    // The plain mention template (founder, 2026-12-09): tag mode's own git tools are the only
+    // code tools, and its push wrapper refuses every branch but the session's (a new branch, or
+    // a same-repo pull request's branch). The agent can still put code there, and a push runs
+    // the repository's push workflows.
+    const ownBranchOnly =
+      !pat &&
+      !CODE_TOOL_RE.test(tools) &&
+      !showsFullOutput(agents) &&
+      agents.every((s) => claudeTagMode(s) && pushPinnedToOwnBranch(s));
+    return ownBranchOnly ? 'branch' : 'code';
+  }
   const writers = toolTokens(tools).filter(
     (t) => GH_WRITE_TOOL_RE.test(t) || MCP_GH_TEXT_WRITE_RE.test(t)
   );
@@ -3954,7 +3995,7 @@ function steeredGrade(job: Job, wf: Workflow, raw: Record<string, unknown>): Ste
   const reach = steerReach(wf, job);
   if (!reach) return null;
   const routine = (['comment', 'label', 'assign'] as const).find((s) => starts.includes(s));
-  const strong = reach !== 'write';
+  const strong = reach === 'shell' || reach === 'code';
   return {
     severity: routine && strong ? 'high' : 'medium',
     start: routine ?? starts[0],
@@ -3981,6 +4022,9 @@ const STEER_CONTENT_TEXT: Record<SteerContent, string> = {
 const STEER_REACH_TEXT: Record<Steered['reach'], string> = {
   shell: 'a shell',
   code: 'a token and a tool that can change code',
+  // Tag mode's session branch: a new branch on an issue, the pull request's branch on a same-repo
+  // pull request.
+  branch: 'a token that can push code only to the one branch it works on',
   write: 'a token that can comment on and edit issues and pull requests',
 };
 
