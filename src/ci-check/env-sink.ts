@@ -540,11 +540,16 @@ function taint(m: Map<string, Level>, k: string, l: Level): void {
   m.set(k, max(m.get(k) ?? null, l) as Level);
 }
 
+// An env value longer than this is not a file path. Normalising a megabyte-long value once per
+// step made a job with hundreds of agent steps under one large env slow.
+const PATH_VALUE_MAX = 4_096;
+
 function envFilePaths(env: Record<string, unknown> | undefined, files: Map<string, Level>) {
   const out = new Map<string, Level>();
   if (!env || typeof env !== 'object') return out;
   for (const [k, v] of Object.entries(env)) {
-    if (typeof v !== 'string' || !/^[A-Za-z_]\w{0,100}$/.test(k)) continue;
+    if (typeof v !== 'string' || v.length > PATH_VALUE_MAX || !/^[A-Za-z_]\w{0,100}$/.test(k))
+      continue;
     const l = files.get(normPath(v.trim()));
     if (l) out.set(k, l);
   }
@@ -724,7 +729,7 @@ export function agentOutputSinks(steps: SinkStep[], agentCli: RegExp): EnvSink[]
       }
       // A redirect target named by an env variable (`> "$OUT"`) is the file `OUT` points at.
       for (const [k, v] of Object.entries(st.env ?? {})) {
-        if (typeof v !== 'string') continue;
+        if (typeof v !== 'string' || v.length > PATH_VALUE_MAX) continue;
         const l = files.get('$' + k);
         if (l && !files.has(normPath(v.trim()))) taint(files, normPath(v.trim()), l);
       }

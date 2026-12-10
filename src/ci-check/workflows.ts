@@ -141,6 +141,10 @@ interface Step {
    *  has it without its own `env:` (fw#481, a pattern behind a missed agent). Set by
    *  normalizeWorkflow. */
   fuelExportedBefore?: boolean;
+  /** A credential can reach an agent CLI started here though no model key of a known name is in
+   *  the file: an earlier step of the job holds a secret (a login step, an auth file), or the job
+   *  runs on a self-hosted runner (a login on the machine). Set by normalizeWorkflow. */
+  credentialBefore?: boolean;
 }
 interface Job {
   if?: string;
@@ -521,14 +525,27 @@ function normalizeWorkflow(raw: Record<string, unknown>): Workflow {
     const scopeEnvEvent = wfEnvEvent || EVENT_CONTEXT_RE.test(str(job.env));
     let cloudAuth = false;
     let fuelExported = false;
+    let credential = /self-hosted/i.test(str((job as { 'runs-on'?: unknown })['runs-on']));
     for (const step of job.steps) {
       if (step == null || typeof step !== 'object') continue;
       step.scopeEnv = scopeEnv;
       step.scopeEnvEvent = scopeEnvEvent;
       step.cloudAuthBefore = cloudAuth;
       step.fuelExportedBefore = fuelExported;
+      step.credentialBefore = credential;
       if (CLOUD_AUTH_ACTION_RE.test(str(step.uses))) cloudAuth = true;
       if (FUEL_EXPORT_RE.test(str(step.run).slice(0, 20_000))) fuelExported = true;
+      if (
+        !credential &&
+        OTHER_SECRET_RE.test(
+          str(step.env).slice(0, 20_000) +
+            ' ' +
+            str(step.with).slice(0, 20_000) +
+            ' ' +
+            str(step.run).slice(0, 20_000)
+        )
+      )
+        credential = true;
       if (step.with == null || typeof step.with !== 'object') continue;
       const out: Record<string, unknown> = {};
       for (const [k, v] of Object.entries(step.with)) {
@@ -667,16 +684,21 @@ function allSteps(wf: Workflow): { job: Job; step: Step }[] {
 
 // T.2a (2026-10-11): an agent CLI invoked to do work (not `--version` or an install), or an
 // agent SDK script, or a hosted agent's session API.
+// A binary given by path or in quotes (`"$HOME/.local/bin/claude"`, `./node_modules/.bin/codex`).
+const CLI_PATH = String.raw`["']?(?:[\w.$~{}@-]{1,80}\/){0,10}`;
+const CLAUDE_CLI_SRC = String.raw`(?:^|[\s|;&(])${CLI_PATH}(?:claude|@anthropic-ai/claude-code(?:@[\w.-]{1,40})?)["']?(?=\s)[^\n;&|]{0,300}?\s(?:-p|--print|--continue|--resume)(?=[\s"'=]|$)`;
+const CODEX_CLI_SRC = String.raw`(?:^|[\s|;&(])${CLI_PATH}(?:codex|@openai/codex(?:@[\w.-]{1,40})?)["']?(?=\s)[^\n;&|]{0,300}?\sexec\b`;
+const GEMINI_CLI_SRC = String.raw`(?:^|[\s|;&(])${CLI_PATH}(?:gemini|@google/gemini-cli(?:@[\w.-]{1,40})?)["']?(?=\s)[^\n;&|]{0,300}?\s(?:-p|--prompt)(?=[\s"'=]|$)`;
 const AGENT_CLI_RE = new RegExp(
   [
     // The binary at a command start, then its "do work" flag anywhere on the same command
     // (`claude --model x -p`, `claude "$Q" --print`, `npx @anthropic-ai/claude-code -p`): the
     // flag had to come first (review, round 2). Bounded: at most 300 characters per command.
-    String.raw`(?:^|[\s|;&(])(?:claude|@anthropic-ai/claude-code(?:@[\w.-]{1,40})?)(?=\s)[^\n;&|]{0,300}?\s(?:-p|--print|--continue|--resume)(?=[\s"'=]|$)`,
-    String.raw`(?:^|[\s|;&(])(?:codex|@openai/codex(?:@[\w.-]{1,40})?)(?=\s)[^\n;&|]{0,300}?\sexec\b`,
-    String.raw`(?:^|[\s|;&(])(?:gemini|@google/gemini-cli(?:@[\w.-]{1,40})?)(?=\s)[^\n;&|]{0,300}?\s(?:-p|--prompt)(?=[\s"'=]|$)`,
+    CLAUDE_CLI_SRC,
+    CODEX_CLI_SRC,
+    GEMINI_CLI_SRC,
     String.raw`(?:^|[\s|;&(])copilot(?=\s)[^\n;&|]{0,300}?\s(?:-p|--prompt|--allow-all-tools)(?=[\s"'=]|$)`,
-    String.raw`\b(?:aider\s|opencode\s+run\b|goose\s+run\b|kilo\s+run\b|pi\s+--print\b|llmproc\s|acpx\s|harbor\s+(?:check|run)\b)`,
+    String.raw`\b(?:aider\s|opencode["']?\s+run\b|goose\s+run\b|kilo\s+run\b|pi\s+--print\b|llmproc\s|acpx\s|harbor\s+(?:check|run)\b)`,
     String.raw`api\.devin\.ai/|software-agent-sdk|\bagent_script\.py\b`,
     // A YAML-driven runner: `praisonai workflow run x.yaml`, `praisonai agents.yaml`,
     // `praisonai --auto "..."`. Its agents, their tools and the tools approved in advance
@@ -692,6 +714,8 @@ const FUEL_EXPORT_RE =
 const RUN_FUEL_ENV_RE =
   /^(ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|CLAUDE_CODE_OAUTH_TOKEN|OPENAI_API_KEY|GEMINI_API_KEY|GOOGLE_API_KEY|KILO_API_KEY|OPENCODE_API_KEY|DEVIN_API_KEY|LLM_API_KEY|AWS_BEARER_TOKEN_BEDROCK)$/i;
 const EVENT_CONTEXT_RE = /github\.event|context\.payload/;
+// A repository secret other than the job's own token.
+const OTHER_SECRET_RE = /\bsecrets\.(?!GITHUB_TOKEN\b)[A-Za-z_]/i;
 // Gap 2: a CLI that reaches its model through a cloud provider holds no model key of its own.
 // It is switched to Bedrock or Vertex by env, or runs after a step that signs in to the cloud.
 const CLOUD_MODEL_ENV_RE = /^CLAUDE_CODE_USE_(BEDROCK|VERTEX)$/i;
@@ -739,10 +763,193 @@ function cloudModelEnv(env: Record<string, unknown>): boolean {
   );
 }
 
+// The workflow and job env as text, once per job: every step of a job shares one `scopeEnv`
+// object, and a job with hundreds of agent steps under a large env serialised it per step.
+const SCOPE_ENV_TEXT = new WeakMap<object, string>();
+function scopeEnvText(st: Step): string {
+  const env = st.scopeEnv;
+  if (!env) return '';
+  let text = SCOPE_ENV_TEXT.get(env);
+  if (text === undefined) {
+    text = str(env);
+    SCOPE_ENV_TEXT.set(env, text);
+  }
+  return text;
+}
+
+/** Does the job-level env of `st` match `re`? Asked once per env object and pattern, so many
+ *  agent steps under one large env cost one pass, not one each. `re` must not be global. */
+const SCOPE_ENV_MATCH = new Map<RegExp, WeakMap<object, boolean>>();
+function scopeEnvMatches(st: Step, re: RegExp): boolean {
+  const env = st.scopeEnv;
+  if (!env) return false;
+  let byEnv = SCOPE_ENV_MATCH.get(re);
+  if (!byEnv) SCOPE_ENV_MATCH.set(re, (byEnv = new WeakMap()));
+  let hit = byEnv.get(env);
+  if (hit === undefined) byEnv.set(env, (hit = re.test(scopeEnvText(st))));
+  return hit;
+}
+
+// ─── The command text of a `run:` step ──────────────────────────────────────
+// Agent CLI gaps, phase A (2026-12-10): the agent command is matched on the text the shell runs,
+// not on the raw block. `\`-continued lines are one command (the "do work" flag is often on the
+// second line), a full-line comment is not a command (a flag named in a comment grants nothing),
+// and a binary held in a variable or arguments held in a bash array are put back in place.
+const CODE_MAX = 200_000;
+const AGENT_CODE = new WeakMap<Step, string>();
+const HELD_CLI_SRC = 'claude|codex|gemini|opencode';
+// `BIN="$(command -v codex)"`, `BIN=$HOME/.local/bin/claude`, `BIN=codex`.
+const BIN_ASSIGN_G = new RegExp(
+  String.raw`(?:^|[\s;(!])([A-Za-z_][A-Za-z0-9_]{0,60})=["']?(?:\$\(\s*(?:command\s+-v|which|type\s+-P)\s+(${HELD_CLI_SRC})\s*\)|(?:[\w.$~{}-]{1,80}\/){0,10}(${HELD_CLI_SRC}))["']?(?=[\s;)]|$)`,
+  'gm'
+);
+const ARRAY_ASSIGN_G = /(?:^|[\s;])([A-Za-z_][A-Za-z0-9_]{0,60})\+?=\(/gm;
+const ARRAY_BODY_MAX = 8_000;
+const HELD_NAMES_MAX = 16;
+
+/** The bash arrays a script builds (`args=(exec --sandbox x)`, `args+=(--model y)`), each as the
+ *  text of its elements. Linear: one pass per array, to its closing parenthesis outside quotes. */
+function shellArrays(code: string): Map<string, string> {
+  const out = new Map<string, string>();
+  ARRAY_ASSIGN_G.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  let seen = 0;
+  while ((m = ARRAY_ASSIGN_G.exec(code)) && seen++ < 64) {
+    const start = m.index + m[0].length;
+    const end = Math.min(code.length, start + ARRAY_BODY_MAX);
+    let i = start;
+    let quote = '';
+    let depth = 0;
+    for (; i < end; i++) {
+      const ch = code[i];
+      if (quote) {
+        if (ch === '\\' && quote === '"') i++;
+        else if (ch === quote) quote = '';
+        continue;
+      }
+      if (ch === '"' || ch === "'") quote = ch;
+      else if (ch === '(') depth++;
+      else if (ch === ')') {
+        if (depth === 0) break;
+        depth--;
+      }
+    }
+    if (i >= end) continue; // no closing parenthesis in reach: not read
+    if (!out.has(m[1]) && out.size >= HELD_NAMES_MAX) continue;
+    const body = code.slice(start, i).replace(/\s+/g, ' ').trim();
+    out.set(m[1], `${out.get(m[1]) ?? ''} ${body}`.trim().slice(0, ARRAY_BODY_MAX));
+    ARRAY_ASSIGN_G.lastIndex = i;
+  }
+  return out;
+}
+
+/** `code` with `"${args[@]}"` replaced by the array's elements and `"$BIN"` at a command start
+ *  replaced by the agent CLI the script put in it. Names are plain identifiers, so they are safe
+ *  inside the patterns built here. Bounded: a few names, and the text may at most double. */
+function expandHeldNames(code: string): string {
+  let out = code;
+  const limit = code.length + CODE_MAX;
+  if (code.includes('=(')) {
+    for (const [name, body] of shellArrays(code)) {
+      if (!out.includes(`\${${name}[`)) continue;
+      const ref = new RegExp(String.raw`["']?\$\{${name}\[[@*]\]\}["']?`, 'g');
+      const next = out.replace(ref, () => body);
+      if (next.length > limit) break;
+      out = next;
+    }
+  }
+  const held = new Map<string, string>();
+  BIN_ASSIGN_G.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = BIN_ASSIGN_G.exec(code)) && held.size < HELD_NAMES_MAX)
+    held.set(m[1], (m[2] ?? m[3]).toLowerCase());
+  for (const [name, cli] of held) {
+    // Only where a command starts: `--model "$MODEL"` is an argument, not a binary.
+    const ref = new RegExp(
+      String.raw`(^|[|;&(!]|\b(?:if|elif|while|until|then|do|else|exec|sudo|time|nohup)\s)([ \t]*)["']?\$\{?${name}\}?["']?(?=\s)`,
+      'gm'
+    );
+    out = out.replace(ref, (_all, lead: string, gap: string) => `${lead}${gap}${cli}`);
+  }
+  return out;
+}
+
+/** The commands of a `run:` step as the shell runs them (see above). Memoised per step. */
+function agentCode(step: Step): string {
+  if (typeof step.run !== 'string' || !step.run) return '';
+  let code = AGENT_CODE.get(step);
+  if (code === undefined) {
+    const clean = (text: string) =>
+      text
+        .replace(/\\\r?\n[ \t]*/g, ' ')
+        .split('\n')
+        .filter((line) => !/^\s*#/.test(line))
+        .join('\n');
+    // Names are put back in the first CODE_MAX characters only; the rest of a longer script is
+    // still read for commands and flags, so a long prompt before the command hides nothing.
+    code = expandHeldNames(clean(step.run.slice(0, CODE_MAX))) + clean(step.run.slice(CODE_MAX));
+    AGENT_CODE.set(step, code);
+  }
+  return code;
+}
+
+// An agent command that needs no model key of a known name to be one, when a credential can
+// reach it (isAgentStep): a login on a self-hosted runner, an auth file an earlier step wrote,
+// or an env var under another name.
+const STRICT_AGENT_CLI_G = new RegExp(
+  [CLAUDE_CLI_SRC, CODEX_CLI_SRC, GEMINI_CLI_SRC, String.raw`\bopencode["']?\s+run\b`].join('|'),
+  'gim'
+);
+// A new container holds what its `-e` list hands it, which is not read here.
+const NEW_CONTAINER_RE = /\b(?:docker|podman)\s+(?:container\s+|compose\s+)?run\b/;
+
+/** Does `code` start an agent CLI in the job itself: not inside a new `docker run` container, and
+ *  not behind the gh-aw firewall wrapper (both keep the grade they had)? */
+function runsAgentInJob(code: string): boolean {
+  STRICT_AGENT_CLI_G.lastIndex = 0;
+  let starts: number[] | null = null;
+  let m: RegExpExecArray | null;
+  for (let n = 0; n < 50 && (m = STRICT_AGENT_CLI_G.exec(code)); n++) {
+    starts ??= commandStarts(code);
+    // The command the match is part of, from its first line: `docker run … sh -c '…` may put the
+    // agent on a later line of the quoted script.
+    let lo = 0;
+    for (let hi = starts.length - 1; lo < hi;) {
+      const mid = (lo + hi + 1) >> 1;
+      if (starts[mid] <= m.index) lo = mid;
+      else hi = mid - 1;
+    }
+    const before = code.slice(Math.max(starts[lo], m.index - 4_000), m.index + 1);
+    if (!NEW_CONTAINER_RE.test(before) && !AWF_RE.test(before)) return true;
+    if (m[0].length === 0) STRICT_AGENT_CLI_G.lastIndex++;
+  }
+  return false;
+}
+
+/** Where each command of a script starts: offset 0, and after every newline or `;`, `&`, `|`
+ *  outside quotes (so `docker run -d db && codex exec …` is two commands, and the script quoted
+ *  after `sh -c '` is part of one). An apostrophe inside a word (`don't`) opens nothing. One pass. */
+function commandStarts(code: string): number[] {
+  const out = [0];
+  let quote = '';
+  const letter = (c: string | undefined) => c !== undefined && /[A-Za-z]/.test(c);
+  for (let i = 0; i < code.length; i++) {
+    const ch = code[i];
+    if (quote) {
+      if (ch === '\\' && quote === '"') i++;
+      else if (ch === quote) quote = '';
+    } else if (ch === "'" && letter(code[i - 1]) && letter(code[i + 1])) continue;
+    else if (ch === '"' || ch === "'") quote = ch;
+    else if (ch === '\\') i++;
+    else if (ch === '\n' || ch === ';' || ch === '&' || ch === '|') out.push(i + 1);
+  }
+  return out;
+}
+
 /** A `run:` step that really invokes an agent (not the loose "agent word next to github.event"
  *  heuristic): only its command line and env are read as the agent's prompt and grants. */
 function isRunAgent(step: Step): boolean {
-  return typeof step.run === 'string' && !step.uses && AGENT_CLI_RE.test(step.run);
+  return typeof step.run === 'string' && !step.uses && AGENT_CLI_RE.test(agentCode(step));
 }
 
 // T.2b (2026-10-11): an action input that takes a model credential (either spelling).
@@ -801,7 +1008,8 @@ function isAgentStep(step: Step): boolean {
     return true;
   // T.2a: the event text often reaches the CLI through the step or job `env:`, and a CLI
   // started with a model key is an agent whatever its prompt.
-  if (!AGENT_CLI_RE.test(step.run)) return false;
+  const code = agentCode(step);
+  if (!AGENT_CLI_RE.test(code)) return false;
   const env = { ...(step.scopeEnv ?? {}), ...(step.env ?? {}) };
   return (
     !!step.scopeEnvEvent ||
@@ -809,7 +1017,14 @@ function isAgentStep(step: Step): boolean {
     Object.keys(env).some((k) => RUN_FUEL_ENV_RE.test(k)) ||
     cloudModelEnv(env) ||
     !!step.cloudAuthBefore ||
-    !!step.fuelExportedBefore
+    !!step.fuelExportedBefore ||
+    // An unambiguous agent command whose key has another name or sits outside the file. With no
+    // secret in reach at all the CLI has nothing to sign in with: not an agent run, as before.
+    (runsAgentInJob(code) &&
+      (!!step.credentialBefore ||
+        OTHER_SECRET_RE.test(str(step.env)) ||
+        OTHER_SECRET_RE.test(step.run.slice(0, 20_000)) ||
+        scopeEnvMatches(step, OTHER_SECRET_RE)))
   );
 }
 
@@ -905,20 +1120,34 @@ const GEMINI_TOOL_NAMES: Record<string, string> = {
   google_web_search: 'WebSearch',
 };
 
+/** The run-gemini-cli `settings` input as an object: `{}` when it is empty, null when it cannot
+ *  be read. An expression inside the JSON (`"enabled": ${{ vars.X }}`) is a value the file does
+ *  not hold; the keys around it are still read, a tool list among them. */
+function geminiSettings(settings: string): Record<string, unknown> | null {
+  if (settings.length > 100_000) return null;
+  if (!settings.trim()) return {};
+  let cfg: unknown;
+  try {
+    cfg = JSON.parse(settings);
+  } catch {
+    try {
+      cfg = JSON.parse(settings.replace(/\$\{\{[^}]{0,500}\}\}/g, 'null'));
+    } catch {
+      return null;
+    }
+  }
+  return cfg && typeof cfg === 'object' && !Array.isArray(cfg)
+    ? (cfg as Record<string, unknown>)
+    : null;
+}
+
 /** C4-a: the tool list in run-gemini-cli `settings` (`coreTools`, or `tools.core`), as grants
  *  the tool rules read: `run_shell_command(gh issue edit)` becomes `Bash(gh issue edit:*)`, a
  *  bare `run_shell_command` becomes `Bash`, read tools add nothing. null when the settings
  *  hold no list: the tool policy is then unknown, not empty. */
 function geminiToolGrants(settings: string): string | null {
-  if (!settings.trim() || settings.length > 100_000) return null;
-  let cfg: unknown;
-  try {
-    cfg = JSON.parse(settings);
-  } catch {
-    return null; // an expression or malformed JSON: unknown, none invented
-  }
-  if (!cfg || typeof cfg !== 'object') return null;
-  const c = cfg as Record<string, unknown>;
+  const c = geminiSettings(settings);
+  if (!c) return null; // an expression or malformed JSON: unknown, none invented
   const tools =
     c['tools'] && typeof c['tools'] === 'object' ? (c['tools'] as Record<string, unknown>) : {};
   const list = Array.isArray(c['coreTools'])
@@ -943,6 +1172,32 @@ function geminiToolGrants(settings: string): string | null {
   return out.join(' ');
 }
 
+/** Agent CLI gaps, phase A: what run-gemini-cli holds when its settings carry no tool list.
+ *  Every release of the action starts the CLI with `--yolo` (action.yml, v0.1.1 to v0.1.22), so
+ *  each built-in tool call is approved: a shell, file writes and edits, web fetch. `tools.exclude`
+ *  (or the older `excludeTools`) takes a tool out by its bare name; `security.disableYoloMode`
+ *  and `admin.secureModeEnabled` make the CLI refuse to start in that mode. '' when the
+ *  settings cannot be read (an expression in place of the JSON): unknown, nothing invented. */
+function geminiDefaultGrants(settings: string): string {
+  const c = geminiSettings(settings);
+  if (!c) return '';
+  const section = (k: string): Record<string, unknown> =>
+    c[k] && typeof c[k] === 'object' ? (c[k] as Record<string, unknown>) : {};
+  if (section('security')['disableYoloMode'] === true) return '';
+  if (section('admin')['secureModeEnabled'] === true) return '';
+  const excluded = new Set(
+    [section('tools')['exclude'], c['excludeTools']]
+      .flatMap((v) => (Array.isArray(v) ? v.slice(0, 500) : []))
+      .filter((v): v is string => typeof v === 'string')
+      .map((v) => v.trim().toLowerCase())
+  );
+  const out: string[] = [];
+  if (!excluded.has('run_shell_command') && !excluded.has('shelltool')) out.push('Bash');
+  for (const [tool, name] of Object.entries(GEMINI_TOOL_NAMES))
+    if (!excluded.has(tool)) out.push(name);
+  return out.join(' ');
+}
+
 /** All tool grants declared for the agent steps — ONLY from real tool-grant sources
  *  (`--allowedTools`, the `allowed_tools`/`allowedTools` keys, `settings.allowedTools`),
  *  never prose. See G-c. */
@@ -958,7 +1213,8 @@ function collectTools(steps: Step[]): string {
     // `allowed-tools:`). Read only on a recognised wrapper, never on an arbitrary action.
     if (st.uses && isWrapperAgent(st)) s += ' ' + str(w['tools']) + ' ' + str(w['allowed-tools']);
     s += ' ' + allowedToolsFromSettings(str(w['settings']));
-    if (isGeminiStep(st)) s += ' ' + (geminiToolGrants(str(w['settings'])) ?? '');
+    if (isGeminiStep(st))
+      s += ' ' + (geminiToolGrants(str(w['settings'])) ?? geminiDefaultGrants(str(w['settings'])));
     // T.2a: skipping permissions makes any allow list moot: an unrestricted shell.
     if (PERMISSION_BYPASS_RE.test(args) || /^danger-full-access$/i.test(str(w['sandbox'])))
       s += ' Bash';
@@ -972,9 +1228,11 @@ function collectTools(steps: Step[]): string {
     )
       s += ' Bash';
     if (st.run && isRunAgent(st)) {
-      s += ' ' + allowedToolsFromArgs(st.run);
-      if (PERMISSION_BYPASS_RE.test(st.run)) s += ' Bash';
-      s += ' ' + permissionEnvGrants({ ...(st.scopeEnv ?? {}), ...(st.env ?? {}) });
+      const code = agentCode(st);
+      const env = { ...(st.scopeEnv ?? {}), ...(st.env ?? {}) };
+      s += ' ' + allowedToolsFromArgs(code);
+      s += ' ' + runAgentGrants(code, env);
+      s += ' ' + permissionEnvGrants(env);
     }
   }
   // fw#481 L1-b (founder, 2026-11-18): the legacy colon form `Bash:*` is read as the
@@ -987,7 +1245,125 @@ const LEGACY_BASH_ALL_RE = /(^|["'\s,\[])Bash:\*(?=["'\s,\]]|$)/g;
 
 const APPROVE_ALL_MODE_RE = /^(?:approve-all|bypassPermissions)$/i;
 const PERMISSION_BYPASS_RE =
-  /--dangerously-skip-permissions|--permission-mode[=\s]+["']?bypassPermissions|--dangerously-bypass-approvals-and-sandbox|--allow-all-tools|--yolo\b|(?:\s-s|--sandbox)[=\s]+["']?danger-full-access/i;
+  /--dangerously-skip-permissions|--permission-mode[=\s]+["']?bypassPermissions|--dangerously-bypass-approvals-and-sandbox|--allow-all-tools|--yolo\b|--approval-mode[=\s]+["']?yolo\b|(?:\s-s|--sandbox)[=\s]+["']?danger-full-access|sandbox_mode\s*=\s*\\?["']?danger-full-access/i;
+// Agent CLI gaps, phase A. Switches read only on the command of a run-step agent:
+// `opencode run --auto` (and Kilo, its fork) approves every permission request, and `gemini -y`
+// is the short form of `--yolo`.
+const RUN_AUTO_APPROVE_RE =
+  /\b(?:opencode|kilo)["']?\s+run\b[^\n;&|]{0,600}?\s--auto(?=[\s"'=]|$)|\bgemini["']?(?=\s)[^\n;&|]{0,300}?\s-y(?=[\s"']|$)/i;
+const CLAUDE_SKIP_G =
+  /--dangerously-skip-permissions|--permission-mode[=\s]+["']?bypassPermissions/gi;
+const CLAUDE_SKIP_RE = new RegExp(CLAUDE_SKIP_G.source, 'i');
+// Codex's workspace-write sandbox: commands run without network and write only the checkout.
+const WORKSPACE_WRITE_RE =
+  /--full-auto\b|(?:\s-s|--sandbox)[=\s]+["']?workspace-write\b|sandbox_mode\s*=\s*\\?["']?workspace-write\b/i;
+const READ_ONLY_RUN_RE =
+  /\bcodex["']?(?=\s)[^\n;&|]{0,300}?(?:\s-s|--sandbox)[=\s]+["']?read-only\b/i;
+// A sandbox or permission mode given through a variable: `--sandbox "$AGENT_SANDBOX"`.
+const MODE_VAR_G =
+  /(?:\s-s|--sandbox|--permission-mode|--approval-mode)[=\s]+["']?\$\{?([A-Za-z_][A-Za-z0-9_]{0,60})\}?/g;
+
+/** The value a variable has when the workflow sets it in `env:`: a literal, or the default of
+ *  `${{ vars.X || 'default' }}` (what runs unless a repository setting says otherwise). null
+ *  when the file does not hold the value. */
+function envLiteral(v: unknown): string | null {
+  const s = str(v).trim();
+  if (!s) return null;
+  if (!s.includes('${{')) return s.replace(/^(["'])(.*)\1$/, '$2');
+  const m = /^\$\{\{[^}]{0,500}\|\|\s*'([^']{0,100})'\s*\}\}$/.exec(s);
+  return m ? m[1] : null;
+}
+
+/** The modes a run-step agent takes from variables of its `env:`. */
+function heldModes(code: string, env: Record<string, unknown>): string[] {
+  const out: string[] = [];
+  MODE_VAR_G.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  for (let n = 0; n < 20 && (m = MODE_VAR_G.exec(code)); n++) {
+    const value = Object.hasOwn(env, m[1]) ? envLiteral(env[m[1]]) : null;
+    if (value !== null) out.push(value);
+  }
+  return out;
+}
+
+/** The tools a CLI flag names, for `flag` such as `--disallowedTools`. */
+function toolFlagTokens(code: string, flag: RegExp): string[] | null {
+  let found = false;
+  const out: string[] = [];
+  for (const m of code.matchAll(flag)) {
+    found = true;
+    for (const a of cliArgsAfter(code, (m.index ?? 0) + m[0].length)) out.push(...toolTokens(a));
+  }
+  return found ? out : null;
+}
+
+/** Does this one command leave the shell out? Only Claude's flags can: `--tools` names the whole
+ *  built-in set and `--disallowedTools` removes from it, also with permissions skipped. An allow
+ *  list does not narrow a session whose permissions are skipped. */
+function claudeShellRemoved(command: string): boolean {
+  const denied = toolFlagTokens(command, /--disallowed[-_]?tools(?:=|\s+)/gi);
+  if (denied?.some((t) => /^Bash$/i.test(t))) return true;
+  const only = toolFlagTokens(command, /(?:^|\s)--tools(?:=|\s+)/g);
+  return only !== null && !only.some((t) => /^Bash(?:\(|$)/i.test(t));
+}
+
+/** The commands of `code` that start Claude with its permissions skipped (a flag, or a mode a
+ *  variable holds). Each line is one command once continuations are joined. */
+function claudeSkipCommands(code: string, env: Record<string, unknown>): string[] {
+  return code
+    .split('\n')
+    .filter(
+      (line) =>
+        CLAUDE_SKIP_RE.test(line) ||
+        heldModes(line, env).some((x) => /^bypassPermissions$/i.test(x))
+    );
+}
+
+/** Is the agent of this run step started with its approvals and sandbox off? */
+function runBypassArmed(code: string, env: Record<string, unknown>): boolean {
+  const praison =
+    /\bpraisonai\b/i.test(code) &&
+    (/^(?:true|1|yes)$/i.test(envLiteral(env['PRAISONAI_AUTO_APPROVE']) ?? '') ||
+      /\bPRAISONAI_AUTO_APPROVE=["']?(?:true|1|yes)\b/i.test(code));
+  if (
+    praison ||
+    RUN_AUTO_APPROVE_RE.test(code) ||
+    heldModes(code, env).some((x) => /^(?:danger-full-access|yolo)$/i.test(x)) ||
+    PERMISSION_BYPASS_RE.test(code.replace(CLAUDE_SKIP_G, ''))
+  )
+    return true;
+  // Per command: a shell taken out of one Claude command says nothing about the next one.
+  return claudeSkipCommands(code, env).some((command) => !claudeShellRemoved(command));
+}
+
+// What a Claude session with its permissions skipped can still do once the shell is out.
+const CLAUDE_UNPROMPTED_TOOLS = ['Write', 'Edit', 'WebFetch'];
+
+/** What the flags of a run-step agent grant beyond its allow list: an unrestricted shell when
+ *  approvals are off, file edits under Codex's workspace-write sandbox. */
+function runAgentGrants(code: string, env: Record<string, unknown>): string {
+  if (runBypassArmed(code, env)) return 'Bash';
+  // Permissions skipped with the shell taken out: every tool that is left runs unprompted.
+  const skipped = claudeSkipCommands(code, env);
+  if (skipped.length) {
+    const out = new Set<string>();
+    for (const command of skipped) {
+      const only = toolFlagTokens(command, /(?:^|\s)--tools(?:=|\s+)/g);
+      const denied = new Set(
+        (toolFlagTokens(command, /--disallowed[-_]?tools(?:=|\s+)/gi) ?? []).map((x) =>
+          x.toLowerCase()
+        )
+      );
+      for (const tool of only ?? CLAUDE_UNPROMPTED_TOOLS)
+        if (!denied.has(tool.toLowerCase())) out.add(tool);
+    }
+    return [...out].join(' ');
+  }
+  const modes = heldModes(code, env);
+  if (WORKSPACE_WRITE_RE.test(code) || modes.some((x) => /^workspace-write$/i.test(x)))
+    return 'Write Edit';
+  return '';
+}
 
 /** T.2a: opencode / Kilo take their tool policy as JSON in an env var. `"bash": "allow"` or a
  *  `"*": "allow"` pattern is an unrestricted shell; any other allowed pattern is a scoped
@@ -1124,6 +1500,9 @@ function untrustedHeadCheckout(steps: Step[], all: Step[] = steps): 'root' | 'su
   return null;
 }
 
+const EVENT_TEXT_RE = /github\.event\.(issue|comment|pull_request|review)\.(body|title)/i;
+const REVIEW_HANDLE_RE = /pull_request\.number|(?<![\w./-])\/(?:code-)?review(?![\w-])/i;
+
 /** Does an agent step's prompt/args pull in attacker-writable text? */
 function promptTakesUntrusted(steps: Step[]): boolean {
   for (const st of steps) {
@@ -1134,12 +1513,14 @@ function promptTakesUntrusted(steps: Step[]): boolean {
       ' ' +
       collectTools([st]) +
       // T.2a: a run-step agent's prompt is its command line and the env it reads.
-      (isRunAgent(st) ? ' ' + st.run + ' ' + str(st.env) + ' ' + str(st.scopeEnv) : '');
-    if (/github\.event\.(issue|comment|pull_request|review)\.(body|title)/i.test(blob)) return true;
+      (isRunAgent(st) ? ' ' + st.run + ' ' + str(st.env) : '');
+    // The job-level env a run-step agent reads is tested on its own, once per job.
+    const scope = (re: RegExp) => isRunAgent(st) && scopeEnvMatches(st, re);
+    if (EVENT_TEXT_RE.test(blob) || scope(EVENT_TEXT_RE)) return true;
     // A review command over a fork PR reads the untrusted diff.
     // A command, not a path: `.git/review-policy.diff` is not `/review` (surfaced once
     // T.6 resolved `${{ env.X }}` into the prompt).
-    if (/pull_request\.number|(?<![\w./-])\/(?:code-)?review(?![\w-])/i.test(blob)) return true;
+    if (REVIEW_HANDLE_RE.test(blob) || scope(REVIEW_HANDLE_RE)) return true;
   }
   return false;
 }
@@ -2805,6 +3186,14 @@ function claudeOwnTools(st: Step): boolean {
  *  tools) is unknown, and an unknown policy is never read as "no tools". */
 function toolPolicyKnown(st: Step, job: Job): boolean {
   const w = st.with ?? {};
+  // The Codex CLI in a run step, told `--sandbox read-only` and nothing that switches it off or
+  // adds tools. Only its tool policy is read as known: a checkout of the PR head in the job keeps
+  // the reach it had (the sandbox still runs commands from that tree).
+  if (!st.uses && isRunAgent(st)) {
+    const code = agentCode(st);
+    const env = { ...(st.scopeEnv ?? {}), ...(st.env ?? {}) };
+    return READ_ONLY_RUN_RE.test(code) && !runAgentGrants(code, env);
+  }
   if (codexActionBuild(st.uses)?.official) return readOnlySandbox(st);
   // Claude Code and Gemini CLI also load the checked-out repository's own settings
   // (`.claude/settings.json`, `.gemini/settings.json`), whose allow lists add tools. The list in
@@ -3942,9 +4331,10 @@ function outsiderContent(job: Job, starts: SteerStart[]): SteerContent | null {
       str(st.with?.['prompt']) +
       ' ' +
       str(st.with?.['direct_prompt']) +
-      (isRunAgent(st) ? ' ' + str(st.run) + ' ' + str(st.env) + ' ' + str(st.scopeEnv) : '');
-    if (OUTSIDER_TEXT_RE.test(blob)) return 'text';
-    if (PR_REVIEW_RE.test(blob)) return 'code';
+      (isRunAgent(st) ? ' ' + str(st.run) + ' ' + str(st.env) : '');
+    const scope = (re: RegExp) => isRunAgent(st) && scopeEnvMatches(st, re);
+    if (OUTSIDER_TEXT_RE.test(blob) || scope(OUTSIDER_TEXT_RE)) return 'text';
+    if (PR_REVIEW_RE.test(blob) || scope(PR_REVIEW_RE)) return 'code';
   }
   const read = jobReadsUntrustedItem(job);
   if (read === 'artifact') return 'artifact';
