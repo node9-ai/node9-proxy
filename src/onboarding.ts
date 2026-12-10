@@ -35,6 +35,69 @@ export interface OnboardOutcome {
   steps: OnboardStep[];
   /** Agent names wired by setup (empty when none detected). */
   wired: string[];
+  /** Warnings the agent wiring printed (setup ran quietly), shown after the
+   *  scorecard. Absent from callers that built an outcome themselves. */
+  warnings?: string[];
+}
+
+/**
+ * Runs `fn` with console.log captured instead of printed, and returns what it
+ * printed. The agent setup routines narrate every hook they add (tens of
+ * lines for a few agents); during a login that buried the one line about the
+ * person's own rules (fw#550). console.error is left alone.
+ */
+export async function withCapturedLog<T>(
+  fn: () => Promise<T>
+): Promise<{ result: T; out: string[] }> {
+  const out: string[] = [];
+  const original = console.log;
+  console.log = (...args: unknown[]) => {
+    out.push(args.map((a) => (typeof a === 'string' ? a : String(a))).join(' '));
+  };
+  try {
+    return { result: await fn(), out };
+  } finally {
+    console.log = original;
+  }
+}
+
+/* eslint-disable no-control-regex */
+const ANSI = /\x1b\[[0-9;]*m/g;
+/* eslint-enable no-control-regex */
+
+/**
+ * The warnings in captured setup output: a line with ⚠️ and the indented
+ * lines that continue it (a wrapped sentence), up to a blank line or the next
+ * ✅ / 🛡️ / 💡 / 💬 line. Repeats are dropped (two Gemini-family agents print
+ * the same notice).
+ */
+export function warningBlocks(out: string[]): string[] {
+  const lines = out.flatMap((chunk) => chunk.split('\n'));
+  const blocks: string[] = [];
+  let current: string[] | null = null;
+  const close = () => {
+    if (current) blocks.push(current.join('\n'));
+    current = null;
+  };
+  for (const line of lines) {
+    const plain = line.replace(ANSI, '');
+    if (plain.includes('⚠️')) {
+      close();
+      current = [line];
+    } else if (current && /^\s{3,}\S/.test(plain) && !/[✅🛡💡💬]/u.test(plain)) {
+      current.push(line);
+    } else {
+      close();
+    }
+  }
+  close();
+  const seen = new Set<string>();
+  return blocks.filter((b) => {
+    const key = b.replace(ANSI, '').replace(/\s+/g, ' ').trim();
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
 }
 
 export async function onboardMachine(
@@ -43,6 +106,7 @@ export async function onboardMachine(
 ): Promise<OnboardOutcome> {
   const steps: OnboardStep[] = [];
   const wired: string[] = [];
+  const warnings: string[] = [];
   const namedProfile = !!opts.profileName && opts.profileName !== 'default';
 
   // 1. Credentials + config (single approvers seed, cloud on — credentials.ts).
@@ -65,7 +129,11 @@ export async function onboardMachine(
   const previousNoninteractive = process.env.NODE9_NONINTERACTIVE;
   process.env.NODE9_NONINTERACTIVE = '1';
   try {
-    wired.push(...(await setupDetectedAgents()));
+    // Quietly: the scorecard names the wired agents in one line, and only the
+    // warnings among the per-hook narration are shown (renderOnboardOutcome).
+    const { result, out } = await withCapturedLog(() => setupDetectedAgents());
+    wired.push(...result);
+    warnings.push(...warningBlocks(out));
     steps.push({
       name: 'agents',
       ok: true,
@@ -162,7 +230,7 @@ export async function onboardMachine(
 
   const required: OnboardStep['name'][] = ['credentials', 'policy-sync', 'register'];
   const ok = steps.filter((s) => required.includes(s.name)).every((s) => s.ok);
-  return { ok, steps, wired };
+  return { ok, steps, wired, ...(warnings.length ? { warnings } : {}) };
 }
 
 const STEP_LABELS: Record<OnboardStep['name'], string> = {
@@ -183,22 +251,31 @@ export function renderOnboardOutcome(
   const lines: string[] = [
     out.ok ? chalk.green(`✅ Connected${suffix}`) : chalk.red(`✗ Connection incomplete${suffix}`),
   ];
+  // fw#550: whether the person's own rules still apply, right under the
+  // headline where it is read, not after the scorecard. Read fresh: the login
+  // just wrote credentials and the policy cache.
+  if (out.ok) {
+    try {
+      _resetConfigCache();
+      const lp = getConfig().localPolicy;
+      const line = localPolicyLoginLine(lp);
+      if (line)
+        lines.push(
+          '',
+          lp?.kept ? chalk.green(`   ${line}`) : chalk.yellow.bold(`   ⚠ ${line}`),
+          ''
+        );
+    } catch {
+      /* a status line must never fail a login */
+    }
+  }
   for (const s of out.steps) {
     const mark = s.ok ? chalk.green('✓') : chalk.red('✗');
     lines.push(`   ${mark} ${STEP_LABELS[s.name]}: ${s.detail}`);
   }
   if (!out.ok) {
     lines.push(chalk.yellow('   Fix the failed step, then verify with: node9 sync'));
-  } else {
-    // fw#550 phase 0: whether the person's own rules still apply. Read fresh:
-    // the login just wrote credentials and the policy cache.
-    try {
-      _resetConfigCache();
-      const line = localPolicyLoginLine(getConfig().localPolicy);
-      if (line) lines.push(`   ${line}`);
-    } catch {
-      /* a status line must never fail a login */
-    }
   }
+  if (out.warnings?.length) lines.push('', ...out.warnings);
   return lines.join('\n');
 }

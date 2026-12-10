@@ -1,5 +1,10 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { onboardMachine, renderOnboardOutcome } from '../onboarding';
+import {
+  onboardMachine,
+  renderOnboardOutcome,
+  warningBlocks,
+  withCapturedLog,
+} from '../onboarding';
 import { writeCredentialsAndConfig } from '../credentials';
 import { setupDetectedAgents } from '../setup';
 import { runCloudSync, runPolicyPush } from '../daemon/sync';
@@ -25,7 +30,9 @@ vi.mock('../cli/daemon-starter', () => ({ isTestingMode: vi.fn(() => false) }));
 vi.mock('../config', () => ({
   DEFAULT_CONFIG: { settings: { approvers: { native: true, terminal: true } } },
   getConfig: vi.fn(() => ({ settings: { autoStartDaemon: true } })),
+  _resetConfigCache: vi.fn(),
 }));
+import { getConfig } from '../config';
 
 const step = (out: Awaited<ReturnType<typeof onboardMachine>>, name: string) =>
   out.steps.find((s) => s.name === name);
@@ -194,5 +201,93 @@ describe('dashboard login service prompt', () => {
     const out = await onboardMachine('n9_live_x');
     expect(out.ok).toBe(true);
     expect(step(out, 'daemon')?.ok).toBe(false);
+  });
+});
+
+// What two Gemini-family agents and Copilot printed during a real login
+// (2026-12-10), trimmed: the narration that buried the local-rules line.
+const NARRATION = [
+  '  ⚠️  Gemini CLI stops serving AI Pro/Ultra and free tiers on 2026-06-18\n     (replaced by Antigravity). If you use agy, run: node9 agents add antigravity',
+  '',
+  '  ✅ BeforeTool hook added → node9 check',
+  '🛡️  Node9 is now protecting Gemini CLI!\n    Restart Gemini CLI for changes to take effect.',
+  '   💡 Node9 will protect you automatically using Native OS popups.',
+  '  ⚠️  Found node9 hooks for the legacy Gemini CLI in ~/.gemini/settings.json.\n     Gemini CLI stops serving AI Pro/Ultra and free tiers on 2026-06-18.\n     Keep them only if you still use Gemini CLI (e.g. enterprise Code Assist).',
+  '',
+  '  ⚠️  Gemini CLI stops serving AI Pro/Ultra and free tiers on 2026-06-18\n     (replaced by Antigravity). If you use agy, run: node9 agents add antigravity',
+  '  ✅ PreToolUse hook added  → node9 check',
+];
+
+describe('login output (fw#550: the local-rules line was buried)', () => {
+  it('keeps only the warnings from the wiring narration, each once', () => {
+    const blocks = warningBlocks(NARRATION);
+    expect(blocks).toHaveLength(2);
+    expect(blocks[0]).toContain('(replaced by Antigravity)');
+    expect(blocks[1]).toContain('Keep them only if you still use Gemini CLI');
+    expect(blocks.join('\n')).not.toMatch(/hook added|protecting|Native OS/);
+  });
+
+  it('captures console.log and always restores it', async () => {
+    const original = console.log;
+    const { out } = await withCapturedLog(async () => {
+      console.log('a', 1);
+      return 0;
+    });
+    expect(out).toEqual(['a 1']);
+    await expect(
+      withCapturedLog(async () => {
+        throw new Error('boom');
+      })
+    ).rejects.toThrow('boom');
+    expect(console.log).toBe(original);
+  });
+
+  it('wires agents quietly and hands the warnings to the scorecard', async () => {
+    vi.mocked(writeCredentialsAndConfig).mockReturnValue({
+      profileName: 'default',
+      effectiveCloud: true,
+    });
+    vi.mocked(setupDetectedAgents).mockImplementation(async () => {
+      for (const l of NARRATION) console.log(l);
+      return ['gemini', 'antigravity'];
+    });
+    vi.mocked(runCloudSync).mockResolvedValue({ ok: true, rules: 0 } as never);
+    vi.mocked(runPolicyPush).mockResolvedValue({ ok: true });
+    const spy = vi.spyOn(console, 'log');
+    const out = await onboardMachine('n9_live_x');
+    expect(spy).not.toHaveBeenCalled();
+    spy.mockRestore();
+    expect(out.warnings).toHaveLength(2);
+    const text = renderOnboardOutcome(out);
+    expect(text).toContain('Agents: wired: gemini, antigravity');
+    expect(text.trimEnd().endsWith('(e.g. enterprise Code Assist).')).toBe(true);
+  });
+
+  it('puts the local-rules line right under the headline', () => {
+    vi.mocked(getConfig).mockReturnValueOnce({
+      localPolicy: { connected: true, kept: true, ownRules: 3 },
+    } as never);
+    const text = renderOnboardOutcome(
+      {
+        ok: true,
+        wired: [],
+        steps: [{ name: 'credentials', ok: true, detail: 'saved to ~/.node9' }],
+      },
+      { workspaceName: 'hermes' }
+    );
+    const lines = text.split('\n');
+    expect(lines[0]).toContain('Connected to hermes');
+    expect(lines[1]).toBe('');
+    expect(lines[2]).toContain('Your local policy stays on: 3 rules');
+    expect(lines[3]).toBe('');
+    expect(lines[4]).toContain('Credentials');
+  });
+
+  it('a team workspace gets the warning in the same place', () => {
+    vi.mocked(getConfig).mockReturnValueOnce({
+      localPolicy: { connected: true, kept: false, ownRules: 97 },
+    } as never);
+    const text = renderOnboardOutcome({ ok: true, wired: [], steps: [] });
+    expect(text.split('\n')[2]).toContain('⚠ Your 97 local rules do not apply');
   });
 });
