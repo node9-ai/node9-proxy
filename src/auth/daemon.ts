@@ -568,7 +568,7 @@ export async function notifyTaint(
   try {
     await fetch(`${base}/taint`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: exposureHeaders(),
       // Phase D2 — fromEid is the audit eid that created this taint (edge source).
       body: JSON.stringify({ path: filePath, source, ...(fromEid && { fromEid }) }),
       signal: AbortSignal.timeout(1000),
@@ -599,7 +599,7 @@ export async function notifyTaintPropagate(
   try {
     await fetch(`${base}/taint/propagate`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: exposureHeaders(),
       body: JSON.stringify({ src, dest, clearSource }),
       signal: AbortSignal.timeout(1000),
     });
@@ -655,10 +655,13 @@ export async function checkTaint(paths: string[]): Promise<TaintCheckResult> {
   try {
     const res = await fetch(`${base}/taint/check`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: exposureHeaders(),
       body: JSON.stringify({ paths }),
       signal: AbortSignal.timeout(2000),
     });
+    // A 403 (stale daemon.pid after a restart) must read as "the daemon did
+    // not answer", never as an empty answer.
+    if (!res.ok) throw new Error(`taint check answered ${res.status}`);
     return (await res.json()) as TaintCheckResult;
   } catch (err) {
     // Fail-open: a taint check failure must not block the agent entirely.
