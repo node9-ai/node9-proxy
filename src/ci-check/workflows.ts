@@ -4787,7 +4787,7 @@ function analyzeForkCodeOnTrustInner(
           `triggered by ${forkKeys.map((k) => safeText(k, 40)).join(', ')}, behind a gate a maintainer passes (a comment, a label, a push to the PR branch, a reopen)`,
           'checks out the untrusted PR head into the workspace root',
           runnerConfig
-            ? `the agent runs \`${safeText(runnerConfig, 120)}\` from the fork's checkout: the fork decides its agents, their tools and the tools approved in advance, next to the job's secrets`
+            ? `the agent runs \`${safeText(runnerConfig, 120)}\` from the fork's checkout: the fork decides its agents, their tools and the MCP servers it starts, next to the job's secrets`
             : "the agent loads the fork's CLAUDE.md, .claude/settings.json hooks, .mcp.json and build scripts next to the job's secrets",
         ],
         fix: "Check out the base branch and give the agent the diff, or check the PR head out into a subdirectory the agent does not start in; do not let it run the fork's build or hooks.",
