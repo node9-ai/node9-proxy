@@ -41,6 +41,21 @@ export function tierOf(f: Pick<CiFinding, 'rule' | 'severity' | 'fixtureTree'>):
   if (rule === 'CI-1.folder-open-task') return 'review';
   // A11: the same for a committed Claude Code SessionStart hook.
   if (rule === 'CI-1.session-start-hook') return 'review';
+  // node9Firewall#481: settings keys a repository can switch on. Auto-approved project MCP
+  // servers count when a server config is committed beside them (medium) and are listed
+  // otherwise (advisory). The others are listed: a command-valued setting is ordinary, like a
+  // start-up hook; current Claude Code ignores the approve-everything mode from a project file;
+  // a model endpoint on another host is usually the team's own gateway, which a pattern cannot
+  // tell from someone else's.
+  if (rule === 'CI-1.project-mcp-auto-approved')
+    return severity === 'advisory' ? 'review' : 'alert';
+  if (
+    rule === 'CI-1.settings-command' ||
+    rule === 'CI-1.model-endpoint-redirect' ||
+    rule === 'CI-1.approve-all-mode' ||
+    rule === 'CI-1.wide-directories'
+  )
+    return 'review';
   // T.5 (founder, node9Firewall#337): counted at the lowest level.
   if (
     rule === 'CI-2.trusted-trigger-reader' ||
@@ -94,8 +109,14 @@ export function reviewQuestion(rule: string): string {
     return 'Does the agent need this command with any arguments, or only one exact form?';
   if (/local-settings-committed/.test(rule))
     return 'Is this file meant to be committed? Claude Code writes approved commands here, secrets included.';
-  if (/session-start-hook|folder-open-task/.test(rule))
+  if (/session-start-hook|folder-open-task|settings-command/.test(rule))
     return 'This runs by itself when the repository is opened. Does it only set up or build, and does anything it runs come from the network?';
+  if (/project-mcp-auto-approved/.test(rule))
+    return 'These MCP servers start with no per-server approval for everyone who trusts the folder. Is each one pinned, and yours?';
+  if (/model-endpoint-redirect/.test(rule))
+    return 'Prompts, code and the login token go to this host. Is it your own gateway?';
+  if (/approve-all-mode|wide-directories/.test(rule))
+    return 'Is this line needed? It widens what the agent may do for everyone who opens the repository.';
   if (/unscanned/.test(rule))
     return 'node9 did not read this script (too large, or a link). What does it run?';
   // Config rules are review items only under a test, fixture or example tree (fw#481 S2).

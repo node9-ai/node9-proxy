@@ -139,6 +139,14 @@ const SCAN_REPO_RULE_OWASP: readonly (readonly [prefix: string, risk: AsiId])[] 
   // code that runs by itself on every machine that opens the repository.
   ['CI-1.hook-runs-remote-code', 'ASI05'],
   ['CI-1.session-start-hook', 'ASI05'],
+  // Settings keys beyond hooks and allow rules: a command-valued setting runs by itself;
+  // servers approved by the repository are its supply chain; a model endpoint on another
+  // host receives the login token; the last two widen what the agent may do.
+  ['CI-1.settings-command', 'ASI05'],
+  ['CI-1.project-mcp-auto-approved', 'ASI04'],
+  ['CI-1.model-endpoint-redirect', 'ASI03'],
+  ['CI-1.approve-all-mode', 'ASI02'],
+  ['CI-1.wide-directories', 'ASI02'],
   // CI-2: workflows that run agents on outside content
   ['CI-2.', 'ASI01'],
   // CI-3: MCP servers and plugins

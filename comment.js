@@ -69,8 +69,14 @@ function reviewQuestion(rule) {
     return 'Why does this script hold invisible characters? A list of them to detect is fine.';
   if (/exec-escape/.test(rule))
     return 'Does the agent need this command with any arguments, or only one exact form?';
-  if (/session-start-hook|folder-open-task/.test(rule))
+  if (/session-start-hook|folder-open-task|settings-command/.test(rule))
     return 'This runs by itself when the repository is opened. Does it only set up or build, and does anything it runs come from the network?';
+  if (/project-mcp-auto-approved/.test(rule))
+    return 'These MCP servers start with no per-server approval for everyone who trusts the folder. Is each one pinned, and yours?';
+  if (/model-endpoint-redirect/.test(rule))
+    return 'Prompts, code and the login token go to this host. Is it your own gateway?';
+  if (/approve-all-mode|wide-directories/.test(rule))
+    return 'Is this line needed? It widens what the agent may do for everyone who opens the repository.';
   if (/unscanned/.test(rule))
     return 'node9 did not read this script (too large, or a link). What does it run?';
   if (/^CI-1\.(broad-allow|hook-remote-code|codex-unsafe-defaults)$|^CI-3\.mcp-/.test(rule))
