@@ -143,17 +143,20 @@ export function codexPackageRefs(file: string, content: string, alertsOnly = fal
   return serverRefs(obj(cfg.mcp_servers), file, content, alertsOnly);
 }
 
-/** A hook command or a folder-open task command: runs by itself. */
+/** A hook command or a folder-open task command: runs by itself. `autoRun` is false for a hook
+ *  of a plugin the repository ships: it runs for the people who install the plugin, so what it
+ *  names is listed like a package a skill names, and counts only when known to be malicious. */
 export function triggerPackageRefs(
   kind: 'claude-hook' | 'vscode-task',
   file: string,
   command: string,
   line: number | undefined,
-  alertsOnly = false
+  alertsOnly = false,
+  autoRun = true
 ): PackageRef[] {
   return refsFromCommand(command, {
     surface: kind === 'claude-hook' ? 'hook' : 'task',
-    autoRun: true,
+    autoRun,
     file,
     ...(line ? { line } : {}),
     ...(alertsOnly ? { alertsOnly } : {}),

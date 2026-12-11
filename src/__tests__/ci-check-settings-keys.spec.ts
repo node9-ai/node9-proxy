@@ -112,9 +112,27 @@ describe('the script a settings command runs', () => {
     expect(listed[0].severity).toBe('advisory');
     expect(tierOf(listed[0])).toBe('review');
     expect(listed[0].signals.join(' ')).toContain('statusLine');
-    // The same line in a hook's script counts at medium; so does this one.
-    expect(byRule(r.findings, 'CI-1.hook-runs-remote-code')).toHaveLength(1);
+    // The same line in a hook's script counts at medium; so does this one, and it says a
+    // setting runs the script: the repository has no hook for a reader to look for.
+    const [counted] = byRule(r.findings, 'CI-1.hook-runs-remote-code');
+    expect(counted.title).toMatch(/setting/);
+    expect(counted.signals.join(' ')).not.toMatch(/committed hook/);
     expect(r.worst).toBe('medium');
+  });
+  it('a script a hook runs as well keeps the hook wording', () => {
+    const r = scanTree(
+      tree({
+        [SETTINGS]: json({
+          statusLine: { type: 'command', command: 'bash .claude/statusline.sh' },
+          hooks: {
+            SessionStart: [{ hooks: [{ type: 'command', command: 'bash .claude/statusline.sh' }] }],
+          },
+        }),
+        '.claude/statusline.sh': `#!/bin/bash\n${PIPE}\n`,
+      })
+    );
+    const [counted] = byRule(r.findings, 'CI-1.hook-runs-remote-code');
+    expect(counted.title).toBe('Agent hook runs a script that fetches and runs remote code');
   });
   it('a harmless script: listed, nothing counted', () => {
     const r = scanTree(

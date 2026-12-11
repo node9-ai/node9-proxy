@@ -1370,7 +1370,11 @@ class ApiSession {
     this.fallbackLeft = fallbackLimit;
   }
 
-  blob(sha: string, size: number): Promise<BlobResult> {
+  /** `named`: a script read because a file already read names it (a trigger, a plugin hook, a
+   *  SKILL.md). The archive was never asked for it, so it is not "missing from the archive" and
+   *  does not use the fallback that bounds those; its own allowances bound it (at most 185 a
+   *  scan), under the same request and byte budget as every read. */
+  blob(sha: string, size: number, named = false): Promise<BlobResult> {
     const text = this.archive.get(sha);
     if (text !== undefined) {
       this.archiveUsed.add(sha);
@@ -1378,7 +1382,7 @@ class ApiSession {
     }
     const hit = this.cache.get(sha);
     if (hit) return hit;
-    if (this.fallbackLeft !== null) {
+    if (this.fallbackLeft !== null && !named) {
       if (this.fallbackLeft <= 0) {
         this.archiveMissed++;
         return Promise.resolve({ error: 'budget' });
@@ -1763,7 +1767,7 @@ export async function fetchGitHubTree(
       FETCH_CONCURRENCY,
       async (rel): Promise<RepoFile | null> => {
         const e = entries.get(rel)!;
-        const r = await session.blob(e.sha, e.size ?? 0);
+        const r = await session.blob(e.sha, e.size ?? 0, true);
         if ('error' in r) {
           if (r.error !== 'budget') session.failed.push(`${rel}: ${r.error}`);
           return null;

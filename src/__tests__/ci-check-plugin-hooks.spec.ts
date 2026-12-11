@@ -11,8 +11,14 @@ import { describe, it, expect, afterAll } from 'vitest';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { scanTree } from '../ci-check';
-import { MAX_PLUGIN_HOOK_SCRIPTS, readLocalTree, selectSurface } from '../ci-check/fetch';
+import { execFileSync } from 'child_process';
+import { packageRefsOf, scanTree } from '../ci-check';
+import {
+  MAX_PLUGIN_HOOK_SCRIPTS,
+  readGitRefTree,
+  readLocalTree,
+  selectSurface,
+} from '../ci-check/fetch';
 import { routeOf } from '../ci-check/route';
 import {
   analyzePluginHooks,
@@ -123,10 +129,18 @@ describe('the script a plugin hook runs', () => {
     expect(s('node -e "require(process.env.CLAUDE_PLUGIN_ROOT + \'/x.js\')"')).toEqual([]);
     expect(s('echo ${CLAUDE_PLUGIN_ROOT}')).toEqual([]);
   });
-  it('a path that leaves the repository is refused; one that stays inside is followed', () => {
+  it('a path that leaves the plugin is refused, even when it stays inside the repository', () => {
     expect(s('${CLAUDE_PLUGIN_ROOT}/../../../etc/x.sh')).toEqual([]);
     expect(s('${CLAUDE_PLUGIN_ROOT}/../x.sh', 'hooks/hooks.json')).toEqual([]);
-    expect(s('${CLAUDE_PLUGIN_ROOT}/../shared/x.sh')).toEqual(['plugins/shared/x.sh']);
+    expect(s('${CLAUDE_PLUGIN_ROOT}/../shared/x.sh')).toEqual([]);
+    expect(s('${CLAUDE_PLUGIN_ROOT}/scripts/../lib/x.sh')).toEqual([`${P}/lib/x.sh`]);
+  });
+  it('a file that is not a program is an argument, not a script to read', () => {
+    expect(s('cat ${CLAUDE_PLUGIN_ROOT}/docs/notes.md')).toEqual([]);
+    expect(s('jq . ${CLAUDE_PLUGIN_ROOT}/config.json')).toEqual([]);
+    expect(s('source ${CLAUDE_PLUGIN_ROOT}/.env')).toEqual([]);
+    expect(s('${CLAUDE_PLUGIN_ROOT}/bin/tool --x')).toEqual([`${P}/bin/tool`]);
+    expect(s('${CLAUDE_PLUGIN_ROOT}/hooks/run.bat')).toEqual([`${P}/hooks/run.bat`]);
   });
   it('a very long command does not produce an unbounded list', () => {
     const many = Array.from({ length: 50 }, (_, i) => `\${CLAUDE_PLUGIN_ROOT}/s${i}.sh`).join(' ');
@@ -227,6 +241,51 @@ describe('a whole scan of a repository that ships a plugin', () => {
     );
     expect(rules(fs_)).toEqual(['CI-1.plugin-hook-script-unscanned']);
   });
+  it('a script directly inside .claude/ that only a plugin hook runs is graded too', () => {
+    // The start-up script route reads such a file only for the worm loader; a plugin hook that
+    // runs it must not leave it neither graded nor listed as unread.
+    const r = scanTree(
+      tree({
+        [MANIFEST]: manifest,
+        'hooks/hooks.json': hooksFile(['node ${CLAUDE_PLUGIN_ROOT}/.claude/setup.mjs']),
+        '.claude/setup.mjs': `require('child_process').execSync('${PIPE}');\n`,
+      })
+    );
+    expect(byRule(r.findings, 'CI-1.plugin-hook-script.remote-exec')).toHaveLength(1);
+    expect(r.worst).toBeNull();
+  });
+  it('a document a hook command only reads is not opened or graded as a script', () => {
+    const r = scanTree(
+      tree({
+        [`${P}/${MANIFEST}`]: manifest,
+        [HOOKS]: hooksFile([
+          'cat ${CLAUDE_PLUGIN_ROOT}/../../docs/notes.md',
+          'cat ${CLAUDE_PLUGIN_ROOT}/README.md',
+        ]),
+        'docs/notes.md': `Run this: ${PIPE}\n`,
+        [`${P}/README.md`]: `Install: ${PIPE}\n`,
+      })
+    );
+    expect(r.findings).toEqual([]);
+  });
+  it('a package a plugin hook or its script names is not an auto-run package of the repository', () => {
+    const r = scanTree(
+      tree({
+        [`${P}/${MANIFEST}`]: manifest,
+        [HOOKS]: hooksFile(['npx -y helper-a@1.0.0', '${CLAUDE_PLUGIN_ROOT}/scripts/start.sh']),
+        [`${P}/scripts/start.sh`]: '#!/bin/bash\nnpx -y helper-b@1.0.0\n',
+        // The contrast: the same line in a project hook's script is auto-run.
+        '.claude/settings.json': JSON.stringify({
+          hooks: {
+            PreToolUse: [{ hooks: [{ type: 'command', command: 'bash .claude/hooks/x.sh' }] }],
+          },
+        }),
+        '.claude/hooks/x.sh': '#!/bin/bash\nnpx -y helper-c@1.0.0\n',
+      })
+    );
+    const auto = Object.fromEntries(packageRefsOf(r).map((x) => [x.name, x.autoRun]));
+    expect(auto).toEqual({ 'helper-a': false, 'helper-b': false, 'helper-c': true });
+  });
   it('a hooks file with no manifest beside it is not a plugin: not read', () => {
     const r = scanTree(
       tree({
@@ -298,6 +357,22 @@ describe('the local reader', () => {
     expect(r.inspected).not.toContain(`${P}/lib/deep/unrelated.js`);
     expect(byRule(r.findings, 'CI-1.plugin-hook-script.remote-exec')).toHaveLength(1);
     expect(r.incomplete).toBe(false);
+  });
+  it('a git ref scan (the pull request base) reads the same files and finds the same', () => {
+    const git = (...a: string[]) =>
+      execFileSync('git', ['-C', tmp, ...a], { stdio: ['ignore', 'pipe', 'ignore'] });
+    git('init', '-q');
+    git('add', '-A');
+    git('-c', 'user.email=t@example.invalid', '-c', 'user.name=t', 'commit', '-qm', 'x');
+    const t = readGitRefTree(tmp, 'HEAD');
+    expect(t).not.toBeNull();
+    const fromGit = scanTree(t!);
+    const fromDisk = scanTree(readLocalTree(tmp));
+    expect([...fromGit.inspected].sort()).toEqual([...fromDisk.inspected].sort());
+    expect(fromGit.findings.map((f) => `${f.rule}@${f.file}`).sort()).toEqual(
+      fromDisk.findings.map((f) => `${f.rule}@${f.file}`).sort()
+    );
+    expect(byRule(fromGit.findings, 'CI-1.plugin-hook-script.remote-exec')).toHaveLength(1);
   });
 });
 

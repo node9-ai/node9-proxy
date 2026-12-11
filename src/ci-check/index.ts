@@ -47,7 +47,7 @@ import {
   analyzeStartup,
   claudeHookTriggers,
   inspectStartupScript,
-  triggerScriptsOf,
+  triggerScriptKindsOf,
   vscodeTaskTriggers,
   type StartupScriptInfo,
   type StartupTrigger,
@@ -124,19 +124,27 @@ function committedAllowOf(files: RepoTree['files']): string {
 }
 
 /** A11: the counted form of a remote-exec finding in a script a start-up or hook trigger runs. */
-function hookRunsRemote(f: CiFinding): CiFinding {
+function hookRunsRemote(f: CiFinding, bySettingOnly = false): CiFinding {
   return {
     ...f,
     check: 'CI-1',
     rule: 'CI-1.hook-runs-remote-code',
     dimension: 'toolRules',
     severity: 'medium',
-    title: 'Agent hook runs a script that fetches and runs remote code',
+    // The same rule and level whichever command starts the script; the words say which, so a
+    // reader does not look for a hook the repository does not have.
+    title: bySettingOnly
+      ? 'A Claude Code setting runs a script that fetches and runs remote code'
+      : 'Agent hook runs a script that fetches and runs remote code',
     signals: [
       ...f.signals,
-      'a committed hook or folder-open task runs this script by itself, on every machine that opens the repository',
+      bySettingOnly
+        ? 'a command-valued setting (a status line or a helper) runs this script by itself, on every machine that opens the repository'
+        : 'a committed hook or folder-open task runs this script by itself, on every machine that opens the repository',
     ],
-    fix: 'Vendor what the script downloads and pin it, or remove the download. A hook should never run code fetched from the network.',
+    fix: bySettingOnly
+      ? 'Vendor what the script downloads and pin it, or remove the download. A command that runs by itself should never run code fetched from the network.'
+      : 'Vendor what the script downloads and pin it, or remove the download. A hook should never run code fetched from the network.',
   };
 }
 
@@ -285,11 +293,17 @@ export function scanTree(tree: RepoTree): ScanResult {
   // A11: the scripts a start-up trigger runs are graded as hook scripts wherever they are
   // committed (the readers fetch them). Collected first: a script may come before its trigger.
   const triggerScripts = new Set<string>();
+  // Which of them a command-valued setting names, and which a hook or a task names.
+  const settingScripts = new Set<string>();
+  const hookOrTaskScripts = new Set<string>();
   for (const file of tree.files) {
     const r = routeOfFile(file);
     if (r !== 'agent-config' && r !== 'vscode-tasks') continue;
     try {
-      for (const p of triggerScriptsOf(file.path, file.content)) triggerScripts.add(p);
+      for (const t of triggerScriptKindsOf(file.path, file.content)) {
+        triggerScripts.add(t.script);
+        (t.setting ? settingScripts : hookOrTaskScripts).add(t.script);
+      }
     } catch {
       /* unreadable: the main loop reports it */
     }
@@ -424,21 +438,37 @@ export function scanTree(tree: RepoTree): ScanResult {
           if (triggered) {
             findings.push(...analyzeScript(file.path, content, 'CI-1.hook-script'));
             addRefs(textPackageRefs(file.path, content, 'hook-script', alertsOnly));
-          }
-          break;
-        case 'hook-script':
-          if (pluginOnly)
+          } else if (pluginScripts.has(file.path)) {
+            // A script directly inside `.claude/` or `.vscode/` that only a plugin hook runs: it
+            // is graded like any other plugin hook script, never left unread and unlisted.
             findings.push(
               ...analyzeScript(file.path, content, 'CI-1.plugin-hook-script').map(asPluginFinding)
             );
-          else findings.push(...analyzeScript(file.path, content, 'CI-1.hook-script'));
-          addRefs(textPackageRefs(file.path, content, 'hook-script', alertsOnly));
+            addRefs(textPackageRefs(file.path, content, 'skill-script', alertsOnly));
+          }
           break;
-        case 'plugin-hooks':
-          findings.push(...analyzePluginHooks(file.path, content, listing));
-          for (const c of pluginHookCommands(content))
-            addRefs(triggerPackageRefs('claude-hook', file.path, c.command, undefined, alertsOnly));
+        case 'hook-script':
+          if (pluginOnly) {
+            findings.push(
+              ...analyzeScript(file.path, content, 'CI-1.plugin-hook-script').map(asPluginFinding)
+            );
+            // Not auto-run for whoever opens the repository: a package a plugin's script names
+            // is listed like one a skill's script names, and counts only when known malicious.
+            addRefs(textPackageRefs(file.path, content, 'skill-script', alertsOnly));
+          } else {
+            findings.push(...analyzeScript(file.path, content, 'CI-1.hook-script'));
+            addRefs(textPackageRefs(file.path, content, 'hook-script', alertsOnly));
+          }
           break;
+        case 'plugin-hooks': {
+          const commands = pluginHookCommands(content);
+          findings.push(...analyzePluginHooks(file.path, content, listing, commands));
+          for (const c of commands)
+            addRefs(
+              triggerPackageRefs('claude-hook', file.path, c.command, undefined, alertsOnly, false)
+            );
+          break;
+        }
         case 'skill-script':
           findings.push(...analyzeScript(file.path, content, 'CI-6.skill-script'));
           addRefs(textPackageRefs(file.path, content, 'skill-script', alertsOnly));
@@ -470,7 +500,11 @@ export function scanTree(tree: RepoTree): ScanResult {
       // already does (CI-1.hook-remote-code, capped at medium by S1). Outside test trees only.
       if (triggered && testKind === 'none')
         for (let i = before; i < findings.length; i++)
-          if (/\.remote-exec$/.test(findings[i].rule)) findings[i] = hookRunsRemote(findings[i]);
+          if (/\.remote-exec$/.test(findings[i].rule))
+            findings[i] = hookRunsRemote(
+              findings[i],
+              settingScripts.has(file.path) && !hookOrTaskScripts.has(file.path)
+            );
     } catch (err) {
       // A checker that throws has not looked: the result may be INCOMPLETE, never clean.
       notes.push(

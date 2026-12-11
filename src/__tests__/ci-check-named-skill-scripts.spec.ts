@@ -12,8 +12,9 @@ import { describe, it, expect, afterAll } from 'vitest';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import { execFileSync } from 'child_process';
 import { scanTree } from '../ci-check';
-import { MAX_NAMED_SKILL_SCRIPTS, readLocalTree } from '../ci-check/fetch';
+import { MAX_NAMED_SKILL_SCRIPTS, readGitRefTree, readLocalTree } from '../ci-check/fetch';
 import { namedScripts } from '../ci-check/instructions';
 import { analyzeScript, logicalLines, MAX_SCRIPT_BYTES } from '../ci-check/scripts';
 import { tierOf } from '../ci-check/tier';
@@ -181,6 +182,16 @@ describe('the local reader', () => {
     expect(r.inspected).not.toContain(`${D}/src/app.ts`);
     expect(byRule(r.findings, 'CI-6.skill-script.remote-exec')).toHaveLength(1);
     expect(r.incomplete).toBe(false);
+    // A git ref scan (the pull request base) must read the same files, or a pull request
+    // would report every named-script finding as new.
+    const git = (...a: string[]) =>
+      execFileSync('git', ['-C', tmp, ...a], { stdio: ['ignore', 'pipe', 'ignore'] });
+    git('init', '-q');
+    git('add', '-A');
+    git('-c', 'user.email=t@example.invalid', '-c', 'user.name=t', 'commit', '-qm', 'x');
+    const fromGit = scanTree(readGitRefTree(tmp, 'HEAD')!);
+    expect([...fromGit.inspected].sort()).toEqual([...r.inspected].sort());
+    expect(byRule(fromGit.findings, 'CI-6.skill-script.remote-exec')).toHaveLength(1);
   });
   it('past its allowance it says so and the scan is still complete', () => {
     const { tmp, write } = repo();

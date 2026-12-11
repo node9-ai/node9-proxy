@@ -355,9 +355,16 @@ export function hookScriptPath(cmd: string): string | null {
 export function hookScriptFor(settingsPath: string, cmd: string): string | null {
   const rel = hookScriptPath(cmd);
   if (!rel) return null;
-  const parts = settingsPath.split('/');
-  const root = parts.slice(0, Math.max(0, parts.length - 2)).join('/');
+  const root = projectRootOf(settingsPath);
   return root ? path.posix.join(root, rel) : rel;
+}
+
+/** The folder a config file two levels down belongs to: the project of
+ *  `<root>/.claude/settings.json`, the plugin of `<root>/hooks/hooks.json`. '' is the
+ *  repository root. */
+export function projectRootOf(configPath: string): string {
+  const parts = configPath.split('/');
+  return parts.slice(0, Math.max(0, parts.length - 2)).join('/');
 }
 
 /** What the reader knew about the whole tree, so a hook can be placed in one of three states:
@@ -396,8 +403,7 @@ function keyLine(content: string, key: string): number | undefined {
 
 /** The project MCP config Claude Code reads for the project a settings file belongs to. */
 function projectMcpConfigFor(settingsPath: string): string {
-  const parts = settingsPath.split('/');
-  const root = parts.slice(0, Math.max(0, parts.length - 2)).join('/');
+  const root = projectRootOf(settingsPath);
   return root ? `${root}/.mcp.json` : '.mcp.json';
 }
 

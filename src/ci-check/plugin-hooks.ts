@@ -11,7 +11,14 @@
 
 import path from 'path';
 import type { CiFinding } from './types';
-import { hookCommandsOf, remoteCodeOf, shellTokens, type TreeListing } from './agent-config';
+import {
+  hookCommandsOf,
+  projectRootOf,
+  remoteCodeOf,
+  shellTokens,
+  type TreeListing,
+} from './agent-config';
+import { SCRIPT_EXT_RE } from './instructions';
 import { jsonValueIndex, lineAtIndex } from './lines';
 import { safeText } from './suppress';
 
@@ -42,8 +49,7 @@ export function pluginRootsOf(paths: Iterable<string>): Set<string> {
 
 /** The plugin root a `hooks/hooks.json` path belongs to (its grandparent folder). */
 export function pluginRootOfHooksFile(hooksPath: string): string {
-  const parts = hooksPath.split('/');
-  return parts.slice(0, Math.max(0, parts.length - 2)).join('/');
+  return projectRootOf(hooksPath);
 }
 
 /** `hooks/hooks.json` directly inside a plugin root. The same file name under a folder with no
@@ -84,11 +90,18 @@ export function pluginHookCommands(content: string): PluginHookCommand[] {
 // of `"${CLAUDE_PLUGIN_ROOT}"/x` are gone by the time a token gets here.
 const ROOT_PREFIX_RE = /^(?:\$\{CLAUDE_PLUGIN_ROOT(?::-[^}]{0,80})?\}|\$CLAUDE_PLUGIN_ROOT)\/(.+)$/;
 
+// A file a command can run: a script by its extension, a Windows command file, or a file with no
+// extension at all (`hooks/run-hook`, `bin/tool`). A `.md`, `.json` or `.env` behind the plugin
+// root variable is an argument, not a program, and is not this scan's to open.
+const RUNNABLE_NAME_RE = /(^|\/)[^/.]+$|\.(cmd|bat)$/i;
+
 /** The repository-relative files a plugin hook command runs from its own plugin: every word that
- *  starts with the plugin root variable. Only that variable anchors a path: a relative path in a
- *  plugin hook is resolved from the user's project at run time, which the scan cannot know. The
- *  command is the plugin author's text, so a path that leaves the repository is refused. Never
- *  reads the filesystem. */
+ *  starts with the plugin root variable and names something runnable. Only that variable anchors
+ *  a path: a relative path in a plugin hook is resolved from the user's project at run time,
+ *  which the scan cannot know. The command is the plugin author's text, so the path must stay
+ *  inside the plugin: where the plugin is installed nothing else of the repository exists, and
+ *  a hooks file must not be able to point the reader at any file it likes. Never reads the
+ *  filesystem. */
 export function pluginHookScripts(hooksPath: string, cmd: string): string[] {
   const root = pluginRootOfHooksFile(hooksPath);
   const out: string[] = [];
@@ -99,9 +112,11 @@ export function pluginHookScripts(hooksPath: string, cmd: string): string[] {
     const rel = m[1].replace(/[;&|)]+$/, '');
     // Another variable, a glob or a command substitution inside the path names no one file.
     if (!rel || rel.length > 400 || /[$`*?\\\0]/.test(rel)) continue;
-    const norm = path.posix.normalize(root ? `${root}/${rel}` : rel);
-    if (norm === '.' || norm === '..' || norm.startsWith('../') || norm.startsWith('/')) continue;
-    if (norm.endsWith('/')) continue; // a folder, not a file
+    if (!SCRIPT_EXT_RE.test(rel) && !RUNNABLE_NAME_RE.test(rel)) continue;
+    const inPlugin = path.posix.normalize(rel);
+    if (inPlugin === '.' || inPlugin.startsWith('../') || inPlugin === '..') continue;
+    if (inPlugin.startsWith('/') || inPlugin.endsWith('/')) continue;
+    const norm = root ? `${root}/${inPlugin}` : inPlugin;
     if (!out.includes(norm)) out.push(norm);
   }
   return out;
@@ -122,7 +137,9 @@ export function pluginHookScriptsOf(hooksPath: string, content: string): string[
 export function analyzePluginHooks(
   hooksPath: string,
   content: string,
-  tree?: TreeListing
+  tree?: TreeListing,
+  /** The file's commands, when the caller has already parsed them. */
+  commands: PluginHookCommand[] = pluginHookCommands(content)
 ): CiFinding[] {
   const findings: CiFinding[] = [];
   let located = 0;
@@ -132,7 +149,7 @@ export function analyzePluginHooks(
     return at >= 0 ? { line: lineAtIndex(content, at) } : {};
   };
   const seenScripts = new Set<string>();
-  for (const { event, command } of pluginHookCommands(content)) {
+  for (const { event, command } of commands) {
     const rc = remoteCodeOf(command);
     if (rc) {
       const high = rc.remoteExec || rc.unpinned;

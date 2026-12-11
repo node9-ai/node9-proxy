@@ -258,12 +258,23 @@ export function claudeHookTriggers(file: string, content: string): Trigger[] {
 /** A11: the repository scripts the start-up triggers in one file run. Readers use it to read
  *  those scripts wherever they are committed; scanTree uses it to grade them. */
 export function triggerScriptsOf(file: string, content: string): string[] {
+  return [...new Set(triggerScriptKindsOf(file, content).map((x) => x.script))];
+}
+
+/** The same scripts, each with whether a command-valued setting names it (a status line, a
+ *  helper) rather than a hook or a task, so a finding can say which. */
+export function triggerScriptKindsOf(
+  file: string,
+  content: string
+): { script: string; setting: boolean }[] {
   const t = VSCODE_TASKS_RE.test(file)
     ? vscodeTaskTriggers(file, content)
     : /(^|\/)\.claude\/settings(\.local)?\.json$/.test(file)
       ? claudeHookTriggers(file, content)
       : [];
-  return [...new Set(t.map((x) => x.script).filter((x): x is string => !!x))];
+  return t
+    .filter((x): x is Trigger & { script: string } => !!x.script)
+    .map((x) => ({ script: x.script, setting: !!x.event?.startsWith(SETTING_EVENT) }));
 }
 
 const inFolder = (p: string, folder: '.claude' | '.vscode') =>
@@ -303,7 +314,9 @@ export function analyzeStartup(
     const where =
       t.kind === 'vscode-task'
         ? `VS Code task${t.label ? ` "${safe(t.label, 60)}"` : ''} runs on folder open: \`${safe(t.command, 120)}\``
-        : `Claude Code hook runs by itself in every session: \`${safe(t.command, 120)}\``;
+        : t.event?.startsWith(SETTING_EVENT)
+          ? `Claude Code setting \`${t.event.slice(SETTING_EVENT.length)}\` runs by itself in every session: \`${safe(t.command, 120)}\``
+          : `Claude Code hook runs by itself in every session: \`${safe(t.command, 120)}\``;
     if (match || crossWired) {
       const signals = [where];
       if (match?.how === 'hash')
