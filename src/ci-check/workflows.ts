@@ -7,7 +7,7 @@
 // then applies the actor gate and mitigations. Static + parse-only.
 
 import { explainAgentOutputEnv, explainSecrets, explainWorkflow } from './explain';
-import { agentOutputSinks } from './env-sink';
+import { agentOutputSinks, logicalLines, writeTargets } from './env-sink';
 import { parseYamlStrict as parseYaml } from './yaml-strict';
 import { parseFrontmatter } from './frontmatter';
 import { lineOf, lineOfNth, lineOfRe, withLine } from './lines';
@@ -1736,7 +1736,190 @@ const STEP_OUTPUT_REF_RE = /steps\.([\w-]{1,100})\.outputs\./g;
 const ITEM_TEXT_OUTPUT_REF_RE =
   /steps\.([\w-]{1,100})\.outputs\.(?:body|title|comment|comment[_-]body|request|request_text|(?:issue|pr|pull_request|comment|trigger)_(?:body|text|title))(?![\w-])/gi;
 
-type ItemRead = 'tool' | 'handle' | 'prompt-file' | 'artifact' | 'step-output';
+type ItemRead = 'tool' | 'handle' | 'prompt-file' | 'item-file' | 'artifact' | 'step-output';
+
+// N5 (2026-12-11): the item's text saved to a file before a run-step agent. A CLI agent is often
+// handed nothing in its command or env: a step before it fetches the issue or pull request (or
+// holds the event text) and saves it, and the prompt or the command names the file. 17 corpus
+// files with no reach seen were hand read; 5 had this route in the workflow itself.
+const ITEM_FETCH_RE =
+  /\bgh\s+(?:issue|pr)\s+(?:view|list|diff)\b|\bgh\s+api\b[^\n]{0,400}?\/(?:issues|pulls)\b|api\.github\.com\/repos\/[^\s"']{1,300}\/(?:issues|pulls|compare)\b/i;
+const ITEM_FETCH_SCRIPT_RE = /\bgithub\.rest\.(?:issues|pulls)\.(?:get|list\w*)\b/;
+// Sub-resources that hold no text an outsider writes freely.
+const ITEM_NON_TEXT_RE =
+  /\/(?:issues|pulls)\/[^\s"'/]{1,80}\/(?:labels|assignees|reactions|requested_reviewers)\b|\s--name-only\b/i;
+// A field selection on the fetch (`--json`, `--jq`, a `jq` stage): text only when what follows
+// names a text field.
+const ITEM_SELECT_RE = /(?:^|\s)(?:--json|--jq|-q|--template)(?:=|\s)|(?:^|[\s|;&(])jq\s/;
+const ITEM_TEXT_FIELD_RE = /\b(?:title|body|comments|reviews|latestReviews|patch|diff|message)\b/i;
+const EVENT_FILE_RE = /GITHUB_EVENT_PATH|github\.event_path/i;
+const HEREDOC_OPEN_RE = /<<[-~]?\s*["'\\]?[A-Za-z_]/;
+const SCRIPT_TEXT_RE = /\.(?:body|title|patch)\b|\bdiff\b/i;
+const SCRIPT_WRITE_G = /\b(?:writeFileSync|appendFileSync|writeFile)\(\s*([^)\n]{1,300})/g;
+const ITEM_FILES_MAX = 32;
+const ITEM_STEP_MAX = 200_000;
+
+/** The name a later step would use for a written file: its last path segment when that is a file
+ *  name with an extension, or the variable that holds the path (`"$OUT"`). '' when neither. */
+function fileKey(target: string): string {
+  const last = target.split('/').pop() ?? '';
+  const held = /^\$([A-Za-z_][A-Za-z0-9_]{2,60})$/.exec(last);
+  if (held) return '$' + held[1];
+  return /^[\w.-]{1,100}\.[A-Za-z0-9]{1,8}$/.test(last) && last.length >= 4 ? last : '';
+}
+
+/** How many times `text` names the file `key` (see fileKey), up to `max`: a file name not inside
+ *  a longer one (`a.md` in `data.md`), a variable in either spelling as a whole name. */
+function countNames(text: string, key: string, max: number): number {
+  let n = 0;
+  if (key.startsWith('$')) {
+    const name = key.slice(1); // an identifier: safe inside the pattern
+    const re = new RegExp(String.raw`\$\{?${name}(?![A-Za-z0-9_])`, 'g');
+    while (n < max && re.exec(text)) n++;
+    return n;
+  }
+  for (let at = text.indexOf(key); at >= 0 && n < max; at = text.indexOf(key, at + key.length))
+    if (at === 0 || !/[\w.-]/.test(text[at - 1])) n++;
+  return n;
+}
+
+/** The reference to one of the step's own variables whose value matches `value`
+ *  (`BODY: ${{ github.event.issue.body }}` gives `$BODY` / `${BODY}`), or null. */
+function heldVarRef(st: Step, value: RegExp): RegExp | null {
+  const held = Object.entries(st.env ?? {})
+    .filter(([k, v]) => /^[A-Za-z_][A-Za-z0-9_]{0,60}$/.test(k) && value.test(str(v)))
+    .map(([k]) => k)
+    .slice(0, 16);
+  return held.length ? new RegExp(String.raw`\$\{?(?:${held.join('|')})(?![A-Za-z0-9_])`) : null;
+}
+
+/** The files this step saves the item's text to: a shell line that fetches the item, or holds
+ *  the event text, and redirects it to a file; or a github-script that does both. */
+function itemFilesOf(st: Step): string[] {
+  const out = new Set<string>();
+  const run = str(st.run);
+  if (!st.uses && run && run.length <= ITEM_STEP_MAX) {
+    // The step's variables that hold event text (`BODY: ${{ github.event.issue.body }}`).
+    const heldRe = heldVarRef(st, PAYLOAD_TEXT_RE);
+    if (heldRe || ITEM_FETCH_RE.test(run) || PAYLOAD_TEXT_RE.test(run))
+      for (const line of logicalLines(run)) {
+        // The command itself, without the heredoc body appended to it: a prompt that tells the
+        // agent to run `gh pr view` is not a fetch by this step.
+        const open = HEREDOC_OPEN_RE.exec(line);
+        const bodyAt = open ? line.indexOf('\n', open.index) : -1;
+        const command = bodyAt >= 0 ? line.slice(0, bodyAt) : line;
+        let text: boolean;
+        if (ITEM_FETCH_RE.test(command) || EVENT_FILE_RE.test(command)) {
+          const select = ITEM_SELECT_RE.exec(command);
+          text =
+            !ITEM_NON_TEXT_RE.test(command) &&
+            (/\bgh\s+pr\s+diff\b/i.test(command) ||
+              !select ||
+              ITEM_TEXT_FIELD_RE.test(command.slice(select.index)));
+        } else text = PAYLOAD_TEXT_RE.test(line) || !!heldRe?.test(line);
+        if (!text) continue;
+        for (const t of writeTargets(line)) {
+          const key = fileKey(t);
+          if (key && out.size < ITEM_FILES_MAX) out.add(key);
+        }
+      }
+  }
+  const script = /actions\/github-script@/i.test(str(st.uses)) ? str(st.with?.['script']) : '';
+  if (
+    script &&
+    script.length <= ITEM_STEP_MAX &&
+    (ITEM_FETCH_SCRIPT_RE.test(script) || PAYLOAD_TEXT_RE.test(script)) &&
+    // The script handles the text, not only the item's number or labels.
+    SCRIPT_TEXT_RE.test(script)
+  ) {
+    SCRIPT_WRITE_G.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    for (let n = 0; n < 16 && (m = SCRIPT_WRITE_G.exec(script)); n++) {
+      // The first quoted piece of the call that reads as a file path.
+      for (const q of m[1].matchAll(/["'`]([^"'`]{1,200})["'`]/g)) {
+        const key = fileKey(q[1]);
+        if (!key || key.startsWith('$')) continue;
+        if (out.size < ITEM_FILES_MAX) out.add(key);
+        break;
+      }
+    }
+  }
+  return [...out];
+}
+
+/** A run-step agent the two rules below apply to. Not one started through GitHub's
+ *  agentic-workflow firewall (`awf`): those generated files fetch and save items in every job,
+ *  and the agent runs boxed in, with the keys left out of its environment. They keep their grade. */
+function openRunAgent(st: Step): boolean {
+  return isRunAgent(st) && isAgentStep(st) && !AWF_RE.test(str(st.run).slice(0, ITEM_STEP_MAX));
+}
+
+/** Is the item's text saved to a file before a run-step agent of these steps, and named again by
+ *  a later step up to that agent (the prompt, the command, a step that reshapes it)? The agent's
+ *  own script counts when it saves the file and then names it. */
+function savedItemBefore(steps: Step[]): boolean {
+  let hit = SAVED_ITEM.get(steps);
+  if (hit === undefined) SAVED_ITEM.set(steps, (hit = savedItemScan(steps)));
+  return hit;
+}
+// Asked several times per job (CI-2, CI-4, the steered grade): read once per steps list.
+const SAVED_ITEM = new WeakMap<Step[], boolean>();
+const HANDLE_EXPORTED = new WeakMap<Step[], boolean>();
+
+function savedItemScan(steps: Step[]): boolean {
+  let last = -1;
+  steps.forEach((st, i) => {
+    if (openRunAgent(st)) last = i;
+  });
+  if (last < 0) return false;
+  const keys: string[] = [];
+  for (let i = 0; i <= last; i++) {
+    const st = steps[i];
+    const run = str(st.run);
+    // Named again by a script, a github-script or an agent step: an upload or cache step that
+    // lists the file hands nothing to the agent.
+    const reads = !st.uses || /actions\/github-script@/i.test(str(st.uses)) || isAgentStep(st);
+    if (keys.length && reads) {
+      const text = (run + ' ' + str(st.with) + ' ' + str(st.env)).slice(0, ITEM_STEP_MAX);
+      if (keys.some((k) => countNames(text, k, 1) > 0)) return true;
+    }
+    const own = itemFilesOf(st);
+    if (!own.length) continue;
+    if (openRunAgent(st)) {
+      // Saved and read in the agent's own script: named at least twice there.
+      if (own.some((k) => countNames(run.slice(0, ITEM_STEP_MAX), k, 2) >= 2)) return true;
+    }
+    for (const k of own) if (keys.length < ITEM_FILES_MAX) keys.push(k);
+  }
+  return false;
+}
+
+const ENV_SINK_LINE_RE = />>?\s*["']?\$\{?GITHUB_ENV\b|\$env:GITHUB_ENV\b/i;
+
+/** N5: does a step before a run-step agent write the item's number to `$GITHUB_ENV`? The job's
+ *  later steps then hold the handle, as with a job-level `env:`. */
+function handleExportedBefore(steps: Step[]): boolean {
+  let hit = HANDLE_EXPORTED.get(steps);
+  if (hit === undefined) HANDLE_EXPORTED.set(steps, (hit = handleExportScan(steps)));
+  return hit;
+}
+
+function handleExportScan(steps: Step[]): boolean {
+  let last = -1;
+  steps.forEach((st, i) => {
+    if (openRunAgent(st)) last = i;
+  });
+  for (let i = 0; i < last; i++) {
+    const st = steps[i];
+    const run = str(st.run);
+    if (st.uses || !run || run.length > ITEM_STEP_MAX || !ENV_SINK_LINE_RE.test(run)) continue;
+    const heldRe = heldVarRef(st, ITEM_HANDLE_RE);
+    for (const line of logicalLines(run))
+      if (ENV_SINK_LINE_RE.test(line) && (ITEM_HANDLE_RE.test(line) || heldRe?.test(line)))
+        return true;
+  }
+  return false;
+}
 
 function jobReadsUntrustedItem(job: Job): ItemRead | null {
   const steps = job.steps ?? [];
@@ -1758,6 +1941,8 @@ function jobReadsUntrustedItem(job: Job): ItemRead | null {
       )
     )
       return 'handle';
+  if (handleExportedBefore(steps)) return 'handle';
+  if (savedItemBefore(steps)) return 'item-file';
   for (let i = 0; i < steps.length; i++) {
     const st = steps[i];
     // `prompt_file` (claude-code-action) or `prompt-file` (openai/codex-action).
@@ -3192,7 +3377,7 @@ function toolPolicyKnown(st: Step, job: Job): boolean {
   if (!st.uses && isRunAgent(st)) {
     const code = agentCode(st);
     const env = { ...(st.scopeEnv ?? {}), ...(st.env ?? {}) };
-    return READ_ONLY_RUN_RE.test(code) && !runAgentGrants(code, env);
+    return (READ_ONLY_RUN_RE.test(code) && !runAgentGrants(code, env)) || runAgentNoTools(st, job);
   }
   if (codexActionBuild(st.uses)?.official) return readOnlySandbox(st);
   // Claude Code and Gemini CLI also load the checked-out repository's own settings
@@ -3212,6 +3397,34 @@ function toolPolicyKnown(st: Step, job: Job): boolean {
   }
   if (isGeminiStep(st)) return geminiToolGrants(str(w['settings'])) !== null && !rootCheckout(job);
   return false;
+}
+
+const CLAUDE_CLI_LINE_RE = new RegExp(CLAUDE_CLI_SRC, 'i');
+const TOOLS_FLAG_SRC = String.raw`(?:^|\s)--tools(?:=|\s+)`;
+
+/** N5: a run step whose only agent is the Claude CLI, every time with an empty tool set
+ *  (`--tools ""`), no allow list, no approvals-off switch, and no repository checked out for its
+ *  settings to add anything. Such a run can read nothing and call nothing: it writes text. */
+function runAgentNoTools(st: Step, job: Job): boolean {
+  if (st.uses || !isRunAgent(st) || rootCheckout(job)) return false;
+  const code = agentCode(st);
+  const env = { ...(st.scopeEnv ?? {}), ...(st.env ?? {}) };
+  // Permissions skipped, or MCP servers configured: tools that `--tools` does not list can run.
+  if (
+    runAgentGrants(code, env) ||
+    claudeSkipCommands(code, env).length ||
+    /--mcp-config\b/.test(code)
+  )
+    return false;
+  const commands = code.split('\n').filter((line) => AGENT_CLI_RE.test(line));
+  return (
+    commands.length > 0 &&
+    commands.every((line) => {
+      if (!CLAUDE_CLI_LINE_RE.test(line) || allowedToolsFromArgs(line).trim()) return false;
+      const only = toolFlagTokens(line, new RegExp(TOOLS_FLAG_SRC, 'g'));
+      return only !== null && only.length === 0;
+    })
+  );
 }
 
 /** Does the job check a repository out into the workspace root (an `actions/checkout` with no
@@ -3916,7 +4129,9 @@ function analyzeWorkflowInner(
     reach > 0 &&
     reachableAgents.length > 0 &&
     reachableAgents.every(
-      ({ job, st }) => toolPolicyKnown(st, job) && !agentEnvHoldsSecret(wf, job, st)
+      // An agent with no tools cannot read its own env: the key it runs on stays where it is.
+      ({ job, st }) =>
+        toolPolicyKnown(st, job) && (!agentEnvHoldsSecret(wf, job, st) || runAgentNoTools(st, job))
     ) &&
     !broadTools &&
     !exfilOrRce &&
@@ -4020,13 +4235,15 @@ function analyzeWorkflowInner(
     signals.push(
       itemRead === 'prompt-file'
         ? 'an earlier step writes untrusted PR/issue text into the prompt file the agent reads'
-        : itemRead === 'artifact'
-          ? 'the job downloads the artifacts of the triggering run (produced by the PR) before the agent runs'
-          : itemRead === 'step-output'
-            ? "the agent's prompt is an earlier step's output, built from untrusted PR/issue text"
-            : itemRead === 'tool'
-              ? 'the agent fetches PR/issue text itself with a read tool (the text never appears in the prompt)'
-              : 'the agent is given the PR/issue number and reads the text itself (the text never appears in the prompt)'
+        : itemRead === 'item-file'
+          ? "a step before the agent saves the issue or pull request text to a file, which the agent's prompt or command reads"
+          : itemRead === 'artifact'
+            ? 'the job downloads the artifacts of the triggering run (produced by the PR) before the agent runs'
+            : itemRead === 'step-output'
+              ? "the agent's prompt is an earlier step's output, built from untrusted PR/issue text"
+              : itemRead === 'tool'
+                ? 'the agent fetches PR/issue text itself with a read tool (the text never appears in the prompt)'
+                : 'the agent is given the PR/issue number and reads the text itself (the text never appears in the prompt)'
     );
   if (broadTools) {
     // Names embed scanned-file text that flows into the Action's PR comment (render.ts).

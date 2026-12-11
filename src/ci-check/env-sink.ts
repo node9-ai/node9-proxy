@@ -288,7 +288,7 @@ function maskQuoted(text: string): string {
 
 /** The files a command writes its output to, inside its substitutions too
  *  (`R=$(claude -p … | tee out.txt)`). */
-function writeTargets(cmd: string, depth = 0): string[] {
+export function writeTargets(cmd: string, depth = 0): string[] {
   const out: string[] = [];
   const parts = substitutions(collapseExpr(cmd));
   const outer = parts.outer;

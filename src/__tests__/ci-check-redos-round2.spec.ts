@@ -76,6 +76,19 @@ describe('round 2 — no crafted workflow stalls a scan', () => {
     expect(timed(() => scanTree(tree(wf)))).toBeLessThan(BUDGET_MS);
   });
 
+  // The item-file reach reads every step before the last run-step agent for a saved fetch, and
+  // every later step for the saved names: bounded names, one pass per job.
+  it('hundreds of steps that save a fetched item, then hundreds of run-step agents', () => {
+    let wf = 'on: issues\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n';
+    for (let i = 0; i < 600; i++)
+      wf += `      - run: gh issue view 1 --json title,body > item${i}.json\n`;
+    wf +=
+      '      - env:\n          ANTHROPIC_API_KEY: ${{ secrets.K }}\n        run: claude -p hi\n'.repeat(
+        600
+      );
+    expect(timed(() => scanTree(tree(wf)))).toBeLessThan(BUDGET_MS);
+  });
+
   it('a 1 MB `allowed_non_write_users` repeated through an alias', () => {
     const v = '${{' + 'github.event.'.repeat(80_000);
     const first =
