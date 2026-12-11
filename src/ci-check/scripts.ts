@@ -23,6 +23,7 @@ import {
 import { isCommentLine, inPrintedMessage, MAX_EXCUSED_PER_LINE } from './harmless';
 import { safeText } from './suppress';
 import { findDownloadRun, findInlineFetchRun, findFileFetchEval } from './fetch-exec';
+import { findScriptShapes } from './script-shapes';
 
 /** A script larger than this is not read. It is REPORTED as unread — the third state — never
  *  silently skipped. 64 KiB, the first limit, left 70 of 4,557 skill scripts and 6 plugin hook
@@ -343,6 +344,19 @@ export function analyzeScript(path: string, content: string, rulePrefix: string)
       )
     );
   }
+  // What the script does beyond fetching code: a shell to another host, something left to run
+  // later, decoded text run, the environment's secrets collected, the agent's settings written.
+  for (const s of findScriptShapes(path, content, logical))
+    once(
+      mk(
+        s.suffix,
+        s.severity,
+        s.title,
+        `\`${safeText(s.text.trim(), 100)}\`: ${s.why}`,
+        s.fix,
+        s.line
+      )
+    );
   // A11: a script in a language with eval that fetches over the network and evaluates code.
   const evalLine = findFileFetchEval(path, content, isCommentLine);
   if (evalLine) {

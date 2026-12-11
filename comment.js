@@ -63,6 +63,16 @@ function reviewQuestion(rule) {
   if (/exfil/.test(rule)) return "Where does the data go: your own service, or someone else's?";
   if (/secret/.test(rule))
     return 'Is the agent asked to read or send the file, or is it only named?';
+  if (/reverse-shell/.test(rule))
+    return 'Does this script hand a shell to another host? A port check does not need an interactive shell.';
+  if (/persistence/.test(rule))
+    return 'This keeps running after the task ends. Does the skill or hook say it installs a job or changes the shell start-up?';
+  if (/decode-exec/.test(rule))
+    return 'What does the decoded text do? Code that is decoded and then run cannot be reviewed as written.';
+  if (/env-harvest/.test(rule))
+    return 'Which environment values leave the machine, and to whose service?';
+  if (/agent-config-write/.test(rule))
+    return "Does the skill or hook say it changes the agent's own settings? A change there outlives the task.";
   if (/plugin-hook-remote-code/.test(rule))
     return 'This runs for everyone who installs the plugin. Can the code it fetches change without a release of the plugin?';
   if (/hook-script-missing/.test(rule))
