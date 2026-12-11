@@ -8,6 +8,7 @@
 import { isAppDoc, isHookScript, isInstructionFile, isSkillScript } from './instructions';
 import { isStartupScript, VSCODE_TASKS_RE } from './startup';
 import { SUPPRESSIONS_FILE } from './suppress';
+import { isPluginHooksFile } from './plugin-hooks';
 
 /** T.3: every committed MCP server config the scanner reads (Claude, Cursor, VS Code, Kiro,
  *  Gemini CLI, opencode), at any depth. */
@@ -28,6 +29,8 @@ export type Route =
   | 'startup-script'
   | 'skill-script'
   | 'mcp'
+  /** `hooks/hooks.json` of a Claude Code plugin the repository ships (beside its manifest). */
+  | 'plugin-hooks'
   | 'codex'
   | 'instruction'
   /** An application's own doc under an app-root skill: graded only if the SKILL.md names it. */
@@ -41,7 +44,9 @@ export type Route =
 export function routeOf(
   path: string,
   skillDirs: ReadonlySet<string>,
-  appDirs: ReadonlySet<string> = new Set()
+  appDirs: ReadonlySet<string> = new Set(),
+  /** Folders that hold `.claude-plugin/plugin.json` (pluginRootsOf over the same tree). */
+  pluginRoots: ReadonlySet<string> = new Set()
 ): Route | null {
   if (path === SUPPRESSIONS_FILE) return 'suppressions';
   if (/\.github\/workflows\/.+\.ya?ml$/.test(path)) return 'workflow';
@@ -54,6 +59,7 @@ export function routeOf(
   if (isStartupScript(path)) return 'startup-script';
   if (MCP_CONFIG_RE.test(path)) return 'mcp';
   if (/(^|\/)\.codex\/config\.toml$/.test(path)) return 'codex';
+  if (isPluginHooksFile(path, pluginRoots)) return 'plugin-hooks';
   if (isInstructionFile(path, skillDirs, appDirs)) return 'instruction';
   if (isAppDoc(path, skillDirs, appDirs)) return 'app-doc';
   return null;

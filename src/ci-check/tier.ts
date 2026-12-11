@@ -56,6 +56,9 @@ export function tierOf(f: Pick<CiFinding, 'rule' | 'severity' | 'fixtureTree'>):
     rule === 'CI-1.wide-directories'
   )
     return 'review';
+  // A plugin the repository ships runs for the people who install it, not for everyone who
+  // opens the repository: listed like a skill's content, never counted.
+  if (rule.startsWith('CI-1.plugin-hook')) return 'review';
   // T.5 (founder, node9Firewall#337): counted at the lowest level.
   if (
     rule === 'CI-2.trusted-trigger-reader' ||
@@ -101,6 +104,8 @@ export function reviewQuestion(rule: string): string {
   if (/exfil/.test(rule)) return "Where does the data go: your own service, or someone else's?";
   if (/secret/.test(rule))
     return 'Is the agent asked to read or send the file, or is it only named?';
+  if (/plugin-hook-remote-code/.test(rule))
+    return 'This runs for everyone who installs the plugin. Can the code it fetches change without a release of the plugin?';
   if (/hook-script-missing/.test(rule))
     return 'Does this hook exist on every machine that runs it?';
   if (/hidden-chars/.test(rule))

@@ -21,11 +21,19 @@ import {
 } from './workflows';
 import { analyzeAgentConfig, analyzeSkillGrants } from './agent-config';
 import { analyzeMcp, ownPackageNames } from './mcp';
+import {
+  analyzePluginHooks,
+  asPluginFinding,
+  pluginHookCommands,
+  pluginHookScriptsOf,
+  pluginRootsOf,
+} from './plugin-hooks';
 import { analyzeCodexConfig } from './codex';
 import {
   analyzeInstructionFile,
   analyzeWithdrawnGuidance,
   appSkillDirsOf,
+  isHookScript,
   isSkillFile,
   namedDocs,
   skillDirsOf,
@@ -62,7 +70,7 @@ import { SEVERITY_RANK } from './types';
 const CONTENT_ROUTES = new Set(['instruction', 'hook-script', 'skill-script']);
 // fw#481 S2: config an agent loads from the folder it is opened in. Under a test, fixture or
 // example tree it is a test input or a sample, not the repository's own settings.
-const CONFIG_ROUTES = new Set(['agent-config', 'codex', 'mcp', 'vscode-tasks']);
+const CONFIG_ROUTES = new Set(['agent-config', 'codex', 'mcp', 'vscode-tasks', 'plugin-hooks']);
 const FIXTURE_TREE_SIGNAL =
   'in a test, fixture or example folder: no agent loads this file when the repository root is opened';
 
@@ -193,8 +201,10 @@ export function scanTree(tree: RepoTree): ScanResult {
   const callersOf = new Map<string, LocalCaller[]>();
   // T.6.9: labels an issue form puts on every new issue are not a gate.
   const autoLabels = new Set<string>();
+  // Plugins the repository ships: a `hooks/hooks.json` is a plugin's only beside its manifest.
+  const pluginRoots = pluginRootsOf(tree.paths ?? tree.files.map((f) => f.path));
   const routeOfFile = (file: (typeof tree.files)[number]) =>
-    file.route !== undefined ? file.route : routeOf(file.path, skillDirs, appDirs);
+    file.route !== undefined ? file.route : routeOf(file.path, skillDirs, appDirs, pluginRoots);
   // T.3: the package names the repository publishes (its own MCP server is not third-party).
   const manifests: { path: string; content: string }[] = [];
   for (const file of tree.files) {
@@ -273,16 +283,35 @@ export function scanTree(tree: RepoTree): ScanResult {
       /* unreadable: the main loop reports it */
     }
   }
+  // node9Firewall#481: the scripts a plugin's hook commands run from the plugin. Graded as the
+  // plugin's own (listed, never counted) unless a project trigger runs the same file.
+  const pluginScripts = new Set<string>();
+  for (const file of tree.files) {
+    if (routeOfFile(file) !== 'plugin-hooks') continue;
+    try {
+      for (const p of pluginHookScriptsOf(file.path, file.content)) pluginScripts.add(p);
+    } catch {
+      /* unreadable: the main loop reports it */
+    }
+  }
   // sha256 (12 hex) of each trigger script graded, so a changed script is a new finding in a PR.
   const triggerDigests = new Map<string, string>();
   // A1: the registry packages an agent would fetch, checked online after the scan (scanRepo).
   const packageRefs: PackageRef[] = [];
   for (const file of tree.files) {
     // The reader routed each path over the whole plan (K.4); a hand-built tree has no route.
-    let route = file.route !== undefined ? file.route : routeOf(file.path, skillDirs, appDirs);
+    let route = routeOfFile(file);
     // A11: a script a start-up trigger runs, outside the paths read by name.
     const triggered = triggerScripts.has(file.path);
     if (route === null && triggered) route = 'hook-script';
+    // A script only a plugin hook runs, outside the paths read by name: read like a hook
+    // script, named as the plugin's. A reader hands such a file over already routed as a hook
+    // script; one under `.claude/hooks/` is a project hook script by its own path.
+    const pluginOnly =
+      !triggered &&
+      pluginScripts.has(file.path) &&
+      (route === null || (route === 'hook-script' && !isHookScript(file.path)));
+    if (pluginOnly) route = 'hook-script';
     if (route === 'app-doc') {
       if (!namedBy(file.path)) continue; // the app's own doc: not graded, not inspected
       route = 'instruction';
@@ -360,8 +389,17 @@ export function scanTree(tree: RepoTree): ScanResult {
           }
           break;
         case 'hook-script':
-          findings.push(...analyzeScript(file.path, content, 'CI-1.hook-script'));
+          if (pluginOnly)
+            findings.push(
+              ...analyzeScript(file.path, content, 'CI-1.plugin-hook-script').map(asPluginFinding)
+            );
+          else findings.push(...analyzeScript(file.path, content, 'CI-1.hook-script'));
           addRefs(textPackageRefs(file.path, content, 'hook-script', alertsOnly));
+          break;
+        case 'plugin-hooks':
+          findings.push(...analyzePluginHooks(file.path, content, listing));
+          for (const c of pluginHookCommands(content))
+            addRefs(triggerPackageRefs('claude-hook', file.path, c.command, undefined, alertsOnly));
           break;
         case 'skill-script':
           findings.push(...analyzeScript(file.path, content, 'CI-6.skill-script'));
@@ -385,8 +423,10 @@ export function scanTree(tree: RepoTree): ScanResult {
           addRefs(textPackageRefs(file.path, content, 'doc', alertsOnly));
           break;
       }
-      // A11: a trigger script read under any route (a skill's script too) was graded.
-      if (triggered) triggerDigests.set(file.path, digest12(content));
+      // A11: a trigger script read under any route (a skill's script too) was graded. The same
+      // holds for a script a plugin hook runs.
+      if (triggered || pluginScripts.has(file.path))
+        triggerDigests.set(file.path, digest12(content));
       // A11 (founder, 2026-11-23): a script a committed hook or folder-open task runs that fetches
       // and runs remote code counts at medium: the same line written in the hook command itself
       // already does (CI-1.hook-remote-code, capped at medium by S1). Outside test trees only.
@@ -416,7 +456,11 @@ export function scanTree(tree: RepoTree): ScanResult {
     // A11: a hook whose script was read and graded is not "not graded".
     for (let i = findings.length - 1; i >= 0; i--) {
       const f = findings[i];
-      if (f.rule === 'CI-1.hook-script-unscanned' && triggerDigests.has(f.locator ?? ''))
+      if (
+        (f.rule === 'CI-1.hook-script-unscanned' ||
+          f.rule === 'CI-1.plugin-hook-script-unscanned') &&
+        triggerDigests.has(f.locator ?? '')
+      )
         findings.splice(i, 1);
     }
     // A worm finding already says what the hook's script is; the "not graded" review item for

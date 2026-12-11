@@ -16,6 +16,7 @@ import { TarReader, TarError } from './tar';
 import type { RepoTree, RepoFile, UnfollowedLink } from './types';
 import { routeOf, type Route, ISSUE_FORM_RE } from './route';
 import { isStartupScript, triggerScriptsOf } from './startup';
+import { isPluginHooksFile, pluginHookScriptsOf, pluginRootsOf } from './plugin-hooks';
 import {
   isInstructionFile,
   isSkillSupportFile,
@@ -108,12 +109,18 @@ export function selectSurface(paths: string[]): string[] {
     isSupport(p) || isHookScript(p) || isSkillScript(p, skillDirs) || isStartupScript(p);
   // An app's other docs come last of all (§N): they are graded only if its SKILL.md names them,
   // so under a cap they must never displace a file that is always graded.
-  const rank = (p: string) => (isAppDoc(p, skillDirs, appDirs) ? 2 : Number(isLate(p)));
+  // A plugin's hook file, only beside its manifest: other tools use the same file name. What it
+  // yields is listed, never counted, so under a cap it goes last with the app docs and never
+  // displaces a file that is always graded.
+  const pluginRoots = pluginRootsOf(paths);
+  const rank = (p: string) =>
+    isAppDoc(p, skillDirs, appDirs) || isPluginHooksFile(p, pluginRoots) ? 2 : Number(isLate(p));
   return paths
     .filter(
       (p) =>
         isInstructionFile(p, skillDirs, appDirs) ||
         CONFIG_FILE_RE.test(p) ||
+        isPluginHooksFile(p, pluginRoots) ||
         isHookScript(p) ||
         isSkillScript(p, skillDirs) ||
         isStartupScript(p) ||
@@ -714,6 +721,7 @@ function planReads(
   const planned = planSurface(v.paths, notes, !!opts.truncated);
   const skillDirs = skillDirsOf(planned);
   const appDirs = appSkillDirsOf(v.paths, skillDirs);
+  const pluginRoots = pluginRootsOf(v.paths);
   const resolved: (PlannedRead & { key: string })[] = [];
   const dangling: string[] = [];
   const needs = new Set<string>();
@@ -733,7 +741,7 @@ function planReads(
       continue; // 'budget' is noted once, below
     }
     if (r.kind !== 'file') continue; // a directory or a submodule named like a surface file
-    const route = routeOf(rel, skillDirs, appDirs);
+    const route = routeOf(rel, skillDirs, appDirs, pluginRoots);
     resolved.push({ rel, real: r.real, route, key: `${r.real}\0${route}` });
   }
   const own = new Set(resolved.filter((x) => x.rel === x.real).map((x) => x.key));
@@ -808,6 +816,9 @@ const RAW_LIMIT = 2 * MAX_FILE_BYTES;
 /** A11: how many scripts named by start-up triggers one scan reads beyond the planned surface.
  *  Real repositories name one or two. */
 export const MAX_TRIGGER_SCRIPTS = 25;
+/** How many scripts named by plugin hooks one scan reads. A catalog ships many plugins: the
+ *  largest of 48 repositories with plugin hooks named 30 (2026-12-11). */
+export const MAX_PLUGIN_HOOK_SCRIPTS = 60;
 
 /** A11: the scripts that committed start-up triggers (Claude Code hooks, VS Code folder-open
  *  tasks) run, that the plan did not read. Only the trigger's text names them, so they are
@@ -819,24 +830,37 @@ function triggerScriptReads(
   notes: string[]
 ): string[] {
   const have = new Set(files.map((f) => f.path));
-  const want = new Set<string>();
+  // Project triggers first: under the cap a plugin's scripts never displace the scripts that
+  // run for everyone who opens the repository.
+  const project = new Set<string>();
+  const plugins = new Set<string>();
   for (const f of files) {
-    if (f.route !== 'agent-config' && f.route !== 'vscode-tasks') continue;
+    const plugin = f.route === 'plugin-hooks';
+    if (f.route !== 'agent-config' && f.route !== 'vscode-tasks' && !plugin) continue;
     let text: string;
     try {
       text = f.content;
     } catch {
       continue; // unreadable: scanTree reports it
     }
-    for (const p of triggerScriptsOf(f.path, text))
-      if (!have.has(p) && !isUnwalked(p) && isFile(p)) want.add(p);
+    // A plugin's hook commands name their scripts through the plugin root (node9Firewall#481).
+    const named = plugin ? pluginHookScriptsOf(f.path, text) : triggerScriptsOf(f.path, text);
+    for (const p of named)
+      if (!have.has(p) && !isUnwalked(p) && isFile(p)) (plugin ? plugins : project).add(p);
   }
-  const list = [...want];
-  if (list.length > MAX_TRIGGER_SCRIPTS)
+  const own = [...project];
+  if (own.length > MAX_TRIGGER_SCRIPTS)
     notes.push(
-      `${list.length} scripts are run by start-up hooks or tasks; read the first ${MAX_TRIGGER_SCRIPTS}: results ${INCOMPLETE}.`
+      `${own.length} scripts are run by start-up hooks or tasks; read the first ${MAX_TRIGGER_SCRIPTS}: results ${INCOMPLETE}.`
     );
-  return list.slice(0, MAX_TRIGGER_SCRIPTS);
+  // A plugin's scripts have their own allowance and never make the scan incomplete: what is
+  // found in a plugin is listed, not counted, and each script left unread is listed as not read.
+  const shipped = [...plugins].filter((p) => !project.has(p));
+  if (shipped.length > MAX_PLUGIN_HOOK_SCRIPTS)
+    notes.push(
+      `${shipped.length} scripts are run by plugin hooks; read the first ${MAX_PLUGIN_HOOK_SCRIPTS}, the rest are listed as not read.`
+    );
+  return [...own.slice(0, MAX_TRIGGER_SCRIPTS), ...shipped.slice(0, MAX_PLUGIN_HOOK_SCRIPTS)];
 }
 
 // ── local working tree ───────────────────────────────────────────────────────

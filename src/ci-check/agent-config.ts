@@ -311,7 +311,7 @@ export function gradeBroadGrant(
 
 /** Split a hook command the way a shell would, well enough to find a path: on whitespace,
  *  keeping quoted spans whole and dropping their quotes. */
-function shellTokens(cmd: string): string[] {
+export function shellTokens(cmd: string): string[] {
   const out: string[] = [];
   let cur = '';
   let q: string | null = null;
@@ -555,6 +555,27 @@ function settingsKeyFindings(
   return findings;
 }
 
+/** What makes a command Claude Code runs by itself remote code, or null when it is neither a
+ *  fetch-and-run nor an `npx` call. One definition for hooks, command-valued settings and plugin
+ *  hooks. */
+export interface RemoteCode {
+  /** An interpreter one-liner that fetches and evaluates (`node -e "https.get(...eval)"`). */
+  inline: boolean;
+  /** `curl|wget … | sh`, a bare fetch tool, or the inline form: remote code that cannot be pinned. */
+  remoteExec: boolean;
+  /** `@latest`, or an `npx` call with no version. */
+  unpinned: boolean;
+}
+export function remoteCodeOf(cmd: string): RemoteCode | null {
+  const inline = !!findInlineFetchRun(cmd);
+  const remoteExec =
+    /\|\s*(sh|bash|zsh)\b/.test(cmd) || commandWord(cmd, 'curl|wget|iwr|irm') || inline;
+  const isNpx = commandWord(cmd, 'npx');
+  if (!remoteExec && !isNpx) return null;
+  const unpinned = /@latest\b/.test(cmd) || (isNpx && !/@\d/.test(cmd));
+  return { inline, remoteExec, unpinned };
+}
+
 export function analyzeAgentConfig(path: string, content: string, tree?: TreeListing): CiFinding[] {
   const findings: CiFinding[] = [];
   if (LOCAL_SETTINGS_RE.test(path)) findings.push(localSettingsCommitted(path));
@@ -580,12 +601,9 @@ export function analyzeAgentConfig(path: string, content: string, tree?: TreeLis
     // pinned; an npx invocation is remote but pinnable.
     // A11: an interpreter one-liner that fetches and evaluates (`node -e "https.get(...eval)"`)
     // is the same thing without a fetch word.
-    const inline = findInlineFetchRun(cmd);
-    const remoteExec =
-      /\|\s*(sh|bash|zsh)\b/.test(cmd) || commandWord(cmd, 'curl|wget|iwr|irm') || !!inline;
-    const isNpx = commandWord(cmd, 'npx');
-    if (!remoteExec && !isNpx) continue;
-    const unpinned = /@latest\b/.test(cmd) || (isNpx && !/@\d/.test(cmd));
+    const rc = remoteCodeOf(cmd);
+    if (!rc) continue;
+    const { inline, remoteExec, unpinned } = rc;
     // 1d: unpinnable remote-exec (curl|bash) and an unpinned npx are the worse form; a PINNED
     // npx is a standing supply-chain dependency. Both top out at medium (fw#481 S1, 2026-11-18):
     // only someone with merge rights can change a committed hook, and no outsider can start it.

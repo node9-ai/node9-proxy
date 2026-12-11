@@ -142,6 +142,8 @@ const SCAN_REPO_RULE_OWASP: readonly (readonly [prefix: string, risk: AsiId])[] 
   // Settings keys beyond hooks and allow rules: a command-valued setting runs by itself;
   // servers approved by the repository are its supply chain; a model endpoint on another
   // host receives the login token; the last two widen what the agent may do.
+  // The hook file of a plugin the repository ships, and the scripts its commands run.
+  ['CI-1.plugin-hook', 'ASI05'],
   ['CI-1.settings-command', 'ASI05'],
   ['CI-1.project-mcp-auto-approved', 'ASI04'],
   ['CI-1.model-endpoint-redirect', 'ASI03'],
