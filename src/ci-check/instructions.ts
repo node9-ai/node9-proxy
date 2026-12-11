@@ -289,6 +289,67 @@ export function namedDocs(dir: string, skillMd: string): Set<string> {
   return out;
 }
 
+/** The folder a SKILL.md path is the entry file of ('' at the repository root), or null when
+ *  the path is not a SKILL.md. */
+export function skillMdDir(p: string): string | null {
+  const m = /^(?:(.+)\/)?[Ss][Kk][Ii][Ll][Ll]\.md$/.exec(p);
+  return m ? (m[1] ?? '') : null;
+}
+
+/** The deepest skill folder above `p` among `dirs` ('' is a skill at the repository root), or
+ *  null. `p` itself is never its own folder. */
+export function skillDirAbove(p: string, dirs: { has(dir: string): boolean }): string | null {
+  for (let d = p.lastIndexOf('/'); d > 0; d = p.lastIndexOf('/', d - 1)) {
+    const dir = p.slice(0, d);
+    if (dirs.has(dir)) return dir;
+  }
+  return dirs.has('') ? '' : null;
+}
+
+/** A bound on the paths taken from one SKILL.md, for memory only. It counts candidate paths,
+ *  not files that exist, so it must stay far above any real skill (the largest of 23,610
+ *  distinct skills names 18): a low bound would let forty made-up paths at the top of a SKILL.md
+ *  push the one real script out of the list. The readers cap what they actually read. */
+const MAX_NAMED_SCRIPT_PATHS = 5000;
+// A skill folder variable in front of a path: `${CLAUDE_SKILL_DIR}/`, `$SKILL_DIR/`, `{baseDir}/`.
+const SKILL_VAR_PREFIX_RE =
+  /^(?:\$\{[A-Za-z_][A-Za-z0-9_]{0,60}(?::-[^}]{0,80})?\}|\$[A-Za-z_][A-Za-z0-9_]{0,60}|\{[A-Za-z_][A-Za-z0-9_]{0,60}\})\//;
+
+/** The scripts a SKILL.md in `dir` names by path, resolved against `dir` and staying inside it:
+ *  a relative path (`tools/run.sh`, `./lib/x.py`, `/tools/run.sh` from the skill root), the same
+ *  behind a skill folder variable, or an install or repository path that ends in this skill's
+ *  folder (`~/.claude/skills/<name>/tools/run.sh`). A bare file name resolves beside the
+ *  SKILL.md only: it never reaches into a subfolder. `dir` is '' for a skill at the repository
+ *  root. A tokenizer like namedDocs, linear by construction; never reads the filesystem, so a
+ *  path that names no committed file simply matches nothing. */
+export function namedScripts(dir: string, skillMd: string): Set<string> {
+  const out = new Set<string>();
+  const base = dir ? dir.split('/') : [];
+  const name = base.length ? base[base.length - 1] : '';
+  const marker = name ? `skills/${name}/` : null;
+  for (const raw of skillMd.split(/[\s()[\]<>`'"]+/)) {
+    if (out.size >= MAX_NAMED_SCRIPT_PATHS) break;
+    let token = raw.replace(/[#?].*$/, '').replace(/[.,;:!]+$/, '');
+    if (token.length > 400 || !SCRIPT_EXT_RE.test(token) || token.includes('://')) continue;
+    const at = marker ? token.lastIndexOf(marker) : -1;
+    if (at >= 0) token = token.slice(at + marker!.length);
+    else token = token.replace(SKILL_VAR_PREFIX_RE, '').replace(/^\.\//, '').replace(/^\//, '');
+    // Still absolute, a home path, another variable or a glob: not one file of this skill.
+    if (!token || /^[/~]/.test(token) || /[$`{}*\\]/.test(token)) continue;
+    const parts = [...base];
+    let inside = true;
+    for (const c of token.split('/')) {
+      if (c === '' || c === '.') continue;
+      if (c === '..') {
+        if (parts.length <= base.length) inside = false;
+        parts.pop();
+      } else parts.push(c);
+    }
+    if (inside && parts.length > base.length) out.add(parts.join('/'));
+  }
+  return out;
+}
+
 /** Files an agent will RUN rather than read. Surface by path, like workflows: a hook script
  *  is anything runnable under `.claude/hooks/` at any depth, a skill script is a runnable
  *  file inside a skill directory. Graded by analyzeScript in scripts.ts. */

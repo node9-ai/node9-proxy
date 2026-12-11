@@ -25,6 +25,10 @@ import {
   isHookScript,
   isSkillScript,
   isAppDoc,
+  namedScripts,
+  SCRIPT_EXT_RE,
+  skillDirAbove,
+  skillMdDir,
 } from './instructions';
 import { readGitRemotes } from '../utils/git-remotes';
 import { agentJobEnvironmentNames } from './workflows';
@@ -819,6 +823,10 @@ export const MAX_TRIGGER_SCRIPTS = 25;
 /** How many scripts named by plugin hooks one scan reads. A catalog ships many plugins: the
  *  largest of 48 repositories with plugin hooks named 30 (2026-12-11). */
 export const MAX_PLUGIN_HOOK_SCRIPTS = 60;
+/** How many scripts named by SKILL.md files one scan reads beyond the planned surface. Of 864
+ *  repositories with skills, 70 name at least one and two name more than this (156 and 115,
+ *  catalogs that carry each skill in several folders; 2026-12-11). */
+export const MAX_NAMED_SKILL_SCRIPTS = 100;
 
 /** A11: the scripts that committed start-up triggers (Claude Code hooks, VS Code folder-open
  *  tasks) run, that the plan did not read. Only the trigger's text names them, so they are
@@ -827,7 +835,10 @@ export const MAX_PLUGIN_HOOK_SCRIPTS = 60;
 function triggerScriptReads(
   files: RepoFile[],
   isFile: (p: string) => boolean,
-  notes: string[]
+  notes: string[],
+  /** Every path the reader listed, so a SKILL.md is read again only where its folder holds a
+   *  script the plan did not take. */
+  listed: Iterable<string> = []
 ): string[] {
   const have = new Set(files.map((f) => f.path));
   // Project triggers first: under the cap a plugin's scripts never displace the scripts that
@@ -860,7 +871,54 @@ function triggerScriptReads(
     notes.push(
       `${shipped.length} scripts are run by plugin hooks; read the first ${MAX_PLUGIN_HOOK_SCRIPTS}, the rest are listed as not read.`
     );
-  return [...own.slice(0, MAX_TRIGGER_SCRIPTS), ...shipped.slice(0, MAX_PLUGIN_HOOK_SCRIPTS)];
+  // node9Firewall#481: scripts a SKILL.md names by path outside the folders read by name. Their
+  // own allowance, and never INCOMPLETE: a skill's scripts are listed, not counted.
+  const taken = new Set([...own, ...shipped]);
+  const named = namedSkillScriptReads(files, isFile, have, listed).filter((p) => !taken.has(p));
+  if (named.length > MAX_NAMED_SKILL_SCRIPTS)
+    notes.push(
+      `${named.length} scripts are named by a SKILL.md outside its scripts folder; read the first ${MAX_NAMED_SKILL_SCRIPTS}.`
+    );
+  return [
+    ...own.slice(0, MAX_TRIGGER_SCRIPTS),
+    ...shipped.slice(0, MAX_PLUGIN_HOOK_SCRIPTS),
+    ...named.slice(0, MAX_NAMED_SKILL_SCRIPTS),
+  ];
+}
+
+/** The scripts SKILL.md files name by path that the plan did not read. A SKILL.md is read only
+ *  when its folder holds such a script, and a script belongs to the deepest skill above it. */
+function namedSkillScriptReads(
+  files: RepoFile[],
+  isFile: (p: string) => boolean,
+  have: ReadonlySet<string>,
+  listed: Iterable<string>
+): string[] {
+  const skills = new Map<string, RepoFile>();
+  for (const f of files) {
+    const dir = f.route === 'instruction' ? skillMdDir(f.path) : null;
+    if (dir !== null) skills.set(dir, f);
+  }
+  if (!skills.size) return [];
+  const wanted = new Set<string>();
+  for (const p of listed) {
+    if (!SCRIPT_EXT_RE.test(p) || have.has(p) || isUnwalked(p)) continue;
+    const dir = skillDirAbove(p, skills);
+    if (dir !== null) wanted.add(dir);
+  }
+  const out: string[] = [];
+  for (const dir of wanted) {
+    let text: string;
+    try {
+      text = skills.get(dir)!.content;
+    } catch {
+      continue; // unreadable: scanTree reports it
+    }
+    for (const p of namedScripts(dir, text))
+      if (!have.has(p) && !isUnwalked(p) && isFile(p) && skillDirAbove(p, skills) === dir)
+        out.push(p);
+  }
+  return out;
 }
 
 // ── local working tree ───────────────────────────────────────────────────────
@@ -1017,7 +1075,12 @@ export function readLocalTree(dir: string): RepoTree {
       },
     });
   }
-  for (const rel of triggerScriptReads(files, (p) => walked.kinds.get(p) === 'file', notes)) {
+  for (const rel of triggerScriptReads(
+    files,
+    (p) => walked.kinds.get(p) === 'file',
+    notes,
+    walked.kinds.keys()
+  )) {
     const abs = path.join(root, rel);
     let size = 0;
     try {
@@ -1188,13 +1251,16 @@ export function readGitRefTree(dir: string, ref: string): RepoTree | null {
       files.push({ path: rel, content, route });
     }
     // A11: the scripts start-up triggers run, wherever they are committed.
-    const extra = triggerScriptReads(files, (p) => entries.get(p)?.kind === 'file', notes).filter(
-      (rel) => {
-        if (entries.get(rel)!.size <= RAW_LIMIT) return true;
-        notes.push(tooLargeNote(rel));
-        return false;
-      }
-    );
+    const extra = triggerScriptReads(
+      files,
+      (p) => entries.get(p)?.kind === 'file',
+      notes,
+      entries.keys()
+    ).filter((rel) => {
+      if (entries.get(rel)!.size <= RAW_LIMIT) return true;
+      notes.push(tooLargeNote(rel));
+      return false;
+    });
     const extraBytes = catFileBatch(root, [...new Set(extra.map((r) => entries.get(r)!.sha))]);
     for (const rel of extra) {
       const raw = extraBytes.get(entries.get(rel)!.sha);
@@ -1682,7 +1748,12 @@ export async function fetchGitHubTree(
     const files = fetched.filter((f): f is RepoFile => !!f);
     // A11: the scripts start-up triggers run, wherever they are committed. Same session, same
     // budget, same hash check as every other read.
-    const extra = triggerScriptReads(files, (p) => kinds.get(p) === 'file', notes).filter((rel) => {
+    const extra = triggerScriptReads(
+      files,
+      (p) => kinds.get(p) === 'file',
+      notes,
+      kinds.keys()
+    ).filter((rel) => {
       if ((entries.get(rel)!.size ?? 0) <= RAW_LIMIT) return true;
       notes.push(tooLargeNote(rel));
       return false;

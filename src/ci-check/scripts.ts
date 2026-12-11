@@ -25,9 +25,11 @@ import { safeText } from './suppress';
 import { findDownloadRun, findInlineFetchRun, findFileFetchEval } from './fetch-exec';
 
 /** A script larger than this is not read. It is REPORTED as unread — the third state — never
- *  silently skipped. 64 KiB covers every hook and skill script measured (the largest, a
- *  pre-commit guard hook, is 32 KiB). */
-export const MAX_SCRIPT_BYTES = 64 * 1024;
+ *  silently skipped. 64 KiB, the first limit, left 70 of 4,557 skill scripts and 6 plugin hook
+ *  scripts unread (2026-12-11); 256 KiB leaves 4. The rules are linear per logical line, and so
+ *  is joining the lines (see logicalLines): the slowest of eight hostile shapes takes about
+ *  70 ms at this size. */
+export const MAX_SCRIPT_BYTES = 256 * 1024;
 
 // The other fetch-and-run spellings a shell allows, beyond `curl … | sh`.
 const PROCESS_SUBST_RE = /\b(bash|sh|zsh)\s+<\(\s*(curl|wget)\b/;
@@ -97,7 +99,7 @@ const HEREDOC_OPEN_RE = /<<-?\s*["']?([A-Za-z_][A-Za-z0-9_]*)["']?/;
 
 /** Join backslash-continued lines so a pipeline split across lines is graded as one
  *  command, report the FIRST physical line number of each, and mark heredoc bodies. */
-function logicalLines(content: string): LogicalLine[] {
+export function logicalLines(content: string): LogicalLine[] {
   const out: LogicalLine[] = [];
   const raw = content.split(/\r?\n/);
   let heredocTag: string | null = null;
@@ -110,8 +112,16 @@ function logicalLines(content: string): LogicalLine[] {
       if (done) heredocTag = null;
       continue;
     }
-    while (/\\$/.test(text) && i + 1 < raw.length) {
-      text = text.slice(0, -1) + ' ' + raw[++i];
+    // Joined once: appending line by line copied the growing text for every continued line, so
+    // a script made of continuation lines cost the square of its size (11 s at 1 MiB).
+    if (text.endsWith('\\') && i + 1 < raw.length) {
+      const parts: string[] = [];
+      while (text.endsWith('\\') && i + 1 < raw.length) {
+        parts.push(text.slice(0, -1));
+        text = raw[++i];
+      }
+      parts.push(text);
+      text = parts.join(' ');
     }
     out.push({ text, line: start, next: i + 1, emitted: false });
     const h = HEREDOC_OPEN_RE.exec(text);

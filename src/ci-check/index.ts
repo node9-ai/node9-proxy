@@ -36,7 +36,11 @@ import {
   isHookScript,
   isSkillFile,
   namedDocs,
+  namedScripts,
+  SCRIPT_EXT_RE,
+  skillDirAbove,
   skillDirsOf,
+  skillMdDir,
 } from './instructions';
 import { routeOf } from './route';
 import {
@@ -205,6 +209,13 @@ export function scanTree(tree: RepoTree): ScanResult {
   const pluginRoots = pluginRootsOf(tree.paths ?? tree.files.map((f) => f.path));
   const routeOfFile = (file: (typeof tree.files)[number]) =>
     file.route !== undefined ? file.route : routeOf(file.path, skillDirs, appDirs, pluginRoots);
+  // A file no check reads by its own path. A reader hands a script it fetched because something
+  // names it over already routed as a hook script; one under `.claude/hooks/` is a hook script
+  // by its own path and is not loose.
+  const isLooseScript = (file: (typeof tree.files)[number]): boolean => {
+    const r = routeOfFile(file);
+    return r === null || (r === 'hook-script' && !isHookScript(file.path));
+  };
   // T.3: the package names the repository publishes (its own MCP server is not third-party).
   const manifests: { path: string; content: string }[] = [];
   for (const file of tree.files) {
@@ -294,6 +305,33 @@ export function scanTree(tree: RepoTree): ScanResult {
       /* unreadable: the main loop reports it */
     }
   }
+  // node9Firewall#481: scripts a SKILL.md names by path outside the folders read by name
+  // (`tools/run.sh`, `lib/x.py`). A script belongs to the deepest skill above it, and a SKILL.md
+  // is read here only when such a script is in the tree.
+  const namedSkillScripts = new Set<string>();
+  {
+    const skillMds = new Map<string, (typeof tree.files)[number]>();
+    for (const file of tree.files) {
+      const dir = skillMdDir(file.path);
+      if (dir !== null) skillMds.set(dir, file);
+    }
+    const byDir = new Map<string, string[]>();
+    for (const file of tree.files) {
+      if (!SCRIPT_EXT_RE.test(file.path) || !isLooseScript(file)) continue;
+      const dir = skillDirAbove(file.path, skillMds);
+      if (dir === null) continue;
+      if (!byDir.has(dir)) byDir.set(dir, []);
+      byDir.get(dir)!.push(file.path);
+    }
+    for (const [dir, scripts] of byDir) {
+      try {
+        const named = namedScripts(dir, skillMds.get(dir)!.content);
+        for (const p of scripts) if (named.has(p)) namedSkillScripts.add(p);
+      } catch {
+        /* unreadable: the main loop reports the SKILL.md */
+      }
+    }
+  }
   // sha256 (12 hex) of each trigger script graded, so a changed script is a new finding in a PR.
   const triggerDigests = new Map<string, string>();
   // A1: the registry packages an agent would fetch, checked online after the scan (scanRepo).
@@ -305,13 +343,13 @@ export function scanTree(tree: RepoTree): ScanResult {
     const triggered = triggerScripts.has(file.path);
     if (route === null && triggered) route = 'hook-script';
     // A script only a plugin hook runs, outside the paths read by name: read like a hook
-    // script, named as the plugin's. A reader hands such a file over already routed as a hook
-    // script; one under `.claude/hooks/` is a project hook script by its own path.
-    const pluginOnly =
-      !triggered &&
-      pluginScripts.has(file.path) &&
-      (route === null || (route === 'hook-script' && !isHookScript(file.path)));
+    // script, named as the plugin's. Else one a SKILL.md names: a skill's script. A script a
+    // project trigger runs is neither: it keeps the project rules.
+    const loose = isLooseScript(file);
+    const pluginOnly = !triggered && loose && pluginScripts.has(file.path);
+    const skillNamed = !triggered && !pluginOnly && loose && namedSkillScripts.has(file.path);
     if (pluginOnly) route = 'hook-script';
+    else if (skillNamed) route = 'skill-script';
     if (route === 'app-doc') {
       if (!namedBy(file.path)) continue; // the app's own doc: not graded, not inspected
       route = 'instruction';
