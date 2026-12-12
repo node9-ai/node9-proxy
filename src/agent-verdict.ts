@@ -69,6 +69,26 @@ export function agentVerdict(row: AgentWiringRow, home: string): AgentVerdict {
   return { anyHookWired, protection: 'not-protected', reason: 'not-set-up' };
 }
 
+/**
+ * An installed agent that node9 is not on and that has nothing for node9 to
+ * check: today only Claude Desktop with no MCP server. Not a gap, so no screen
+ * calls it "not wired" or names `agents add` for it.
+ */
+export function hasNothingToCheck(row: AgentWiringRow, home: string): boolean {
+  return (
+    row.installed && !row.isProtected && agentVerdict(row, home).protection === 'nothing-to-check'
+  );
+}
+
+/**
+ * The agents a screen tells the user to add node9 to: installed, node9 not on
+ * them, and something there to check. One rule for `agents list`, the line
+ * under `node9` help and the `node9_status` tool.
+ */
+export function isUnwired(row: AgentWiringRow, home: string): boolean {
+  return row.installed && !row.isProtected && !hasNothingToCheck(row, home);
+}
+
 /** How many MCP servers a JSON config names (`mcpServers`); 0 when the file
  *  is absent, null when it cannot be read or parsed (then nothing is assumed). */
 function mcpServerCount(file: string): number | null {

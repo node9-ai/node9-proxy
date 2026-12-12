@@ -87,6 +87,7 @@ describe('T.7 — the head reached through a step output, and a YAML agent runne
       (x) => x.rule === 'CI-2.fork-code-on-trust'
     );
     expect(f?.signals.join(' ')).toMatch(/\.github\/reviewer\.yaml/);
-    expect(f?.signals.join(' ')).toMatch(/tools/);
+    expect(f?.signals.join(' ')).toMatch(/the MCP servers it starts/);
+    expect(f?.signals.join(' ')).not.toMatch(/tools approved in advance/);
   });
 });

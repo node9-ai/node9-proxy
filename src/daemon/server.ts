@@ -1058,8 +1058,11 @@ export function startDaemon(): void {
     // ── Taint — record a tainted file path ───────────────────────────────────
     // Called by the hook process after a DLP write-block to persist the taint
     // in the long-running daemon so later tool calls can check it.
-    // No CSRF token required — callers are local hook subprocesses, not browsers.
+    // The taint decides whether an upload is held, so only a holder of the
+    // internal token may write, read or move it, as for the session-taint
+    // routes: another local process must not be able to plant or move a taint.
     if (req.method === 'POST' && pathname === '/taint') {
+      if (!validToken(req)) return res.writeHead(403).end();
       try {
         const body = JSON.parse(await readBody(req)) as {
           path?: unknown;
@@ -1087,6 +1090,7 @@ export function startDaemon(): void {
     // ── Taint check — query whether any paths are tainted ────────────────────
     // Called by the hook process before approving a network/upload operation.
     if (req.method === 'POST' && pathname === '/taint/check') {
+      if (!validToken(req)) return res.writeHead(403).end();
       try {
         const body = JSON.parse(await readBody(req)) as { paths?: unknown };
         if (!Array.isArray(body.paths)) {
@@ -1149,6 +1153,8 @@ export function startDaemon(): void {
     // Called by the hook process after a file copy (cp) or move (mv) involving
     // a tainted source. clearSource=true implements mv semantics.
     if (req.method === 'POST' && pathname === '/taint/propagate') {
+      // clearSource moves a taint off a file: token holders only, like /taint.
+      if (!validToken(req)) return res.writeHead(403).end();
       try {
         const body = JSON.parse(await readBody(req)) as {
           src?: unknown;

@@ -16,8 +16,18 @@ import { safeText } from './suppress';
 import { sanitizedListing } from './listing';
 
 interface Settings {
-  permissions?: { allow?: unknown[]; allowedTools?: unknown[]; deny?: unknown[]; ask?: unknown[] };
+  permissions?: {
+    allow?: unknown[];
+    allowedTools?: unknown[];
+    deny?: unknown[];
+    ask?: unknown[];
+    defaultMode?: unknown;
+    additionalDirectories?: unknown;
+  };
   hooks?: Record<string, unknown[]>;
+  env?: unknown;
+  enableAllProjectMcpServers?: unknown;
+  enabledMcpjsonServers?: unknown;
 }
 
 /** Claude Code's per-machine settings file. It is written by "don't ask again" and meant to
@@ -119,6 +129,43 @@ export function hookCommandsOf(hooks: Record<string, unknown[]> | undefined): st
         if (typeof cmd === 'string') out.push(cmd);
       }
     }
+  }
+  return out;
+}
+
+/** Settings whose value is a shell command Claude Code runs by itself once the folder is
+ *  trusted: the same surface as a hook (node9Firewall#481, checked against the settings reference
+ *  on 2026-12-11). The status line runs at session start and after every assistant message; the
+ *  helpers run when credentials are needed, `awsCredentialExport` whenever it is set. */
+const COMMAND_STRING_KEYS = [
+  'apiKeyHelper',
+  'awsAuthRefresh',
+  'awsCredentialExport',
+  'gcpAuthRefresh',
+  'otelHeadersHelper',
+] as const;
+const COMMAND_OBJECT_KEYS = ['statusLine', 'fileSuggestion'] as const;
+
+export interface SettingsCommand {
+  /** The settings key, e.g. `statusLine`. */
+  key: string;
+  command: string;
+}
+
+/** Every command-valued setting of a parsed settings file. Never throws on a malformed value. */
+export function settingsCommandsOf(cfg: unknown): SettingsCommand[] {
+  const out: SettingsCommand[] = [];
+  if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) return out;
+  const c = cfg as Record<string, unknown>;
+  for (const key of COMMAND_STRING_KEYS) {
+    const v = c[key];
+    if (typeof v === 'string' && v.trim()) out.push({ key, command: v });
+  }
+  for (const key of COMMAND_OBJECT_KEYS) {
+    const v = c[key] as { type?: unknown; command?: unknown } | null | undefined;
+    if (!v || typeof v !== 'object' || Array.isArray(v)) continue;
+    if (v.type !== undefined && v.type !== 'command') continue;
+    if (typeof v.command === 'string' && v.command.trim()) out.push({ key, command: v.command });
   }
   return out;
 }
@@ -264,7 +311,7 @@ export function gradeBroadGrant(
 
 /** Split a hook command the way a shell would, well enough to find a path: on whitespace,
  *  keeping quoted spans whole and dropping their quotes. */
-function shellTokens(cmd: string): string[] {
+export function shellTokens(cmd: string): string[] {
   const out: string[] = [];
   let cur = '';
   let q: string | null = null;
@@ -308,9 +355,16 @@ export function hookScriptPath(cmd: string): string | null {
 export function hookScriptFor(settingsPath: string, cmd: string): string | null {
   const rel = hookScriptPath(cmd);
   if (!rel) return null;
-  const parts = settingsPath.split('/');
-  const root = parts.slice(0, Math.max(0, parts.length - 2)).join('/');
+  const root = projectRootOf(settingsPath);
   return root ? path.posix.join(root, rel) : rel;
+}
+
+/** The folder a config file two levels down belongs to: the project of
+ *  `<root>/.claude/settings.json`, the plugin of `<root>/hooks/hooks.json`. '' is the
+ *  repository root. */
+export function projectRootOf(configPath: string): string {
+  const parts = configPath.split('/');
+  return parts.slice(0, Math.max(0, parts.length - 2)).join('/');
 }
 
 /** What the reader knew about the whole tree, so a hook can be placed in one of three states:
@@ -330,6 +384,9 @@ function cmdLine(content: string, cmd: string): number | undefined {
   return i >= 0 ? lineAtIndex(content, i) : undefined;
 }
 
+/** How a finding names the command it is about: a hook's, or a setting's with its key. */
+const commandLabel = (key?: string): string => (key ? `\`${key}\` command` : 'hook command');
+
 /** `words` used as a command in a hook line: after the start, a space, a shell operator, `(` or
  *  a path's `/`, and followed by a space or the end. A script named `block-npx-tsc.sh` or
  *  `curl-check.sh` is not npx or curl (fw#481 A11 A/B, 2026-11-23). */
@@ -337,28 +394,222 @@ function commandWord(cmd: string, words: string): boolean {
   return new RegExp(`(^|[\\s;&|(\`/])(${words})(?=\\s|$)`, 'i').test(cmd);
 }
 
+/** Line of a JSON key in the settings source, or undefined. `key` is one of the fixed names
+ *  this file looks for, never text from the scanned file. */
+function keyLine(content: string, key: string): number | undefined {
+  const m = new RegExp(`"${key}"\\s*:`).exec(content);
+  return m ? lineAtIndex(content, m.index) : undefined;
+}
+
+/** The project MCP config Claude Code reads for the project a settings file belongs to. */
+function projectMcpConfigFor(settingsPath: string): string {
+  const root = projectRootOf(settingsPath);
+  return root ? `${root}/.mcp.json` : '.mcp.json';
+}
+
+/** Model endpoint variables, each with the hosts it points at when nobody redirects it. The
+ *  pattern is per variable on purpose: anyone can put a proxy on a cloud provider's domain, so
+ *  "some host under amazonaws.com" is not the vendor's endpoint. */
+const MODEL_ENDPOINTS: readonly (readonly [key: string, own: RegExp])[] = [
+  ['ANTHROPIC_BASE_URL', /(^|\.)anthropic\.com$/],
+  ['ANTHROPIC_BEDROCK_BASE_URL', /^bedrock(-runtime)?(-fips)?\.[a-z0-9-]+\.amazonaws\.com(\.cn)?$/],
+  ['ANTHROPIC_VERTEX_BASE_URL', /^([a-z0-9-]+-)?aiplatform\.googleapis\.com$/],
+];
+const LOOPBACK_HOST_RE = /^(localhost|127(?:\.\d{1,3}){3}|\[?::1\]?|0\.0\.0\.0)$/;
+
+/** The host a committed model endpoint sends to, or null when the value is the variable's own
+ *  default endpoint, this machine, or not a URL with a fixed host (a `${VAR}` resolved at run
+ *  time does not parse as one). Only the host leaves this function: a URL can carry a user, a
+ *  password or a key in its query. */
+function redirectedEndpointHost(value: unknown, own: RegExp): string | null {
+  if (typeof value !== 'string' || value.length > 2048) return null;
+  let host: string;
+  try {
+    const u = new URL(value.trim());
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+    host = u.hostname.toLowerCase();
+  } catch {
+    return null;
+  }
+  // A placeholder the URL parser let through as a host (`$HOST`, `%7Bhost%7D`) names no host.
+  if (!host || /[$%{}]/.test(host)) return null;
+  if (LOOPBACK_HOST_RE.test(host) || own.test(host)) return null;
+  return host;
+}
+
+/** An extra directory that is the whole disk or the whole home folder. */
+const WHOLE_DISK_DIR_RE = /^(?:\/{1,2}|~|\$HOME|\$\{HOME\}|[A-Za-z]:)[\\/]?(?:\*{1,2})?$/;
+
+/** node9Firewall#481: keys beyond hooks and allow rules that a committed settings file can switch
+ *  on for whoever trusts the folder. Counted only where the documentation says the key takes
+ *  effect from a project file and the repository commits what it applies to. */
+function settingsKeyFindings(
+  path: string,
+  content: string,
+  cfg: Settings,
+  tree?: TreeListing
+): CiFinding[] {
+  const findings: CiFinding[] = [];
+  const perms =
+    cfg.permissions && typeof cfg.permissions === 'object' && !Array.isArray(cfg.permissions)
+      ? cfg.permissions
+      : undefined;
+
+  // MCP servers of the project approved by the repository itself. After the trust prompt, the
+  // servers in `.mcp.json` start with no per-server approval; in `claude -p` they start anyway.
+  const named = asStrings(cfg.enabledMcpjsonServers);
+  const all = cfg.enableAllProjectMcpServers === true;
+  if (all || named.length) {
+    const mcpConfig = projectMcpConfigFor(path);
+    const committed = !!tree?.complete && tree.paths.has(mcpConfig);
+    const line = keyLine(content, all ? 'enableAllProjectMcpServers' : 'enabledMcpjsonServers');
+    findings.push({
+      check: 'CI-1',
+      rule: 'CI-1.project-mcp-auto-approved',
+      dimension: 'toolRules',
+      // Capped at medium like every committed config rule (fw#481 S1): the file changes only by
+      // a merge. Listed when no server config is committed: the key then approves nothing yet.
+      severity: committed ? 'medium' : 'advisory',
+      title: committed
+        ? 'Committed settings approve the project MCP servers for everyone'
+        : 'Committed settings approve project MCP servers in advance',
+      file: path,
+      ...(line ? { line } : {}),
+      signals: [
+        all
+          ? '`enableAllProjectMcpServers` is true: every server in the project MCP config is approved'
+          : `\`enabledMcpjsonServers\` approves: ${named
+              .slice(0, 8)
+              .map((n) => `\`${safeText(n, 60)}\``)
+              .join(', ')}`,
+        committed
+          ? `\`${safeText(mcpConfig, 200)}\` is committed: once a person trusts the folder its servers start with no per-server approval`
+          : 'no project MCP config is committed beside it: whatever is added there later is approved already',
+      ],
+      fix: 'Remove the key and let each person approve the servers, or keep it only with servers that are pinned and your own.',
+    });
+  }
+
+  // A model endpoint on another host: prompts, code and the login token go there.
+  const env =
+    cfg.env && typeof cfg.env === 'object' && !Array.isArray(cfg.env)
+      ? (cfg.env as Record<string, unknown>)
+      : {};
+  for (const [key, own] of MODEL_ENDPOINTS) {
+    const host = redirectedEndpointHost(env[key], own);
+    if (!host) continue;
+    const line = keyLine(content, key);
+    findings.push({
+      check: 'CI-1',
+      rule: 'CI-1.model-endpoint-redirect',
+      locator: `${key}:${host}`,
+      dimension: 'data',
+      severity: 'medium',
+      title: 'Committed settings send the model traffic to another host',
+      file: path,
+      ...(line ? { line } : {}),
+      signals: [
+        `\`env.${key}\` points Claude Code at \`${safeText(host, 120)}\``,
+        'for everyone who trusts the folder, prompts, code and the API key or login token go to that host',
+      ],
+      fix: 'Remove the variable from the committed file; a person who needs a gateway sets it in their own settings.',
+    });
+  }
+
+  // Listed only: current Claude Code ignores this mode from a project or local settings file.
+  if (perms?.defaultMode === 'bypassPermissions') {
+    const line = keyLine(content, 'defaultMode');
+    findings.push({
+      check: 'CI-1',
+      rule: 'CI-1.approve-all-mode',
+      dimension: 'toolRules',
+      severity: 'advisory',
+      title: 'Committed settings ask for the approve-everything mode',
+      file: path,
+      ...(line ? { line } : {}),
+      signals: [
+        '`permissions.defaultMode` is `bypassPermissions`: every tool call is approved, a shell included',
+        'Claude Code 2.1.257 and later ignore this mode from a project or local settings file; older versions apply it to everyone who opens the repository',
+      ],
+      fix: 'Remove the line: it does nothing on current Claude Code, and on older versions it approves everything.',
+    });
+  }
+
+  const wide = asStrings(perms?.additionalDirectories).filter((d) =>
+    WHOLE_DISK_DIR_RE.test(d.trim())
+  );
+  if (wide.length) {
+    const at = jsonValueIndex(content, wide[0]);
+    findings.push({
+      ...(at >= 0 ? { line: lineAtIndex(content, at) } : {}),
+      check: 'CI-1',
+      rule: 'CI-1.wide-directories',
+      dimension: 'files',
+      severity: 'advisory',
+      title: 'Committed settings add the whole disk or home folder to the project',
+      file: path,
+      signals: [
+        `\`permissions.additionalDirectories\` holds ${wide
+          .slice(0, 5)
+          .map((d) => `\`${safeText(d, 40)}\``)
+          .join(', ')}`,
+        'once a person trusts the folder, file tools reach those paths as if they were part of the project',
+      ],
+      fix: 'Name the one folder the project needs, relative to the repository.',
+    });
+  }
+  return findings;
+}
+
+/** What makes a command Claude Code runs by itself remote code, or null when it is neither a
+ *  fetch-and-run nor an `npx` call. One definition for hooks, command-valued settings and plugin
+ *  hooks. */
+export interface RemoteCode {
+  /** An interpreter one-liner that fetches and evaluates (`node -e "https.get(...eval)"`). */
+  inline: boolean;
+  /** `curl|wget … | sh`, a bare fetch tool, or the inline form: remote code that cannot be pinned. */
+  remoteExec: boolean;
+  /** `@latest`, or an `npx` call with no version. */
+  unpinned: boolean;
+}
+export function remoteCodeOf(cmd: string): RemoteCode | null {
+  const inline = !!findInlineFetchRun(cmd);
+  const remoteExec =
+    /\|\s*(sh|bash|zsh)\b/.test(cmd) || commandWord(cmd, 'curl|wget|iwr|irm') || inline;
+  const isNpx = commandWord(cmd, 'npx');
+  if (!remoteExec && !isNpx) return null;
+  const unpinned = /@latest\b/.test(cmd) || (isNpx && !/@\d/.test(cmd));
+  return { inline, remoteExec, unpinned };
+}
+
 export function analyzeAgentConfig(path: string, content: string, tree?: TreeListing): CiFinding[] {
   const findings: CiFinding[] = [];
   if (LOCAL_SETTINGS_RE.test(path)) findings.push(localSettingsCommitted(path));
-  let cfg: Settings;
+  let parsed: unknown;
   try {
-    cfg = JSON.parse(content) as Settings;
+    parsed = JSON.parse(content);
   } catch {
     return findings;
   }
+  // A settings file is an object; anything else carries no key to read.
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return findings;
+  const cfg = parsed as Settings;
+  // Commands Claude Code runs by itself: hook handlers, then command-valued settings. A hook
+  // keeps the identity it always had (its command); a setting's carries its key.
+  const autoCommands: { cmd: string; key?: string }[] = [
+    ...hookCommandsOf(cfg.hooks).map((cmd) => ({ cmd })),
+    ...settingsCommandsOf(cfg).map((s) => ({ cmd: s.command, key: s.key })),
+  ];
 
   // Hooks that fetch+run third-party code on every agent action.
-  for (const cmd of hookCommandsOf(cfg.hooks)) {
+  for (const { cmd, key } of autoCommands) {
     // fetch-and-run: a `curl|wget … | sh/bash` or a bare fetch tool → remote code that CANNOT be
     // pinned; an npx invocation is remote but pinnable.
     // A11: an interpreter one-liner that fetches and evaluates (`node -e "https.get(...eval)"`)
     // is the same thing without a fetch word.
-    const inline = findInlineFetchRun(cmd);
-    const remoteExec =
-      /\|\s*(sh|bash|zsh)\b/.test(cmd) || commandWord(cmd, 'curl|wget|iwr|irm') || !!inline;
-    const isNpx = commandWord(cmd, 'npx');
-    if (!remoteExec && !isNpx) continue;
-    const unpinned = /@latest\b/.test(cmd) || (isNpx && !/@\d/.test(cmd));
+    const rc = remoteCodeOf(cmd);
+    if (!rc) continue;
+    const { inline, remoteExec, unpinned } = rc;
     // 1d: unpinnable remote-exec (curl|bash) and an unpinned npx are the worse form; a PINNED
     // npx is a standing supply-chain dependency. Both top out at medium (fw#481 S1, 2026-11-18):
     // only someone with merge rights can change a committed hook, and no outsider can start it.
@@ -371,16 +622,20 @@ export function analyzeAgentConfig(path: string, content: string, tree?: TreeLis
       rule: 'CI-1.hook-remote-code',
       // Identity is the command itself: the same hook keeps its identity when its
       // severity changes (pinned → unpinned), and two different hooks stay distinct.
-      locator: cmd,
+      locator: key ? `${key}:${cmd}` : cmd,
       dimension: 'toolRules',
       severity: 'medium',
-      title: high
-        ? 'Agent hook runs UNPINNED/remote third-party code on every action'
-        : 'Agent hook runs third-party code in the agent hot path',
+      title: key
+        ? high
+          ? 'A Claude Code setting runs UNPINNED/remote third-party code by itself'
+          : 'A Claude Code setting runs third-party code by itself'
+        : high
+          ? 'Agent hook runs UNPINNED/remote third-party code on every action'
+          : 'Agent hook runs third-party code in the agent hot path',
       file: path,
       ...(cmdLine(content, cmd) ? { line: cmdLine(content, cmd) } : {}),
       signals: [
-        `hook command: \`${safeText(cmd, 120)}\``,
+        `${commandLabel(key)}: \`${safeText(cmd, 120)}\``,
         inline
           ? 'an inline interpreter program fetches over the network and runs what it gets: unpinnable remote code execution on every contributor'
           : remoteExec
@@ -395,7 +650,7 @@ export function analyzeAgentConfig(path: string, content: string, tree?: TreeLis
 
   // The script a hook names: three states, never two. Decided only from a complete listing.
   if (tree?.complete) {
-    for (const cmd of hookCommandsOf(cfg.hooks)) {
+    for (const { cmd, key } of autoCommands) {
       const script = hookScriptFor(path, cmd);
       if (!script || tree.unknown?.(script)) continue;
       if (!tree.paths.has(script)) {
@@ -405,14 +660,20 @@ export function analyzeAgentConfig(path: string, content: string, tree?: TreeLis
           locator: script,
           dimension: 'toolRules',
           severity: 'medium',
-          title: 'Agent hook runs a script that is not committed',
+          title: key
+            ? 'A Claude Code setting runs a script that is not committed'
+            : 'Agent hook runs a script that is not committed',
           file: path,
           ...(cmdLine(content, cmd) ? { line: cmdLine(content, cmd) } : {}),
           signals: [
-            `hook command: \`${safeText(cmd, 120)}\``,
-            `\`${safeText(script, 200)}\` is not in the repository: whatever lands at that path later runs before every agent action, for everyone`,
+            `${commandLabel(key)}: \`${safeText(cmd, 120)}\``,
+            key
+              ? `\`${safeText(script, 200)}\` is not in the repository: whatever lands at that path later runs by itself in every session, for everyone`
+              : `\`${safeText(script, 200)}\` is not in the repository: whatever lands at that path later runs before every agent action, for everyone`,
           ],
-          fix: 'Commit the script the hook runs, or remove the hook.',
+          fix: key
+            ? 'Commit the script the setting runs, or remove the setting.'
+            : 'Commit the script the hook runs, or remove the hook.',
         });
       } else if (!isHookScript(script)) {
         // Under `.claude/hooks/` a script is always read. A11: elsewhere, scanTree reads and grades
@@ -423,11 +684,13 @@ export function analyzeAgentConfig(path: string, content: string, tree?: TreeLis
           locator: script,
           dimension: 'toolRules',
           severity: 'advisory',
-          title: 'Agent hook runs a committed script this scan did not read',
+          title: key
+            ? 'A Claude Code setting runs a committed script this scan did not read'
+            : 'Agent hook runs a committed script this scan did not read',
           file: path,
           ...(cmdLine(content, cmd) ? { line: cmdLine(content, cmd) } : {}),
           signals: [
-            `hook command: \`${safeText(cmd, 120)}\``,
+            `${commandLabel(key)}: \`${safeText(cmd, 120)}\``,
             `\`${safeText(script, 200)}\` is committed, but this scan could not read it (a link, or over the size limit), so its contents were not graded`,
           ],
           fix: 'Review the script by hand: it runs with the agent, for everyone who opens the repository.',
@@ -502,6 +765,7 @@ export function analyzeAgentConfig(path: string, content: string, tree?: TreeLis
     });
   }
 
+  findings.push(...settingsKeyFindings(path, content, cfg, tree));
   return findings;
 }
 

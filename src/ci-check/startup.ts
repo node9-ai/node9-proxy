@@ -13,7 +13,13 @@
 import crypto from 'crypto';
 import path from 'path';
 import type { CiFinding } from './types';
-import { hookScriptPath, hookScriptFor, hookCommandsOf, type TreeListing } from './agent-config';
+import {
+  hookScriptPath,
+  hookScriptFor,
+  hookCommandsOf,
+  settingsCommandsOf,
+  type TreeListing,
+} from './agent-config';
 import { lineAtIndex } from './lines';
 import { SCRIPT_EXT_RE } from './instructions';
 
@@ -213,6 +219,9 @@ export function vscodeTaskTriggers(file: string, content: string): Trigger[] {
 
 /** Hook commands in a committed Claude settings file. A11: the script path is read from the
  *  folder that holds the `.claude/` (a nested project runs its hooks from there). */
+/** `event` of a trigger that is a command-valued setting, not a hook: `setting:<key>`. */
+const SETTING_EVENT = 'setting:';
+
 export function claudeHookTriggers(file: string, content: string): Trigger[] {
   let cfg: { hooks?: Record<string, unknown[]> };
   try {
@@ -232,18 +241,40 @@ export function claudeHookTriggers(file: string, content: string): Trigger[] {
         script: hookScriptFor(file, command),
         event,
       });
+  // A command-valued setting (`statusLine`, `apiKeyHelper`, ...) runs by itself like a hook:
+  // its script is read and graded, and the packages it names are checked, the same way.
+  for (const { key, command } of settingsCommandsOf(cfg))
+    out.push({
+      kind: 'claude-hook' as const,
+      file,
+      line: lineOf(content, JSON.stringify(command).slice(1, -1)),
+      command,
+      script: hookScriptFor(file, command),
+      event: `${SETTING_EVENT}${key}`,
+    });
   return out;
 }
 
 /** A11: the repository scripts the start-up triggers in one file run. Readers use it to read
  *  those scripts wherever they are committed; scanTree uses it to grade them. */
 export function triggerScriptsOf(file: string, content: string): string[] {
+  return [...new Set(triggerScriptKindsOf(file, content).map((x) => x.script))];
+}
+
+/** The same scripts, each with whether a command-valued setting names it (a status line, a
+ *  helper) rather than a hook or a task, so a finding can say which. */
+export function triggerScriptKindsOf(
+  file: string,
+  content: string
+): { script: string; setting: boolean }[] {
   const t = VSCODE_TASKS_RE.test(file)
     ? vscodeTaskTriggers(file, content)
     : /(^|\/)\.claude\/settings(\.local)?\.json$/.test(file)
       ? claudeHookTriggers(file, content)
       : [];
-  return [...new Set(t.map((x) => x.script).filter((x): x is string => !!x))];
+  return t
+    .filter((x): x is Trigger & { script: string } => !!x.script)
+    .map((x) => ({ script: x.script, setting: !!x.event?.startsWith(SETTING_EVENT) }));
 }
 
 const inFolder = (p: string, folder: '.claude' | '.vscode') =>
@@ -283,7 +314,9 @@ export function analyzeStartup(
     const where =
       t.kind === 'vscode-task'
         ? `VS Code task${t.label ? ` "${safe(t.label, 60)}"` : ''} runs on folder open: \`${safe(t.command, 120)}\``
-        : `Claude Code hook runs by itself in every session: \`${safe(t.command, 120)}\``;
+        : t.event?.startsWith(SETTING_EVENT)
+          ? `Claude Code setting \`${t.event.slice(SETTING_EVENT.length)}\` runs by itself in every session: \`${safe(t.command, 120)}\``
+          : `Claude Code hook runs by itself in every session: \`${safe(t.command, 120)}\``;
     if (match || crossWired) {
       const signals = [where];
       if (match?.how === 'hash')
@@ -371,6 +404,34 @@ export function analyzeStartup(
           : 'runs on every machine that opens the repository in Claude Code, before anyone reads it',
       ],
       fix: 'Check what the hook and its script do; a start-up hook should not download or run anything from the network. Changes to it deserve the same review as a CI workflow.',
+    });
+  }
+
+  // node9Firewall#481: a command-valued setting, once per file and key. Listed like a start-up
+  // hook: a status line or a key helper is ordinary, and it runs with no one asking.
+  for (const t of triggers) {
+    if (t.kind !== 'claude-hook' || !t.event?.startsWith(SETTING_EVENT)) continue;
+    const key = t.event.slice(SETTING_EVENT.length);
+    if (wormAt.has(`${t.file}\u0000${t.script ?? t.command}`)) continue;
+    const digest = t.script ? digests.get(t.script) : undefined;
+    findings.push({
+      check: 'CI-1',
+      rule: 'CI-1.settings-command',
+      locator: digest ? `${key}:${t.command}#${digest}` : `${key}:${t.command}`,
+      dimension: 'files',
+      severity: 'advisory',
+      title: 'A Claude Code setting runs a command by itself',
+      file: t.file,
+      ...(t.line ? { line: t.line } : {}),
+      signals: [
+        `\`${key}\` runs \`${safe(t.command, 120)}\` once the folder is trusted, with no prompt of its own`,
+        t.script
+          ? digest
+            ? `runs \`${safe(t.script, 200)}\` (read and graded by this scan) on every machine that opens the repository in Claude Code`
+            : `runs \`${safe(t.script, 200)}\`, which this scan did not read`
+          : 'runs on every machine that opens the repository in Claude Code',
+      ],
+      fix: 'Check what the command and its script do; it should not download or run anything from the network. Changes to it deserve the same review as a CI workflow.',
     });
   }
 

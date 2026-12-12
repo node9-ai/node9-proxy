@@ -2,6 +2,8 @@
 // Registered as `node9 agents` by cli.ts.
 import type { Command } from 'commander';
 import chalk from 'chalk';
+import os from 'os';
+import { hasNothingToCheck, isUnwired } from '../../agent-verdict';
 import {
   setupClaude,
   setupGemini,
@@ -96,11 +98,15 @@ export function registerAgentsCommand(program: Command): void {
       // One registry for every "is it wired" question (fw#421 P3): the same
       // rows status, doctor and posture read. Wired = any hook event wired or
       // node9 on the agent's MCP servers.
-      const statuses = getAgentWiring().map((a) => ({
+      const home = os.homedir();
+      const statuses = getAgentWiring(home).map((a) => ({
         name: a.id,
         label: a.label,
         installed: a.installed,
         wired: a.isProtected,
+        // Claude Desktop with no MCP server: not wired and not a gap.
+        nothingToCheck: hasNothingToCheck(a, home),
+        unwired: isUnwired(a, home),
         mode: a.installed ? a.protection : null,
         setupCommand: a.setupCommand,
       }));
@@ -113,13 +119,18 @@ export function registerAgentsCommand(program: Command): void {
 
       for (const s of statuses) {
         const installed = s.installed ? chalk.green('✓') : chalk.gray('✗');
-        const wired = !s.installed
-          ? chalk.gray('—')
-          : s.wired
-            ? chalk.green('✓')
-            : chalk.yellow('✗');
+        const wired =
+          !s.installed || s.nothingToCheck
+            ? chalk.gray('—')
+            : s.wired
+              ? chalk.green('✓')
+              : chalk.yellow('✗');
         const mode = s.mode ? chalk.gray(s.mode) : chalk.gray('—');
-        const hint = s.installed && !s.wired ? chalk.gray(`  ← ${s.setupCommand}`) : '';
+        const hint = s.nothingToCheck
+          ? chalk.gray('  no MCP servers: nothing to check')
+          : s.unwired
+            ? chalk.gray(`  ← ${s.setupCommand}`)
+            : '';
         // Use fixed-width columns without padEnd on colored strings (escape codes break alignment)
         console.log(`  ${s.label.padEnd(16)}${installed}          ${wired}       ${mode}${hint}`);
       }
@@ -135,7 +146,7 @@ export function registerAgentsCommand(program: Command): void {
         return;
       }
 
-      const unwired = statuses.filter((s) => s.installed && !s.wired);
+      const unwired = statuses.filter((s) => s.unwired);
       // `agents add` takes one agent, so every unwired agent gets its own command.
       if (unwired.length === 1) {
         console.log(

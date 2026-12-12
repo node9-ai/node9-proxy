@@ -93,7 +93,21 @@ jobs:
         env:
           # Prevents native popup dialogs and daemon auto-start in spawned child processes.
           NODE9_TESTING: '1'
-        run: npm test
+        # hook-command-windows-shells runs alone in the next step, see there.
+        run: npm test -- --exclude src/__tests__/hook-command-windows-shells.test.ts
+
+      - name: Test Windows shell launches (alone)
+        # This file starts powershell.exe. Under the main suite's parallel load,
+        # PowerShell 5.1 sometimes fails to start for over 20 s, twice in a row,
+        # and the case fails although the hook command is fine. Alone on the
+        # runner it does not stall. It runs even when the main suite failed, so
+        # one failure never hides the other. On Linux only its platform-free
+        # cases run. src/__tests__/ci-windows-shells-alone.spec.ts keeps this
+        # step and the exclude above in step.
+        if: ${{ !cancelled() }}
+        env:
+          NODE9_TESTING: '1'
+        run: npm test -- src/__tests__/hook-command-windows-shells.test.ts
 
   e2e:
     # The release used to be the FIRST place `test:e2e` ever ran: CI checked

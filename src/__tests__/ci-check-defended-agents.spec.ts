@@ -42,9 +42,12 @@ describe('C4-a: Gemini tool grants are read', () => {
     expect(signals('gemini-read-only.yml')).toMatch(TEXT_ONLY);
   });
 
-  it('no tool list is unknown, not "no tools": unchanged', () => {
-    expect(rank('gemini-no-settings.yml')).toBe(SEVERITY_RANK.medium);
+  // Agent CLI gaps, phase A (2026-12-10): every release of the action starts the CLI with
+  // `--yolo`, so with no tool list each built-in tool call is approved, the shell included.
+  it('no tool list is every tool, approved: a shell an outsider reaches, high', () => {
+    expect(rank('gemini-no-settings.yml')).toBe(SEVERITY_RANK.high);
     expect(signals('gemini-no-settings.yml')).not.toMatch(TEXT_ONLY);
+    expect(signals('gemini-no-settings.yml')).toMatch(/broad\/write-capable tools: [^|]*`Bash`/);
   });
 });
 

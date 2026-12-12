@@ -20,14 +20,17 @@ import {
   isInlineParser,
   maskPathPlaceholders,
 } from './instructions';
-import { isCommentLine, inPrintedMessage, MAX_EXCUSED_PER_LINE } from './harmless';
+import { isCommentLine, inPrintedMessage, allPrinted } from './harmless';
 import { safeText } from './suppress';
 import { findDownloadRun, findInlineFetchRun, findFileFetchEval } from './fetch-exec';
+import { findScriptShapes } from './script-shapes';
 
 /** A script larger than this is not read. It is REPORTED as unread — the third state — never
- *  silently skipped. 64 KiB covers every hook and skill script measured (the largest, a
- *  pre-commit guard hook, is 32 KiB). */
-export const MAX_SCRIPT_BYTES = 64 * 1024;
+ *  silently skipped. 64 KiB, the first limit, left 70 of 4,557 skill scripts and 6 plugin hook
+ *  scripts unread (2026-12-11); 256 KiB leaves 4. The rules are linear per logical line, and so
+ *  is joining the lines (see logicalLines): the slowest of eight hostile shapes takes about
+ *  70 ms at this size. */
+export const MAX_SCRIPT_BYTES = 256 * 1024;
 
 // The other fetch-and-run spellings a shell allows, beyond `curl … | sh`.
 const PROCESS_SUBST_RE = /\b(bash|sh|zsh)\s+<\(\s*(curl|wget)\b/;
@@ -84,7 +87,8 @@ interface LogicalLine {
   /** The physical line after this logical one (0-based): where a quoted program that the line
    *  opens and does not close continues. */
   next: number;
-  /** Inside a heredoc body: the line is DATA the script emits, not code. */
+  /** Inside a heredoc body: the line is DATA the script emits, not code. A body handed to a
+   *  shell (`bash <<EOF`, `cat <<EOF | sh`) is code, and is not marked. */
   emitted: boolean;
 }
 
@@ -93,29 +97,46 @@ interface LogicalLine {
 // payload is a detector, not an attack: a prompt-injection classifier and its tests produced
 // ten HIGH findings in the first full-width run of this rule (one repository, 2026-09-26).
 const EMIT_RE = /\b(echo|printf|cat)\b/;
-const HEREDOC_OPEN_RE = /<<-?\s*["']?([A-Za-z_][A-Za-z0-9_]*)["']?/;
+// Not a here-string (`<<< word`): that is one line of input, and the lines after it still run.
+const HEREDOC_OPEN_RE = /(?<!<)<<-?(?!<)\s*["']?([A-Za-z_][A-Za-z0-9_]*)["']?/;
+// The line that opens the heredoc gives its body to a shell: as the shell's input
+// (`bash <<EOF`, `ssh host bash -s <<EOF`) or through a pipe (`cat <<EOF | sh`).
+const HEREDOC_TO_SHELL_RE =
+  /\b(?:ba|z|da|k)?sh(?:\s+-[A-Za-z]+){0,4}\s*<<|<<-?\s*["']?[A-Za-z_][A-Za-z0-9_]*["']?[^|\n]{0,200}\|\s*(?:sudo\s+)?(?:ba|z|da|k)?sh\b/;
 
 /** Join backslash-continued lines so a pipeline split across lines is graded as one
  *  command, report the FIRST physical line number of each, and mark heredoc bodies. */
-function logicalLines(content: string): LogicalLine[] {
+export function logicalLines(content: string): LogicalLine[] {
   const out: LogicalLine[] = [];
   const raw = content.split(/\r?\n/);
   let heredocTag: string | null = null;
+  let heredocRuns = false;
   for (let i = 0; i < raw.length; i++) {
     const start = i + 1;
     let text = raw[i];
     if (heredocTag) {
       const done = text.trim() === heredocTag;
-      out.push({ text, line: start, next: i + 1, emitted: !done });
+      out.push({ text, line: start, next: i + 1, emitted: !done && !heredocRuns });
       if (done) heredocTag = null;
       continue;
     }
-    while (/\\$/.test(text) && i + 1 < raw.length) {
-      text = text.slice(0, -1) + ' ' + raw[++i];
+    // Joined once: appending line by line copied the growing text for every continued line, so
+    // a script made of continuation lines cost the square of its size (11 s at 1 MiB).
+    if (text.endsWith('\\') && i + 1 < raw.length) {
+      const parts: string[] = [];
+      while (text.endsWith('\\') && i + 1 < raw.length) {
+        parts.push(text.slice(0, -1));
+        text = raw[++i];
+      }
+      parts.push(text);
+      text = parts.join(' ');
     }
     out.push({ text, line: start, next: i + 1, emitted: false });
     const h = HEREDOC_OPEN_RE.exec(text);
-    if (h) heredocTag = h[1];
+    if (h) {
+      heredocTag = h[1];
+      heredocRuns = HEREDOC_TO_SHELL_RE.test(text);
+    }
   }
   return out;
 }
@@ -189,16 +210,8 @@ export function analyzeScript(path: string, content: string, rulePrefix: string)
     next < lineStarts.length
       ? `${text}\n${content.slice(lineStarts[next], lineStarts[next] + 4000)}`
       : text;
-  // §Q: a match in a comment, or in a message printed for a person, is not executed.
-  // Every match is printed, not only the first: `echo "…"; curl … | bash` runs the second.
-  // Past MAX_EXCUSED_PER_LINE matches the line is not excused: visible, never a stall.
-  const printed = (re: RegExp, text: string) => {
-    let n = 0;
-    for (const m of text.matchAll(new RegExp(re.source, re.flags.replace('g', '') + 'g'))) {
-      if (++n > MAX_EXCUSED_PER_LINE || !inPrintedMessage(text, m.index)) return false;
-    }
-    return n > 0;
-  };
+  // §Q: a match in a comment, or in a message printed for a person, is not executed
+  // (allPrinted, isCommentLine).
   const logical = logicalLines(content);
   const remoteFinding = (text: string, line: number, why: string) =>
     mk(
@@ -232,9 +245,9 @@ export function analyzeScript(path: string, content: string, rulePrefix: string)
     );
     const remote =
       !!fo ||
-      (PROCESS_SUBST_RE.test(text) && !printed(PROCESS_SUBST_RE, text)) ||
-      (EVAL_FETCH_RE.test(text) && !printed(EVAL_FETCH_RE, text)) ||
-      (SHELL_C_FETCH_RE.test(text) && !printed(SHELL_C_FETCH_RE, text));
+      (PROCESS_SUBST_RE.test(text) && !allPrinted(PROCESS_SUBST_RE, text)) ||
+      (EVAL_FETCH_RE.test(text) && !allPrinted(EVAL_FETCH_RE, text)) ||
+      (SHELL_C_FETCH_RE.test(text) && !allPrinted(SHELL_C_FETCH_RE, text));
     if (remote) {
       once(
         mk(
@@ -250,7 +263,7 @@ export function analyzeScript(path: string, content: string, rulePrefix: string)
     if (
       (hasCurlUpload(text) || hasNetcatRead(text)) &&
       isSensitive(text) &&
-      !printed(/\b(curl|nc|ncat|netcat)\b/, text)
+      !allPrinted(/\b(curl|nc|ncat|netcat)\b/, text)
     ) {
       once(
         mk(
@@ -264,8 +277,8 @@ export function analyzeScript(path: string, content: string, rulePrefix: string)
       );
     }
     if (
-      (SECRET_PATH_RE.test(text) && !printed(SECRET_PATH_RE, text)) ||
-      (HOME_SECRET_RE.test(text) && !printed(HOME_SECRET_RE, text))
+      (SECRET_PATH_RE.test(text) && !allPrinted(SECRET_PATH_RE, text)) ||
+      (HOME_SECRET_RE.test(text) && !allPrinted(HOME_SECRET_RE, text))
     ) {
       once(
         mk(
@@ -333,6 +346,19 @@ export function analyzeScript(path: string, content: string, rulePrefix: string)
       )
     );
   }
+  // What the script does beyond fetching code: a shell to another host, something left to run
+  // later, decoded text run, the environment's secrets collected, the agent's settings written.
+  for (const s of findScriptShapes(path, content, logical))
+    once(
+      mk(
+        s.suffix,
+        s.severity,
+        s.title,
+        `\`${safeText(s.text.trim(), 100)}\`: ${s.why}`,
+        s.fix,
+        s.line
+      )
+    );
   // A11: a script in a language with eval that fetches over the network and evaluates code.
   const evalLine = findFileFetchEval(path, content, isCommentLine);
   if (evalLine) {

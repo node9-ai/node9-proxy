@@ -3,6 +3,7 @@ import os from 'os';
 import path from 'path';
 import { getCredentials } from '../config';
 import { getAgentWiring } from '../agent-wiring';
+import { isUnwired } from '../agent-verdict';
 import { loginViaBrowser } from '../auth/browser-login';
 import { renderOnboardOutcome } from '../onboarding';
 import { disconnectMachine } from './commands/logout';
@@ -52,8 +53,8 @@ export function startLoginTelemetry(
   showTelemetryNoticeOnce(fresh, print);
   return fresh ? sendTelemetry('wizard_started', 'dashboard') : Promise.resolve();
 }
-export function unwiredAgentHint(): string {
-  const unwired = getAgentWiring().filter((a) => a.installed && !a.isProtected);
+export function unwiredAgentHint(home: string = os.homedir()): string {
+  const unwired = getAgentWiring(home).filter((a) => isUnwired(a, home));
   return unwired.length
     ? `\nDetected agents not configured: ${unwired.map((a) => a.label).join(', ')}. Run node9 setup.\n`
     : '';

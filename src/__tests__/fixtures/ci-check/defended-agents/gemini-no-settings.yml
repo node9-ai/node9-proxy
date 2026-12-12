@@ -1,4 +1,4 @@
-# No tool list: the scanner cannot know what Gemini may run.
+# No tool list: the action starts the CLI with `--yolo`, so every built-in tool is approved.
 name: Triage
 on:
   issues:

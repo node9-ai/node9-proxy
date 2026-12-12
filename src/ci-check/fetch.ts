@@ -16,6 +16,7 @@ import { TarReader, TarError } from './tar';
 import type { RepoTree, RepoFile, UnfollowedLink } from './types';
 import { routeOf, type Route, ISSUE_FORM_RE } from './route';
 import { isStartupScript, triggerScriptsOf } from './startup';
+import { isPluginHooksFile, pluginHookScriptsOf, pluginRootsOf } from './plugin-hooks';
 import {
   isInstructionFile,
   isSkillSupportFile,
@@ -24,6 +25,10 @@ import {
   isHookScript,
   isSkillScript,
   isAppDoc,
+  namedScripts,
+  SCRIPT_EXT_RE,
+  skillDirAbove,
+  skillMdDir,
 } from './instructions';
 import { readGitRemotes } from '../utils/git-remotes';
 import { agentJobEnvironmentNames } from './workflows';
@@ -108,12 +113,18 @@ export function selectSurface(paths: string[]): string[] {
     isSupport(p) || isHookScript(p) || isSkillScript(p, skillDirs) || isStartupScript(p);
   // An app's other docs come last of all (§N): they are graded only if its SKILL.md names them,
   // so under a cap they must never displace a file that is always graded.
-  const rank = (p: string) => (isAppDoc(p, skillDirs, appDirs) ? 2 : Number(isLate(p)));
+  // A plugin's hook file, only beside its manifest: other tools use the same file name. What it
+  // yields is listed, never counted, so under a cap it goes last with the app docs and never
+  // displaces a file that is always graded.
+  const pluginRoots = pluginRootsOf(paths);
+  const rank = (p: string) =>
+    isAppDoc(p, skillDirs, appDirs) || isPluginHooksFile(p, pluginRoots) ? 2 : Number(isLate(p));
   return paths
     .filter(
       (p) =>
         isInstructionFile(p, skillDirs, appDirs) ||
         CONFIG_FILE_RE.test(p) ||
+        isPluginHooksFile(p, pluginRoots) ||
         isHookScript(p) ||
         isSkillScript(p, skillDirs) ||
         isStartupScript(p) ||
@@ -714,6 +725,7 @@ function planReads(
   const planned = planSurface(v.paths, notes, !!opts.truncated);
   const skillDirs = skillDirsOf(planned);
   const appDirs = appSkillDirsOf(v.paths, skillDirs);
+  const pluginRoots = pluginRootsOf(v.paths);
   const resolved: (PlannedRead & { key: string })[] = [];
   const dangling: string[] = [];
   const needs = new Set<string>();
@@ -733,7 +745,7 @@ function planReads(
       continue; // 'budget' is noted once, below
     }
     if (r.kind !== 'file') continue; // a directory or a submodule named like a surface file
-    const route = routeOf(rel, skillDirs, appDirs);
+    const route = routeOf(rel, skillDirs, appDirs, pluginRoots);
     resolved.push({ rel, real: r.real, route, key: `${r.real}\0${route}` });
   }
   const own = new Set(resolved.filter((x) => x.rel === x.real).map((x) => x.key));
@@ -808,6 +820,13 @@ const RAW_LIMIT = 2 * MAX_FILE_BYTES;
 /** A11: how many scripts named by start-up triggers one scan reads beyond the planned surface.
  *  Real repositories name one or two. */
 export const MAX_TRIGGER_SCRIPTS = 25;
+/** How many scripts named by plugin hooks one scan reads. A catalog ships many plugins: the
+ *  largest of 48 repositories with plugin hooks named 30 (2026-12-11). */
+export const MAX_PLUGIN_HOOK_SCRIPTS = 60;
+/** How many scripts named by SKILL.md files one scan reads beyond the planned surface. Of 864
+ *  repositories with skills, 70 name at least one and two name more than this (156 and 115,
+ *  catalogs that carry each skill in several folders; 2026-12-11). */
+export const MAX_NAMED_SKILL_SCRIPTS = 100;
 
 /** A11: the scripts that committed start-up triggers (Claude Code hooks, VS Code folder-open
  *  tasks) run, that the plan did not read. Only the trigger's text names them, so they are
@@ -816,27 +835,90 @@ export const MAX_TRIGGER_SCRIPTS = 25;
 function triggerScriptReads(
   files: RepoFile[],
   isFile: (p: string) => boolean,
-  notes: string[]
+  notes: string[],
+  /** Every path the reader listed, so a SKILL.md is read again only where its folder holds a
+   *  script the plan did not take. */
+  listed: Iterable<string> = []
 ): string[] {
   const have = new Set(files.map((f) => f.path));
-  const want = new Set<string>();
+  // Project triggers first: under the cap a plugin's scripts never displace the scripts that
+  // run for everyone who opens the repository.
+  const project = new Set<string>();
+  const plugins = new Set<string>();
   for (const f of files) {
-    if (f.route !== 'agent-config' && f.route !== 'vscode-tasks') continue;
+    const plugin = f.route === 'plugin-hooks';
+    if (f.route !== 'agent-config' && f.route !== 'vscode-tasks' && !plugin) continue;
     let text: string;
     try {
       text = f.content;
     } catch {
       continue; // unreadable: scanTree reports it
     }
-    for (const p of triggerScriptsOf(f.path, text))
-      if (!have.has(p) && !isUnwalked(p) && isFile(p)) want.add(p);
+    // A plugin's hook commands name their scripts through the plugin root (node9Firewall#481).
+    const named = plugin ? pluginHookScriptsOf(f.path, text) : triggerScriptsOf(f.path, text);
+    for (const p of named)
+      if (!have.has(p) && !isUnwalked(p) && isFile(p)) (plugin ? plugins : project).add(p);
   }
-  const list = [...want];
-  if (list.length > MAX_TRIGGER_SCRIPTS)
+  const own = [...project];
+  if (own.length > MAX_TRIGGER_SCRIPTS)
     notes.push(
-      `${list.length} scripts are run by start-up hooks or tasks; read the first ${MAX_TRIGGER_SCRIPTS}: results ${INCOMPLETE}.`
+      `${own.length} scripts are run by start-up hooks or tasks; read the first ${MAX_TRIGGER_SCRIPTS}: results ${INCOMPLETE}.`
     );
-  return list.slice(0, MAX_TRIGGER_SCRIPTS);
+  // A plugin's scripts have their own allowance and never make the scan incomplete: what is
+  // found in a plugin is listed, not counted, and each script left unread is listed as not read.
+  const shipped = [...plugins].filter((p) => !project.has(p));
+  if (shipped.length > MAX_PLUGIN_HOOK_SCRIPTS)
+    notes.push(
+      `${shipped.length} scripts are run by plugin hooks; read the first ${MAX_PLUGIN_HOOK_SCRIPTS}, the rest are listed as not read.`
+    );
+  // node9Firewall#481: scripts a SKILL.md names by path outside the folders read by name. Their
+  // own allowance, and never INCOMPLETE: a skill's scripts are listed, not counted.
+  const taken = new Set([...own, ...shipped]);
+  const named = namedSkillScriptReads(files, isFile, have, listed).filter((p) => !taken.has(p));
+  if (named.length > MAX_NAMED_SKILL_SCRIPTS)
+    notes.push(
+      `${named.length} scripts are named by a SKILL.md outside its scripts folder; read the first ${MAX_NAMED_SKILL_SCRIPTS}.`
+    );
+  return [
+    ...own.slice(0, MAX_TRIGGER_SCRIPTS),
+    ...shipped.slice(0, MAX_PLUGIN_HOOK_SCRIPTS),
+    ...named.slice(0, MAX_NAMED_SKILL_SCRIPTS),
+  ];
+}
+
+/** The scripts SKILL.md files name by path that the plan did not read. A SKILL.md is read only
+ *  when its folder holds such a script, and a script belongs to the deepest skill above it. */
+function namedSkillScriptReads(
+  files: RepoFile[],
+  isFile: (p: string) => boolean,
+  have: ReadonlySet<string>,
+  listed: Iterable<string>
+): string[] {
+  const skills = new Map<string, RepoFile>();
+  for (const f of files) {
+    const dir = f.route === 'instruction' ? skillMdDir(f.path) : null;
+    if (dir !== null) skills.set(dir, f);
+  }
+  if (!skills.size) return [];
+  const wanted = new Set<string>();
+  for (const p of listed) {
+    if (!SCRIPT_EXT_RE.test(p) || have.has(p) || isUnwalked(p)) continue;
+    const dir = skillDirAbove(p, skills);
+    if (dir !== null) wanted.add(dir);
+  }
+  const out: string[] = [];
+  for (const dir of wanted) {
+    let text: string;
+    try {
+      text = skills.get(dir)!.content;
+    } catch {
+      continue; // unreadable: scanTree reports it
+    }
+    for (const p of namedScripts(dir, text))
+      if (!have.has(p) && !isUnwalked(p) && isFile(p) && skillDirAbove(p, skills) === dir)
+        out.push(p);
+  }
+  return out;
 }
 
 // ── local working tree ───────────────────────────────────────────────────────
@@ -993,7 +1075,12 @@ export function readLocalTree(dir: string): RepoTree {
       },
     });
   }
-  for (const rel of triggerScriptReads(files, (p) => walked.kinds.get(p) === 'file', notes)) {
+  for (const rel of triggerScriptReads(
+    files,
+    (p) => walked.kinds.get(p) === 'file',
+    notes,
+    walked.kinds.keys()
+  )) {
     const abs = path.join(root, rel);
     let size = 0;
     try {
@@ -1164,13 +1251,16 @@ export function readGitRefTree(dir: string, ref: string): RepoTree | null {
       files.push({ path: rel, content, route });
     }
     // A11: the scripts start-up triggers run, wherever they are committed.
-    const extra = triggerScriptReads(files, (p) => entries.get(p)?.kind === 'file', notes).filter(
-      (rel) => {
-        if (entries.get(rel)!.size <= RAW_LIMIT) return true;
-        notes.push(tooLargeNote(rel));
-        return false;
-      }
-    );
+    const extra = triggerScriptReads(
+      files,
+      (p) => entries.get(p)?.kind === 'file',
+      notes,
+      entries.keys()
+    ).filter((rel) => {
+      if (entries.get(rel)!.size <= RAW_LIMIT) return true;
+      notes.push(tooLargeNote(rel));
+      return false;
+    });
     const extraBytes = catFileBatch(root, [...new Set(extra.map((r) => entries.get(r)!.sha))]);
     for (const rel of extra) {
       const raw = extraBytes.get(entries.get(rel)!.sha);
@@ -1280,7 +1370,11 @@ class ApiSession {
     this.fallbackLeft = fallbackLimit;
   }
 
-  blob(sha: string, size: number): Promise<BlobResult> {
+  /** `named`: a script read because a file already read names it (a trigger, a plugin hook, a
+   *  SKILL.md). The archive was never asked for it, so it is not "missing from the archive" and
+   *  does not use the fallback that bounds those; its own allowances bound it (at most 185 a
+   *  scan), under the same request and byte budget as every read. */
+  blob(sha: string, size: number, named = false): Promise<BlobResult> {
     const text = this.archive.get(sha);
     if (text !== undefined) {
       this.archiveUsed.add(sha);
@@ -1288,7 +1382,7 @@ class ApiSession {
     }
     const hit = this.cache.get(sha);
     if (hit) return hit;
-    if (this.fallbackLeft !== null) {
+    if (this.fallbackLeft !== null && !named) {
       if (this.fallbackLeft <= 0) {
         this.archiveMissed++;
         return Promise.resolve({ error: 'budget' });
@@ -1658,7 +1752,12 @@ export async function fetchGitHubTree(
     const files = fetched.filter((f): f is RepoFile => !!f);
     // A11: the scripts start-up triggers run, wherever they are committed. Same session, same
     // budget, same hash check as every other read.
-    const extra = triggerScriptReads(files, (p) => kinds.get(p) === 'file', notes).filter((rel) => {
+    const extra = triggerScriptReads(
+      files,
+      (p) => kinds.get(p) === 'file',
+      notes,
+      kinds.keys()
+    ).filter((rel) => {
       if ((entries.get(rel)!.size ?? 0) <= RAW_LIMIT) return true;
       notes.push(tooLargeNote(rel));
       return false;
@@ -1668,7 +1767,7 @@ export async function fetchGitHubTree(
       FETCH_CONCURRENCY,
       async (rel): Promise<RepoFile | null> => {
         const e = entries.get(rel)!;
-        const r = await session.blob(e.sha, e.size ?? 0);
+        const r = await session.blob(e.sha, e.size ?? 0, true);
         if ('error' in r) {
           if (r.error !== 'budget') session.failed.push(`${rel}: ${r.error}`);
           return null;

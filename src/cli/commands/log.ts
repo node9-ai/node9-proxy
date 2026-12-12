@@ -1032,13 +1032,28 @@ export async function carryTaintAcrossWrites(
   } catch {
     return;
   }
-  for (const { source, target, move } of pairs.slice(0, 64)) {
-    const src = absolutePathFor(source, cwd);
-    const dst = absolutePathFor(target, cwd);
-    if (src === dst) continue;
+  const resolved = pairs
+    .slice(0, 64)
+    .map(({ source, target, move }) => ({
+      src: absolutePathFor(source, cwd),
+      dst: absolutePathFor(target, cwd),
+      move,
+    }))
+    .filter(({ src, dst }) => src !== dst);
+  // `mv A B` gives two candidate targets, B/A (B a directory) and B (B a
+  // file). Clearing A's record on the first pair left the second with nothing
+  // to hand on, and the real destination unmarked. A move clears its source
+  // on that source's last MOVE pair, after every target got the record: a
+  // later statement that writes the path again (`mv A B && cp X A`) reads
+  // it fresh, not A's old record.
+  const lastMoveOf = new Map<string, number>();
+  resolved.forEach(({ src, move }, i) => {
+    if (move) lastMoveOf.set(src, i);
+  });
+  for (const [i, { src, dst, move }] of resolved.entries()) {
     const tainted = await checkTaint([src]);
     if (tainted.tainted && tainted.record) {
-      await notifyTaintPropagate(src, dst, move);
+      await notifyTaintPropagate(src, dst, move && lastMoveOf.get(src) === i);
       continue;
     }
     // The source is READ by the copy: a public key or known_hosts copied out
