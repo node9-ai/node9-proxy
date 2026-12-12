@@ -122,7 +122,7 @@ describe.skipIf(!supported)('Claude Desktop with no MCP server: nothing to check
     expect(r.status).toBe(0);
 
     const row = desktopRow(r.stdout);
-    expect(row).toMatch(/Claude Desktop\s+✓\s+—\s+mcp\s+no MCP servers: nothing to check$/);
+    expect(row).toMatch(/Claude Desktop\s+✓\s+—\s+mcp\s+nothing to check, no MCP servers$/);
     expect(r.stdout).not.toContain('node9 agents add claudeDesktop');
     // Whatever else is unwired on the machine running the test, the count is
     // the number of rows with a command, and this row has none.
@@ -135,7 +135,7 @@ describe.skipIf(!supported)('Claude Desktop with no MCP server: nothing to check
     writeDesktopConfig({ mcpServers: {} });
     const r = run(['agents', 'list']);
     expect(r.status).toBe(0);
-    expect(desktopRow(r.stdout)).toContain('no MCP servers: nothing to check');
+    expect(desktopRow(r.stdout)).toContain('nothing to check, no MCP servers');
     expect(r.stdout).not.toContain('node9 agents add claudeDesktop');
   });
 
@@ -157,7 +157,7 @@ describe.skipIf(!supported)('Claude Desktop with no MCP server: nothing to check
 
   it('node9_status (the MCP tool) reports it the same way', () => {
     writeDesktopConfig({});
-    expect(statusTool()).toMatch(/^ {2}Claude Desktop: nothing to check \(no MCP servers\)$/m);
+    expect(statusTool()).toMatch(/^ {2}Claude Desktop: nothing to check, no MCP servers$/m);
 
     writeDesktopConfig(oneServer);
     expect(statusTool()).toMatch(/^ {2}Claude Desktop: not wired$/m);
@@ -186,6 +186,38 @@ describe.skipIf(!supported)('Claude Desktop with no MCP server: nothing to check
     expect(r.status).toBe(0);
     expect(r.stdout).toMatch(/^ {2}Claude Desktop: nothing to check, no MCP servers \(.+\)$/m);
     expect(r.stdout).not.toMatch(/Claude Desktop: not configured/);
+  });
+});
+
+describe.skipIf(!supported)('after `agents add claudeDesktop` with no MCP server', () => {
+  // node9-proxy#534 review: node9's own tools entry is not a server node9
+  // checks. Every screen must keep saying "nothing to check" once it is there,
+  // the way a machine looks after `node9 init`.
+  beforeEach(() => {
+    writeDesktopConfig({ globalShortcut: 'Ctrl+Space' });
+    expect(run(['agents', 'add', 'claudeDesktop']).status).toBe(0);
+  });
+
+  it('agents list, doctor and node9_status still say nothing to check', () => {
+    const list = run(['agents', 'list']);
+    expect(list.status).toBe(0);
+    expect(desktopRow(list.stdout)).toMatch(
+      /Claude Desktop\s+✓\s+—\s+mcp\s+nothing to check, no MCP servers$/
+    );
+
+    const doctor = run(['doctor']);
+    expect(doctor.stdout).toMatch(/^ {5}· Claude Desktop: nothing to check, no MCP servers$/m);
+    expect(doctor.stdout).not.toContain('Claude Desktop — MCP proxy active');
+
+    expect(statusTool()).toMatch(/^ {2}Claude Desktop: nothing to check, no MCP servers$/m);
+  });
+
+  it('a server wrapped by node9 makes it protected again', () => {
+    writeDesktopConfig(oneServer);
+    expect(run(['agents', 'add', 'claudeDesktop']).status).toBe(0);
+    const list = run(['agents', 'list']);
+    expect(desktopRow(list.stdout)).toMatch(/Claude Desktop\s+✓\s+✓\s+mcp$/);
+    expect(run(['doctor']).stdout).toContain('Claude Desktop — MCP proxy active');
   });
 });
 
@@ -227,6 +259,46 @@ describe.skipIf(!supported)('agents add claudeDesktop: what it says it did', () 
     expect(r.stdout).toContain('node9 tools are now available in Claude Desktop.');
     expect(r.stdout).not.toMatch(/now protecting/i);
     expect(r.stdout).not.toContain('has no MCP servers of its own');
+  });
+
+  it('a run that writes nothing still names a server left unwrapped', () => {
+    // node9 is already in the app and the user then added a server there.
+    // Answering no to the wrap question writes nothing this run.
+    writeDesktopConfig({
+      mcpServers: { node9: { command: 'node9', args: ['mcp-server'] }, ...oneServer.mcpServers },
+    });
+    const r = run(['agents', 'add', 'claudeDesktop'], {
+      NODE9_UNATTENDED: '1',
+      NODE9_UNATTENDED_RESTORE: '1',
+    });
+    expect(r.status).toBe(0);
+    expect(r.stdout).toContain('Skipped MCP server wrapping.');
+    expect(r.stdout).toContain('1 MCP server(s) in Claude Desktop still run without node9.');
+    expect(r.stdout).not.toContain('already fully configured');
+  });
+
+  it('a remote server next to a wrapped one: no "protecting" claim', () => {
+    writeDesktopConfig({
+      mcpServers: { ...oneServer.mcpServers, docs: { url: 'https://mcp.example.com/sse' } },
+    });
+    const r = run(['agents', 'add', 'claudeDesktop']);
+    expect(r.status).toBe(0);
+    expect(r.stdout).toContain('Node9 now checks 1 MCP server(s) in Claude Desktop.');
+    expect(r.stdout).toContain(
+      '1 remote MCP server(s) in Claude Desktop are reached over the network; node9 does not check their calls.'
+    );
+    expect(r.stdout).not.toMatch(/now protecting/i);
+  });
+
+  it('Windsurf with no MCP server: no "protecting" claim', () => {
+    fs.mkdirSync(path.join(home, '.codeium', 'windsurf'), { recursive: true });
+    const r = run(['agents', 'add', 'windsurf']);
+    expect(r.status).toBe(0);
+    expect(r.stdout).not.toMatch(/now protecting/i);
+    expect(r.stdout).toContain('node9 tools are now available in Windsurf.');
+    expect(r.stdout).toContain(
+      'Windsurf has no MCP servers of its own, so there is nothing for node9 to check yet.'
+    );
   });
 
   it('one MCP server left unwrapped: says so instead of "protecting"', () => {

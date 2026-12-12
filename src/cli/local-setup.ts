@@ -9,7 +9,7 @@ import { readActiveShields, writeActiveShields, migrateRenamedRuleKeys } from '.
 import { setEgress } from '../auth/egress-config';
 import { isDaemonRunning } from '../auth/daemon';
 import { getAgentWiring } from '../agent-wiring';
-import { hasNothingToCheck } from '../agent-verdict';
+import { hasNothingToCheck, NOTHING_TO_CHECK_LABEL } from '../agent-verdict';
 import {
   installDaemonService,
   uninstallDaemonService,
@@ -194,16 +194,15 @@ export async function applyChanges(changes: LocalChange[]): Promise<AppliedChang
 }
 export function renderSummary(s: SetupSummary): string {
   const lines = [s.applied.some((a) => !a.ok) ? 'Setup needs attention' : 'Setup complete'];
-  if (!s.agents.some((a) => a.wired))
+  // An app with nothing to check needs no setup: not "no agents wired yet"
+  // when it is the only one.
+  const needsSetup = s.agents.length === 0 || s.agents.some((a) => !a.nothingToCheck);
+  if (!s.agents.some((a) => a.wired) && needsSetup)
     lines.push('  No agents wired yet. Run node9 setup <target> after installing your agent.');
   for (const a of s.agents)
     lines.push(
       `  ${a.name}: ${
-        a.wired
-          ? 'configured'
-          : a.nothingToCheck
-            ? 'nothing to check, no MCP servers'
-            : 'not configured'
+        a.wired ? 'configured' : a.nothingToCheck ? NOTHING_TO_CHECK_LABEL : 'not configured'
       } (${a.file})`
     );
   lines.push(`  Mode: ${s.state.mode}`);
@@ -227,20 +226,22 @@ export function renderSummary(s: SetupSummary): string {
 }
 export function collectSummary(applied: AppliedChange[]): SetupSummary {
   const state = readLocalState();
-  const home = os.homedir();
   return {
     applied,
     state,
     serviceRunning: isDaemonRunning(),
     cloud: getCredentials() ? 'configured' : 'none',
-    agents: getAgentWiring(home)
+    agents: getAgentWiring()
       .filter((a) => a.installed || a.present)
-      .map((a) => ({
-        name: a.label,
-        wired: a.isProtected,
-        nothingToCheck: hasNothingToCheck(a, home),
-        file: a.settingsPath,
-      })),
+      .map((a) => {
+        const nothingToCheck = hasNothingToCheck(a);
+        return {
+          name: a.label,
+          wired: a.isProtected && !nothingToCheck,
+          nothingToCheck,
+          file: a.settingsPath,
+        };
+      }),
   };
 }
 export async function runLocalSetup(opts: {

@@ -2721,6 +2721,69 @@ interface WindsurfMcpConfig {
   [key: string]: unknown;
 }
 
+/**
+ * The closing lines of an MCP-only setup (Windsurf, Claude Desktop). The app
+ * runs no commands of its own, so node9 checks only its MCP servers, and
+ * "protecting" is said only when every server it has runs through node9. A
+ * server the user declined to wrap is named also when nothing was written
+ * this run (node9-proxy#534).
+ */
+function printMcpOnlyOutcome(
+  app: string,
+  servers: Record<string, McpServer>,
+  changed: boolean
+): void {
+  let checked = 0;
+  let remote = 0;
+  let unwrapped = 0;
+  for (const server of Object.values(servers)) {
+    const state = classifyMcp(server);
+    if (state === 'gatewayed') checked++;
+    else if (state === 'remote') remote++;
+    else if (state === 'ungoverned') unwrapped++;
+  }
+  if (unwrapped > 0) {
+    console.log(
+      chalk.yellow(
+        `  ⚠️  ${unwrapped} MCP server(s) in ${app} still run without node9.\n` +
+          '     Run this command again to wrap them.'
+      )
+    );
+  }
+  if (remote > 0) {
+    // A server reached over a URL is not started by the app, so node9 cannot
+    // stand in front of it.
+    console.log(
+      chalk.yellow(
+        `  ⚠️  ${remote} remote MCP server(s) in ${app} are reached over the network; node9 does not check their calls.`
+      )
+    );
+  }
+  if (!changed) {
+    if (unwrapped === 0) {
+      console.log(chalk.blue(`ℹ️  Node9 is already fully configured for ${app}.`));
+      printDaemonTip();
+    }
+    return;
+  }
+  if (checked > 0 && unwrapped === 0 && remote === 0) {
+    console.log(chalk.green.bold(`🛡️  Node9 is now protecting ${app} via MCP proxy!`));
+  } else if (checked > 0) {
+    console.log(chalk.green.bold(`🛡️  Node9 now checks ${checked} MCP server(s) in ${app}.`));
+  } else {
+    console.log(chalk.green.bold(`✅ node9 tools are now available in ${app}.`));
+    if (unwrapped === 0 && remote === 0) {
+      console.log(
+        chalk.gray(
+          `    ${app} has no MCP servers of its own, so there is nothing for node9 to check yet.`
+        )
+      );
+    }
+  }
+  console.log(chalk.gray(`    Restart ${app} for changes to take effect.`));
+  printDaemonTip();
+}
+
 export async function setupWindsurf(): Promise<void> {
   seedMcpPinsIfMissing(); // #179
   const homeDir = os.homedir();
@@ -2794,17 +2857,7 @@ export async function setupWindsurf(): Promise<void> {
   );
   console.log('');
 
-  if (!anythingChanged && serversToWrap.length === 0) {
-    console.log(chalk.blue('ℹ️  Node9 is already fully configured for Windsurf.'));
-    printDaemonTip();
-    return;
-  }
-
-  if (anythingChanged) {
-    console.log(chalk.green.bold('🛡️  Node9 is now protecting Windsurf via MCP proxy!'));
-    console.log(chalk.gray('    Restart Windsurf for changes to take effect.'));
-    printDaemonTip();
-  }
+  printMcpOnlyOutcome('Windsurf', servers, anythingChanged);
 }
 
 export function teardownWindsurf(): void {
@@ -3066,41 +3119,7 @@ export async function setupClaudeDesktop(): Promise<void> {
   );
   console.log('');
 
-  if (!anythingChanged && serversToWrap.length === 0) {
-    console.log(chalk.blue('ℹ️  Node9 is already fully configured for Claude Desktop.'));
-    printDaemonTip();
-    return;
-  }
-
-  if (anythingChanged) {
-    // "Protecting" is true only when a server of the app's own runs through
-    // node9. With none, what was added is node9's tools for the chat.
-    const checked = Object.values(servers).filter((s) => classifyMcp(s) === 'gatewayed').length;
-    const unchecked = mcpWrapCandidates(servers).length;
-    if (checked > 0 && unchecked === 0) {
-      console.log(chalk.green.bold('🛡️  Node9 is now protecting Claude Desktop via MCP proxy!'));
-    } else if (unchecked > 0) {
-      console.log(
-        chalk.yellow(
-          `  ⚠️  ${unchecked} MCP server(s) in Claude Desktop still run without node9.\n` +
-            '     Run this command again to wrap them.'
-        )
-      );
-    } else {
-      console.log(chalk.green.bold('✅ node9 tools are now available in Claude Desktop.'));
-      // A remote (URL) server cannot be wrapped: it is there, so do not say none is.
-      const ownServers = Object.values(servers).filter((s) => classifyMcp(s) !== 'node9-self');
-      if (ownServers.length === 0) {
-        console.log(
-          chalk.gray(
-            '    Claude Desktop has no MCP servers of its own, so there is nothing for node9 to check yet.'
-          )
-        );
-      }
-    }
-    console.log(chalk.gray('    Restart Claude Desktop for changes to take effect.'));
-    printDaemonTip();
-  }
+  printMcpOnlyOutcome('Claude Desktop', servers, anythingChanged);
 }
 
 export function teardownClaudeDesktop(): void {

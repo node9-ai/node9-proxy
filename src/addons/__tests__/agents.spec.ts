@@ -162,13 +162,36 @@ describe('collectAgents', () => {
     expect(byId().claudeDesktop?.protection).toBe('not-protected');
   });
 
-  it('Claude Desktop with the node9 MCP entry is protected at MCP calls', () => {
+  it('Claude Desktop with only the node9 tools entry still has nothing to check', () => {
+    // node9-proxy#534: `node9 init` adds node9's own tools to the app. That
+    // entry is not a server node9 checks, so it protects nothing.
     const desktop = claudeDesktopConfigPath(home);
     if (!desktop) return; // no Claude Desktop path on this platform
     fs.mkdirSync(path.dirname(desktop), { recursive: true });
     fs.writeFileSync(
       desktop,
       JSON.stringify({ mcpServers: { node9: { command: 'node9', args: ['mcp-server'] } } })
+    );
+    expect(byId().claudeDesktop).toEqual({
+      id: 'claudeDesktop',
+      protection: 'nothing-to-check',
+      reason: 'no-mcp-servers',
+      via: 'mcp',
+    });
+  });
+
+  it('Claude Desktop with a server wrapped by node9 is protected at MCP calls', () => {
+    const desktop = claudeDesktopConfigPath(home);
+    if (!desktop) return; // no Claude Desktop path on this platform
+    fs.mkdirSync(path.dirname(desktop), { recursive: true });
+    fs.writeFileSync(
+      desktop,
+      JSON.stringify({
+        mcpServers: {
+          node9: { command: 'node9', args: ['mcp-server'] },
+          github: { command: 'node9', args: ['mcp-gateway', '--upstream', 'npx -y github-mcp'] },
+        },
+      })
     );
     expect(byId().claudeDesktop).toEqual({
       id: 'claudeDesktop',

@@ -2,8 +2,7 @@
 // Registered as `node9 agents` by cli.ts.
 import type { Command } from 'commander';
 import chalk from 'chalk';
-import os from 'os';
-import { hasNothingToCheck, isUnwired } from '../../agent-verdict';
+import { hasNothingToCheck, NOTHING_TO_CHECK_LABEL } from '../../agent-verdict';
 import {
   setupClaude,
   setupGemini,
@@ -98,18 +97,21 @@ export function registerAgentsCommand(program: Command): void {
       // One registry for every "is it wired" question (fw#421 P3): the same
       // rows status, doctor and posture read. Wired = any hook event wired or
       // node9 on the agent's MCP servers.
-      const home = os.homedir();
-      const statuses = getAgentWiring(home).map((a) => ({
-        name: a.id,
-        label: a.label,
-        installed: a.installed,
-        wired: a.isProtected,
-        // Claude Desktop with no MCP server: not wired and not a gap.
-        nothingToCheck: hasNothingToCheck(a, home),
-        unwired: isUnwired(a, home),
-        mode: a.installed ? a.protection : null,
-        setupCommand: a.setupCommand,
-      }));
+      const statuses = getAgentWiring().map((a) => {
+        // Claude Desktop with no MCP server of its own: neither wired nor a
+        // gap, also when node9's own tools entry is there.
+        const nothingToCheck = hasNothingToCheck(a);
+        return {
+          name: a.id,
+          label: a.label,
+          installed: a.installed,
+          wired: a.isProtected,
+          nothingToCheck,
+          unwired: a.installed && !a.isProtected && !nothingToCheck,
+          mode: a.installed ? a.protection : null,
+          setupCommand: a.setupCommand,
+        };
+      });
       const anyInstalled = statuses.some((s) => s.installed);
 
       console.log('');
@@ -127,7 +129,7 @@ export function registerAgentsCommand(program: Command): void {
               : chalk.yellow('✗');
         const mode = s.mode ? chalk.gray(s.mode) : chalk.gray('—');
         const hint = s.nothingToCheck
-          ? chalk.gray('  no MCP servers: nothing to check')
+          ? chalk.gray(`  ${NOTHING_TO_CHECK_LABEL}`)
           : s.unwired
             ? chalk.gray(`  ← ${s.setupCommand}`)
             : '';

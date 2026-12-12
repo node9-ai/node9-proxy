@@ -6,8 +6,9 @@
 // does not. A wired hook is not always a running hook: Codex skips hooks it
 // was never asked to trust, and OpenCode 2 refuses a 1.x plugin file.
 import fs from 'fs';
-import type { AgentWiringRow } from './agent-wiring';
+import type { AgentWiringRow, McpServer } from './agent-wiring';
 import { assessCodexTrust, type CodexTrustAssessment } from './codex-trust';
+import { classifyMcp } from './mcp-wrap';
 
 /** `nothing-to-check`: a chat app with no MCP server set up. node9 checks
  *  only the MCP tools such an app is given, and it has none: not a gap. */
@@ -52,16 +53,14 @@ export function agentVerdict(row: AgentWiringRow, home: string): AgentVerdict {
     // The file exists but is the 1.x shape: OpenCode 1 runs it, 2 refuses it.
     return { anyHookWired, protection: 'partly', reason: 'opencode-plugin-outdated' };
   }
-  if (row.isProtected) return { anyHookWired, protection: 'protected' };
-  if (
-    row.id === 'claudeDesktop' &&
-    (row.installed || row.present) &&
-    mcpServerCount(row.settingsPath) === 0
-  ) {
+  // Before "protected": node9's own tools entry in the app is not a server
+  // node9 checks, so on its own it protects nothing (node9-proxy#534).
+  if (appHasNoServers(row)) {
     // The Claude desktop chat runs no commands of its own; node9 can check
     // only the MCP servers it is given, and none is set up.
     return { anyHookWired, protection: 'nothing-to-check', reason: 'no-mcp-servers' };
   }
+  if (row.isProtected) return { anyHookWired, protection: 'protected' };
   if (row.wireState === 'invalid')
     return { anyHookWired, protection: 'not-protected', reason: 'settings-invalid' };
   if (row.wireState === 'unwired')
@@ -69,29 +68,43 @@ export function agentVerdict(row: AgentWiringRow, home: string): AgentVerdict {
   return { anyHookWired, protection: 'not-protected', reason: 'not-set-up' };
 }
 
-/**
- * An installed agent that node9 is not on and that has nothing for node9 to
- * check: today only Claude Desktop with no MCP server. Not a gap, so no screen
- * calls it "not wired" or names `agents add` for it.
- */
-export function hasNothingToCheck(row: AgentWiringRow, home: string): boolean {
+/** How every screen words the `nothing-to-check` state. */
+export const NOTHING_TO_CHECK_LABEL = 'nothing to check, no MCP servers';
+
+/** The Claude desktop chat with no MCP server of its own: node9's own tools
+ *  entry, if there, is not counted. */
+function appHasNoServers(row: AgentWiringRow): boolean {
   return (
-    row.installed && !row.isProtected && agentVerdict(row, home).protection === 'nothing-to-check'
+    row.id === 'claudeDesktop' &&
+    (row.installed || row.present) &&
+    ownMcpServerCount(row.settingsPath) === 0
   );
 }
 
 /**
- * The agents a screen tells the user to add node9 to: installed, node9 not on
- * them, and something there to check. One rule for `agents list`, the line
- * under `node9` help and the `node9_status` tool.
+ * An installed agent with nothing for node9 to check: today only Claude
+ * Desktop with no MCP server of its own, wired or not. Not a gap, so no screen
+ * calls it "not wired", names `agents add` for it, or calls it protected.
+ * Same answer as `agentVerdict(...).protection === 'nothing-to-check'`,
+ * without the Codex trust read the full verdict can do.
  */
-export function isUnwired(row: AgentWiringRow, home: string): boolean {
-  return row.installed && !row.isProtected && !hasNothingToCheck(row, home);
+export function hasNothingToCheck(row: AgentWiringRow): boolean {
+  return row.installed && appHasNoServers(row);
 }
 
-/** How many MCP servers a JSON config names (`mcpServers`); 0 when the file
- *  is absent, null when it cannot be read or parsed (then nothing is assumed). */
-function mcpServerCount(file: string): number | null {
+/**
+ * The agents a screen tells the user to add node9 to: installed, node9 not on
+ * them, and something there to check. `agents list` and the line under
+ * `node9` help use it.
+ */
+export function isUnwired(row: AgentWiringRow): boolean {
+  return row.installed && !row.isProtected && !hasNothingToCheck(row);
+}
+
+/** How many MCP servers of its own a JSON config names (`mcpServers`, not
+ *  node9's own tools entry); 0 when the file is absent, null when it cannot be
+ *  read or parsed (then nothing is assumed). */
+function ownMcpServerCount(file: string): number | null {
   if (!file) return null;
   let text: string;
   try {
@@ -103,9 +116,11 @@ function mcpServerCount(file: string): number | null {
     const parsed = JSON.parse(text) as { mcpServers?: unknown };
     const servers = parsed?.mcpServers;
     if (servers === undefined || servers === null) return 0;
-    return typeof servers === 'object' && !Array.isArray(servers)
-      ? Object.keys(servers).length
-      : null;
+    if (typeof servers !== 'object' || Array.isArray(servers)) return null;
+    // An entry that is not an object is counted: nothing is assumed about it.
+    return Object.values(servers as Record<string, unknown>).filter(
+      (s) => s === null || typeof s !== 'object' || classifyMcp(s as McpServer) !== 'node9-self'
+    ).length;
   } catch {
     return null;
   }
