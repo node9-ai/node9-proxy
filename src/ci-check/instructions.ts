@@ -372,6 +372,17 @@ export function isSkillScript(path: string, skillDirs: ReadonlySet<string>): boo
   return false;
 }
 
+// node9Firewall#481 R7: the dependency lists a skill can ship. Installed when the skill is set
+// up (`pip install -r requirements.txt`, `npm install`), so a name in them is fetched and run.
+const SKILL_MANIFEST_RE = /(^|\/)(package\.json|pyproject\.toml|requirements[^/]*\.txt)$/;
+
+/** A dependency list inside a skill folder, at any depth. The repository's own root manifests
+ *  are not one: they are read for the package name the repository publishes. */
+export function isSkillManifest(path: string, skillDirs: ReadonlySet<string>): boolean {
+  if (!SKILL_MANIFEST_RE.test(path) || !path.includes('/')) return false;
+  return skillDirAbove(path, skillDirs) !== null;
+}
+
 /** ONE answer to "is this an instruction file". `skillDirs` must come from skillDirsOf
  *  over the same tree: a skill's supporting files are instructions only by virtue of the
  *  SKILL.md beside them, so this cannot be decided from one path alone. */

@@ -5,7 +5,13 @@
 // go to the SAME check (K.3) — never merely because the bytes were already read under another
 // name.
 
-import { isAppDoc, isHookScript, isInstructionFile, isSkillScript } from './instructions';
+import {
+  isAppDoc,
+  isHookScript,
+  isInstructionFile,
+  isSkillManifest,
+  isSkillScript,
+} from './instructions';
 import { isStartupScript, VSCODE_TASKS_RE } from './startup';
 import { SUPPRESSIONS_FILE } from './suppress';
 import { isPluginHooksFile, isPluginManifest } from './plugin-hooks';
@@ -40,7 +46,10 @@ export type Route =
   /** T.6.9: a root issue form; read only for the labels it applies, never graded. */
   | 'issue-form'
   /** T.3: the root package manifest; read only for the package name it publishes. */
-  | 'manifest';
+  | 'manifest'
+  /** node9Firewall#481 R7: a dependency list inside a skill folder (package.json,
+   *  requirements*.txt, pyproject.toml), read for the packages it names. */
+  | 'skill-manifest';
 
 /** The check a path is routed to, in scanTree's order; null when no check reads it. */
 export function routeOf(
@@ -64,6 +73,7 @@ export function routeOf(
   if (isPluginHooksFile(path, pluginRoots)) return 'plugin-hooks';
   if (isPluginManifest(path)) return 'plugin-manifest';
   if (isInstructionFile(path, skillDirs, appDirs)) return 'instruction';
+  if (isSkillManifest(path, skillDirs)) return 'skill-manifest';
   if (isAppDoc(path, skillDirs, appDirs)) return 'app-doc';
   return null;
 }

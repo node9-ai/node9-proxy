@@ -170,6 +170,7 @@ const SURFACE_WORDS: Record<PackageRef['surface'], string> = {
   task: 'a VS Code task that runs when the folder is opened',
   'hook-script': 'a hook script, run by itself in every session',
   'skill-script': 'a skill script the agent runs',
+  'skill-manifest': 'a dependency list inside a skill, installed when the skill is set up',
   doc: 'agent instructions the agent may follow',
 };
 
@@ -314,18 +315,29 @@ export async function checkPackageRefs(
   const memo = opts.memo ?? new Map<string, NameCheck>();
   const declared = opts.declared ?? new Set<string>();
 
-  // Distinct packages, auto-run ones first, then by how often they are named.
-  const groups = new Map<string, { req: PackageRef; autoRun: boolean; count: number }>();
+  // Distinct packages, auto-run ones first, then names an agent is told to run (a doc, a
+  // script), then names only a skill's dependency list holds, each by how often it is named. A
+  // skill collection's lists name hundreds of packages (430 in one repository, 2026-12-12): they
+  // must not use up the lookups that the commands an agent runs need.
+  const groups = new Map<
+    string,
+    { req: PackageRef; autoRun: boolean; listOnly: boolean; count: number }
+  >();
   for (const r of refs) {
     const k = keyOf(r);
+    const listOnly = r.surface === 'skill-manifest';
     const g = groups.get(k);
     if (g) {
       g.count++;
       g.autoRun ||= r.autoRun;
-    } else groups.set(k, { req: r, autoRun: r.autoRun, count: 1 });
+      g.listOnly &&= listOnly;
+    } else groups.set(k, { req: r, autoRun: r.autoRun, listOnly, count: 1 });
   }
   const order = [...groups.entries()].sort(
-    ([, a], [, b]) => Number(b.autoRun) - Number(a.autoRun) || b.count - a.count
+    ([, a], [, b]) =>
+      Number(b.autoRun) - Number(a.autoRun) ||
+      Number(a.listOnly) - Number(b.listOnly) ||
+      b.count - a.count
   );
 
   const results = new Map<string, NameCheck>();
