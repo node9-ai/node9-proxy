@@ -34,6 +34,8 @@ export interface AgentVerdict {
   anyHookWired: boolean;
   /** Codex only, when its hooks are wired: what its trust looks like. */
   codexTrust?: CodexTrustAssessment;
+  /** `mcp-server-unwrapped` only: how many servers run without node9. */
+  unchecked?: number;
 }
 
 export function agentVerdict(row: AgentWiringRow, home: string): AgentVerdict {
@@ -69,6 +71,7 @@ export function agentVerdict(row: AgentWiringRow, home: string): AgentVerdict {
       anyHookWired,
       protection: mcpOnly.someChecked ? 'partly' : 'not-protected',
       reason: 'mcp-server-unwrapped',
+      unchecked: mcpOnly.unchecked,
     };
   }
   if (row.isProtected) return { anyHookWired, protection: 'protected' };

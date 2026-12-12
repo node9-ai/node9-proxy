@@ -10,7 +10,12 @@ import { localRulesInertLine } from '../../local-policy-notice';
 import { isDaemonRunning, probeDaemonHealth, DAEMON_PORT } from '../../auth/daemon';
 import { CURRENT_BUILD, describeBuildDrift } from '../../daemon/build-id';
 import { getAgentWiring } from '../../agent-wiring';
-import { agentVerdict } from '../../agent-verdict';
+import {
+  agentVerdict,
+  NOTHING_TO_CHECK_LABEL,
+  uncheckedLabel,
+  wiringView,
+} from '../../agent-verdict';
 import { readSyncHealth, isPolicyStale } from '../../daemon/sync';
 import {
   isDaemonServiceInstalled,
@@ -235,6 +240,17 @@ export function registerStatusCommand(program: Command): void {
             a.hooks.map((h) => ({ name: h.label, present: h.wired })),
             a.mcpServers
           );
+          // The rule every wiring screen uses (agent-verdict.ts): an agent
+          // with no hooks is checked only through its MCP servers, so the
+          // list above is not the whole answer (node9-proxy#534).
+          const view = wiringView(a);
+          if (view.state === 'nothing-to-check') {
+            console.log(chalk.gray(`    ${NOTHING_TO_CHECK_LABEL}`));
+          } else if (view.unchecked > 0) {
+            console.log(
+              chalk.yellow(`    ⚠️  ${uncheckedLabel(view.unchecked)}. Run: ${a.setupCommand}`)
+            );
+          }
           // The same verdict doctor and the dashboard use (agent-verdict.ts).
           const t = agentVerdict(a, os.homedir()).codexTrust;
           if (t) {

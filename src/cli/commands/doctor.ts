@@ -12,7 +12,7 @@ import { readRefreshStamp } from '../../daemon/refresh-stamp';
 import { getConfig } from '../../config';
 import { localRulesInertLine } from '../../local-policy-notice';
 import { getAgentWiring } from '../../agent-wiring';
-import { agentVerdict, NOTHING_TO_CHECK_LABEL, wiringView } from '../../agent-verdict';
+import { agentVerdict, NOTHING_TO_CHECK_LABEL } from '../../agent-verdict';
 import { codexTrustInstruction } from '../../codex-trust';
 import { deadClaudeNode9Hooks } from '../../setup';
 import { readSyncHealth, isPolicyStale } from '../../daemon/sync';
@@ -285,9 +285,8 @@ export function registerDoctorCommand(program: Command, version: string): void {
           // not: with no hooks, that server's calls never reach node9. A
           // warning also when no server is wrapped: leaving one unwrapped can
           // be the user's choice, and doctor must not exit 1 on a choice.
-          const { unchecked } = wiringView(a);
           warn(
-            `${a.label}: ${unchecked} MCP server(s) run without node9, so their calls are not checked`,
+            `${a.label}: ${v.unchecked ?? 0} MCP server(s) run without node9, so their calls are not checked`,
             `Run: ${a.setupCommand}`
           );
         } else if (v.protection === 'nothing-to-check') {

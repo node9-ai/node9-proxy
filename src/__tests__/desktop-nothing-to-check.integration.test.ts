@@ -387,6 +387,28 @@ describe.skipIf(!supported)('an MCP-only agent with a server that is not wrapped
     expect(run(['doctor']).stdout).toContain('Claude Desktop — MCP proxy active');
   }, 120_000);
 
+  it('node9 status says the same as the other screens', () => {
+    // The last wiring screen on the old reading listed only node9's entries.
+    writeDesktopConfig(oneServer);
+    expect(run(['agents', 'add', 'claudeDesktop']).status).toBe(0);
+    addServerInApp(desktopConfig(), 'git', git);
+    let status = run(['status']);
+    expect(status.status).toBe(0);
+    expect(status.stdout).toMatch(
+      /^ {4}⚠️ {2}1 MCP server\(s\) not checked\. Run: node9 agents add claudeDesktop$/m
+    );
+
+    // Every server wrapped: no line.
+    expect(run(['agents', 'add', 'claudeDesktop']).status).toBe(0);
+    status = run(['status']);
+    expect(status.stdout).not.toContain('MCP server(s) not checked');
+
+    // No server of its own: said, as on the other screens.
+    writeDesktopConfig({});
+    status = run(['status']);
+    expect(status.stdout).toMatch(/^ {4}nothing to check, no MCP servers$/m);
+  });
+
   it('node9 in the app and no server wrapped: not wired, with the count', () => {
     // The wrap question answered no (the unattended restore is the one run
     // that does so without a terminal): node9's own entry, the server as it was.

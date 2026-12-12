@@ -151,12 +151,13 @@ interface McpRead {
    *  An absent file is zero servers. */
   counts: McpServerCounts | null;
 }
+// Functions, not shared objects: `wrapped` becomes a row's `mcpServers`.
 const NO_SERVERS = (): McpRead => ({
   wrapped: [],
   present: false,
   counts: { own: 0, checked: 0, unwrapped: 0 },
 });
-const UNREADABLE: McpRead = { wrapped: [], present: false, counts: null };
+const UNREADABLE = (): McpRead => ({ wrapped: [], present: false, counts: null });
 
 // Raw MCP server map for the reconciler (name → {command,args,...}), across both
 // formats. Malformed/absent → {}. The reconciler classifies + wraps these.
@@ -196,10 +197,10 @@ function readMcp(filePath: string, format: McpFormat): McpRead {
       servers?: Record<string, McpServer>;
     }>(filePath);
     if (parsed === null) return NO_SERVERS();
-    if (parsed === 'invalid') return UNREADABLE;
+    if (parsed === 'invalid') return UNREADABLE();
     return detectMcp(format === 'vscode' ? parsed?.servers : parsed?.mcpServers);
   } catch {
-    return UNREADABLE;
+    return UNREADABLE();
   }
 }
 
