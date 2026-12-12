@@ -71,6 +71,21 @@ const HOST_LIKE_RE = /[a-z0-9-]\.[a-z]{2}/i;
  *  line has one or two; the cap keeps a crafted line from costing a scan per match. */
 export const MAX_EXCUSED_PER_LINE = 50;
 
+/** Every match of `re` on `line` sits in a message printed for a person, so none of them runs.
+ *  Every match, not only the first: `echo "…"; curl … | bash` runs the second. Past
+ *  MAX_EXCUSED_PER_LINE matches the line is not excused: visible, never a stall. False when
+ *  nothing matches. */
+export function allPrinted(re: RegExp, line: string): boolean {
+  let n = 0;
+  for (const m of line.matchAll(new RegExp(re.source, re.flags.replace('g', '') + 'g'))) {
+    if (++n > MAX_EXCUSED_PER_LINE || !inPrintedMessage(line, m.index)) return false;
+  }
+  return n > 0;
+}
+
+/** `re` matches `line` somewhere that is not only printed for a person. */
+export const runsOn = (re: RegExp, line: string): boolean => re.test(line) && !allPrinted(re, line);
+
 /** Everything `s` reaches is this machine: every URL has a local host, or, with no URL, a bare
  *  `localhost:PORT` and nothing else that looks like a host. */
 export function onlyLocal(s: string): boolean {

