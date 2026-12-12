@@ -9,7 +9,7 @@ import { readActiveShields, writeActiveShields, migrateRenamedRuleKeys } from '.
 import { setEgress } from '../auth/egress-config';
 import { isDaemonRunning } from '../auth/daemon';
 import { getAgentWiring } from '../agent-wiring';
-import { hasNothingToCheck, NOTHING_TO_CHECK_LABEL } from '../agent-verdict';
+import { NOTHING_TO_CHECK_LABEL, uncheckedLabel, wiringView } from '../agent-verdict';
 import {
   installDaemonService,
   uninstallDaemonService,
@@ -56,7 +56,14 @@ export interface AppliedChange {
 }
 export interface SetupSummary {
   /** `nothingToCheck`: Claude Desktop with no MCP server (agent-verdict.ts). */
-  agents: Array<{ name: string; wired: boolean; file: string; nothingToCheck?: boolean }>;
+  agents: Array<{
+    name: string;
+    wired: boolean;
+    file: string;
+    nothingToCheck?: boolean;
+    /** Servers that still run without node9 on an agent node9 is on. */
+    unchecked?: number;
+  }>;
   applied: AppliedChange[];
   state: LocalState;
   serviceRunning: boolean;
@@ -202,7 +209,13 @@ export function renderSummary(s: SetupSummary): string {
   for (const a of s.agents)
     lines.push(
       `  ${a.name}: ${
-        a.wired ? 'configured' : a.nothingToCheck ? NOTHING_TO_CHECK_LABEL : 'not configured'
+        a.wired
+          ? a.unchecked
+            ? `configured, ${uncheckedLabel(a.unchecked)}`
+            : 'configured'
+          : a.nothingToCheck
+            ? NOTHING_TO_CHECK_LABEL
+            : 'not configured'
       } (${a.file})`
     );
   lines.push(`  Mode: ${s.state.mode}`);
@@ -234,11 +247,13 @@ export function collectSummary(applied: AppliedChange[]): SetupSummary {
     agents: getAgentWiring()
       .filter((a) => a.installed || a.present)
       .map((a) => {
-        const nothingToCheck = hasNothingToCheck(a);
+        const view = wiringView(a);
+        const nothingToCheck = view.state === 'nothing-to-check';
         return {
           name: a.label,
           wired: a.isProtected && !nothingToCheck,
           nothingToCheck,
+          unchecked: view.unchecked,
           file: a.settingsPath,
         };
       }),

@@ -2,7 +2,7 @@
 // Registered as `node9 agents` by cli.ts.
 import type { Command } from 'commander';
 import chalk from 'chalk';
-import { hasNothingToCheck, NOTHING_TO_CHECK_LABEL } from '../../agent-verdict';
+import { NOTHING_TO_CHECK_LABEL, uncheckedLabel, wiringView } from '../../agent-verdict';
 import {
   setupClaude,
   setupGemini,
@@ -95,23 +95,18 @@ export function registerAgentsCommand(program: Command): void {
     .description('Show all supported agents and their Node9 status')
     .action(() => {
       // One registry for every "is it wired" question (fw#421 P3): the same
-      // rows status, doctor and posture read. Wired = any hook event wired or
-      // node9 on the agent's MCP servers.
-      const statuses = getAgentWiring().map((a) => {
-        // Claude Desktop with no MCP server of its own: neither wired nor a
-        // gap, also when node9's own tools entry is there.
-        const nothingToCheck = hasNothingToCheck(a);
-        return {
-          name: a.id,
-          label: a.label,
-          installed: a.installed,
-          wired: a.isProtected,
-          nothingToCheck,
-          unwired: a.installed && !a.isProtected && !nothingToCheck,
-          mode: a.installed ? a.protection : null,
-          setupCommand: a.setupCommand,
-        };
-      });
+      // rows status, doctor and posture read.
+      const statuses = getAgentWiring().map((a) => ({
+        name: a.id,
+        label: a.label,
+        installed: a.installed,
+        // The one rule every screen uses (agent-verdict.ts): an app with
+        // nothing to check is neither wired nor a gap, and an agent with no
+        // hooks is wired only when every server it starts runs through node9.
+        ...wiringView(a),
+        mode: a.installed ? a.protection : null,
+        setupCommand: a.setupCommand,
+      }));
       const anyInstalled = statuses.some((s) => s.installed);
 
       console.log('');
@@ -122,17 +117,21 @@ export function registerAgentsCommand(program: Command): void {
       for (const s of statuses) {
         const installed = s.installed ? chalk.green('✓') : chalk.gray('✗');
         const wired =
-          !s.installed || s.nothingToCheck
+          s.state === 'not-installed' || s.state === 'nothing-to-check'
             ? chalk.gray('—')
-            : s.wired
+            : s.state === 'wired'
               ? chalk.green('✓')
-              : chalk.yellow('✗');
+              : chalk.yellow(s.state === 'partly' ? '~' : '✗');
         const mode = s.mode ? chalk.gray(s.mode) : chalk.gray('—');
-        const hint = s.nothingToCheck
-          ? chalk.gray(`  ${NOTHING_TO_CHECK_LABEL}`)
-          : s.unwired
-            ? chalk.gray(`  ← ${s.setupCommand}`)
-            : '';
+        const hint =
+          s.state === 'nothing-to-check'
+            ? chalk.gray(`  ${NOTHING_TO_CHECK_LABEL}`)
+            : s.state === 'partly' || s.state === 'unwired'
+              ? chalk.gray(
+                  `  ← ${s.setupCommand}` +
+                    (s.unchecked > 0 ? `  (${uncheckedLabel(s.unchecked)})` : '')
+                )
+              : '';
         // Use fixed-width columns without padEnd on colored strings (escape codes break alignment)
         console.log(`  ${s.label.padEnd(16)}${installed}          ${wired}       ${mode}${hint}`);
       }
@@ -148,7 +147,7 @@ export function registerAgentsCommand(program: Command): void {
         return;
       }
 
-      const unwired = statuses.filter((s) => s.unwired);
+      const unwired = statuses.filter((s) => s.state === 'unwired' || s.state === 'partly');
       // `agents add` takes one agent, so every unwired agent gets its own command.
       if (unwired.length === 1) {
         console.log(

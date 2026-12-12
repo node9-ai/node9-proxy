@@ -38,7 +38,7 @@ import {
 import { DEFAULT_EGRESS_ALLOWLIST, levelOf } from '@node9/policy-engine';
 import { describeInternalState, readInternalState } from '../cli/commands/egress';
 import { getAgentWiring } from '../agent-wiring';
-import { hasNothingToCheck, NOTHING_TO_CHECK_LABEL } from '../agent-verdict';
+import { NOTHING_TO_CHECK_LABEL, uncheckedLabel, wiringView } from '../agent-verdict';
 
 // ── JSON-RPC helpers ──────────────────────────────────────────────────────────
 
@@ -449,15 +449,19 @@ function handleStatus(): string {
   // agent's MCP servers (Windsurf has no hook file at all).
   for (const a of getAgentWiring()) {
     const hooked = a.hooks.some((h) => h.wired);
-    const state = !a.installed
-      ? 'not installed'
-      : hasNothingToCheck(a)
-        ? NOTHING_TO_CHECK_LABEL
-        : hooked
-          ? 'wired'
-          : a.isProtected
-            ? 'protected through MCP'
-            : 'not wired';
+    const view = wiringView(a);
+    const state =
+      view.state === 'not-installed'
+        ? 'not installed'
+        : view.state === 'nothing-to-check'
+          ? NOTHING_TO_CHECK_LABEL
+          : view.unchecked > 0
+            ? uncheckedLabel(view.unchecked)
+            : hooked
+              ? 'wired'
+              : view.state === 'wired'
+                ? 'protected through MCP'
+                : 'not wired';
     lines.push(`  ${a.label}: ${state}`);
   }
 

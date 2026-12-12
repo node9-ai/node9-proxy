@@ -12,7 +12,7 @@ import { readRefreshStamp } from '../../daemon/refresh-stamp';
 import { getConfig } from '../../config';
 import { localRulesInertLine } from '../../local-policy-notice';
 import { getAgentWiring } from '../../agent-wiring';
-import { agentVerdict, NOTHING_TO_CHECK_LABEL } from '../../agent-verdict';
+import { agentVerdict, NOTHING_TO_CHECK_LABEL, wiringView } from '../../agent-verdict';
 import { codexTrustInstruction } from '../../codex-trust';
 import { deadClaudeNode9Hooks } from '../../setup';
 import { readSyncHealth, isPolicyStale } from '../../daemon/sync';
@@ -278,6 +278,14 @@ export function registerDoctorCommand(program: Command, version: string): void {
           // the native hooks (round 2, R5).
           warn(
             `${a.label}: only its MCP servers are checked; its own tool calls (shell, files) are not`,
+            `Run: ${a.setupCommand}`
+          );
+        } else if (v.reason === 'mcp-server-unwrapped') {
+          // node9 is on the agent, and a server the app starts directly is
+          // not: with no hooks, that server's calls never reach node9.
+          const { unchecked } = wiringView(a);
+          (v.protection === 'partly' ? warn : fail)(
+            `${a.label}: ${unchecked} MCP server(s) run without node9, so their calls are not checked`,
             `Run: ${a.setupCommand}`
           );
         } else if (v.protection === 'nothing-to-check') {

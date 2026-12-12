@@ -320,3 +320,115 @@ describe.skipIf(!supported)('agents add claudeDesktop: what it says it did', () 
     expect(written.mcpServers?.files?.command).toBe('npx');
   });
 });
+
+// An agent node9 reaches only through its MCP servers is protected when every
+// server it starts runs through node9, not when any node9 entry is in its file
+// (docs roadmap/active/mcp-only-unwrapped-server-design.md, node9-proxy#534).
+describe.skipIf(!supported)('an MCP-only agent with a server that is not wrapped', () => {
+  const windsurfConfig = () => path.join(home, '.codeium', 'windsurf', 'mcp_config.json');
+  const readServers = (file: string) =>
+    (JSON.parse(fs.readFileSync(file, 'utf-8')) as { mcpServers: Record<string, unknown> })
+      .mcpServers;
+  /** What the app writes when the user adds a server after node9 was wired:
+   *  the new entry next to the ones node9 wrapped. */
+  const addServerInApp = (file: string, name: string, entry: unknown) => {
+    const config = JSON.parse(fs.readFileSync(file, 'utf-8')) as {
+      mcpServers: Record<string, unknown>;
+    };
+    config.mcpServers[name] = entry;
+    fs.writeFileSync(file, JSON.stringify(config));
+  };
+  const git = { command: 'uvx', args: ['mcp-server-git'] };
+  const rowOf = (stdout: string, label: string) =>
+    stdout.split('\n').find((l) => l.includes(label)) ?? '';
+
+  it('one wrapped, one added later: every screen says one server is not checked', () => {
+    writeDesktopConfig(oneServer);
+    expect(run(['agents', 'add', 'claudeDesktop']).status).toBe(0);
+    addServerInApp(desktopConfig(), 'git', git);
+
+    const list = run(['agents', 'list']);
+    expect(list.status).toBe(0);
+    expect(desktopRow(list.stdout)).toMatch(
+      /Claude Desktop\s+✓\s+~\s+mcp\s+← node9 agents add claudeDesktop\s+\(1 MCP server\(s\) not checked\)$/
+    );
+    expect(list.stdout).toMatch(/not yet wired\. Run:[\s\S]*node9 agents add claudeDesktop/);
+
+    const doctor = run(['doctor']);
+    expect(doctor.stdout).toContain(
+      'Claude Desktop: 1 MCP server(s) run without node9, so their calls are not checked'
+    );
+    expect(doctor.stdout).not.toContain('Claude Desktop — MCP proxy active');
+
+    expect(statusTool()).toMatch(/^ {2}Claude Desktop: 1 MCP server\(s\) not checked$/m);
+
+    const before = process.env.APPDATA;
+    process.env.APPDATA = appData();
+    try {
+      expect(unwiredAgentHint(home)).toContain('Claude Desktop');
+    } finally {
+      if (before === undefined) delete process.env.APPDATA;
+      else process.env.APPDATA = before;
+    }
+
+    const summary = run(['init', '--recommended', '--skip-setup']);
+    expect(summary.stdout).toMatch(
+      /^ {2}Claude Desktop: configured, 1 MCP server\(s\) not checked \(.+\)$/m
+    );
+
+    // The command the screens name closes it.
+    expect(run(['agents', 'add', 'claudeDesktop']).status).toBe(0);
+    expect(desktopRow(run(['agents', 'list']).stdout)).toMatch(/Claude Desktop\s+✓\s+✓\s+mcp$/);
+    expect(run(['doctor']).stdout).toContain('Claude Desktop — MCP proxy active');
+  }, 120_000);
+
+  it('node9 in the app and no server wrapped: not wired, with the count', () => {
+    // The wrap question answered no (the unattended restore is the one run
+    // that does so without a terminal): node9's own entry, the server as it was.
+    writeDesktopConfig(oneServer);
+    const add = run(['agents', 'add', 'claudeDesktop'], {
+      NODE9_UNATTENDED: '1',
+      NODE9_UNATTENDED_RESTORE: '1',
+    });
+    expect(add.status).toBe(0);
+    expect(Object.keys(readServers(desktopConfig())).sort()).toEqual(['files', 'node9']);
+
+    const list = run(['agents', 'list']);
+    expect(desktopRow(list.stdout)).toMatch(
+      /Claude Desktop\s+✓\s+✗\s+mcp\s+← node9 agents add claudeDesktop\s+\(1 MCP server\(s\) not checked\)$/
+    );
+    const doctor = run(['doctor']);
+    expect(doctor.stdout).toContain(
+      'Claude Desktop: 1 MCP server(s) run without node9, so their calls are not checked'
+    );
+    expect(doctor.stdout).not.toContain('Claude Desktop — MCP proxy active');
+  });
+
+  it('Windsurf: the same rule', () => {
+    fs.mkdirSync(path.dirname(windsurfConfig()), { recursive: true });
+    fs.writeFileSync(windsurfConfig(), JSON.stringify(oneServer));
+    expect(run(['agents', 'add', 'windsurf']).status).toBe(0);
+    expect(rowOf(run(['agents', 'list']).stdout, 'Windsurf')).toMatch(/Windsurf\s+✓\s+✓\s+mcp$/);
+
+    addServerInApp(windsurfConfig(), 'git', git);
+    expect(rowOf(run(['agents', 'list']).stdout, 'Windsurf')).toMatch(
+      /Windsurf\s+✓\s+~\s+mcp\s+← node9 agents add windsurf\s+\(1 MCP server\(s\) not checked\)$/
+    );
+    const doctor = run(['doctor']);
+    expect(doctor.stdout).toContain(
+      'Windsurf: 1 MCP server(s) run without node9, so their calls are not checked'
+    );
+    expect(doctor.stdout).not.toContain('Windsurf — MCP proxy active');
+  });
+
+  it('a remote server next to wrapped ones is not a gap', () => {
+    // node9 cannot wrap a server the app does not start, so the command the
+    // screens would name could not close it.
+    writeDesktopConfig(oneServer);
+    expect(run(['agents', 'add', 'claudeDesktop']).status).toBe(0);
+    addServerInApp(desktopConfig(), 'docs', { url: 'https://mcp.example.com/sse' });
+
+    expect(desktopRow(run(['agents', 'list']).stdout)).toMatch(/Claude Desktop\s+✓\s+✓\s+mcp$/);
+    expect(run(['doctor']).stdout).toContain('Claude Desktop — MCP proxy active');
+  });
+});

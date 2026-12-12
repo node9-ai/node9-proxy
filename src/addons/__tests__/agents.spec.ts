@@ -200,6 +200,55 @@ describe('collectAgents', () => {
     });
   });
 
+  it('an MCP-only agent with a server node9 does not wrap is not called protected', () => {
+    // node9-proxy#534: node9's own entry, or one wrapped server, used to be
+    // enough for "protected" while another server ran without node9.
+    const desktop = claudeDesktopConfigPath(home);
+    if (!desktop) return; // no Claude Desktop path on this platform
+    fs.mkdirSync(path.dirname(desktop), { recursive: true });
+    const node9 = { command: 'node9', args: ['mcp-server'] };
+    const wrapped = { command: 'node9', args: ['mcp-gateway', '--upstream', 'npx -y github-mcp'] };
+    const direct = { command: 'uvx', args: ['mcp-server-git'] };
+
+    // Some wrapped, one not: partly.
+    fs.writeFileSync(desktop, JSON.stringify({ mcpServers: { node9, github: wrapped, direct } }));
+    expect(byId().claudeDesktop).toEqual({
+      id: 'claudeDesktop',
+      protection: 'partly',
+      reason: 'mcp-server-unwrapped',
+      via: 'mcp',
+    });
+
+    // None wrapped: not protected, and not the "never set up" case either.
+    fs.writeFileSync(desktop, JSON.stringify({ mcpServers: { node9, direct } }));
+    expect(byId().claudeDesktop).toMatchObject({
+      protection: 'not-protected',
+      reason: 'mcp-server-unwrapped',
+    });
+
+    // A remote server cannot be wrapped: not a gap.
+    fs.writeFileSync(
+      desktop,
+      JSON.stringify({
+        mcpServers: { node9, github: wrapped, docs: { url: 'https://mcp.example.com/sse' } },
+      })
+    );
+    expect(byId().claudeDesktop).toEqual({
+      id: 'claudeDesktop',
+      protection: 'protected',
+      via: 'mcp',
+    });
+
+    // Windsurf, the other agent with no hooks: the same rule.
+    writeJson('.codeium/windsurf/mcp_config.json', { mcpServers: { github: wrapped, direct } });
+    expect(byId().windsurf).toMatchObject({
+      protection: 'partly',
+      reason: 'mcp-server-unwrapped',
+    });
+    writeJson('.codeium/windsurf/mcp_config.json', { mcpServers: { github: wrapped } });
+    expect(byId().windsurf).toMatchObject({ protection: 'protected' });
+  });
+
   it('sends no path, no file content and no MCP server name', async () => {
     writeJson('.claude/settings.json', { hooks: { PreToolUse: [matcher] } });
     writeJson('.cursor/mcp.json', { mcpServers: { 'secret-server-name': { command: 'npx' } } });
