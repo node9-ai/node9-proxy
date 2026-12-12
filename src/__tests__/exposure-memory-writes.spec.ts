@@ -221,6 +221,11 @@ describe.skipIf(process.platform === 'win32')('memory writes after exposure', ()
       ['sed with a w flag', `echo ok >> ${MEM}/a.md; sed 's/a/b/w ${MEM}/x.md' /tmp/page.txt`],
       ['sed with a script file', `echo ok >> ${MEM}/a.md; sed -f /tmp/s.sed /tmp/page.txt`],
       ['sort -o', `echo ok >> ${MEM}/a.md; sort -o ${MEM}/x.md /tmp/page.txt`],
+      [
+        'git log that writes its output to a file',
+        `echo ok >> ${MEM}/a.md; git -C /tmp/r log -1 --output=${MEM}/x.md`,
+      ],
+      ['git diff --output', `echo ok >> ${MEM}/a.md; git diff --output ${MEM}/x.md HEAD~1`],
     ])('%s beside a literal write: held as unseen', (_n, command) => {
       const r = bash(command);
       expect(r.holds.length).toBeGreaterThan(0);
@@ -245,6 +250,20 @@ describe.skipIf(process.platform === 'win32')('memory writes after exposure', ()
         `echo ok >> ${MEM}/a.md && sed -n 175p ${MEM}/a.md && sed -n '1,3p' ${MEM}/a.md`,
       ],
       ['sed that substitutes to stdout', `echo ok >> ${MEM}/a.md; sed 's/a/b/' /tmp/page.txt`],
+      // Counted on 878 real memory writes (2026-12-12): each of these was the
+      // only reason a literal write was asked about.
+      [
+        'git merge-base, rev-list, cat-file, check-ignore and ls-remote',
+        `echo ok >> ${MEM}/a.md; git merge-base HEAD origin/dev; git rev-list --count HEAD; git cat-file -t HEAD; git check-ignore -q x; git ls-remote origin dev`,
+      ],
+      [
+        'stat, du and tr',
+        `stat -c %s ${MEM}/a.md; du -sh ${MEM} | tr -d ' '; echo ok >> ${MEM}/a.md`,
+      ],
+      [
+        'set -e and a loop with break and continue',
+        `set -e; for i in 1 2; do [ "$i" = 1 ] && continue; break; done; echo ok >> ${MEM}/a.md`,
+      ],
     ])('%s beside a literal write: judged by the text', (_n, command) => {
       const r = bash(command);
       expect(r.holds, JSON.stringify(r.holds)).toEqual([]);

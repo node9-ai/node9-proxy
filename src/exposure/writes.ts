@@ -289,6 +289,12 @@ const SEEN_WRITERS = new Set([
   'sleep',
   'basename',
   'dirname',
+  'stat',
+  'du',
+  'tr',
+  'set',
+  'break',
+  'continue',
   'git',
   'gh',
 ]);
@@ -311,6 +317,11 @@ const GIT_SEEN = new Set([
   'remote',
   'ls-files',
   'describe',
+  'merge-base',
+  'rev-list',
+  'cat-file',
+  'check-ignore',
+  'ls-remote',
 ]);
 const GIT_VALUE_FLAGS = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace']);
 const GH_WRITES = new Set(['download', 'clone', 'cp', 'extension', 'codespace', 'attestation']);
@@ -325,6 +336,9 @@ function seenWriter(call: ShellCallWords): boolean {
   const args = call.args as string[];
   if (call.head === 'gh') return !args.some((a) => GH_WRITES.has(a));
   if (call.head === 'git') {
+    // `git diff --output=<file>` (and log, show) writes a file the walk
+    // does not see.
+    if (args.some((a) => a === '--output' || a.startsWith('--output='))) return false;
     for (let i = 0; i < args.length; i++) {
       if (GIT_VALUE_FLAGS.has(args[i])) i++;
       else if (!args[i].startsWith('-')) return GIT_SEEN.has(args[i]);
