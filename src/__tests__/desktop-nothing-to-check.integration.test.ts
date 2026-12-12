@@ -1,0 +1,250 @@
+// Claude Desktop with no MCP server is not "unwired" (node9-proxy#534, part C).
+//
+// node9 checks only the MCP tools that app is given. With none set up there is
+// nothing to check, and the verdict (agent-verdict.ts) has said so since the
+// dashboard shows it. These screens asked a different question ("is there a
+// node9 entry?") and told the user to run `node9 agents add claudeDesktop`.
+// Each case runs the real CLI in a clean HOME.
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { spawnSync } from 'child_process';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+import { unwiredAgentHint } from '../cli/first-run';
+
+const CLI = path.resolve(__dirname, '../../dist/cli.js');
+
+let home: string;
+
+/** Windows reads the app's config under APPDATA, not under the home folder. */
+const appData = () => path.join(home, 'AppData', 'Roaming');
+const desktopConfig = () =>
+  process.platform === 'darwin'
+    ? path.join(home, 'Library', 'Application Support', 'Claude', 'claude_desktop_config.json')
+    : process.platform === 'win32'
+      ? path.join(appData(), 'Claude', 'claude_desktop_config.json')
+      : path.join(home, '.config', 'Claude', 'claude_desktop_config.json');
+
+function env(): NodeJS.ProcessEnv {
+  const base = { ...process.env };
+  delete base.NODE9_API_KEY;
+  delete base.NODE9_API_URL;
+  return {
+    ...base,
+    HOME: home,
+    USERPROFILE: home,
+    APPDATA: appData(),
+    NODE9_TESTING: '1',
+    NODE9_NO_AUTO_DAEMON: '1',
+    NODE9_NONINTERACTIVE: '1',
+    NO_COLOR: '1',
+    FORCE_COLOR: '0',
+  };
+}
+
+function run(
+  args: string[],
+  extraEnv: Record<string, string> = {}
+): { status: number | null; stdout: string; stderr: string } {
+  const r = spawnSync(process.execPath, [CLI, ...args], {
+    encoding: 'utf-8',
+    timeout: 90_000,
+    cwd: home,
+    env: { ...env(), ...extraEnv },
+  });
+  expect(r.error).toBeUndefined();
+  return { status: r.status, stdout: r.stdout ?? '', stderr: r.stderr ?? '' };
+}
+
+/** The text `node9_status` returns to the agent that calls it. */
+function statusTool(): string {
+  const request = {
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'tools/call',
+    params: { name: 'node9_status', arguments: {} },
+  };
+  const r = spawnSync(process.execPath, [CLI, 'mcp-server'], {
+    input: JSON.stringify(request) + '\n',
+    encoding: 'utf-8',
+    timeout: 60_000,
+    cwd: home,
+    env: env(),
+  });
+  expect(r.error).toBeUndefined();
+  for (const line of (r.stdout ?? '').split('\n').filter(Boolean)) {
+    try {
+      const msg = JSON.parse(line) as {
+        id?: number;
+        result?: { content?: Array<{ text?: string }> };
+      };
+      if (msg.id === 1) return msg.result?.content?.[0]?.text ?? '';
+    } catch {
+      /* not a JSON-RPC line */
+    }
+  }
+  return '';
+}
+
+const writeDesktopConfig = (config: unknown) => {
+  fs.mkdirSync(path.dirname(desktopConfig()), { recursive: true });
+  fs.writeFileSync(desktopConfig(), JSON.stringify(config));
+};
+/** A local MCP server as the app's own settings screen writes it. */
+const oneServer = {
+  mcpServers: {
+    files: { command: 'npx', args: ['-y', '@modelcontextprotocol/server-filesystem', '/tmp'] },
+  },
+};
+const desktopRow = (stdout: string) =>
+  stdout.split('\n').find((l) => l.includes('Claude Desktop')) ?? '';
+
+const supported = ['linux', 'darwin', 'win32'].includes(process.platform);
+
+beforeEach(() => {
+  home = fs.mkdtempSync(path.join(os.tmpdir(), 'n9-desktop-'));
+  fs.mkdirSync(path.join(home, '.node9'), { recursive: true });
+  fs.writeFileSync(
+    path.join(home, '.node9', 'config.json'),
+    JSON.stringify({ settings: { mode: 'standard' } })
+  );
+});
+afterEach(() => {
+  fs.rmSync(home, { recursive: true, force: true });
+});
+
+describe.skipIf(!supported)('Claude Desktop with no MCP server: nothing to check', () => {
+  it('agents list: the row says so, names no command, and is not counted', () => {
+    // What the app writes on a machine with no local MCP server: its own
+    // settings and no `mcpServers` key.
+    writeDesktopConfig({ globalShortcut: 'Ctrl+Space' });
+    const r = run(['agents', 'list']);
+    expect(r.status).toBe(0);
+
+    const row = desktopRow(r.stdout);
+    expect(row).toMatch(/Claude Desktop\s+✓\s+—\s+mcp\s+no MCP servers: nothing to check$/);
+    expect(r.stdout).not.toContain('node9 agents add claudeDesktop');
+    // Whatever else is unwired on the machine running the test, the count is
+    // the number of rows with a command, and this row has none.
+    const hinted = [...r.stdout.matchAll(/← (node9 agents add \S+)/g)];
+    const counted = r.stdout.match(/(\d+) agents? not yet wired/);
+    expect(counted ? Number(counted[1]) : 0).toBe(hinted.length);
+  });
+
+  it('agents list: an empty mcpServers object reads the same', () => {
+    writeDesktopConfig({ mcpServers: {} });
+    const r = run(['agents', 'list']);
+    expect(r.status).toBe(0);
+    expect(desktopRow(r.stdout)).toContain('no MCP servers: nothing to check');
+    expect(r.stdout).not.toContain('node9 agents add claudeDesktop');
+  });
+
+  it('agents list: a server that does not go through node9 still gets the command', () => {
+    writeDesktopConfig(oneServer);
+    const r = run(['agents', 'list']);
+    expect(r.status).toBe(0);
+    expect(desktopRow(r.stdout)).toMatch(/✓\s+✗\s+mcp\s+← node9 agents add claudeDesktop$/);
+    expect(r.stdout).toMatch(/not yet wired\. Run:[\s\S]*node9 agents add claudeDesktop/);
+  });
+
+  it('agents list: a config that cannot be parsed is not called nothing to check', () => {
+    fs.mkdirSync(path.dirname(desktopConfig()), { recursive: true });
+    fs.writeFileSync(desktopConfig(), '{ "mcpServers": ');
+    const r = run(['agents', 'list']);
+    expect(r.status).toBe(0);
+    expect(desktopRow(r.stdout)).not.toContain('nothing to check');
+  });
+
+  it('node9_status (the MCP tool) reports it the same way', () => {
+    writeDesktopConfig({});
+    expect(statusTool()).toMatch(/^ {2}Claude Desktop: nothing to check \(no MCP servers\)$/m);
+
+    writeDesktopConfig(oneServer);
+    expect(statusTool()).toMatch(/^ {2}Claude Desktop: not wired$/m);
+  });
+
+  it('the line under `node9` help leaves it out', () => {
+    // In-process: the line is printed only on a terminal. Windows finds the
+    // app's config through APPDATA.
+    const before = process.env.APPDATA;
+    process.env.APPDATA = appData();
+    try {
+      writeDesktopConfig({});
+      expect(unwiredAgentHint(home)).not.toContain('Claude Desktop');
+
+      writeDesktopConfig(oneServer);
+      expect(unwiredAgentHint(home)).toContain('Claude Desktop');
+    } finally {
+      if (before === undefined) delete process.env.APPDATA;
+      else process.env.APPDATA = before;
+    }
+  });
+
+  it('the setup summary does not call it "not configured"', () => {
+    writeDesktopConfig({});
+    const r = run(['init', '--recommended', '--skip-setup']);
+    expect(r.status).toBe(0);
+    expect(r.stdout).toMatch(/^ {2}Claude Desktop: nothing to check, no MCP servers \(.+\)$/m);
+    expect(r.stdout).not.toMatch(/Claude Desktop: not configured/);
+  });
+});
+
+describe.skipIf(!supported)('agents add claudeDesktop: what it says it did', () => {
+  it('no MCP server: adds the node9 tools and does not claim protection', () => {
+    writeDesktopConfig({ globalShortcut: 'Ctrl+Space' });
+    const r = run(['agents', 'add', 'claudeDesktop']);
+    expect(r.status).toBe(0);
+    expect(r.stdout).toContain('node9 MCP server added');
+    expect(r.stdout).not.toMatch(/now protecting/i);
+    expect(r.stdout).toContain(
+      'Claude Desktop has no MCP servers of its own, so there is nothing for node9 to check yet.'
+    );
+
+    // The entry itself is unchanged by this fix: node9's tools are in the app.
+    const written = JSON.parse(fs.readFileSync(desktopConfig(), 'utf-8')) as {
+      globalShortcut?: string;
+      mcpServers?: Record<string, { args?: string[] }>;
+    };
+    expect(written.globalShortcut).toBe('Ctrl+Space');
+    expect(Object.keys(written.mcpServers ?? {})).toEqual(['node9']);
+    expect(written.mcpServers?.node9?.args).toEqual(['mcp-server']);
+  });
+
+  it('one MCP server: wraps it and says it is protecting', () => {
+    writeDesktopConfig(oneServer);
+    const r = run(['agents', 'add', 'claudeDesktop']);
+    expect(r.status).toBe(0);
+    expect(r.stdout).toContain('1 MCP server(s) wrapped');
+    expect(r.stdout).toContain('Node9 is now protecting Claude Desktop via MCP proxy!');
+    expect(r.stdout).not.toContain('nothing for node9 to check');
+  });
+
+  it('only a remote (URL) server: no claim of protection, and no claim that there is none', () => {
+    // node9 cannot wrap a server it does not start.
+    writeDesktopConfig({ mcpServers: { docs: { url: 'https://mcp.example.com/sse' } } });
+    const r = run(['agents', 'add', 'claudeDesktop']);
+    expect(r.status).toBe(0);
+    expect(r.stdout).toContain('node9 tools are now available in Claude Desktop.');
+    expect(r.stdout).not.toMatch(/now protecting/i);
+    expect(r.stdout).not.toContain('has no MCP servers of its own');
+  });
+
+  it('one MCP server left unwrapped: says so instead of "protecting"', () => {
+    // The one run where "Wrap these MCP servers?" is answered no without a
+    // terminal: the unattended restore (utils/unattended.ts).
+    writeDesktopConfig(oneServer);
+    const r = run(['agents', 'add', 'claudeDesktop'], {
+      NODE9_UNATTENDED: '1',
+      NODE9_UNATTENDED_RESTORE: '1',
+    });
+    expect(r.status).toBe(0);
+    expect(r.stdout).toContain('Skipped MCP server wrapping.');
+    expect(r.stdout).toContain('1 MCP server(s) in Claude Desktop still run without node9.');
+    expect(r.stdout).not.toMatch(/now protecting/i);
+
+    const written = JSON.parse(fs.readFileSync(desktopConfig(), 'utf-8')) as {
+      mcpServers?: Record<string, { command?: string }>;
+    };
+    expect(written.mcpServers?.files?.command).toBe('npx');
+  });
+});

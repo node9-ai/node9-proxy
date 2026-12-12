@@ -9,6 +9,7 @@ import { readActiveShields, writeActiveShields, migrateRenamedRuleKeys } from '.
 import { setEgress } from '../auth/egress-config';
 import { isDaemonRunning } from '../auth/daemon';
 import { getAgentWiring } from '../agent-wiring';
+import { hasNothingToCheck } from '../agent-verdict';
 import {
   installDaemonService,
   uninstallDaemonService,
@@ -54,7 +55,8 @@ export interface AppliedChange {
   detail: string;
 }
 export interface SetupSummary {
-  agents: Array<{ name: string; wired: boolean; file: string }>;
+  /** `nothingToCheck`: Claude Desktop with no MCP server (agent-verdict.ts). */
+  agents: Array<{ name: string; wired: boolean; file: string; nothingToCheck?: boolean }>;
   applied: AppliedChange[];
   state: LocalState;
   serviceRunning: boolean;
@@ -195,7 +197,15 @@ export function renderSummary(s: SetupSummary): string {
   if (!s.agents.some((a) => a.wired))
     lines.push('  No agents wired yet. Run node9 setup <target> after installing your agent.');
   for (const a of s.agents)
-    lines.push(`  ${a.name}: ${a.wired ? 'configured' : 'not configured'} (${a.file})`);
+    lines.push(
+      `  ${a.name}: ${
+        a.wired
+          ? 'configured'
+          : a.nothingToCheck
+            ? 'nothing to check, no MCP servers'
+            : 'not configured'
+      } (${a.file})`
+    );
   lines.push(`  Mode: ${s.state.mode}`);
   lines.push(
     `  Recommended shields: ${s.state.managed ? 'managed by your workspace' : s.state.shields}`
@@ -217,16 +227,18 @@ export function renderSummary(s: SetupSummary): string {
 }
 export function collectSummary(applied: AppliedChange[]): SetupSummary {
   const state = readLocalState();
+  const home = os.homedir();
   return {
     applied,
     state,
     serviceRunning: isDaemonRunning(),
     cloud: getCredentials() ? 'configured' : 'none',
-    agents: getAgentWiring()
+    agents: getAgentWiring(home)
       .filter((a) => a.installed || a.present)
       .map((a) => ({
         name: a.label,
         wired: a.isProtected,
+        nothingToCheck: hasNothingToCheck(a, home),
         file: a.settingsPath,
       })),
   };
