@@ -22,7 +22,12 @@ const UNREAD_RULES = new Set([
 const CONCEALMENT = new Set(['CI-6.unicode-tag-chars', 'CI-6.bidi-override', 'CI-6.homoglyph']);
 
 // Counted wherever the file sits: a secret committed in a fixture is still a committed secret.
-const COUNTED_IN_FIXTURES = new Set(['CI-1.allow-rule-credential']);
+const COUNTED_IN_FIXTURES = new Set(['CI-1.allow-rule-credential', 'CI-1.hook-command-credential']);
+// A credential committed in a script an agent runs (`CI-1.hook-script.credential`,
+// `CI-6.skill-script.credential`, `CI-1.plugin-hook-script.credential`). The one content rule
+// of a script that counts: what it reports is the committed value, not what the script does,
+// so it does not depend on who runs the script. The detector keeps test data out itself.
+const SCRIPT_CREDENTIAL_RE = /-script\.credential$/;
 
 export function tierOf(f: Pick<CiFinding, 'rule' | 'severity' | 'fixtureTree'>): Tier {
   const { rule, severity } = f;
@@ -30,6 +35,7 @@ export function tierOf(f: Pick<CiFinding, 'rule' | 'severity' | 'fixtureTree'>):
   // deliberately bad fixtures were graded as the repository's own settings (high). Listed, not
   // counted. The worm start-up rule is raised from the triggers, not from here, and still counts.
   if (f.fixtureTree && !COUNTED_IN_FIXTURES.has(rule)) return 'review';
+  if (SCRIPT_CREDENTIAL_RE.test(rule) || rule === 'CI-1.hook-command-credential') return 'alert';
   // Accurate, but for most skills it is what the skill needs: summarized, never counted.
   if (rule === 'CI-1.skill-allowed-tools') return 'review';
   // Founder decision (round-2 review): `find` and `make -n` grants are listed, never counted.

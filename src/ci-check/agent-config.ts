@@ -114,6 +114,49 @@ function permissionCredentials(path: string, content: string, cfg: Settings): Ci
   return findings;
 }
 
+/** node9Firewall#481 A2: a secret inside a command the agent's tool runs by itself: a hook
+ *  handler, a command-valued setting, a plugin hook. Read like a permission rule (the gate's
+ *  argument scanner, its length cap), and reported the same way: the command never enters the
+ *  finding, only a digest and the engine's masked sample. One finding per command. */
+export function commandCredentials(
+  path: string,
+  content: string,
+  commands: readonly { cmd: string; where: string }[]
+): CiFinding[] {
+  const findings: CiFinding[] = [];
+  const seen = new Set<string>();
+  for (const { cmd, where } of commands) {
+    if (seen.has(cmd)) continue;
+    seen.add(cmd);
+    const text =
+      cmd.length > DLP_SCAN_LIMITS.maxStringBytes
+        ? cmd.slice(0, DLP_SCAN_LIMITS.maxStringBytes)
+        : cmd;
+    const hit = matchArgumentText(text, where);
+    if (!hit) continue;
+    const at = findings.length < MAX_LOCATED_COMMANDS ? jsonValueIndex(content, cmd) : -1;
+    findings.push({
+      ...(at >= 0 ? { line: lineAtIndex(content, at) } : {}),
+      check: 'CI-1',
+      rule: 'CI-1.hook-command-credential',
+      locator: `command:${createHash('sha256').update(cmd).digest('hex').slice(0, 12)}`,
+      dimension: 'data',
+      severity: hit.severity === 'block' ? 'high' : 'medium',
+      title: `A command in ${path} contains a ${hit.patternName}`,
+      file: path,
+      signals: [
+        `${where} matches ${hit.patternName}: ${hit.redactedSample}`,
+        "the file is committed, so the value is in the repository's history for everyone who can read it",
+      ],
+      fix: 'Remove the value and rotate the secret (the history keeps it); pass it through an environment variable.',
+    });
+  }
+  return findings;
+}
+/** How many credential findings of one file get a line number: finding a command's line is a
+ *  search of the whole file. Past this the finding is still made, without a line. */
+const MAX_LOCATED_COMMANDS = 50;
+
 function asStrings(v: unknown): string[] {
   return Array.isArray(v) ? v.filter((x) => typeof x === 'string') : [];
 }
@@ -742,6 +785,16 @@ export function analyzeAgentConfig(path: string, content: string, tree?: TreeLis
     });
   }
   findings.push(...permissionCredentials(path, content, cfg));
+  findings.push(
+    ...commandCredentials(
+      path,
+      content,
+      autoCommands.map(({ cmd, key }) => ({
+        cmd,
+        where: key ? `the ${key} command` : 'a hook command',
+      }))
+    )
+  );
 
   const escapes = allow.filter(execEscape);
   if (escapes.length) {

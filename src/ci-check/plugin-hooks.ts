@@ -12,6 +12,7 @@
 import path from 'path';
 import type { CiFinding } from './types';
 import {
+  commandCredentials,
   hookCommandsOf,
   projectRootOf,
   remoteCodeOf,
@@ -207,6 +208,17 @@ export function analyzePluginHooks(
       });
     }
   }
+  // A committed secret counts whoever runs the plugin: reported like one in a project hook.
+  findings.push(
+    ...commandCredentials(
+      hooksPath,
+      content,
+      commands.map(({ event, command }) => ({
+        cmd: command,
+        where: `a ${safeText(event, 40)} plugin hook command`,
+      }))
+    )
+  );
   return findings;
 }
 
