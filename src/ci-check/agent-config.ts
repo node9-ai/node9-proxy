@@ -373,21 +373,42 @@ export function shellTokens(cmd: string): string[] {
 }
 
 /** The repo-relative script a hook command runs, or null when it does not name one (inline
- *  shell, npx, a binary on PATH, a URL). Strips `${CLAUDE_PROJECT_DIR}/`, `$CLAUDE_PROJECT_DIR/`,
- *  `./` and quotes. A committed config is attacker-controlled input, so the path in it is not
+ *  shell, npx, a binary on PATH, a URL). Strips the project folder variable in its spellings,
+ *  the git top level (`$(git rev-parse --show-toplevel)/`), `./` and quotes. A committed config is attacker-controlled input, so the path in it is not
  *  trusted: absolute paths and anything that escapes the root after normalisation are null.
  *  Never reads the filesystem. */
 export function hookScriptPath(cmd: string): string | null {
-  for (const raw of shellTokens(cmd)) {
-    let t = raw.replace(/^\$\{CLAUDE_PROJECT_DIR\}\/|^\$CLAUDE_PROJECT_DIR\//, '');
+  return hookScriptRef(cmd)?.rel ?? null;
+}
+
+// `${CLAUDE_PROJECT_DIR}/x`, `$CLAUDE_PROJECT_DIR/x`, and the form with a default
+// (`${CLAUDE_PROJECT_DIR:-.}/x`, `${CLAUDE_PROJECT_DIR:-$PWD}/x`): the project's folder.
+const PROJECT_DIR_PREFIX_RE =
+  /^\$\{CLAUDE_PROJECT_DIR(?::-[^}]{0,80})?\}\/|^\$CLAUDE_PROJECT_DIR\//;
+// `$(git rev-parse --show-toplevel)/x`: the repository root, whichever folder the settings file
+// sits in. Replaced by one word before the command is split, since the substitution has spaces.
+const GIT_TOPLEVEL_RE = /\$\(\s*git\s+rev-parse\s+--show-toplevel\s*\)/g;
+const GIT_TOPLEVEL = '$NODE9_GIT_TOPLEVEL';
+
+/** hookScriptPath with where the path starts: `fromRepoRoot` when the command anchors it at the
+ *  git top level rather than at the project's folder. */
+function hookScriptRef(cmd: string): { rel: string; fromRepoRoot: boolean } | null {
+  for (const raw of shellTokens(cmd.replace(GIT_TOPLEVEL_RE, GIT_TOPLEVEL))) {
+    const fromRepoRoot = raw.startsWith(`${GIT_TOPLEVEL}/`);
+    let t = fromRepoRoot
+      ? raw.slice(GIT_TOPLEVEL.length + 1)
+      : raw.replace(PROJECT_DIR_PREFIX_RE, '');
     if (t === raw && (t.startsWith('/') || /^[A-Za-z]:[\\/]/.test(t))) continue; // absolute
     if (/^(~|\$HOME\b|\$\{HOME\})/.test(t)) continue; // the user's home, not the repository
     if (/^(https?:|\$|-)/.test(t)) continue; // a URL, another variable, a flag
+    // A quoted program (`bash -c 's=...; [ -f "$s" ] && ...'`) is one word here, and a word
+    // that holds a variable or a glob names no one file: neither is a path.
+    if (/[\s$`{}=;*?]/.test(t)) continue;
     t = t.replace(/^\.\//, '');
     if (!SCRIPT_EXT_RE.test(t) && !/(^|\/)\.claude\/hooks\//.test(t)) continue;
     const norm = path.posix.normalize(t);
     if (norm.startsWith('..') || norm.startsWith('/') || norm.includes('/../')) return null;
-    return norm;
+    return { rel: norm, fromRepoRoot };
   }
   return null;
 }
@@ -396,10 +417,10 @@ export function hookScriptPath(cmd: string): string | null {
  *  project's hooks from the folder that holds its `.claude/`, so a nested settings file names
  *  paths from its own folder. */
 export function hookScriptFor(settingsPath: string, cmd: string): string | null {
-  const rel = hookScriptPath(cmd);
-  if (!rel) return null;
-  const root = projectRootOf(settingsPath);
-  return root ? path.posix.join(root, rel) : rel;
+  const ref = hookScriptRef(cmd);
+  if (!ref) return null;
+  const root = ref.fromRepoRoot ? '' : projectRootOf(settingsPath);
+  return root ? path.posix.join(root, ref.rel) : ref.rel;
 }
 
 /** The folder a config file two levels down belongs to: the project of
@@ -429,6 +450,9 @@ function cmdLine(content: string, cmd: string): number | undefined {
 
 /** How a finding names the command it is about: a hook's, or a setting's with its key. */
 const commandLabel = (key?: string): string => (key ? `\`${key}\` command` : 'hook command');
+
+/** Commands that download a package and run it in one step. */
+const PACKAGE_RUNNERS = 'npx|bunx|uvx|pnpm\\s+dlx|yarn\\s+dlx|bun\\s+x|pipx\\s+run';
 
 /** `words` used as a command in a hook line: after the start, a space, a shell operator, `(` or
  *  a path's `/`, and followed by a space or the end. A script named `block-npx-tsc.sh` or
@@ -619,9 +643,11 @@ export function remoteCodeOf(cmd: string): RemoteCode | null {
   const inline = !!findInlineFetchRun(cmd);
   const remoteExec =
     /\|\s*(sh|bash|zsh)\b/.test(cmd) || commandWord(cmd, 'curl|wget|iwr|irm') || inline;
-  const isNpx = commandWord(cmd, 'npx');
+  // A package runner: fetches a package and runs it, like npx. Counted 2026-12-12 over 1,082
+  // hook, setting and plugin hook commands: 5 use bunx and were not graded.
+  const isNpx = commandWord(cmd, PACKAGE_RUNNERS);
   if (!remoteExec && !isNpx) return null;
-  const unpinned = /@latest\b/.test(cmd) || (isNpx && !/@\d/.test(cmd));
+  const unpinned = /@latest\b/.test(cmd) || (isNpx && !/@\d|==\d/.test(cmd));
   return { inline, remoteExec, unpinned };
 }
 
