@@ -7,9 +7,47 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { spawn, spawnSync, type ChildProcess } from 'child_process';
 import fs from 'fs';
+import http from 'http';
 import os from 'os';
 import path from 'path';
 import { startDaemonHook, cliExists, waitFor, CLI, type DaemonHook } from './helpers/daemon-hook';
+
+/**
+ * One request to the daemon on a connection of its own, read to its end with
+ * Node's http client. On CI, `fetch` failed a `/status` poll with "other side
+ * closed" after the whole response had arrived (once with keep-alive, once
+ * with `Connection: close`); a plain request with no agent has no socket to
+ * reuse and treats the server's close after the body as the normal end.
+ */
+function daemonCall(
+  port: number,
+  pathname: string,
+  opts: { method?: string; headers?: Record<string, string>; body?: string } = {}
+): Promise<{ status: number; json: () => Promise<unknown> }> {
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        host: '127.0.0.1',
+        port,
+        path: pathname,
+        method: opts.method ?? 'GET',
+        headers: opts.headers,
+        agent: false,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (c: Buffer) => chunks.push(c));
+        res.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8');
+          resolve({ status: res.statusCode ?? 0, json: async () => JSON.parse(text) as unknown });
+        });
+        res.on('error', reject);
+      }
+    );
+    req.on('error', reject);
+    req.end(opts.body);
+  });
+}
 
 const itUnix = it.skipIf(process.platform === 'win32' || !cliExists);
 
@@ -326,12 +364,8 @@ describe('memory writes after outside content: the agent is told to use Edit', (
   });
 
   itUnix('another memory file is redirected once too, and is not counted as a block', async () => {
-    // `Connection: close`: the daemon drops idle sockets, and a reused one
-    // fails the next request instead of answering it.
     const counters = async () => {
-      const res = await fetch(`http://127.0.0.1:${h.port}/status`, {
-        headers: { Connection: 'close' },
-      });
+      const res = await daemonCall(h.port, '/status');
       return ((await res.json()) as { session: { allowed: number; blocked: number } }).session;
     };
     const before = await counters();
@@ -406,7 +440,7 @@ describe('memory writes after outside content: the agent is told to use Edit', (
   });
 
   itUnix('the daemon keeps which files it redirected, and nothing else new', async () => {
-    const res = await fetch(`http://127.0.0.1:${h.port}/session-exposure/list`, {
+    const res = await daemonCall(h.port, '/session-exposure/list', {
       headers: { 'X-Node9-Internal': h.token() },
     });
     const records = ((await res.json()) as { records: Array<{ redirected?: string[] }> }).records;
@@ -420,7 +454,7 @@ describe('memory writes after outside content: the agent is told to use Edit', (
   });
 
   itUnix('the redirect route takes the internal token only', async () => {
-    const res = await fetch(`http://127.0.0.1:${h.port}/session-exposure/redirect`, {
+    const res = await daemonCall(h.port, '/session-exposure/redirect', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ sessionId: 'mem-536-redirect', paths: ['/x'] }),
@@ -550,7 +584,7 @@ rl.on('line', (line) => {
         let sessionId = '';
         const deadline = Date.now() + 10_000;
         while (Date.now() < deadline && !sessionId) {
-          const res = await fetch(`http://127.0.0.1:${h.port}/session-exposure/list`, {
+          const res = await daemonCall(h.port, '/session-exposure/list', {
             headers: { 'X-Node9-Internal': h.token() },
           });
           const records = ((await res.json()) as { records: Array<{ sessionId: string }> }).records;
@@ -559,7 +593,7 @@ rl.on('line', (line) => {
         }
         expect(sessionId).not.toBe('');
         const compare = async (written: string) => {
-          const res = await fetch(`http://127.0.0.1:${h.port}/session-exposure/check`, {
+          const res = await daemonCall(h.port, '/session-exposure/check', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', 'X-Node9-Internal': h.token() },
             body: JSON.stringify({ sessionId, written }),
