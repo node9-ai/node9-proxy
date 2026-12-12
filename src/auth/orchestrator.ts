@@ -214,17 +214,23 @@ function protectedPathFields(
   return { blockKind: 'protected-path', blockedPath: p ? safePathForDisplay(p) : undefined };
 }
 
+/** A path under the home folder, written with `~`. */
+function tildePath(p: string, home = os.homedir()): string {
+  return p.startsWith(home + '/') ? '~' + p.slice(home.length) : p;
+}
+
 export interface AuthResult {
   approved: boolean;
   /** What was protected, when the block is about a FILE rather than a value in
    *  the arguments. Chooses the agent-facing message (MSG-1); the label, which
    *  the dashboard and telemetry read, is unchanged. */
+  /** `memory-redirect` (node9Firewall#536): the call is handed back to the
+   *  agent, to be redone with a tool node9 can read. At the hook it comes
+   *  without `review` and is delivered as a stop; in a forecast it rides on
+   *  the review the call would otherwise have been. */
   blockKind?: 'protected-path' | 'memory-redirect';
   /** The path as the agent wrote it, for that message. Not a secret. */
   blockedPath?: string;
-  /** A forecast only: this review would be handed back to the agent
-   *  (`blockKind: 'memory-redirect'` at the hook), not shown to the person. */
-  memoryRedirect?: boolean;
   /** Verdict was "review" and the caller opted in via `deferReview`: the caller
    *  (an ask-capable agent's hook) renders the approve/deny prompt itself. The
    *  approver race did NOT run, and no SaaS pending entry was created. */
@@ -642,6 +648,8 @@ export async function _authorizeHeadlessCore(
     sessionTaintGated?: boolean;
     subagentId?: string;
     rejudged?: boolean;
+    /** The agent's own id of this tool call (`tool_use_id`), when it has one. */
+    callId?: string;
   }
 ): Promise<AuthResult> {
   // Thread the working directory into meta so every audit row written below
@@ -1608,8 +1616,7 @@ export async function _authorizeHeadlessCore(
                   ? 'sends to a destination this session cannot see (built at run time, or a remote of another repository)'
                   : `is ${bare}, a destructive call, with no known destination`
           );
-          const home = os.homedir();
-          const short = (p: string) => (p.startsWith(home + '/') ? '~' + p.slice(home.length) : p);
+          const short = tildePath;
           // Only in the agent's own approval prompt (an inline review,
           // answered on this machine): the same text on a routed review
           // would reach the approval card and the cloud, where arguments
@@ -1655,9 +1662,16 @@ export async function _authorizeHeadlessCore(
                     : `writes content carrying ${destinationValue(w.destination ?? '')}, ${noun(w.destination ?? 'host:x')} that appeared in that ${readWord}`
             );
           }
+          // Only a program beside writes that carry their own text. A write
+          // whose text is not in the call (a variable, another file, a
+          // download) cannot be redone with Edit from what the agent wrote:
+          // it would have to fetch the text from somewhere node9 did not
+          // read either, and the ask would turn into a pass.
           if (
             held.length === 0 &&
-            writeHolds.every((w) => w.why === 'agent-memory' && w.memory === 'unseen')
+            writeHolds.every(
+              (w) => w.why === 'agent-memory' && w.memory === 'unseen' && w.unseenBy === 'program'
+            )
           )
             memoryRedirectPaths = [...new Set(writeHolds.map((w) => w.path))];
           exposureReview =
@@ -2874,9 +2888,9 @@ export async function _authorizeHeadlessCore(
   // isDaemonRunning() is false there, so `hardBlockDowngraded` is never set.
   if (forecast && approvers.cloud && !!creds?.apiKey) noteForecastUnknown('cloud-gate');
   // ── MEMORY REDIRECT (node9Firewall#536, redirect design) ─────────────────
-  // The call is held for one thing: node9 cannot see all the text it writes
-  // to the agent's memory (a program runs beside the write, or the text
-  // comes from a variable or another file). Asking the person teaches the
+  // The call is held for one thing: it writes the agent's memory with text
+  // node9 can read, and a program runs in the same command, so node9 cannot
+  // say that text is all that lands there. Asking the person teaches the
   // agent nothing (it never reads the reason of an `ask`), and the next note
   // is written the same way. So the call is stopped and the agent is told to
   // make the change with a tool whose text node9 reads; that write is then
@@ -2908,12 +2922,10 @@ export async function _authorizeHeadlessCore(
     !policyReviewCheckId
   ) {
     memoryRedirected =
-      (await claimMemoryRedirect(meta.sessionId, memoryRedirectPaths)) === 'redirect';
+      (await claimMemoryRedirect(meta.sessionId, memoryRedirectPaths, options?.callId)) ===
+      'redirect';
     if (memoryRedirected && !forecast) {
-      const home = os.homedir();
-      const shown = memoryRedirectPaths
-        .map((p) => (p.startsWith(home + '/') ? '~' + p.slice(home.length) : p))
-        .join(', ');
+      const shown = memoryRedirectPaths.map((p) => tildePath(p)).join(', ');
       appendLocalAudit(
         toolName,
         args,
@@ -2953,7 +2965,7 @@ export async function _authorizeHeadlessCore(
       ...(policyReviewCheckId && { checkId: policyReviewCheckId }),
       ruleDescription: policyRuleDescription,
       blockedByLabel: explainableLabel,
-      ...(memoryRedirected && { memoryRedirect: true }),
+      ...(memoryRedirected && { blockKind: 'memory-redirect' as const }),
     };
   }
 

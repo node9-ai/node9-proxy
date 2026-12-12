@@ -54,6 +54,13 @@ export interface WriteHold {
   memory?: 'unseen' | 'removed' | 'uncompared' | 'run' | 'destination';
   /** For memory `run`: the words repeated, as compared (lower case). */
   run?: string;
+  /**
+   * For memory `unseen`, what node9 could not see. `program`: every write
+   * to a memory file carries its own text, and another program runs in the
+   * same command. `text`: the text of a write is not in the call (a
+   * variable, another file, a download).
+   */
+  unseenBy?: 'program' | 'text';
 }
 
 /**
@@ -324,6 +331,10 @@ const GIT_SEEN = new Set([
   'ls-remote',
 ]);
 const GIT_VALUE_FLAGS = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace']);
+// Options that make git run a program of the caller's choosing.
+const GIT_RUNS_PROGRAM = /^--(?:upload-pack|receive-pack|exec|exec-path|config-env)(?:=|$)/;
+// `-c key=value` settings that only change how git names the author or prints.
+const GIT_PLAIN_CONFIG = /^(?:user\.(?:name|email)|color\.[\w.]+|advice\.\w+|core\.quotepath)=/i;
 const GH_WRITES = new Set(['download', 'clone', 'cp', 'extension', 'codespace', 'attestation']);
 // A sed that prints or deletes lines: `sed -n 175p`, `sed 1,3d`.
 const SED_PRINTS = /^(?:\d+|\$)?(?:,(?:\d+|\$))?[pdq=]$/;
@@ -339,9 +350,22 @@ function seenWriter(call: ShellCallWords): boolean {
     // `git diff --output=<file>` (and log, show) writes a file the walk
     // does not see.
     if (args.some((a) => a === '--output' || a.startsWith('--output='))) return false;
+    // ...and so does a program git is told to run: `--upload-pack=<cmd>`
+    // (ls-remote, fetch), `--receive-pack` and `--exec` (push), or a setting
+    // (`-c core.fsmonitor=<cmd>`, an alias, a pager). A hook or a setting in
+    // the repository's own config is not looked for here.
+    if (args.some((a) => GIT_RUNS_PROGRAM.test(a))) return false;
     for (let i = 0; i < args.length; i++) {
-      if (GIT_VALUE_FLAGS.has(args[i])) i++;
-      else if (!args[i].startsWith('-')) return GIT_SEEN.has(args[i]);
+      if (args[i] === '-c') {
+        if (!GIT_PLAIN_CONFIG.test(args[i + 1] ?? '')) return false;
+        i++;
+      } else if (GIT_VALUE_FLAGS.has(args[i])) i++;
+      else if (!args[i].startsWith('-')) {
+        // `ls-remote -u <exec>` is its short form of --upload-pack.
+        if (args[i] === 'ls-remote' && args.slice(i + 1).some((a) => /^-[a-z]*u/.test(a)))
+          return false;
+        return GIT_SEEN.has(args[i]);
+      }
     }
     return false;
   }
@@ -378,6 +402,8 @@ export interface MemoryWritePlan {
   removed: boolean;
   /** node9 sees all the text that lands in them (design M1). */
   visible: boolean;
+  /** When not visible and nothing is removed: what is not seen (WriteHold.unseenBy). */
+  unseenBy?: 'program' | 'text';
   /** That text, for the comparison with what the session read: the new
    *  strings of a file tool, or the shell command and its literal texts. */
   text: string;
@@ -419,19 +445,25 @@ export function planMemoryWrites(opts: {
   if (paths.size === 0) return null;
   if (opts.shellCommand === null) {
     const texts = writtenContent(opts.args);
+    const visible = !removed && texts.length > 0;
     return {
       paths: [...paths],
       removed,
-      visible: !removed && texts.length > 0,
+      visible,
+      ...(!visible && !removed ? { unseenBy: 'text' as const } : {}),
       text: texts.join('\n'),
     };
   }
   const calls = shellCallList(opts.shellCommand);
   const seenWriters = calls !== null && calls.every(seenWriter);
+  const visible = !removed && allLiteral && seenWriters;
   return {
     paths: [...paths],
     removed,
-    visible: !removed && allLiteral && seenWriters,
+    visible,
+    ...(!visible && !removed
+      ? { unseenBy: allLiteral ? ('program' as const) : ('text' as const) }
+      : {}),
     // The whole command is compared, as the review shows it, and each
     // write's own text beside it: `printf 'a\nb'` writes two lines that the
     // command spells as one word.
@@ -485,7 +517,8 @@ function judgeMemoryWrites(
   const m = opts.memory;
   if (!m) return hold();
   if (plan.removed) return hold({ memory: 'removed' });
-  if (!plan.visible) return hold({ memory: 'unseen' });
+  if (!plan.visible)
+    return hold({ memory: 'unseen', ...(plan.unseenBy ? { unseenBy: plan.unseenBy } : {}) });
   const c = m.carried;
   if (!c || !c.complete) return hold({ memory: 'uncompared' });
   if (c.runs.length > 0) return hold({ memory: 'run', run: c.runs[0] });

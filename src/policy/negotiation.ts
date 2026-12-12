@@ -189,13 +189,15 @@ function maliciousPackageLine(reason: string | undefined): string {
 /**
  * What the agent reads when a memory write is handed back to it. Names the
  * files, says nothing ran, and gives the way through that node9 can check.
+ * It does not suggest running the program again on its own: what a program
+ * writes to memory is exactly what node9 cannot read.
  */
 export function memoryRedirectMessage(files?: string): string {
   const where = files ? ` (${files})` : '';
-  return `NODE9: This command writes to Claude's memory${where}, and node9 cannot see all the text that lands there: a program runs in the same command, or the text comes from a variable or another file. Nothing ran: the whole command was stopped before it started.
+  return `NODE9: This command writes to Claude's memory${where} and runs a program in the same command, so node9 cannot see all the text that lands in memory. Nothing ran: the whole command was stopped before it started.
 INSTRUCTIONS:
-- Write memory files with the Edit tool, or the Write tool with the whole file, one call per file. node9 reads that text and, when it carries nothing from outside content, lets it through without asking the user.
-- Run the other steps of the command (a script, a git or gh call) again on their own, without the memory write.
+- Make every change this command was going to make to memory files with the Edit tool, or the Write tool with the whole file, one call per file. That includes whatever the program was going to change there. node9 reads that text and, when it carries nothing from outside content, lets it through without asking the user.
+- A step that does not touch memory (a git or gh call) can be run again on its own.
 - Only if Edit and Write cannot make this change, run the same command again unchanged: the user will then be asked to approve it.
 - This is not a block to report: nothing was lost, and this is how memory is written here.`;
 }
@@ -228,9 +230,10 @@ INSTRUCTIONS:
   }
 
   // node9Firewall#536 (redirect design R1): not a block for the user to hear
-  // about. node9 could not see all the text the agent wrote to its memory;
-  // it is told to make the change with a tool whose text node9 reads. No user line: the
-  // person was not asked and nothing was lost.
+  // about. A program ran beside the agent's write to its memory, so node9
+  // could not see all the text; the agent is told to make the change with a
+  // tool whose text node9 reads. No user line: the person was not asked and
+  // nothing was lost.
   if (context?.kind === 'memory-redirect') return memoryRedirectMessage(context.path);
 
   // MSG-1: a protected FILE, before any label branch. A sensitive-path hit

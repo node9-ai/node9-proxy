@@ -535,6 +535,14 @@ describe('a memory write handed back to the agent', () => {
     expect(msg).toMatch(/run the same command again unchanged: the user will then be asked/);
   });
 
+  // What a program writes to memory is what node9 cannot read: the message
+  // must not send the agent to run it again by itself.
+  it('does not suggest running the program again on its own', () => {
+    expect(msg).toMatch(/That includes whatever the program was going to change there/);
+    expect(msg).not.toMatch(/a script, a git or gh call/);
+    expect(msg).toMatch(/A step that does not touch memory \(a git or gh call\)/);
+  });
+
   it('has no user line and does not ask the agent to report a block', () => {
     expect(userLineOf(msg)).toBeUndefined();
     expect(msg).not.toContain(QUOTE_INSTRUCTION);
@@ -546,7 +554,7 @@ describe('a memory write handed back to the agent', () => {
       buildNegotiationMessage('🛡️ Node9 Exposure', false, '', undefined, {
         kind: 'memory-redirect',
       })
-    ).toMatch(/writes to Claude's memory, and node9 cannot see/);
+    ).toMatch(/writes to Claude's memory and runs a program in the same command/);
     expect(
       buildNegotiationMessage('local-decision', true, 'no', undefined, { kind: 'memory-redirect' })
     ).toMatch(/human user rejected/);

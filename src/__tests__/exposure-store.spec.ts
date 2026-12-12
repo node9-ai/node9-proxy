@@ -5,6 +5,7 @@ import {
   MAX_SOURCES,
   MAX_VALUES,
   MAX_REDIRECTS,
+  RedirectLedger,
   SESSION_EXPOSURE_TTL_MS,
 } from '../daemon/exposure-store';
 
@@ -281,6 +282,44 @@ describe('SessionExposureStore: what a memory write carries', () => {
       const s = exposed();
       vi.advanceTimersByTime(SESSION_EXPOSURE_TTL_MS + 1);
       expect(s.claimRedirect('a', ['/m/x.md'])).toBe('ask');
+    });
+
+    // /code-review: node9 wired in two settings files runs two hooks for one
+    // tool call; the second must not read as the agent coming back.
+    it('the same call asking twice gets the same answer and ends nothing', () => {
+      const s = exposed();
+      expect(s.claimRedirect('a', ['/m/x.md'], 'toolu_1')).toBe('redirect');
+      expect(s.claimRedirect('a', ['/m/x.md'], 'toolu_1')).toBe('redirect');
+      // Another call on the same file is the agent coming back: ask, and off.
+      expect(s.claimRedirect('a', ['/m/x.md'], 'toolu_2')).toBe('ask');
+      expect(s.claimRedirect('a', ['/m/y.md'], 'toolu_3')).toBe('ask');
+      // ...even for the call that was redirected, once it is off? It keeps
+      // its answer: the hook that asks again is still judging the same call.
+      expect(s.claimRedirect('a', ['/m/x.md'], 'toolu_1')).toBe('redirect');
+    });
+
+    it('a call with no id is never taken for the same call', () => {
+      const s = exposed();
+      expect(s.claimRedirect('a', ['/m/x.md'])).toBe('redirect');
+      expect(s.claimRedirect('a', ['/m/x.md'])).toBe('ask');
+      const t = exposed();
+      expect(t.claimRedirect('a', ['/m/x.md'], '')).toBe('redirect');
+      expect(t.claimRedirect('a', ['/m/x.md'], '')).toBe('ask');
+    });
+
+    it('the same id on other files is not the same claim', () => {
+      const s = exposed();
+      expect(s.claimRedirect('a', ['/m/x.md'], 'toolu_1')).toBe('redirect');
+      expect(s.claimRedirect('a', ['/m/x.md', '/m/y.md'], 'toolu_1')).toBe('ask');
+    });
+
+    it('the forecast replays with the same ledger: once per file, then ask', () => {
+      const l = new RedirectLedger();
+      expect(l.claim(['/m/x.md'])).toBe('redirect');
+      expect(l.claim(['/m/y.md'])).toBe('redirect');
+      expect(l.claim(['/m/x.md'])).toBe('ask');
+      expect(l.claim(['/m/z.md'])).toBe('ask');
+      expect(l.files()).toEqual(['/m/x.md', '/m/y.md']);
     });
 
     it('sessions do not share redirects', () => {

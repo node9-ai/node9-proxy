@@ -1937,9 +1937,11 @@ export function registerCheckCommand(program: Command): void {
           // this hook process (fw#536): the project for the exposure gate
           // even after the session moved with `cd`.
           const sessionRoot = sessionRootFromEnv();
+          const callId = (payload as { tool_use_id?: unknown }).tool_use_id;
           const result = await authorizeHeadless(toolName, toolInput, meta, {
             cwd: safeCwdForAuth,
             deferReview: askMode,
+            ...(typeof callId === 'string' && callId ? { callId } : {}),
             ...(sessionRoot && { sessionRoot }),
             ...(typeof scratchpadDir === 'string' && path.isAbsolute(scratchpadDir)
               ? { scratchpadDir }

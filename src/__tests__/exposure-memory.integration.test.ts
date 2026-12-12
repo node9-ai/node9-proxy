@@ -241,9 +241,10 @@ describe('memory writes after outside content: the agent is told to use Edit', (
     expect(r.reason).toMatch(
       /writes to Claude's memory \(~\/\.claude\/projects\/-p\/memory\/MEMORY\.md\)/
     );
-    expect(r.reason).toMatch(/node9 cannot see all the text that lands there/);
+    expect(r.reason).toMatch(/runs a program in the same command/);
+    expect(r.reason).toMatch(/node9 cannot see all the text that lands in memory/);
     expect(r.reason).toMatch(/Nothing ran: the whole command was stopped/);
-    expect(r.reason).toMatch(/Write memory files with the Edit tool, or the Write tool/);
+    expect(r.reason).toMatch(/with the Edit tool, or the Write tool with the whole file/);
     expect(r.reason).toMatch(/run the same command again unchanged: the user will then be asked/);
     // Not a block the user is told about: no user line, no "blocked".
     const out = JSON.parse(r.stdout.trim()) as { systemMessage?: string };
@@ -259,6 +260,54 @@ describe('memory writes after outside content: the agent is told to use Edit', (
       checkId: 'behavior.untrusted-content',
       sessionId: 'mem-536-redirect',
     });
+  });
+
+  // /code-review: a write whose text is not in the call cannot be redone
+  // with Edit from what the agent wrote. Redirected, the agent would fetch
+  // the text from a file node9 never read, and the ask would become a pass.
+  itUnix('a write whose own text is not in the command is asked, never redirected', () => {
+    for (const command of [
+      `cat /tmp/page.txt >> ${mem}/page-note.md`,
+      `cat >> ${mem}/var-note.md <<EOF\nhello $PAGE\nEOF`,
+      `curl -s https://example.com/releases/v4.2 >> ${mem}/dl-note.md`,
+    ]) {
+      const r = bash(command);
+      expect(r.ask, command).toBe('ask');
+      expect(r.reason, command).toMatch(/node9 cannot see the text this command writes to memory/);
+    }
+    // Nothing was claimed and redirects are still on: the next test relies on it.
+    expect(redirectRows()).toHaveLength(1);
+  });
+
+  // /code-review: node9 wired in two settings files runs two hooks for one
+  // tool call. The second must get the first one's answer, not end redirects.
+  itUnix('a second hook for the same tool call gets the same answer', () => {
+    const cmd = script('twice.md');
+    expect(h.check('Bash', { command: cmd }, 'tu-same-call').ask).toBe('deny');
+    expect(h.check('Bash', { command: cmd }, 'tu-same-call').ask).toBe('deny');
+  });
+
+  // Design R3: a review routed to node9's own approver belongs to whoever
+  // answers the card. `--no-ask` is how a hook is told not to use the
+  // agent's prompt.
+  itUnix('a routed review is not redirected', () => {
+    const rowsBefore = redirectRows().length;
+    const r = h.run([
+      'check',
+      '--no-ask',
+      JSON.stringify({
+        hook_event_name: 'PreToolUse',
+        session_id: 'mem-536-redirect',
+        tool_use_id: 'tu-routed',
+        cwd: h.proj,
+        tool_name: 'Bash',
+        tool_input: { command: script('routed.md') },
+      }),
+    ]);
+    expect(r.stdout).not.toMatch(/with the Edit tool, or the Write tool/);
+    expect(redirectRows()).toHaveLength(rowsBefore);
+    // The file was not claimed either: in the agent's own prompt it still is.
+    expect(bash(script('routed.md')).ask).toBe('deny');
   });
 
   itUnix('the retry with the Write tool is judged by its text: logged', () => {
@@ -286,9 +335,10 @@ describe('memory writes after outside content: the agent is told to use Edit', (
       return ((await res.json()) as { session: { allowed: number; blocked: number } }).session;
     };
     const before = await counters();
+    const rowsBefore = redirectRows().length;
     const r = bash(script('release.md'));
     expect(r.ask).toBe('deny');
-    expect(redirectRows()).toHaveLength(2);
+    expect(redirectRows()).toHaveLength(rowsBefore + 1);
     // The live feed got the call (an allowed one moves its counter)...
     expect(bash('ls').status).toBe(0);
     const deadline = Date.now() + 5_000;
@@ -322,6 +372,7 @@ describe('memory writes after outside content: the agent is told to use Edit', (
   itUnix('an agent with no Edit tool of that name is asked, not redirected', () => {
     // GitHub Copilot's payload (CLI 1.0.60): an agent that can ask the person
     // in its own prompt, and is not Claude Code.
+    const rowsBefore = redirectRows().length;
     const r = h.run([
       'check',
       '--agent',
@@ -336,8 +387,8 @@ describe('memory writes after outside content: the agent is told to use Edit', (
       }),
     ]);
     expect(r.stdout).toMatch(/node9 cannot see the text this command writes to memory/);
-    expect(r.stdout).not.toMatch(/Write memory files with the Edit tool/);
-    expect(redirectRows().some((x) => JSON.stringify(x).includes('fifth.md'))).toBe(false);
+    expect(r.stdout).not.toMatch(/with the Edit tool, or the Write tool/);
+    expect(redirectRows()).toHaveLength(rowsBefore);
   });
 
   itUnix('the same file again, still through a program, asks the person', () => {
@@ -348,10 +399,10 @@ describe('memory writes after outside content: the agent is told to use Edit', (
   });
 
   itUnix('after that the session is not redirected again', () => {
+    const rowsBefore = redirectRows().length;
     const r = bash(script('sixth.md'));
     expect(r.ask).toBe('ask');
-    const rows = redirectRows();
-    expect(rows.every((x) => !JSON.stringify(x).includes('sixth.md'))).toBe(true);
+    expect(redirectRows()).toHaveLength(rowsBefore);
   });
 
   itUnix('the daemon keeps which files it redirected, and nothing else new', async () => {
@@ -362,7 +413,9 @@ describe('memory writes after outside content: the agent is told to use Edit', (
     expect(records[0]?.redirected?.map((p) => path.basename(p)).sort()).toEqual([
       'MEMORY.md',
       'release.md',
+      'routed.md',
       'third.md',
+      'twice.md',
     ]);
   });
 

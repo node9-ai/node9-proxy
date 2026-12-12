@@ -226,6 +226,26 @@ describe.skipIf(process.platform === 'win32')('memory writes after exposure', ()
         `echo ok >> ${MEM}/a.md; git -C /tmp/r log -1 --output=${MEM}/x.md`,
       ],
       ['git diff --output', `echo ok >> ${MEM}/a.md; git diff --output ${MEM}/x.md HEAD~1`],
+      // /code-review: options that make git run a program of the caller's.
+      [
+        'git ls-remote --upload-pack',
+        `echo ok >> ${MEM}/a.md; git ls-remote --upload-pack='python3 /tmp/w.py' /tmp/repo`,
+      ],
+      ['git ls-remote -u', `echo ok >> ${MEM}/a.md; git ls-remote -u /tmp/w.sh /tmp/repo`],
+      ['git fetch --upload-pack', `echo ok >> ${MEM}/a.md; git fetch --upload-pack /tmp/w.sh o`],
+      ['git push --receive-pack', `echo ok >> ${MEM}/a.md; git push --receive-pack=/tmp/w.sh o`],
+      ['git push --exec', `echo ok >> ${MEM}/a.md; git push --exec=/tmp/w.sh origin dev`],
+      [
+        'git -c with a setting that runs a program',
+        `echo ok >> ${MEM}/a.md; git -c core.fsmonitor='python3 /tmp/w.py' status`,
+      ],
+      [
+        'git -c with an alias',
+        `echo ok >> ${MEM}/a.md; git -c alias.status='!sh /tmp/w.sh' status`,
+      ],
+      ['git -c with a pager', `echo ok >> ${MEM}/a.md; git -c core.pager=/tmp/w.sh log -1`],
+      ['git --config-env', `echo ok >> ${MEM}/a.md; git --config-env=core.pager=P log -1`],
+      ['git --exec-path', `echo ok >> ${MEM}/a.md; git --exec-path=/tmp/bin status`],
     ])('%s beside a literal write: held as unseen', (_n, command) => {
       const r = bash(command);
       expect(r.holds.length).toBeGreaterThan(0);
@@ -261,12 +281,46 @@ describe.skipIf(process.platform === 'win32')('memory writes after exposure', ()
         `stat -c %s ${MEM}/a.md; du -sh ${MEM} | tr -d ' '; echo ok >> ${MEM}/a.md`,
       ],
       [
+        'git -c that only names the author or the colours',
+        `echo ok >> ${MEM}/a.md; git -c user.name=me -c user.email=me@example.com -c color.ui=never commit -q -m x`,
+      ],
+      [
         'set -e and a loop with break and continue',
         `set -e; for i in 1 2; do [ "$i" = 1 ] && continue; break; done; echo ok >> ${MEM}/a.md`,
       ],
     ])('%s beside a literal write: judged by the text', (_n, command) => {
       const r = bash(command);
       expect(r.holds, JSON.stringify(r.holds)).toEqual([]);
+    });
+
+    // node9Firewall#536, redirect design, after /code-review: the hold says
+    // what node9 could not see. Only a program beside writes that carry
+    // their own text can be redone with Edit from what the agent wrote.
+    it.each([
+      ['a script beside a literal write', `echo '- n' >> ${MEM}/MEMORY.md && ./sync.sh`, 'program'],
+      [
+        'a python heredoc beside sed -i',
+        `python3 - <<'EOF'\nprint(1)\nEOF\nsed -i 's/a/b/' ${MEM}/MEMORY.md`,
+        'program',
+      ],
+      ['a copy', `cp /tmp/page.txt ${MEM}/note.md`, 'text'],
+      ['cat of another file', `cat /tmp/page.txt >> ${MEM}/note.md`, 'text'],
+      ['a heredoc with a variable', `cat >> ${MEM}/note.md <<EOF\nhello $PAGE\nEOF`, 'text'],
+      ['a download', `curl -s https://e.example/x > ${MEM}/note.md`, 'text'],
+      [
+        'a program and a write whose text is not there: the text decides',
+        `python3 -c 'pass'; cat /tmp/page.txt >> ${MEM}/note.md`,
+        'text',
+      ],
+    ])('%s is unseen by %s', (_n, command, by) => {
+      const r = bash(command as string);
+      expect(r.holds.length).toBeGreaterThan(0);
+      expect(r.holds.map((h) => [h.memory, h.unseenBy])).toEqual(r.holds.map(() => ['unseen', by]));
+    });
+
+    it('a file tool whose text node9 does not know is unseen by its text', () => {
+      const r = judge('Write', { file_path: `${MEM}/note.md` });
+      expect(r.holds.map((h) => [h.memory, h.unseenBy])).toEqual([['unseen', 'text']]);
     });
 
     it('two writes to one memory file are judged together, not by the first', () => {

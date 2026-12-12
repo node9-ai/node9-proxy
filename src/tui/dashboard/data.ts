@@ -193,7 +193,10 @@ export function aggregateAudit(
     if (e.mcpServer) mcpSet.add(e.mcpServer);
 
     const isAllow = e.decision === 'allow' || e.decision === 'observe-allow';
-    const isReview = e.decision === 'review';
+    // A memory write handed back to the agent (node9Firewall#536) is a
+    // `deny` row and not a block: counted with the reviews, as `node9
+    // report` and the daemon's report do through classifyDecision.
+    const isReview = e.decision === 'review' || e.checkedBy === 'memory-redirect';
     const isLoop = e.checkedBy === 'loop-detected';
     // DLP rules emit checkedBy values like `dlp-block`, `dlp-saas:aws`,
     // `response-dlp-aws`, etc. Substring check covers all variants.
@@ -209,7 +212,7 @@ export function aggregateAudit(
     if (!isAllow && !isReview) t.blocked++;
     toolMap.set(e.tool, t);
 
-    if (!isAllow && e.checkedBy) {
+    if (!isAllow && e.checkedBy && e.checkedBy !== 'memory-redirect') {
       blockMap.set(e.checkedBy, (blockMap.get(e.checkedBy) ?? 0) + 1);
     }
 
@@ -276,7 +279,8 @@ export function auditEntryToActivityEvent(e: AuditEntry, index: number): Activit
   const verdict: 'allow' | 'block' | 'review' | 'pending' =
     e.decision === 'allow' || e.decision === 'observe-allow'
       ? 'allow'
-      : e.decision === 'review'
+      : // A memory write handed back to the agent is not a block (see aggregateAudit).
+        e.decision === 'review' || e.checkedBy === 'memory-redirect'
         ? 'review'
         : 'block';
   return {

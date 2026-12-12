@@ -1022,13 +1022,19 @@ export async function approveSessionExposure(
  */
 export async function claimMemoryRedirect(
   sessionId: string,
-  paths: readonly string[]
+  paths: readonly string[],
+  /** The agent's id of this tool call: a second hook for it gets the same answer. */
+  callId?: string
 ): Promise<'redirect' | 'ask'> {
   const forecast = forecastRun();
   if (forecast) return forecast.session.claimRedirect(paths);
   if (!sessionId || paths.length === 0 || !isDaemonRunning()) return 'ask';
   try {
-    const res = (await exposurePost('/session-exposure/redirect', { sessionId, paths }, 1000)) as {
+    const res = (await exposurePost(
+      '/session-exposure/redirect',
+      { sessionId, paths, ...(callId ? { callId } : {}) },
+      1000
+    )) as {
       verdict?: unknown;
     };
     return res.verdict === 'redirect' ? 'redirect' : 'ask';

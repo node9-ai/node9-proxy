@@ -252,7 +252,8 @@ function toVerdict(
     decision,
     enforced,
     ...(notEnforcedBecause && { notEnforcedBecause }),
-    ...(decision === 'review' && result.memoryRedirect && { redirect: true as const }),
+    ...(decision === 'review' &&
+      result.blockKind === 'memory-redirect' && { redirect: true as const }),
     ...(checkId && { checkId }),
     ...(ruleName && { ruleName }),
     layer,

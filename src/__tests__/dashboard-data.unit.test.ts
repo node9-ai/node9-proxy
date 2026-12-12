@@ -89,6 +89,26 @@ describe('aggregateAudit', () => {
     expect(a.total).toBe(4);
   });
 
+  // node9Firewall#536: a memory write handed back to the agent is a `deny`
+  // row and not a block, here as in `node9 report`.
+  it('counts a memory redirect with the reviews, in no blocked bucket', () => {
+    const entries = [
+      entry({ decision: 'deny', checkedBy: 'memory-redirect', tool: 'Bash' }),
+      entry({ decision: 'deny', checkedBy: 'smart-rule-block', tool: 'Bash' }),
+    ];
+    const a = aggregateAudit(entries as never, T_BASE);
+    expect(a.block).toBe(1);
+    expect(a.review).toBe(1);
+    expect(a.byTool.find((t) => t.tool === 'Bash')?.blocked).toBe(1);
+    expect(a.byBlock.map((b) => b.rule)).toEqual(['smart-rule-block']);
+    expect(
+      auditEntryToActivityEvent(
+        entry({ decision: 'deny', checkedBy: 'memory-redirect' }) as never,
+        0
+      ).verdict
+    ).toBe('review');
+  });
+
   it('counts loops independently of allow/block', () => {
     const entries = [
       entry({ decision: 'block', checkedBy: 'loop-detected' }),
