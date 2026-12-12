@@ -54,7 +54,7 @@ export function startLoginTelemetry(
   return fresh ? sendTelemetry('wizard_started', 'dashboard') : Promise.resolve();
 }
 export function unwiredAgentHint(home: string = os.homedir()): string {
-  const unwired = getAgentWiring(home).filter((a) => isUnwired(a, home));
+  const unwired = getAgentWiring(home).filter(isUnwired);
   return unwired.length
     ? `\nDetected agents not configured: ${unwired.map((a) => a.label).join(', ')}. Run node9 setup.\n`
     : '';

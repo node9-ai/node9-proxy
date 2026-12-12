@@ -114,6 +114,49 @@ function permissionCredentials(path: string, content: string, cfg: Settings): Ci
   return findings;
 }
 
+/** node9Firewall#481 A2: a secret inside a command the agent's tool runs by itself: a hook
+ *  handler, a command-valued setting, a plugin hook. Read like a permission rule (the gate's
+ *  argument scanner, its length cap), and reported the same way: the command never enters the
+ *  finding, only a digest and the engine's masked sample. One finding per command. */
+export function commandCredentials(
+  path: string,
+  content: string,
+  commands: readonly { cmd: string; where: string }[]
+): CiFinding[] {
+  const findings: CiFinding[] = [];
+  const seen = new Set<string>();
+  for (const { cmd, where } of commands) {
+    if (seen.has(cmd)) continue;
+    seen.add(cmd);
+    const text =
+      cmd.length > DLP_SCAN_LIMITS.maxStringBytes
+        ? cmd.slice(0, DLP_SCAN_LIMITS.maxStringBytes)
+        : cmd;
+    const hit = matchArgumentText(text, where);
+    if (!hit) continue;
+    const at = findings.length < MAX_LOCATED_COMMANDS ? jsonValueIndex(content, cmd) : -1;
+    findings.push({
+      ...(at >= 0 ? { line: lineAtIndex(content, at) } : {}),
+      check: 'CI-1',
+      rule: 'CI-1.hook-command-credential',
+      locator: `command:${createHash('sha256').update(cmd).digest('hex').slice(0, 12)}`,
+      dimension: 'data',
+      severity: hit.severity === 'block' ? 'high' : 'medium',
+      title: `A command in ${path} contains a ${hit.patternName}`,
+      file: path,
+      signals: [
+        `${where} matches ${hit.patternName}: ${hit.redactedSample}`,
+        "the file is committed, so the value is in the repository's history for everyone who can read it",
+      ],
+      fix: 'Remove the value and rotate the secret (the history keeps it); pass it through an environment variable.',
+    });
+  }
+  return findings;
+}
+/** How many credential findings of one file get a line number: finding a command's line is a
+ *  search of the whole file. Past this the finding is still made, without a line. */
+const MAX_LOCATED_COMMANDS = 50;
+
 function asStrings(v: unknown): string[] {
   return Array.isArray(v) ? v.filter((x) => typeof x === 'string') : [];
 }
@@ -330,21 +373,55 @@ export function shellTokens(cmd: string): string[] {
 }
 
 /** The repo-relative script a hook command runs, or null when it does not name one (inline
- *  shell, npx, a binary on PATH, a URL). Strips `${CLAUDE_PROJECT_DIR}/`, `$CLAUDE_PROJECT_DIR/`,
- *  `./` and quotes. A committed config is attacker-controlled input, so the path in it is not
+ *  shell, npx, a binary on PATH, a URL). Strips the project folder variable in its spellings,
+ *  the git top level (`$(git rev-parse --show-toplevel)/`), `./` and quotes. A committed config is attacker-controlled input, so the path in it is not
  *  trusted: absolute paths and anything that escapes the root after normalisation are null.
  *  Never reads the filesystem. */
 export function hookScriptPath(cmd: string): string | null {
-  for (const raw of shellTokens(cmd)) {
-    let t = raw.replace(/^\$\{CLAUDE_PROJECT_DIR\}\/|^\$CLAUDE_PROJECT_DIR\//, '');
+  return hookScriptRef(cmd)?.rel ?? null;
+}
+
+// `${CLAUDE_PROJECT_DIR}/x`, `$CLAUDE_PROJECT_DIR/x`, and the form with a default
+// (`${CLAUDE_PROJECT_DIR:-.}/x`, `${CLAUDE_PROJECT_DIR:-$PWD}/x`): the project's folder.
+const PROJECT_DIR_PREFIX_RE =
+  /^\$\{CLAUDE_PROJECT_DIR(?::-[^}]{0,80})?\}\/|^\$CLAUDE_PROJECT_DIR\//;
+// `$(git rev-parse --show-toplevel)/x`: the repository root, whichever folder the settings file
+// sits in. Replaced by one word before the command is split, since the substitution has spaces.
+const GIT_TOPLEVEL_RE = /\$\(\s*git\s+rev-parse\s+--show-toplevel\s*\)/g;
+const GIT_TOPLEVEL = '$NODE9_GIT_TOPLEVEL';
+
+/** The words of a command a path can be: shellTokens, with an unquoted word also cut at the
+ *  shell operators glued to it (`a.sh;`, `(a.sh)`, `a.sh|tee`), so the script before a `;` is
+ *  the one found and not the script after it. A quoted span (it holds whitespace) stays whole:
+ *  it is a program, and a path inside it is relative to whatever that program does first. */
+function commandWords(cmd: string): string[] {
+  const out: string[] = [];
+  for (const token of shellTokens(cmd)) {
+    if (/\s/.test(token)) out.push(token);
+    else for (const part of token.split(/[;&|()]+/)) if (part) out.push(part);
+  }
+  return out;
+}
+
+/** hookScriptPath with where the path starts: `fromRepoRoot` when the command anchors it at the
+ *  git top level rather than at the project's folder. */
+function hookScriptRef(cmd: string): { rel: string; fromRepoRoot: boolean } | null {
+  for (const raw of commandWords(cmd.replace(GIT_TOPLEVEL_RE, GIT_TOPLEVEL))) {
+    const fromRepoRoot = raw.startsWith(`${GIT_TOPLEVEL}/`);
+    let t = fromRepoRoot
+      ? raw.slice(GIT_TOPLEVEL.length + 1)
+      : raw.replace(PROJECT_DIR_PREFIX_RE, '');
     if (t === raw && (t.startsWith('/') || /^[A-Za-z]:[\\/]/.test(t))) continue; // absolute
     if (/^(~|\$HOME\b|\$\{HOME\})/.test(t)) continue; // the user's home, not the repository
     if (/^(https?:|\$|-)/.test(t)) continue; // a URL, another variable, a flag
+    // A quoted program (`bash -c 's=...; [ -f "$s" ] && ...'`) is one word here, and a word
+    // that holds a variable or a glob names no one file: neither is a path.
+    if (/[\s$`{}=;*?]/.test(t)) continue;
     t = t.replace(/^\.\//, '');
     if (!SCRIPT_EXT_RE.test(t) && !/(^|\/)\.claude\/hooks\//.test(t)) continue;
     const norm = path.posix.normalize(t);
     if (norm.startsWith('..') || norm.startsWith('/') || norm.includes('/../')) return null;
-    return norm;
+    return { rel: norm, fromRepoRoot };
   }
   return null;
 }
@@ -353,10 +430,10 @@ export function hookScriptPath(cmd: string): string | null {
  *  project's hooks from the folder that holds its `.claude/`, so a nested settings file names
  *  paths from its own folder. */
 export function hookScriptFor(settingsPath: string, cmd: string): string | null {
-  const rel = hookScriptPath(cmd);
-  if (!rel) return null;
-  const root = projectRootOf(settingsPath);
-  return root ? path.posix.join(root, rel) : rel;
+  const ref = hookScriptRef(cmd);
+  if (!ref) return null;
+  const root = ref.fromRepoRoot ? '' : projectRootOf(settingsPath);
+  return root ? path.posix.join(root, ref.rel) : ref.rel;
 }
 
 /** The folder a config file two levels down belongs to: the project of
@@ -386,6 +463,9 @@ function cmdLine(content: string, cmd: string): number | undefined {
 
 /** How a finding names the command it is about: a hook's, or a setting's with its key. */
 const commandLabel = (key?: string): string => (key ? `\`${key}\` command` : 'hook command');
+
+/** Commands that download a package and run it in one step. */
+const PACKAGE_RUNNERS = 'npx|bunx|uvx|pnpm\\s+dlx|yarn\\s+dlx|bun\\s+x|pipx\\s+run';
 
 /** `words` used as a command in a hook line: after the start, a space, a shell operator, `(` or
  *  a path's `/`, and followed by a space or the end. A script named `block-npx-tsc.sh` or
@@ -576,9 +656,11 @@ export function remoteCodeOf(cmd: string): RemoteCode | null {
   const inline = !!findInlineFetchRun(cmd);
   const remoteExec =
     /\|\s*(sh|bash|zsh)\b/.test(cmd) || commandWord(cmd, 'curl|wget|iwr|irm') || inline;
-  const isNpx = commandWord(cmd, 'npx');
+  // A package runner: fetches a package and runs it, like npx. Counted 2026-12-12 over 1,082
+  // hook, setting and plugin hook commands: 5 use bunx and were not graded.
+  const isNpx = commandWord(cmd, PACKAGE_RUNNERS);
   if (!remoteExec && !isNpx) return null;
-  const unpinned = /@latest\b/.test(cmd) || (isNpx && !/@\d/.test(cmd));
+  const unpinned = /@latest\b/.test(cmd) || (isNpx && !/@\d|==\d/.test(cmd));
   return { inline, remoteExec, unpinned };
 }
 
@@ -742,6 +824,16 @@ export function analyzeAgentConfig(path: string, content: string, tree?: TreeLis
     });
   }
   findings.push(...permissionCredentials(path, content, cfg));
+  findings.push(
+    ...commandCredentials(
+      path,
+      content,
+      autoCommands.map(({ cmd, key }) => ({
+        cmd,
+        where: key ? `the ${key} command` : 'a hook command',
+      }))
+    )
+  );
 
   const escapes = allow.filter(execEscape);
   if (escapes.length) {

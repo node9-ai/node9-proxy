@@ -9,7 +9,7 @@ import { readActiveShields, writeActiveShields, migrateRenamedRuleKeys } from '.
 import { setEgress } from '../auth/egress-config';
 import { isDaemonRunning } from '../auth/daemon';
 import { getAgentWiring } from '../agent-wiring';
-import { hasNothingToCheck } from '../agent-verdict';
+import { NOTHING_TO_CHECK_LABEL, uncheckedLabel, wiringView } from '../agent-verdict';
 import {
   installDaemonService,
   uninstallDaemonService,
@@ -56,7 +56,14 @@ export interface AppliedChange {
 }
 export interface SetupSummary {
   /** `nothingToCheck`: Claude Desktop with no MCP server (agent-verdict.ts). */
-  agents: Array<{ name: string; wired: boolean; file: string; nothingToCheck?: boolean }>;
+  agents: Array<{
+    name: string;
+    wired: boolean;
+    file: string;
+    nothingToCheck?: boolean;
+    /** Servers that still run without node9 on an agent node9 is on. */
+    unchecked?: number;
+  }>;
   applied: AppliedChange[];
   state: LocalState;
   serviceRunning: boolean;
@@ -194,15 +201,20 @@ export async function applyChanges(changes: LocalChange[]): Promise<AppliedChang
 }
 export function renderSummary(s: SetupSummary): string {
   const lines = [s.applied.some((a) => !a.ok) ? 'Setup needs attention' : 'Setup complete'];
-  if (!s.agents.some((a) => a.wired))
+  // An app with nothing to check needs no setup: not "no agents wired yet"
+  // when it is the only one.
+  const needsSetup = s.agents.length === 0 || s.agents.some((a) => !a.nothingToCheck);
+  if (!s.agents.some((a) => a.wired) && needsSetup)
     lines.push('  No agents wired yet. Run node9 setup <target> after installing your agent.');
   for (const a of s.agents)
     lines.push(
       `  ${a.name}: ${
         a.wired
-          ? 'configured'
+          ? a.unchecked
+            ? `configured, ${uncheckedLabel(a.unchecked)}`
+            : 'configured'
           : a.nothingToCheck
-            ? 'nothing to check, no MCP servers'
+            ? NOTHING_TO_CHECK_LABEL
             : 'not configured'
       } (${a.file})`
     );
@@ -227,20 +239,24 @@ export function renderSummary(s: SetupSummary): string {
 }
 export function collectSummary(applied: AppliedChange[]): SetupSummary {
   const state = readLocalState();
-  const home = os.homedir();
   return {
     applied,
     state,
     serviceRunning: isDaemonRunning(),
     cloud: getCredentials() ? 'configured' : 'none',
-    agents: getAgentWiring(home)
+    agents: getAgentWiring()
       .filter((a) => a.installed || a.present)
-      .map((a) => ({
-        name: a.label,
-        wired: a.isProtected,
-        nothingToCheck: hasNothingToCheck(a, home),
-        file: a.settingsPath,
-      })),
+      .map((a) => {
+        const view = wiringView(a);
+        const nothingToCheck = view.state === 'nothing-to-check';
+        return {
+          name: a.label,
+          wired: a.isProtected && !nothingToCheck,
+          nothingToCheck,
+          unchecked: view.unchecked,
+          file: a.settingsPath,
+        };
+      }),
   };
 }
 export async function runLocalSetup(opts: {

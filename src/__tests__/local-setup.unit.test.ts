@@ -45,6 +45,27 @@ describe('local setup choices', () => {
       { key: 'service', from: 'off', to: true },
     ]);
   });
+  it('does not ask for setup when the only agent has nothing to check', () => {
+    // node9-proxy#534: Claude Desktop with no MCP server of its own.
+    const desktop = {
+      name: 'Claude Desktop',
+      wired: false,
+      nothingToCheck: true,
+      file: '/home/u/.config/Claude/claude_desktop_config.json',
+    };
+    const base = { applied: [], state: fresh, serviceRunning: false, cloud: 'none' as const };
+    const alone = renderSummary({ ...base, agents: [desktop] });
+    expect(alone).not.toContain('No agents wired yet');
+    expect(alone).toContain(
+      '  Claude Desktop: nothing to check, no MCP servers (/home/u/.config/Claude/claude_desktop_config.json)'
+    );
+    // Another agent that is not wired still gets the line.
+    const withCodex = renderSummary({
+      ...base,
+      agents: [desktop, { name: 'Codex', wired: false, file: '/home/u/.codex/hooks.json' }],
+    });
+    expect(withCodex).toContain('No agents wired yet');
+  });
   it('does not imply runtime protection from configuration', () => {
     const summary = renderSummary({
       agents: [],

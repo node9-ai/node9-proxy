@@ -52,6 +52,9 @@ export interface SessionExposureRecord {
    * (the gateway, an older hook). A send to one of them is logged.
    */
   ownRepos?: string[];
+  /** Memory files whose not-visible write was handed back to the agent
+   *  once (node9Firewall#536, redirect design). */
+  redirected?: string[];
   createdAt: number;
   expiresAt: number;
 }
@@ -79,6 +82,8 @@ interface Entry {
   unseenRead?: boolean;
   /** The fingerprints were dropped to keep the daemon's memory bounded. */
   printsDropped?: boolean;
+  /** Memory writes handed back to the agent; made at the first claim. */
+  redirects?: RedirectLedger;
   createdAt: number;
   expiresAt: number;
 }
@@ -88,12 +93,52 @@ interface Entry {
 export const SESSION_EXPOSURE_TTL_MS = 4 * 60 * 60 * 1000;
 export const MAX_SOURCES = 20;
 export const MAX_VALUES = 200;
+/** Memory files one session is redirected for; past it the person is asked. */
+export const MAX_REDIRECTS = 50;
 /** Sessions kept at once; the oldest record goes when a new one would exceed it. */
 export const MAX_SESSIONS = 1000;
 const MAX_SESSION_ID = 256;
 /** Bytes all sessions' fingerprints may hold; past it the largest are dropped
  *  and their sessions ask about memory writes as they did before the rule. */
 export const MAX_FINGERPRINT_BYTES = 96 * 1024 * 1024;
+
+/**
+ * Which memory files of one session were handed back to the agent
+ * (node9Firewall#536, redirect design R2). Each file is redirected once. A
+ * later call that returns to one of them with a write node9 still cannot see
+ * has turned the hint down, or has a change the edit tools cannot make: the
+ * person is asked, and the session is not redirected again. The same call
+ * asking twice (two hook processes for one tool call) gets the same answer.
+ * One implementation for the daemon and the forecast's replay.
+ */
+export class RedirectLedger {
+  private claimed = new Map<string, string | undefined>();
+  private off = false;
+
+  claim(paths: readonly string[], callId?: string): 'redirect' | 'ask' {
+    const keys = [...new Set(paths)];
+    if (
+      keys.length === 0 ||
+      keys.some((p) => typeof p !== 'string' || p.length === 0 || p.length > 512)
+    )
+      return 'ask';
+    const id = typeof callId === 'string' && callId.length > 0 ? callId.slice(0, 128) : undefined;
+    if (id !== undefined && keys.every((k) => this.claimed.has(k) && this.claimed.get(k) === id))
+      return 'redirect';
+    if (this.off) return 'ask';
+    if (keys.some((k) => this.claimed.has(k))) {
+      this.off = true;
+      return 'ask';
+    }
+    if (this.claimed.size + keys.length > MAX_REDIRECTS) return 'ask';
+    for (const k of keys) this.claimed.set(k, id);
+    return 'redirect';
+  }
+
+  files(): string[] {
+    return [...this.claimed.keys()];
+  }
+}
 
 function addCapped(set: Set<string>, values: readonly string[], cap: number): void {
   for (const v of values) {
@@ -261,6 +306,18 @@ export class SessionExposureStore {
     return true;
   }
 
+  /**
+   * A write to these memory files is held only because a program runs
+   * beside it (node9Firewall#536, redirect design R1 and R2): is the agent
+   * told to redo it ('redirect') or the person asked ('ask')? See
+   * RedirectLedger. No record, no redirect.
+   */
+  claimRedirect(sessionId: string, paths: readonly string[], callId?: string): 'redirect' | 'ask' {
+    const e = this.live(sessionId);
+    if (!e || e.sources.length === 0) return 'ask';
+    return (e.redirects ??= new RedirectLedger()).claim(paths, callId);
+  }
+
   /** The record when the session read at least one source, else null. */
   check(sessionId: string): SessionExposureRecord | null {
     const e = this.live(sessionId);
@@ -295,6 +352,7 @@ function toRecord(e: Entry): SessionExposureRecord {
     userMentioned: [...e.userMentioned],
     approved: [...e.approved],
     ...(e.ownRepos !== undefined ? { ownRepos: [...e.ownRepos] } : {}),
+    ...(e.redirects && e.redirects.files().length > 0 ? { redirected: e.redirects.files() } : {}),
     createdAt: e.createdAt,
     expiresAt: e.expiresAt,
   };

@@ -107,6 +107,16 @@ const LOADED_BY_NAME_RE = /(^|\/)(CLAUDE|AGENTS|GEMINI)\.md$/;
 // The last `skills/` folder: a skill tree with no agent folder above it (a plugin, a marketplace).
 const SKILLS_DIR_RE = /(^|\/)skills\/(?!.*(^|\/)skills\/)/;
 
+/** The path names test data anywhere along it: a test, fixture or example folder (a skill's own
+ *  name is not one: a skill called `examples` is a real skill), or a test file name. Wider than
+ *  testPathKind, which looks only above the agent folder: a guard's own tests live inside
+ *  `.claude/hooks/tests/` and hold secret-shaped values on purpose. */
+export function isTestDataPath(p: string): boolean {
+  return (
+    TEST_DIR_RE.test(p.replace(/(^|\/)skills\/[^/]+\//g, '$1skills/_/')) || TEST_FILE_RE.test(p)
+  );
+}
+
 /** How a content file under a test, fixture or example tree is graded:
  *   none        not such a file: graded as usual.
  *   alerts-only its alerts (concealment) stay; its review items are dropped. The default: an agent

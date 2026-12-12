@@ -1093,6 +1093,7 @@ export function aggregateReportFromAudit(
   let hardBlocked = 0; // auto-blocked by smart rule or persistent-deny
   let dlpBlocked = 0; // actual DLP blocks (not observe-mode)
   let observeDlp = 0; // observe-mode: DLP would-block but action was allowed
+  let memoryRedirects = 0; // memory writes handed back to the agent (fw#536)
   let loopHits = 0;
   let testPasses = 0;
   let testFails = 0;
@@ -1156,6 +1157,7 @@ export function aggregateReportFromAudit(
       // A finding or an MCP-discovery event — not a verdict. These carry
       // source='daemon', so the branch below would have scored all 5 of them
       // as the USER denying an action they never saw.
+      if (e.checkedBy === 'memory-redirect') memoryRedirects++;
     } else if (userInteracted) {
       if (view.ran) userApproved++;
       else userDenied++;
@@ -1269,6 +1271,8 @@ export function aggregateReportFromAudit(
     hardBlocked,
     dlpBlocked,
     observeDlp,
+    // Only when there are some: a report with none is unchanged.
+    ...(memoryRedirects > 0 && { memoryRedirects }),
     loopHits,
     testPasses,
     testFails,

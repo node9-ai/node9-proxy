@@ -4,6 +4,8 @@ import {
   SessionExposureStore,
   MAX_SOURCES,
   MAX_VALUES,
+  MAX_REDIRECTS,
+  RedirectLedger,
   SESSION_EXPOSURE_TTL_MS,
 } from '../daemon/exposure-store';
 
@@ -222,5 +224,109 @@ describe('SessionExposureStore: what a memory write carries', () => {
     s.mark('a', { tool: 'WebFetch', at: 1 }, ['host:x.example'], undefined, { text: READ });
     const json = JSON.stringify([s.check('a'), s.list()]);
     expect(json).not.toMatch(/quick brown|prints|bits/);
+  });
+
+  // node9Firewall#536, redirect design R2: a memory write node9 cannot see
+  // is handed back to the agent once per file, then the person is asked.
+  describe('claimRedirect', () => {
+    const exposed = () => {
+      const s = new SessionExposureStore();
+      s.mark('a', { tool: 'WebFetch', at: 1 });
+      return s;
+    };
+
+    it('redirects each memory file once and keeps which', () => {
+      const s = exposed();
+      expect(s.claimRedirect('a', ['/m/x.md'])).toBe('redirect');
+      expect(s.claimRedirect('a', ['/m/y.md', '/m/z.md'])).toBe('redirect');
+      expect(s.check('a')?.redirected).toEqual(['/m/x.md', '/m/y.md', '/m/z.md']);
+    });
+
+    it('a second not-visible write to a redirected file asks, and ends redirects for the session', () => {
+      const s = exposed();
+      expect(s.claimRedirect('a', ['/m/x.md'])).toBe('redirect');
+      expect(s.claimRedirect('a', ['/m/x.md'])).toBe('ask');
+      // The agent turned the hint down: another file is not redirected either.
+      expect(s.claimRedirect('a', ['/m/other.md'])).toBe('ask');
+    });
+
+    it('one redirected file among several asks for the whole call', () => {
+      const s = exposed();
+      s.claimRedirect('a', ['/m/x.md']);
+      expect(s.claimRedirect('a', ['/m/new.md', '/m/x.md'])).toBe('ask');
+      expect(s.check('a')?.redirected).toEqual(['/m/x.md']);
+    });
+
+    it('asks when the session has no record, read nothing, or names no usable file', () => {
+      const s = new SessionExposureStore();
+      expect(s.claimRedirect('nobody', ['/m/x.md'])).toBe('ask');
+      s.mention('typed', ['host:x.example']);
+      expect(s.claimRedirect('typed', ['/m/x.md'])).toBe('ask');
+      const e = exposed();
+      expect(e.claimRedirect('a', [])).toBe('ask');
+      expect(e.claimRedirect('a', [''])).toBe('ask');
+      expect(e.claimRedirect('a', ['/m/' + 'x'.repeat(600)])).toBe('ask');
+      expect(e.check('a')?.redirected).toBeUndefined();
+    });
+
+    it('is bounded: past the cap the person is asked, and nothing more is kept', () => {
+      const s = exposed();
+      for (let i = 0; i < MAX_REDIRECTS; i++)
+        expect(s.claimRedirect('a', [`/m/${i}.md`])).toBe('redirect');
+      expect(s.claimRedirect('a', ['/m/one-more.md'])).toBe('ask');
+      expect(s.check('a')?.redirected?.length).toBe(MAX_REDIRECTS);
+    });
+
+    it('is forgotten with the record: an expired session asks', () => {
+      vi.useFakeTimers();
+      const s = exposed();
+      vi.advanceTimersByTime(SESSION_EXPOSURE_TTL_MS + 1);
+      expect(s.claimRedirect('a', ['/m/x.md'])).toBe('ask');
+    });
+
+    // /code-review: node9 wired in two settings files runs two hooks for one
+    // tool call; the second must not read as the agent coming back.
+    it('the same call asking twice gets the same answer and ends nothing', () => {
+      const s = exposed();
+      expect(s.claimRedirect('a', ['/m/x.md'], 'toolu_1')).toBe('redirect');
+      expect(s.claimRedirect('a', ['/m/x.md'], 'toolu_1')).toBe('redirect');
+      // Another call on the same file is the agent coming back: ask, and off.
+      expect(s.claimRedirect('a', ['/m/x.md'], 'toolu_2')).toBe('ask');
+      expect(s.claimRedirect('a', ['/m/y.md'], 'toolu_3')).toBe('ask');
+      // ...even for the call that was redirected, once it is off? It keeps
+      // its answer: the hook that asks again is still judging the same call.
+      expect(s.claimRedirect('a', ['/m/x.md'], 'toolu_1')).toBe('redirect');
+    });
+
+    it('a call with no id is never taken for the same call', () => {
+      const s = exposed();
+      expect(s.claimRedirect('a', ['/m/x.md'])).toBe('redirect');
+      expect(s.claimRedirect('a', ['/m/x.md'])).toBe('ask');
+      const t = exposed();
+      expect(t.claimRedirect('a', ['/m/x.md'], '')).toBe('redirect');
+      expect(t.claimRedirect('a', ['/m/x.md'], '')).toBe('ask');
+    });
+
+    it('the same id on other files is not the same claim', () => {
+      const s = exposed();
+      expect(s.claimRedirect('a', ['/m/x.md'], 'toolu_1')).toBe('redirect');
+      expect(s.claimRedirect('a', ['/m/x.md', '/m/y.md'], 'toolu_1')).toBe('ask');
+    });
+
+    it('the forecast replays with the same ledger: once per file, then ask', () => {
+      const l = new RedirectLedger();
+      expect(l.claim(['/m/x.md'])).toBe('redirect');
+      expect(l.claim(['/m/y.md'])).toBe('redirect');
+      expect(l.claim(['/m/x.md'])).toBe('ask');
+      expect(l.claim(['/m/z.md'])).toBe('ask');
+      expect(l.files()).toEqual(['/m/x.md', '/m/y.md']);
+    });
+
+    it('sessions do not share redirects', () => {
+      const s = exposed();
+      s.mark('b', { tool: 'WebFetch', at: 1 });
+      expect(s.claimRedirect('a', ['/m/x.md'])).toBe('redirect');
+      expect(s.claimRedirect('b', ['/m/x.md'])).toBe('redirect');
+    });
   });
 });

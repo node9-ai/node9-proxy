@@ -2,8 +2,7 @@
 // Registered as `node9 agents` by cli.ts.
 import type { Command } from 'commander';
 import chalk from 'chalk';
-import os from 'os';
-import { hasNothingToCheck, isUnwired } from '../../agent-verdict';
+import { NOTHING_TO_CHECK_LABEL, uncheckedLabel, wiringView } from '../../agent-verdict';
 import {
   setupClaude,
   setupGemini,
@@ -96,17 +95,15 @@ export function registerAgentsCommand(program: Command): void {
     .description('Show all supported agents and their Node9 status')
     .action(() => {
       // One registry for every "is it wired" question (fw#421 P3): the same
-      // rows status, doctor and posture read. Wired = any hook event wired or
-      // node9 on the agent's MCP servers.
-      const home = os.homedir();
-      const statuses = getAgentWiring(home).map((a) => ({
+      // rows status, doctor and posture read.
+      const statuses = getAgentWiring().map((a) => ({
         name: a.id,
         label: a.label,
         installed: a.installed,
-        wired: a.isProtected,
-        // Claude Desktop with no MCP server: not wired and not a gap.
-        nothingToCheck: hasNothingToCheck(a, home),
-        unwired: isUnwired(a, home),
+        // The one rule every screen uses (agent-verdict.ts): an app with
+        // nothing to check is neither wired nor a gap, and an agent with no
+        // hooks is wired only when every server it starts runs through node9.
+        ...wiringView(a),
         mode: a.installed ? a.protection : null,
         setupCommand: a.setupCommand,
       }));
@@ -120,17 +117,21 @@ export function registerAgentsCommand(program: Command): void {
       for (const s of statuses) {
         const installed = s.installed ? chalk.green('✓') : chalk.gray('✗');
         const wired =
-          !s.installed || s.nothingToCheck
+          s.state === 'not-installed' || s.state === 'nothing-to-check'
             ? chalk.gray('—')
-            : s.wired
+            : s.state === 'wired'
               ? chalk.green('✓')
-              : chalk.yellow('✗');
+              : chalk.yellow(s.state === 'partly' ? '~' : '✗');
         const mode = s.mode ? chalk.gray(s.mode) : chalk.gray('—');
-        const hint = s.nothingToCheck
-          ? chalk.gray('  no MCP servers: nothing to check')
-          : s.unwired
-            ? chalk.gray(`  ← ${s.setupCommand}`)
-            : '';
+        const hint =
+          s.state === 'nothing-to-check'
+            ? chalk.gray(`  ${NOTHING_TO_CHECK_LABEL}`)
+            : s.state === 'partly' || s.state === 'unwired'
+              ? chalk.gray(
+                  `  ← ${s.setupCommand}` +
+                    (s.unchecked > 0 ? `  (${uncheckedLabel(s.unchecked)})` : '')
+                )
+              : '';
         // Use fixed-width columns without padEnd on colored strings (escape codes break alignment)
         console.log(`  ${s.label.padEnd(16)}${installed}          ${wired}       ${mode}${hint}`);
       }
@@ -146,19 +147,29 @@ export function registerAgentsCommand(program: Command): void {
         return;
       }
 
-      const unwired = statuses.filter((s) => s.unwired);
-      // `agents add` takes one agent, so every unwired agent gets its own command.
-      if (unwired.length === 1) {
-        console.log(
-          chalk.yellow('  1 agent not yet wired. Run: ') +
-            chalk.white(unwired[0].setupCommand) +
-            '\n'
-        );
-      } else if (unwired.length > 1) {
-        console.log(chalk.yellow(`  ${unwired.length} agents not yet wired. Run:`));
-        for (const s of unwired) console.log(chalk.white(`    ${s.setupCommand}`));
-        console.log('');
-      }
+      // `agents add` takes one agent, so every agent gets its own command.
+      // An agent node9 is on, with servers it does not check, is not "not yet
+      // wired": it gets a block of its own. The command is the same.
+      const closingBlock = (rows: typeof statuses, one: string, many: string) => {
+        if (rows.length === 1) {
+          console.log(chalk.yellow(`  ${one} Run: `) + chalk.white(rows[0].setupCommand) + '\n');
+        } else if (rows.length > 1) {
+          console.log(chalk.yellow(`  ${rows.length} ${many} Run:`));
+          for (const s of rows) console.log(chalk.white(`    ${s.setupCommand}`));
+          console.log('');
+        }
+      };
+      const needsAdd = statuses.filter((s) => s.state === 'unwired' || s.state === 'partly');
+      closingBlock(
+        needsAdd.filter((s) => s.unchecked === 0),
+        '1 agent not yet wired.',
+        'agents not yet wired.'
+      );
+      closingBlock(
+        needsAdd.filter((s) => s.unchecked > 0),
+        '1 agent has MCP servers node9 does not check.',
+        'agents have MCP servers node9 does not check.'
+      );
 
       // Gemini CLI consumer/free tiers stop serving 2026-06-18 (replaced
       // by Antigravity). Surface the migration whenever gemini is present.

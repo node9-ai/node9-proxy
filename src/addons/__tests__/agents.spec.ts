@@ -162,7 +162,9 @@ describe('collectAgents', () => {
     expect(byId().claudeDesktop?.protection).toBe('not-protected');
   });
 
-  it('Claude Desktop with the node9 MCP entry is protected at MCP calls', () => {
+  it('Claude Desktop with only the node9 tools entry still has nothing to check', () => {
+    // node9-proxy#534: `node9 init` adds node9's own tools to the app. That
+    // entry is not a server node9 checks, so it protects nothing.
     const desktop = claudeDesktopConfigPath(home);
     if (!desktop) return; // no Claude Desktop path on this platform
     fs.mkdirSync(path.dirname(desktop), { recursive: true });
@@ -172,9 +174,101 @@ describe('collectAgents', () => {
     );
     expect(byId().claudeDesktop).toEqual({
       id: 'claudeDesktop',
+      protection: 'nothing-to-check',
+      reason: 'no-mcp-servers',
+      via: 'mcp',
+    });
+  });
+
+  it('Claude Desktop with a server wrapped by node9 is protected at MCP calls', () => {
+    const desktop = claudeDesktopConfigPath(home);
+    if (!desktop) return; // no Claude Desktop path on this platform
+    fs.mkdirSync(path.dirname(desktop), { recursive: true });
+    fs.writeFileSync(
+      desktop,
+      JSON.stringify({
+        mcpServers: {
+          node9: { command: 'node9', args: ['mcp-server'] },
+          github: { command: 'node9', args: ['mcp-gateway', '--upstream', 'npx -y github-mcp'] },
+        },
+      })
+    );
+    expect(byId().claudeDesktop).toEqual({
+      id: 'claudeDesktop',
       protection: 'protected',
       via: 'mcp',
     });
+  });
+
+  it('an MCP-only agent with a server node9 does not wrap is not called protected', () => {
+    // node9-proxy#534: node9's own entry, or one wrapped server, used to be
+    // enough for "protected" while another server ran without node9.
+    const desktop = claudeDesktopConfigPath(home);
+    if (!desktop) return; // no Claude Desktop path on this platform
+    fs.mkdirSync(path.dirname(desktop), { recursive: true });
+    const node9 = { command: 'node9', args: ['mcp-server'] };
+    const wrapped = { command: 'node9', args: ['mcp-gateway', '--upstream', 'npx -y github-mcp'] };
+    const direct = { command: 'uvx', args: ['mcp-server-git'] };
+
+    // Some wrapped, one not: partly.
+    fs.writeFileSync(desktop, JSON.stringify({ mcpServers: { node9, github: wrapped, direct } }));
+    expect(byId().claudeDesktop).toEqual({
+      id: 'claudeDesktop',
+      protection: 'partly',
+      reason: 'mcp-server-unwrapped',
+      via: 'mcp',
+    });
+
+    // None wrapped: not protected, and not the "never set up" case either.
+    fs.writeFileSync(desktop, JSON.stringify({ mcpServers: { node9, direct } }));
+    expect(byId().claudeDesktop).toMatchObject({
+      protection: 'not-protected',
+      reason: 'mcp-server-unwrapped',
+    });
+
+    // A remote server cannot be wrapped: not a gap.
+    fs.writeFileSync(
+      desktop,
+      JSON.stringify({
+        mcpServers: { node9, github: wrapped, docs: { url: 'https://mcp.example.com/sse' } },
+      })
+    );
+    expect(byId().claudeDesktop).toEqual({
+      id: 'claudeDesktop',
+      protection: 'protected',
+      via: 'mcp',
+    });
+
+    // Windsurf, the other agent with no hooks: the same rule.
+    writeJson('.codeium/windsurf/mcp_config.json', { mcpServers: { github: wrapped, direct } });
+    expect(byId().windsurf).toMatchObject({
+      protection: 'partly',
+      reason: 'mcp-server-unwrapped',
+    });
+    writeJson('.codeium/windsurf/mcp_config.json', { mcpServers: { github: wrapped } });
+    expect(byId().windsurf).toMatchObject({ protection: 'protected' });
+  });
+
+  it('Windsurf with no MCP server of its own has nothing to check', () => {
+    // The same rule as Claude Desktop: node9 reaches Windsurf only through
+    // its MCP servers, and node9's own tools entry is not one of them.
+    fs.mkdirSync(path.join(home, '.codeium', 'windsurf'), { recursive: true });
+    expect(byId().windsurf).toMatchObject({
+      protection: 'nothing-to-check',
+      reason: 'no-mcp-servers',
+    });
+    writeJson('.codeium/windsurf/mcp_config.json', {
+      mcpServers: { node9: { command: 'node9', args: ['mcp-server'] } },
+    });
+    expect(byId().windsurf).toEqual({
+      id: 'windsurf',
+      protection: 'nothing-to-check',
+      reason: 'no-mcp-servers',
+      via: 'mcp',
+    });
+    // A server it starts by itself: never set up, as before.
+    writeJson('.codeium/windsurf/mcp_config.json', { mcpServers: { git: { command: 'uvx' } } });
+    expect(byId().windsurf).toMatchObject({ protection: 'not-protected', reason: 'not-set-up' });
   });
 
   it('sends no path, no file content and no MCP server name', async () => {

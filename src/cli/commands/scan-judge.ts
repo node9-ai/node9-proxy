@@ -292,6 +292,7 @@ export class HistoryJudge {
           decision: verdict.decision,
           enforced: verdict.enforced,
           ...(verdict.notEnforcedBecause && { notEnforcedBecause: verdict.notEnforcedBecause }),
+          ...(verdict.redirect && { redirect: true as const }),
           layer: verdict.layer,
           unknown: verdict.unknown,
           ...where,

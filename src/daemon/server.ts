@@ -1401,6 +1401,25 @@ export function startDaemon(): void {
             ok: sessionExposureStore.approve(body.sessionId, strings(body.keys)),
           });
         }
+        if (req.method === 'POST' && pathname === '/session-exposure/redirect') {
+          const body = JSON.parse(await readBody(req)) as {
+            sessionId?: unknown;
+            paths?: unknown;
+            callId?: unknown;
+          };
+          if (typeof body.sessionId !== 'string')
+            return json(400, { error: 'sessionId must be a string' });
+          // A list with anything but strings in it is not a list of files.
+          if (!Array.isArray(body.paths) || body.paths.some((p) => typeof p !== 'string'))
+            return json(400, { error: 'paths must be an array of strings' });
+          return json(200, {
+            verdict: sessionExposureStore.claimRedirect(
+              body.sessionId,
+              body.paths as string[],
+              typeof body.callId === 'string' ? body.callId : undefined
+            ),
+          });
+        }
         if (req.method === 'GET' && pathname === '/session-exposure/list') {
           return json(200, { records: sessionExposureStore.list() });
         }

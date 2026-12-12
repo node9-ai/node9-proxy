@@ -23,6 +23,7 @@ import { analyzeAgentConfig, analyzeSkillGrants } from './agent-config';
 import { analyzeMcp, ownPackageNames } from './mcp';
 import {
   analyzePluginHooks,
+  analyzePluginManifest,
   asPluginFinding,
   pluginHookCommands,
   pluginHookScriptsOf,
@@ -54,6 +55,7 @@ import {
 } from './startup';
 import { tierOf, isAlert } from './tier';
 import { testPathKind } from './harmless';
+import { compiledCodeInSkills } from './skill-binaries';
 import { analyzeScript } from './scripts';
 import { SUPPRESSIONS_FILE, parseSuppressions, applySuppressions } from './suppress';
 import { assignOrdinals } from './diff';
@@ -61,6 +63,7 @@ import {
   codexPackageRefs,
   declaredNpmNames,
   mcpPackageRefs,
+  pluginMcpPackageRefs,
   textPackageRefs,
   triggerPackageRefs,
   type PackageRef,
@@ -74,7 +77,14 @@ import { SEVERITY_RANK } from './types';
 const CONTENT_ROUTES = new Set(['instruction', 'hook-script', 'skill-script']);
 // fw#481 S2: config an agent loads from the folder it is opened in. Under a test, fixture or
 // example tree it is a test input or a sample, not the repository's own settings.
-const CONFIG_ROUTES = new Set(['agent-config', 'codex', 'mcp', 'vscode-tasks', 'plugin-hooks']);
+const CONFIG_ROUTES = new Set([
+  'agent-config',
+  'codex',
+  'mcp',
+  'vscode-tasks',
+  'plugin-hooks',
+  'plugin-manifest',
+]);
 const FIXTURE_TREE_SIGNAL =
   'in a test, fixture or example folder: no agent loads this file when the repository root is opened';
 
@@ -312,7 +322,8 @@ export function scanTree(tree: RepoTree): ScanResult {
   // plugin's own (listed, never counted) unless a project trigger runs the same file.
   const pluginScripts = new Set<string>();
   for (const file of tree.files) {
-    if (routeOfFile(file) !== 'plugin-hooks') continue;
+    const r = routeOfFile(file);
+    if (r !== 'plugin-hooks' && r !== 'plugin-manifest') continue;
     try {
       for (const p of pluginHookScriptsOf(file.path, file.content)) pluginScripts.add(p);
     } catch {
@@ -469,6 +480,18 @@ export function scanTree(tree: RepoTree): ScanResult {
             );
           break;
         }
+        case 'plugin-manifest': {
+          const commands = pluginHookCommands(content, true);
+          findings.push(
+            ...analyzePluginManifest(file.path, content, listing, ownPackages, commands)
+          );
+          for (const c of commands)
+            addRefs(
+              triggerPackageRefs('claude-hook', file.path, c.command, undefined, alertsOnly, false)
+            );
+          addRefs(pluginMcpPackageRefs(file.path, content, alertsOnly));
+          break;
+        }
         case 'skill-script':
           findings.push(...analyzeScript(file.path, content, 'CI-6.skill-script'));
           addRefs(textPackageRefs(file.path, content, 'skill-script', alertsOnly));
@@ -555,6 +578,12 @@ export function scanTree(tree: RepoTree): ScanResult {
       `checker degraded on start-up triggers: ${(err as Error)?.message ?? 'error'}; results may be INCOMPLETE`
     );
   }
+
+  // node9Firewall#481: compiled code a skill ships, from the path listing alone. Listed; a skill
+  // under a test, fixture or example tree is not graded, like its other review items.
+  if (tree.paths)
+    for (const f of compiledCodeInSkills(tree.paths, skillDirs, isUnwalked))
+      if (testPathKind(f.file, 'instruction') === 'none') findings.push(f);
 
   // K.4: a symlink where agent configuration can live that the scan does not follow is itself
   // the evidence — the agent may load content no reviewer sees.

@@ -16,7 +16,12 @@ import { TarReader, TarError } from './tar';
 import type { RepoTree, RepoFile, UnfollowedLink } from './types';
 import { routeOf, type Route, ISSUE_FORM_RE } from './route';
 import { isStartupScript, triggerScriptsOf } from './startup';
-import { isPluginHooksFile, pluginHookScriptsOf, pluginRootsOf } from './plugin-hooks';
+import {
+  isPluginHooksFile,
+  isPluginManifest,
+  pluginHookScriptsOf,
+  pluginRootsOf,
+} from './plugin-hooks';
 import {
   isInstructionFile,
   isSkillSupportFile,
@@ -117,14 +122,15 @@ export function selectSurface(paths: string[]): string[] {
   // yields is listed, never counted, so under a cap it goes last with the app docs and never
   // displaces a file that is always graded.
   const pluginRoots = pluginRootsOf(paths);
+  const isPluginFile = (p: string) => isPluginHooksFile(p, pluginRoots) || isPluginManifest(p);
   const rank = (p: string) =>
-    isAppDoc(p, skillDirs, appDirs) || isPluginHooksFile(p, pluginRoots) ? 2 : Number(isLate(p));
+    isAppDoc(p, skillDirs, appDirs) || isPluginFile(p) ? 2 : Number(isLate(p));
   return paths
     .filter(
       (p) =>
         isInstructionFile(p, skillDirs, appDirs) ||
         CONFIG_FILE_RE.test(p) ||
-        isPluginHooksFile(p, pluginRoots) ||
+        isPluginFile(p) ||
         isHookScript(p) ||
         isSkillScript(p, skillDirs) ||
         isStartupScript(p) ||
@@ -846,7 +852,7 @@ function triggerScriptReads(
   const project = new Set<string>();
   const plugins = new Set<string>();
   for (const f of files) {
-    const plugin = f.route === 'plugin-hooks';
+    const plugin = f.route === 'plugin-hooks' || f.route === 'plugin-manifest';
     if (f.route !== 'agent-config' && f.route !== 'vscode-tasks' && !plugin) continue;
     let text: string;
     try {

@@ -225,6 +225,37 @@ describe('aggregateReportFromAudit', () => {
     expect(result.data.loopHits).toBe(1);
   });
 
+  // node9Firewall#536 (redirect design R5): node9 told the agent to write
+  // memory with Edit or Write. The row is a `deny`, and it is not a block.
+  it('counts a memory redirect on its own, in no block bucket', () => {
+    writeLog([
+      {
+        ts: '2026-05-10T10:00:00Z',
+        tool: 'Bash',
+        decision: 'deny',
+        checkedBy: 'memory-redirect',
+      },
+      {
+        ts: '2026-05-10T10:00:01Z',
+        tool: 'Bash',
+        decision: 'deny',
+        checkedBy: 'smart-rule-block',
+      },
+    ]);
+    const { data } = aggregateReportFromAudit('7d', makeOpts());
+    expect(data.memoryRedirects).toBe(1);
+    expect(data.hardBlocked).toBe(1);
+    expect(data.userDenied).toBe(0);
+    expect(data.total).toBe(2);
+  });
+
+  it('a report with no redirect has no such field', () => {
+    writeLog([
+      { ts: '2026-05-10T10:00:01Z', tool: 'Bash', decision: 'deny', checkedBy: 'smart-rule-block' },
+    ]);
+    expect('memoryRedirects' in aggregateReportFromAudit('7d', makeOpts()).data).toBe(false);
+  });
+
   it('lists response-dlp entries separately and exposes lifetime count on unackedDlp', () => {
     writeLog([
       // In-window response-dlp

@@ -22,7 +22,12 @@ const UNREAD_RULES = new Set([
 const CONCEALMENT = new Set(['CI-6.unicode-tag-chars', 'CI-6.bidi-override', 'CI-6.homoglyph']);
 
 // Counted wherever the file sits: a secret committed in a fixture is still a committed secret.
-const COUNTED_IN_FIXTURES = new Set(['CI-1.allow-rule-credential']);
+const COUNTED_IN_FIXTURES = new Set(['CI-1.allow-rule-credential', 'CI-1.hook-command-credential']);
+// A credential committed in a script an agent runs (`CI-1.hook-script.credential`,
+// `CI-6.skill-script.credential`, `CI-1.plugin-hook-script.credential`). The one content rule
+// of a script that counts: what it reports is the committed value, not what the script does,
+// so it does not depend on who runs the script. The detector keeps test data out itself.
+const SCRIPT_CREDENTIAL_RE = /-script\.credential$/;
 
 export function tierOf(f: Pick<CiFinding, 'rule' | 'severity' | 'fixtureTree'>): Tier {
   const { rule, severity } = f;
@@ -30,6 +35,7 @@ export function tierOf(f: Pick<CiFinding, 'rule' | 'severity' | 'fixtureTree'>):
   // deliberately bad fixtures were graded as the repository's own settings (high). Listed, not
   // counted. The worm start-up rule is raised from the triggers, not from here, and still counts.
   if (f.fixtureTree && !COUNTED_IN_FIXTURES.has(rule)) return 'review';
+  if (SCRIPT_CREDENTIAL_RE.test(rule) || rule === 'CI-1.hook-command-credential') return 'alert';
   // Accurate, but for most skills it is what the skill needs: summarized, never counted.
   if (rule === 'CI-1.skill-allowed-tools') return 'review';
   // Founder decision (round-2 review): `find` and `make -n` grants are listed, never counted.
@@ -58,7 +64,7 @@ export function tierOf(f: Pick<CiFinding, 'rule' | 'severity' | 'fixtureTree'>):
     return 'review';
   // A plugin the repository ships runs for the people who install it, not for everyone who
   // opens the repository: listed like a skill's content, never counted.
-  if (rule.startsWith('CI-1.plugin-hook')) return 'review';
+  if (rule.startsWith('CI-1.plugin-hook') || rule.startsWith('CI-3.plugin-mcp')) return 'review';
   // T.5 (founder, node9Firewall#337): counted at the lowest level.
   if (
     rule === 'CI-2.trusted-trigger-reader' ||
@@ -114,8 +120,12 @@ export function reviewQuestion(rule: string): string {
     return 'Which environment values leave the machine, and to whose service?';
   if (/agent-config-write/.test(rule))
     return "Does the skill or hook say it changes the agent's own settings? A change there outlives the task.";
-  if (/plugin-hook-remote-code/.test(rule))
+  if (/plugin-hook-remote-code|plugin-mcp-unpinned/.test(rule))
     return 'This runs for everyone who installs the plugin. Can the code it fetches change without a release of the plugin?';
+  if (/skill-compiled-code/.test(rule))
+    return 'Is this build output left in by mistake, or code the skill runs? Compiled code cannot be reviewed as written.';
+  if (/plugin-hook-file-unscanned/.test(rule))
+    return 'node9 did not read this hook file. What do its commands run for the people who install the plugin?';
   if (/hook-script-missing/.test(rule))
     return 'Does this hook exist on every machine that runs it?';
   if (/hidden-chars/.test(rule))

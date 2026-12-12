@@ -101,6 +101,16 @@ describe('findings are not verdicts', () => {
     expect(classifyDecision('dlp', 'response-dlp').outcome).toBe('info');
     expect(classifyDecision('mcp-discovered', 'daemon').outcome).toBe('info');
   });
+
+  // node9Firewall#536: a memory write handed back to the agent. Its row says
+  // `deny` (the call did not run), and it is not a refusal.
+  it('classifies a memory redirect as info, labelled for what it is', () => {
+    const row = { decision: 'deny', checkedBy: 'memory-redirect' };
+    expect(classifyDecision(row)).toMatchObject({ outcome: 'info', label: 'Redirected' });
+    expect(classifyDecision('deny', 'memory-redirect').outcome).toBe('info');
+    // Any other stop by the same check stays a stop.
+    expect(classifyDecision('deny', 'inline-review').outcome).toBe('deny');
+  });
 });
 
 describe('robustness', () => {

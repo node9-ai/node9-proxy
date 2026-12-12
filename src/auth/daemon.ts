@@ -1013,6 +1013,36 @@ export async function approveSessionExposure(
   }
 }
 
+/**
+ * A memory write node9 cannot see: is the agent told to redo it with a tool
+ * node9 can read ('redirect'), or is the person asked ('ask')? The daemon
+ * keeps which files were redirected (exposure-store, claimRedirect). No
+ * daemon, no answer or an error: 'ask', which is what happened before the
+ * redirect existed.
+ */
+export async function claimMemoryRedirect(
+  sessionId: string,
+  paths: readonly string[],
+  /** The agent's id of this tool call: a second hook for it gets the same answer. */
+  callId?: string
+): Promise<'redirect' | 'ask'> {
+  const forecast = forecastRun();
+  if (forecast) return forecast.session.claimRedirect(paths);
+  if (!sessionId || paths.length === 0 || !isDaemonRunning()) return 'ask';
+  try {
+    const res = (await exposurePost(
+      '/session-exposure/redirect',
+      { sessionId, paths, ...(callId ? { callId } : {}) },
+      1000
+    )) as {
+      verdict?: unknown;
+    };
+    return res.verdict === 'redirect' ? 'redirect' : 'ask';
+  } catch {
+    return 'ask';
+  }
+}
+
 export async function listSessionExposures(): Promise<SessionExposureRecord[]> {
   if (!isDaemonRunning()) return [];
   const base = `http://${DAEMON_HOST}:${DAEMON_PORT}`;

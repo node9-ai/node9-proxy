@@ -12,7 +12,7 @@ import { readRefreshStamp } from '../../daemon/refresh-stamp';
 import { getConfig } from '../../config';
 import { localRulesInertLine } from '../../local-policy-notice';
 import { getAgentWiring } from '../../agent-wiring';
-import { agentVerdict } from '../../agent-verdict';
+import { agentVerdict, NOTHING_TO_CHECK_LABEL } from '../../agent-verdict';
 import { codexTrustInstruction } from '../../codex-trust';
 import { deadClaudeNode9Hooks } from '../../setup';
 import { readSyncHealth, isPolicyStale } from '../../daemon/sync';
@@ -280,6 +280,19 @@ export function registerDoctorCommand(program: Command, version: string): void {
             `${a.label}: only its MCP servers are checked; its own tool calls (shell, files) are not`,
             `Run: ${a.setupCommand}`
           );
+        } else if (v.reason === 'mcp-server-unwrapped') {
+          // node9 is on the agent, and a server the app starts directly is
+          // not: with no hooks, that server's calls never reach node9. A
+          // warning also when no server is wrapped: leaving one unwrapped can
+          // be the user's choice, and doctor must not exit 1 on a choice.
+          warn(
+            `${a.label}: ${v.unchecked ?? 0} MCP server(s) run without node9, so their calls are not checked`,
+            `Run: ${a.setupCommand}`
+          );
+        } else if (v.protection === 'nothing-to-check') {
+          // Not a gap: node9 checks only the MCP servers a chat app is given,
+          // and it has none of its own (node9's tools entry is not one).
+          console.log(chalk.gray(`     · ${a.label}: ${NOTHING_TO_CHECK_LABEL}`));
         } else if (v.protection === 'protected') {
           // Protected via hooks OR an MCP proxy entry — name which so an
           // MCP-only agent (Windsurf) reads correctly instead of "not configured".

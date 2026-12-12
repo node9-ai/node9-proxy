@@ -152,3 +152,30 @@ export function gatewayUpstream(l: Node9Launch): string | null {
   const upstream = l.rest[i + 1];
   return typeof upstream === 'string' && upstream.length > 0 ? upstream : null;
 }
+
+// ── What one entry is ─────────────────────────────────────────────────────────
+
+/** ungoverned = a spawnable upstream to wrap · gatewayed = already governed ·
+ *  node9-self = node9's OWN mcp-server entry (never wrap) · remote = URL/SSE
+ *  server with no command (can't be gatewayed via --upstream — never wrap). */
+export type McpServerState = 'ungoverned' | 'gatewayed' | 'node9-self' | 'remote';
+
+export function classifyMcp(s: { command?: unknown; args?: unknown }): McpServerState {
+  // Whether the entry starts node9, and with which subcommand, is read by
+  // parseNode9Launch: the bin (bare or a path, fix #7), the launcher, and the
+  // forms that pin a Node in front of it. Requiring node9 avoids misclassifying
+  // a NON-node9 server that merely takes 'mcp-gateway' as its first arg as
+  // "already governed".
+  const launch = parseNode9Launch(s);
+  if (launch) {
+    if (launch.subcommand === MCP_WRAP_SUBCOMMAND) return 'gatewayed';
+    // The legacy wrap, `node9 mcp --upstream <cmd>`. The upstream is required:
+    // `mcp` is also the parent of `mcp status` and the other mcp commands.
+    if (gatewayUpstream(launch) !== null) return 'gatewayed';
+    return 'node9-self';
+  }
+  // No spawnable command (remote HTTP/SSE server, or a malformed entry) → not
+  // wrappable; wrapping it would produce a broken `--upstream ""`.
+  if (typeof s.command !== 'string' || s.command.trim() === '') return 'remote';
+  return 'ungoverned';
+}

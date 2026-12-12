@@ -10,6 +10,7 @@
 import type { ToolCallRecord } from '@node9/policy-engine';
 import type { TaintRecord, SessionTaintRecord } from '../daemon/taint-store';
 import type { ExposureSource, SessionExposureRecord } from '../daemon/exposure-store';
+import { RedirectLedger } from '../daemon/exposure-store';
 import { listOwnRepos } from '../exposure/own';
 import {
   SessionFingerprints,
@@ -30,6 +31,7 @@ export class ForecastSessionState {
   readonly taintedPaths = new Map<string, TaintRecord>();
   sessionTaint: SessionTaintRecord | null = null;
   exposure: SessionExposureRecord | null = null;
+  private redirects = new RedirectLedger();
   readonly writtenFiles = new Set<string>();
   loopRecords: ToolCallRecord[] = [];
   /** What the session read and its user typed, as fingerprints: the same
@@ -148,6 +150,19 @@ export class ForecastSessionState {
   approveExposure(keys: readonly string[]): void {
     if (!this.exposure) return;
     for (const k of keys) if (!this.exposure.approved.includes(k)) this.exposure.approved.push(k);
+  }
+
+  /**
+   * The daemon's claimRedirect, for a replayed session: the same ledger, so
+   * a replay answers as the hook would have for the same calls. A replay
+   * cannot follow what the agent does after it is told to use Edit (the
+   * next call in the transcript is the one it made without that hint), so
+   * history from before the redirect shows one redirect per file and then
+   * the asks of an agent that kept writing through a program.
+   */
+  claimRedirect(paths: readonly string[]): 'redirect' | 'ask' {
+    if (!this.exposure) return 'ask';
+    return this.redirects.claim(paths);
   }
 
   written(paths: readonly string[]): string[] {

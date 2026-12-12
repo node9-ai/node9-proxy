@@ -100,6 +100,9 @@ export interface Finding {
   enforced: boolean;
   /** `settings.mode=observe` or `checks.<id>=log`, when not enforced. */
   notEnforcedBecause?: string;
+  /** A review the hook hands back to the agent (redo it with Edit or
+   *  Write) in place of asking the person. */
+  redirect?: true;
   /** The gate layer that produced the verdict (policy, dlp, package, ...). */
   layer: string;
   /** Inputs the forecast could not reproduce for this call. */

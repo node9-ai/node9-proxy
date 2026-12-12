@@ -242,6 +242,7 @@ function renderTerminalReport(
     hardBlocked,
     dlpBlocked,
     observeDlp,
+    memoryRedirects = 0,
     loopHits,
     testPasses,
     testFails,
@@ -402,6 +403,16 @@ function renderTerminalReport(
     undefined,
     loopHits > 0 ? (s) => chalk.yellow(s) : (s) => chalk.dim(s)
   );
+  // Only when it happened: node9 could not read a memory write and told the
+  // agent to make it with Edit or Write. Not a block, so not among them.
+  if (memoryRedirects > 0)
+    summaryRow(
+      chalk.cyan('↪'),
+      'Memory redirects',
+      memoryRedirects,
+      'agent told to use Edit or Write',
+      (s) => chalk.cyan(s)
+    );
 
   if (trendLabel || ratioLabel || testPasses + testFails > 0) {
     console.log('');

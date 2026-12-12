@@ -86,17 +86,18 @@ describe('which files are plugin hook files', () => {
       'CLAUDE.md',
       '.claude/settings.json',
     ]);
-    expect(picked[picked.length - 1]).toBe(HOOKS);
-    expect(picked).toHaveLength(5);
+    // The plugin's two files (its hook file and its manifest) come last, in listing order.
+    expect(picked.slice(-2)).toEqual([HOOKS, `${P}/${MANIFEST}`]);
+    expect(picked).toHaveLength(6);
   });
-  it('the reader selects it, and only it', () => {
+  it('the reader selects it and the manifest, and no other file of that name', () => {
     const picked = selectSurface([
       `${P}/${MANIFEST}`,
       HOOKS,
       `${P}/hooks/other.json`,
       'tools/hooks/hooks.json',
     ]);
-    expect(picked).toEqual([HOOKS]);
+    expect(picked).toEqual([`${P}/${MANIFEST}`, HOOKS]);
   });
 });
 

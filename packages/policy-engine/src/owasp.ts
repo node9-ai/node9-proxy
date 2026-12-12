@@ -123,6 +123,10 @@ const SCAN_REPO_RULE_OWASP: readonly (readonly [prefix: string, risk: AsiId])[] 
   ['CI-1.broad-allow', 'ASI02'],
   ['CI-1.exec-escape-grant', 'ASI02'],
   ['CI-1.allow-rule-credential', 'ASI03'],
+  ['CI-1.hook-command-credential', 'ASI03'],
+  ['CI-1.hook-script.credential', 'ASI03'],
+  ['CI-1.plugin-hook-script.credential', 'ASI03'],
+  ['CI-6.skill-script.credential', 'ASI03'],
   ['CI-1.local-settings-committed', 'ASI02'],
   ['CI-1.codex-unsafe-defaults', 'ASI02'],
   ['CI-1.skill-allowed-tools', 'ASI02'],
@@ -154,6 +158,7 @@ const SCAN_REPO_RULE_OWASP: readonly (readonly [prefix: string, risk: AsiId])[] 
   // CI-3: MCP servers and plugins
   ['CI-3.mcp-inline-credential', 'ASI03'],
   ['CI-3.mcp-unpinned', 'ASI04'],
+  ['CI-3.plugin-mcp', 'ASI04'],
   ['CI-3.plugin-unpinned', 'ASI04'],
   // A1: a package the agent runs, or a dependency a change adds, that is malicious, unowned,
   // removed or a look-alike: the supply chain.
@@ -163,6 +168,7 @@ const SCAN_REPO_RULE_OWASP: readonly (readonly [prefix: string, risk: AsiId])[] 
   ['CI-4.', 'ASI03'],
   // CI-6: instruction files and skills
   ['CI-6.skill-script', 'ASI05'],
+  ['CI-6.skill-compiled-code', 'ASI04'],
   ['CI-6.', 'ASI06'],
 ];
 

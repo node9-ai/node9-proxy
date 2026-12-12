@@ -11,9 +11,11 @@ import { AGENT_SPECS, readMcpServers, type McpServer, type McpFormat } from './a
 import { tokenize, quoteArg } from './mcp-cmd';
 import { getServerKey } from './mcp-pin';
 import {
+  classifyMcp,
   parseNode9Launch,
   gatewayUpstream,
   MCP_WRAP_SUBCOMMAND,
+  type McpServerState,
   type Node9Launch,
   type Node9LaunchForm,
 } from './mcp-entry';
@@ -22,7 +24,8 @@ import { backupBeforeUnattendedWrite } from './utils/unattended';
 export type { McpServer, McpFormat } from './agent-wiring';
 export { tokenize } from './mcp-cmd';
 
-export type McpServerState = 'ungoverned' | 'gatewayed' | 'node9-self' | 'remote';
+// Lives in mcp-entry.ts (the leaf): agent-wiring counts servers with it too.
+export { classifyMcp, type McpServerState } from './mcp-entry';
 
 export interface McpEntry {
   agent: string; // AgentSpec.id
@@ -34,29 +37,6 @@ export interface McpEntry {
   args: string[];
   state: McpServerState;
   raw: McpServer; // the FULL original entry (env/type/…) — wrap/unwrap must preserve it
-}
-
-/** ungoverned = a spawnable upstream to wrap · gatewayed = already governed ·
- *  node9-self = node9's OWN mcp-server entry (never wrap) · remote = URL/SSE
- *  server with no command (can't be gatewayed via --upstream — never wrap). */
-export function classifyMcp(s: McpServer): McpServerState {
-  // Whether the entry starts node9, and with which subcommand, is read by
-  // parseNode9Launch: the bin (bare or a path, fix #7), the launcher, and the
-  // forms that pin a Node in front of it. Requiring node9 avoids misclassifying
-  // a NON-node9 server that merely takes 'mcp-gateway' as its first arg as
-  // "already governed".
-  const launch = parseNode9Launch(s);
-  if (launch) {
-    if (launch.subcommand === MCP_WRAP_SUBCOMMAND) return 'gatewayed';
-    // The legacy wrap, `node9 mcp --upstream <cmd>`. The upstream is required:
-    // `mcp` is also the parent of `mcp status` and the other mcp commands.
-    if (gatewayUpstream(launch) !== null) return 'gatewayed';
-    return 'node9-self';
-  }
-  // No spawnable command (remote HTTP/SSE server, or a malformed entry) → not
-  // wrappable; wrapping it would produce a broken `--upstream ""`.
-  if (typeof s.command !== 'string' || s.command.trim() === '') return 'remote';
-  return 'ungoverned';
 }
 
 /**

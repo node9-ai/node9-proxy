@@ -24,6 +24,7 @@ import { isCommentLine, inPrintedMessage, allPrinted } from './harmless';
 import { safeText } from './suppress';
 import { findDownloadRun, findInlineFetchRun, findFileFetchEval } from './fetch-exec';
 import { findScriptShapes } from './script-shapes';
+import { findScriptCredential } from './script-credentials';
 
 /** A script larger than this is not read. It is REPORTED as unread — the third state — never
  *  silently skipped. 64 KiB, the first limit, left 70 of 4,557 skill scripts and 6 plugin hook
@@ -187,6 +188,28 @@ export function analyzeScript(path: string, content: string, rulePrefix: string)
       findings.push(f);
     }
   };
+
+  // A16: a credential committed in the script. Counted, like one in a permission rule: the
+  // value is in the history whoever runs the script. Only the pattern's name and the engine's
+  // masked sample enter the finding, never the line.
+  const cred = findScriptCredential(path, content.split(/\r?\n/));
+  if (cred) {
+    once({
+      ...mk(
+        'credential',
+        'high',
+        `Committed agent script contains a ${cred.patternName}`,
+        `line ${cred.line} matches ${cred.patternName}: ${cred.redactedSample}`,
+        'Remove the value and rotate the secret (the history keeps it); read it from the environment at run time.',
+        cred.line
+      ),
+      dimension: 'data',
+      signals: [
+        `line ${cred.line} matches ${cred.patternName}: ${cred.redactedSample}`,
+        "the file is committed, so the value is in the repository's history for everyone who can read it",
+      ],
+    });
+  }
 
   if (TAG_CHARS.test(content) || BIDI_OVERRIDE.test(content)) {
     once(

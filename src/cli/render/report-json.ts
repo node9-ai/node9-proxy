@@ -60,6 +60,9 @@ export interface BuildReportJsonInput {
   hardBlocked: number;
   dlpBlocked: number;
   observeDlp: number;
+  /** Memory writes node9 could not read and handed back to the agent
+   *  (node9Firewall#536). Absent when there were none. */
+  memoryRedirects?: number;
   loopHits: number;
   testPasses: number;
   testFails: number;
@@ -131,6 +134,7 @@ export interface ReportJsonOutput {
     hardBlocked: number;
     dlpBlocked: number;
     observeDlp: number;
+    memoryRedirects?: number;
     loopHits: number;
     unackedDlp: number;
   };
@@ -199,6 +203,7 @@ export function buildReportJson(input: BuildReportJsonInput): ReportJsonOutput {
       hardBlocked: input.hardBlocked,
       dlpBlocked: input.dlpBlocked,
       observeDlp: input.observeDlp,
+      ...(input.memoryRedirects ? { memoryRedirects: input.memoryRedirects } : {}),
       loopHits: input.loopHits,
       unackedDlp: input.unackedDlp,
     },
