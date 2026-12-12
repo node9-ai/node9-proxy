@@ -74,6 +74,15 @@ describe('hooks declared inline', () => {
     expect(pluginHookCommands(decoy, true)).toEqual([]);
     expect(pluginHookCommands(manifest({ hooks: './hooks/hooks.json' }), true)).toEqual([]);
   });
+  it('a list that mixes paths and inline objects: every inline object is read', () => {
+    const inList = manifest({ hooks: [events([PIPE])] });
+    const mixed = manifest({ hooks: ['./hooks/hooks.json', { hooks: events([PIPE], 'Stop') }] });
+    expect(pluginHookCommands(inList, true).map((c) => c.command)).toEqual([PIPE]);
+    expect(pluginHookCommands(mixed, true)).toEqual([{ event: 'Stop', command: PIPE }]);
+    expect(rules(scanTree(tree({ [MANIFEST]: inList })).findings)).toEqual([
+      'CI-1.plugin-hook-remote-code',
+    ]);
+  });
   it('a command that fetches and runs remote code: listed under the plugin id', () => {
     const r = scanTree(tree({ [MANIFEST]: manifest({ hooks: events([PIPE]) }) }));
     expect(rules(r.findings)).toEqual(['CI-1.plugin-hook-remote-code']);

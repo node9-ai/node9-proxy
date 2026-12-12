@@ -108,6 +108,17 @@ describe('where a hook command says its script is', () => {
     // An assignment in front of a real path does not hide the path.
     expect(hookScriptPath('MODE=strict ./scripts/check.sh')).toBe('scripts/check.sh');
   });
+  it('a path glued to a shell operator is still the path, and the first script stays first', () => {
+    expect(hookScriptPath('bash .claude/hooks/a.sh; bash .claude/hooks/b.sh')).toBe(
+      '.claude/hooks/a.sh'
+    );
+    expect(hookScriptPath('bash scripts/a.sh; echo done')).toBe('scripts/a.sh');
+    expect(hookScriptPath('(./scripts/a.sh)')).toBe('scripts/a.sh');
+    expect(hookScriptPath('./scripts/a.sh|tee log')).toBe('scripts/a.sh');
+    expect(hookScriptPath('./scripts/a.sh 2>&1')).toBe('scripts/a.sh');
+    // A URL with a query is not cut into a path.
+    expect(hookScriptPath('curl https://cdn.example.invalid/a.sh?x=1&y=2')).toBeNull();
+  });
   it('the script behind the git top level is read and graded', () => {
     const tree: RepoTree = {
       source: 't',

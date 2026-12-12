@@ -105,5 +105,10 @@ describe('what is not compiled code of a skill', () => {
     const fs_ = compiledCodeInSkills(paths, dirs);
     expect(performance.now() - t).toBeLessThan(2000);
     expect(fs_).toHaveLength(50);
+    // The skills past the limit are counted on the last finding, not dropped in silence.
+    expect(fs_[49].signals.at(-1)).toBe(
+      '350 more skills in this repository ship compiled code and are not listed'
+    );
+    expect(fs_[0].signals).toHaveLength(2);
   });
 });

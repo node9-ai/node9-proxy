@@ -390,10 +390,23 @@ const PROJECT_DIR_PREFIX_RE =
 const GIT_TOPLEVEL_RE = /\$\(\s*git\s+rev-parse\s+--show-toplevel\s*\)/g;
 const GIT_TOPLEVEL = '$NODE9_GIT_TOPLEVEL';
 
+/** The words of a command a path can be: shellTokens, with an unquoted word also cut at the
+ *  shell operators glued to it (`a.sh;`, `(a.sh)`, `a.sh|tee`), so the script before a `;` is
+ *  the one found and not the script after it. A quoted span (it holds whitespace) stays whole:
+ *  it is a program, and a path inside it is relative to whatever that program does first. */
+function commandWords(cmd: string): string[] {
+  const out: string[] = [];
+  for (const token of shellTokens(cmd)) {
+    if (/\s/.test(token)) out.push(token);
+    else for (const part of token.split(/[;&|()]+/)) if (part) out.push(part);
+  }
+  return out;
+}
+
 /** hookScriptPath with where the path starts: `fromRepoRoot` when the command anchors it at the
  *  git top level rather than at the project's folder. */
 function hookScriptRef(cmd: string): { rel: string; fromRepoRoot: boolean } | null {
-  for (const raw of shellTokens(cmd.replace(GIT_TOPLEVEL_RE, GIT_TOPLEVEL))) {
+  for (const raw of commandWords(cmd.replace(GIT_TOPLEVEL_RE, GIT_TOPLEVEL))) {
     const fromRepoRoot = raw.startsWith(`${GIT_TOPLEVEL}/`);
     let t = fromRepoRoot
       ? raw.slice(GIT_TOPLEVEL.length + 1)

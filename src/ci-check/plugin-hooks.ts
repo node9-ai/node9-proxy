@@ -86,15 +86,24 @@ export function pluginHookCommands(content: string, manifest = false): PluginHoo
   const doc = asObject(parsed);
   if (!doc) return [];
   const declared = asObject(doc.hooks);
-  if (manifest && !declared) return [];
-  const events = declared ? (asObject(declared.hooks) ?? declared) : doc;
+  // A manifest's `hooks` is one inline object, or a list that mixes paths and inline objects.
+  const maps: Record<string, unknown>[] = manifest
+    ? (Array.isArray(doc.hooks) ? doc.hooks.slice(0, MAX_DECLARED_HOOK_FILES) : [doc.hooks])
+        .map(asObject)
+        .filter((x): x is Record<string, unknown> => x !== null)
+    : [declared ?? doc];
   const out: PluginHookCommand[] = [];
-  for (const [event, groups] of Object.entries(events)) {
-    if (!Array.isArray(groups)) continue;
-    for (const command of hookCommandsOf({ [event]: groups })) out.push({ event, command });
+  for (const map of maps) {
+    const events = manifest || map === declared ? (asObject(map.hooks) ?? map) : map;
+    for (const [event, groups] of Object.entries(events)) {
+      if (!Array.isArray(groups)) continue;
+      for (const command of hookCommandsOf({ [event]: groups })) out.push({ event, command });
+    }
   }
   return out;
 }
+/** How many entries of a manifest's `hooks` list are read. Real manifests have one or two. */
+const MAX_DECLARED_HOOK_FILES = 20;
 
 // `${CLAUDE_PLUGIN_ROOT}/x`, `${CLAUDE_PLUGIN_ROOT:-.}/x`, `$CLAUDE_PLUGIN_ROOT/x`. The quotes
 // of `"${CLAUDE_PLUGIN_ROOT}"/x` are gone by the time a token gets here.
@@ -255,7 +264,6 @@ export function manifestHookFiles(manifestPath: string, content: string): string
   }
   return out;
 }
-const MAX_DECLARED_HOOK_FILES = 20;
 
 /** node9Firewall#481: what a plugin manifest declares in itself. Inline hooks are graded as the
  *  plugin's hooks; a hook file it names at another path is listed as not read; inline MCP

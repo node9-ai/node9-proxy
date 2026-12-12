@@ -29,6 +29,7 @@ export function compiledCodeInSkills(
   skip: (p: string) => boolean = () => false
 ): CiFinding[] {
   const bySkill = new Map<string, string[]>();
+  const notListed = new Set<string>();
   for (const p of paths) {
     if (!COMPILED_RE.test(p) || skip(p)) continue;
     const dir = skillDirAbove(p, skillDirs);
@@ -36,6 +37,7 @@ export function compiledCodeInSkills(
     const list = bySkill.get(dir);
     if (list) list.push(p);
     else if (bySkill.size < MAX_SKILLS) bySkill.set(dir, [p]);
+    else if (notListed.size < MAX_SKILLS * 20) notListed.add(dir);
   }
   const findings: CiFinding[] = [];
   for (const [dir, files] of bySkill) {
@@ -60,5 +62,10 @@ export function compiledCodeInSkills(
       fix: 'Remove build output from the skill (`__pycache__`, compiled libraries), or ship the source and build it at install time.',
     });
   }
+  // Past the limit the rest are counted, never dropped in silence.
+  if (notListed.size && findings.length)
+    findings[findings.length - 1].signals.push(
+      `${notListed.size}${notListed.size >= MAX_SKILLS * 20 ? ' or more' : ''} more skills in this repository ship compiled code and are not listed`
+    );
   return findings;
 }
