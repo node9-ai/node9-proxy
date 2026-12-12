@@ -168,6 +168,7 @@ const SCAN_REPO_RULE_OWASP: readonly (readonly [prefix: string, risk: AsiId])[] 
   ['CI-4.', 'ASI03'],
   // CI-6: instruction files and skills
   ['CI-6.skill-script', 'ASI05'],
+  ['CI-6.skill-compiled-code', 'ASI04'],
   ['CI-6.', 'ASI06'],
 ];
 

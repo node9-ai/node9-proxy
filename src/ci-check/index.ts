@@ -55,6 +55,7 @@ import {
 } from './startup';
 import { tierOf, isAlert } from './tier';
 import { testPathKind } from './harmless';
+import { compiledCodeInSkills } from './skill-binaries';
 import { analyzeScript } from './scripts';
 import { SUPPRESSIONS_FILE, parseSuppressions, applySuppressions } from './suppress';
 import { assignOrdinals } from './diff';
@@ -577,6 +578,12 @@ export function scanTree(tree: RepoTree): ScanResult {
       `checker degraded on start-up triggers: ${(err as Error)?.message ?? 'error'}; results may be INCOMPLETE`
     );
   }
+
+  // node9Firewall#481: compiled code a skill ships, from the path listing alone. Listed; a skill
+  // under a test, fixture or example tree is not graded, like its other review items.
+  if (tree.paths)
+    for (const f of compiledCodeInSkills(tree.paths, skillDirs, isUnwalked))
+      if (testPathKind(f.file, 'instruction') === 'none') findings.push(f);
 
   // K.4: a symlink where agent configuration can live that the scan does not follow is itself
   // the evidence — the agent may load content no reviewer sees.

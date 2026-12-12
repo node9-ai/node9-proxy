@@ -75,6 +75,8 @@ function reviewQuestion(rule) {
     return "Does the skill or hook say it changes the agent's own settings? A change there outlives the task.";
   if (/plugin-hook-remote-code|plugin-mcp-unpinned/.test(rule))
     return 'This runs for everyone who installs the plugin. Can the code it fetches change without a release of the plugin?';
+  if (/skill-compiled-code/.test(rule))
+    return 'Is this build output left in by mistake, or code the skill runs? Compiled code cannot be reviewed as written.';
   if (/plugin-hook-file-unscanned/.test(rule))
     return 'node9 did not read this hook file. What do its commands run for the people who install the plugin?';
   if (/hook-script-missing/.test(rule))
