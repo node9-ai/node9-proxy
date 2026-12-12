@@ -157,6 +157,18 @@ describe('buildWireRows', () => {
     expect(rows[2].exposure).toBeUndefined();
   });
 
+  // node9Firewall#536 (redirect design R5): a memory write handed back to the
+  // agent is a `deny` row that is not a block. The dashboard counts every
+  // stop as one, so the row stays in the local log.
+  it('fw#536: keeps a memory redirect row out of the batch', () => {
+    const content =
+      row({ decision: 'deny', checkedBy: 'memory-redirect', exposureFromEid: 'evt-read-1' }) +
+      row({ decision: 'deny', checkedBy: 'smart-rule-block' });
+    const { rows } = buildWireRows(Buffer.from(content));
+    expect(rows).toHaveLength(1);
+    expect(rows[0].checkedBy).toBe('smart-rule-block');
+  });
+
   // Approval cards: who decided reaches the dashboard. Only the known values:
   // the ingest's schema is a closed vocabulary and rejects the whole batch.
   it('forwards decidedBy and channel; drops a value outside the vocabulary', () => {

@@ -555,16 +555,23 @@ export async function authorizeHeadless(
         tool: toolName,
         args,
         ts: actTs,
-        status: result.review
-          ? 'review'
-          : result.approved
-            ? 'allow'
-            : result.blockedByLabel?.includes('DLP')
-              ? 'dlp'
-              : result.blockedByLabel?.includes('Taint')
-                ? 'taint'
-                : 'block',
-        label: result.blockedByLabel,
+        // A memory write handed back to the agent (node9Firewall#536) is
+        // shown as a review, not a block: the live counters and the feed
+        // count a block as something refused.
+        status:
+          result.review || result.blockKind === 'memory-redirect'
+            ? 'review'
+            : result.approved
+              ? 'allow'
+              : result.blockedByLabel?.includes('DLP')
+                ? 'dlp'
+                : result.blockedByLabel?.includes('Taint')
+                  ? 'taint'
+                  : 'block',
+        label:
+          result.blockKind === 'memory-redirect'
+            ? `${result.blockedByLabel ?? 'Node9'}: memory write handed back to the agent`
+            : result.blockedByLabel,
         ruleHit: result.ruleHit,
         observeWouldBlock: result.observeWouldBlock,
         agent: sanitizedAgent,

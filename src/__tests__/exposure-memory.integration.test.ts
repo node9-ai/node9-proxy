@@ -276,10 +276,27 @@ describe('memory writes after outside content: the agent is told to use Edit', (
     expect(r.reason).toMatch(/It repeats text this session read in outside content/);
   });
 
-  itUnix('another memory file is redirected once too', () => {
+  itUnix('another memory file is redirected once too, and is not counted as a block', async () => {
+    // `Connection: close`: the daemon drops idle sockets, and a reused one
+    // fails the next request instead of answering it.
+    const counters = async () => {
+      const res = await fetch(`http://127.0.0.1:${h.port}/status`, {
+        headers: { Connection: 'close' },
+      });
+      return ((await res.json()) as { session: { allowed: number; blocked: number } }).session;
+    };
+    const before = await counters();
     const r = bash(script('release.md'));
     expect(r.ask).toBe('deny');
     expect(redirectRows()).toHaveLength(2);
+    // The live feed got the call (an allowed one moves its counter)...
+    expect(bash('ls').status).toBe(0);
+    const deadline = Date.now() + 5_000;
+    while ((await counters()).allowed <= before.allowed && Date.now() < deadline)
+      await new Promise((res) => setTimeout(res, 50));
+    expect((await counters()).allowed).toBeGreaterThan(before.allowed);
+    // ...and the redirect did not move the blocked one.
+    expect((await counters()).blocked).toBe(before.blocked);
   });
 
   itUnix('a call that is held for something else as well asks the person', () => {

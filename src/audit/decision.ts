@@ -135,6 +135,12 @@ export function classifyDecision(a: unknown, b?: unknown): DecisionView {
   // Not decisions at all — a detection finding and an inventory event. Bucketing
   // them as refusals (the CLI's old behaviour) invents denials that never were.
   if (d === 'dlp') return { outcome: 'info', label: 'Finding', raw };
+  // node9Firewall#536 (redirect design R5): node9 could not see the text a
+  // command wrote to the agent's memory and told the agent to make the change
+  // with Edit or Write. The call did not run, but nothing was refused: the
+  // same change follows in a call node9 can read. Counted as a block it would
+  // read as an attack stopped, once per note.
+  if (src === 'memory-redirect') return { outcome: 'info', label: 'Redirected', raw };
   if (d === 'mcp-discovered') return { outcome: 'info', label: 'Info', raw };
 
   // Who decided, from the decision record, before the attribution words: a

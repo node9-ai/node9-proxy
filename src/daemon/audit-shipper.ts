@@ -80,7 +80,12 @@ const FETCH_TIMEOUT_MS = 10_000;
 //   informational row beside the call's own allow row. It stays in the local
 //   log (the read-to-send edge starts there); shipped, it counted every read
 //   twice on the dashboard.
-const SKIP_CHECKED_BY = new Set(['ignored', 'exposure-source']);
+// - 'memory-redirect' (node9Firewall#536, redirect design R5): a memory write
+//   handed back to the agent. The call did not run and its row says `deny`,
+//   so the dashboard, which counts every stop as a block, would count one
+//   block per note. It stays in the local log (`node9 report` lists it)
+//   until the dashboard has a count of its own for it.
+const SKIP_CHECKED_BY = new Set(['ignored', 'exposure-source', 'memory-redirect']);
 
 /** A catalog check id as the SaaS schema accepts it (`group.name`). */
 const CHECK_ID_RE =
