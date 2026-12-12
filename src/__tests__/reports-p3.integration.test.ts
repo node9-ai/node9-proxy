@@ -211,7 +211,11 @@ describe('one wiring registry', () => {
     // Two agents installed and not wired. The machine running the test may
     // add more (a binary on PATH), so the check is against the table itself.
     fs.mkdirSync(path.join(home, '.codex'), { recursive: true });
-    fs.mkdirSync(path.join(home, '.codeium', 'windsurf'), { recursive: true });
+    // Windsurf with a server of its own: with none there is nothing for node9
+    // to check, and the list names no command for it (node9-proxy#534).
+    writeJson('.codeium/windsurf/mcp_config.json', {
+      mcpServers: { git: { command: 'uvx', args: ['mcp-server-git'] } },
+    });
     const r = run(['agents', 'list']);
     expect(r.status).toBe(0);
 

@@ -238,10 +238,15 @@ describe('hook-heal: an installed agent node9 was never wired into', () => {
     expect((sent.mock.calls[0] as [string, string])[0]).toBe('⚠️ node9: protection removed');
   });
 
-  itUnix('an MCP-only agent counts; a chat app with nothing to check does not', () => {
+  itUnix('an MCP-only agent with a server counts; one with nothing to check does not', () => {
     cli('agents', 'add', 'claude');
     // Windsurf: no hooks, node9 checks its MCP servers once they are wrapped.
+    // It has one, started by Windsurf itself.
     fs.mkdirSync(path.join(home, '.codeium', 'windsurf'), { recursive: true });
+    fs.writeFileSync(
+      path.join(home, '.codeium', 'windsurf', 'mcp_config.json'),
+      JSON.stringify({ mcpServers: { git: { command: 'uvx', args: ['mcp-server-git'] } } })
+    );
     // Claude Desktop with no MCP server: node9 has nothing to check there.
     fs.mkdirSync(path.join(home, '.config', 'Claude'), { recursive: true });
 
@@ -250,5 +255,15 @@ describe('hook-heal: an installed agent node9 was never wired into', () => {
     expect((sent.mock.calls[0] as [string, string])[1]).toBe(
       'Windsurf is installed and node9 does not check it. Run: node9 agents add windsurf'
     );
+  });
+
+  itUnix('Windsurf with no MCP server of its own is not reported', () => {
+    // node9-proxy#534: `agents add windsurf` would add node9's tools and say
+    // there is nothing to check, so a notice naming that command is noise.
+    cli('agents', 'add', 'claude');
+    fs.mkdirSync(path.join(home, '.codeium', 'windsurf'), { recursive: true });
+
+    runHookHeal(home);
+    expect(sent).not.toHaveBeenCalled();
   });
 });

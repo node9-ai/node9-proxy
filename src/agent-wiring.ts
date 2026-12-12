@@ -22,7 +22,7 @@ import {
   claudeDesktopConfigPath,
 } from './setup';
 import { opencodeShimHasCurrentShape } from './setup-opencode-shim';
-import { parseNode9Launch } from './mcp-entry';
+import { classifyMcp, parseNode9Launch } from './mcp-entry';
 
 // ── Low-level detectors (this module is now the shared home for them) ─────────
 
@@ -108,10 +108,11 @@ export type McpFormat = 'json' | 'toml' | 'vscode';
 // is what says so: the bare name, a path, or a form that pins the Node in
 // front of it. `present` = any node9-owned entry; `wrapped` = the
 // human-readable list ("name → node9's arguments") shown by status.
-function detectMcp(servers: Record<string, McpServer> | undefined): {
-  wrapped: string[];
-  present: boolean;
-} {
+function detectMcp(servers: Record<string, McpServer> | undefined): McpRead {
+  // Anything but a map of entries (a list, a string): nothing is assumed.
+  if (servers !== undefined && servers !== null && typeof servers !== 'object')
+    return { wrapped: [], present: false, counts: null };
+  if (Array.isArray(servers)) return { wrapped: [], present: false, counts: null };
   const launches = Object.entries(servers ?? {}).flatMap(([name, s]) => {
     const launch = s && typeof s === 'object' ? parseNode9Launch(s) : null;
     return launch ? [{ name, launch }] : [];
@@ -119,8 +120,43 @@ function detectMcp(servers: Record<string, McpServer> | undefined): {
   const wrapped = launches
     .filter(({ launch }) => launch.subcommand !== '')
     .map(({ name, launch }) => `${name} → ${[launch.subcommand, ...launch.rest].join(' ')}`);
-  return { wrapped, present: launches.length > 0 };
+  const counts: McpServerCounts = { own: 0, checked: 0, unwrapped: 0 };
+  for (const entry of Object.values(servers ?? {}) as unknown[]) {
+    // An entry that is not an object is one of the agent's own, and nothing
+    // more is assumed about it.
+    const state = entry !== null && typeof entry === 'object' ? classifyMcp(entry) : null;
+    if (state === 'node9-self') continue;
+    counts.own++;
+    if (state === 'gatewayed') counts.checked++;
+    else if (state === 'ungoverned') counts.unwrapped++;
+  }
+  return { wrapped, present: launches.length > 0, counts };
 }
+
+/** The servers in one agent's MCP file, as `classifyMcp` reads each. */
+export interface McpServerCounts {
+  /** Every entry that is not node9's own tools entry. */
+  own: number;
+  /** Started through `node9 mcp-gateway`. */
+  checked: number;
+  /** Started by the agent directly, and node9 could wrap it. A remote (URL)
+   *  server is in neither count: node9 cannot stand in front of it. */
+  unwrapped: number;
+}
+
+interface McpRead {
+  wrapped: string[];
+  present: boolean;
+  /** Null when the file cannot be read or parsed: then nothing is assumed.
+   *  An absent file is zero servers. */
+  counts: McpServerCounts | null;
+}
+const NO_SERVERS = (): McpRead => ({
+  wrapped: [],
+  present: false,
+  counts: { own: 0, checked: 0, unwrapped: 0 },
+});
+const UNREADABLE: McpRead = { wrapped: [], present: false, counts: null };
 
 // Raw MCP server map for the reconciler (name → {command,args,...}), across both
 // formats. Malformed/absent → {}. The reconciler classifies + wraps these.
@@ -146,8 +182,8 @@ export function readMcpServers(filePath: string, format: McpFormat): Record<stri
 
 // Reads an agent's MCP config. JSON agents key it under `mcpServers`; Codex
 // uses TOML (`config.toml`) keyed under `mcp_servers`. Malformed/absent → none.
-function readMcp(filePath: string, format: McpFormat): { wrapped: string[]; present: boolean } {
-  if (!fs.existsSync(filePath)) return { wrapped: [], present: false };
+function readMcp(filePath: string, format: McpFormat): McpRead {
+  if (!fs.existsSync(filePath)) return NO_SERVERS();
   try {
     if (format === 'toml') {
       const parsed = parseToml(fs.readFileSync(filePath, 'utf-8')) as {
@@ -159,10 +195,11 @@ function readMcp(filePath: string, format: McpFormat): { wrapped: string[]; pres
       mcpServers?: Record<string, McpServer>;
       servers?: Record<string, McpServer>;
     }>(filePath);
-    if (parsed === null || parsed === 'invalid') return { wrapped: [], present: false };
-    return detectMcp(format === 'vscode' ? parsed.servers : parsed.mcpServers);
+    if (parsed === null) return NO_SERVERS();
+    if (parsed === 'invalid') return UNREADABLE;
+    return detectMcp(format === 'vscode' ? parsed?.servers : parsed?.mcpServers);
   } catch {
-    return { wrapped: [], present: false };
+    return UNREADABLE;
   }
 }
 
@@ -405,6 +442,10 @@ export interface AgentWiringRow {
   mcpServers: string[] | null;
   /** A node9 MCP entry is present (wrapped server or the standalone mcp-server). */
   mcpProtected: boolean;
+  /** How many servers the agent's MCP file names, and how many of them run
+   *  through node9. Null: no MCP file for this agent, or one that cannot be
+   *  read or parsed. agent-verdict.ts turns it into what the screens say. */
+  mcpCounts: McpServerCounts | null;
   // ── Rollup ──
   /** node9 is protecting this agent: any hook wired OR an MCP entry present. */
   isProtected: boolean;
@@ -490,6 +531,7 @@ export function getAgentWiring(home: string = os.homedir()): AgentWiringRow[] {
       configFormat: spec.hookFormat === 'yaml' ? 'YAML' : 'JSON',
       mcpServers: mcp ? mcp.wrapped : null,
       mcpProtected: mcp ? mcp.present : false,
+      mcpCounts: mcp ? mcp.counts : null,
       isProtected: anyHookWired || (mcp?.present ?? false),
       protection: spec.hookEvents.length > 0 || spec.shimFile ? 'hooks' : 'mcp',
     };

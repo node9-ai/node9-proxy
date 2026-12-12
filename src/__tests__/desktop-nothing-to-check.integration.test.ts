@@ -352,7 +352,12 @@ describe.skipIf(!supported)('an MCP-only agent with a server that is not wrapped
     expect(desktopRow(list.stdout)).toMatch(
       /Claude Desktop\s+✓\s+~\s+mcp\s+← node9 agents add claudeDesktop\s+\(1 MCP server\(s\) not checked\)$/
     );
-    expect(list.stdout).toMatch(/not yet wired\. Run:[\s\S]*node9 agents add claudeDesktop/);
+    // node9 is on it: not in the "not yet wired" block, in a block of its own.
+    expect(list.stdout).toContain(
+      '  1 agent has MCP servers node9 does not check. Run: node9 agents add claudeDesktop'
+    );
+    const notWired = list.stdout.match(/not yet wired\. Run:[\s\S]*?\n\n/)?.[0] ?? '';
+    expect(notWired).not.toContain('claudeDesktop');
 
     const doctor = run(['doctor']);
     expect(doctor.stdout).toContain(
@@ -398,9 +403,12 @@ describe.skipIf(!supported)('an MCP-only agent with a server that is not wrapped
       /Claude Desktop\s+✓\s+✗\s+mcp\s+← node9 agents add claudeDesktop\s+\(1 MCP server\(s\) not checked\)$/
     );
     const doctor = run(['doctor']);
-    expect(doctor.stdout).toContain(
-      'Claude Desktop: 1 MCP server(s) run without node9, so their calls are not checked'
+    // A warning, not a failure: a user may leave a server unwrapped on
+    // purpose, and that must not turn `node9 doctor` red (exit 1).
+    expect(doctor.stdout).toMatch(
+      /^ {2}⚠️ {2}Claude Desktop: 1 MCP server\(s\) run without node9, so their calls are not checked$/m
     );
+    expect(doctor.stdout).not.toMatch(/❌ +Claude Desktop/);
     expect(doctor.stdout).not.toContain('Claude Desktop — MCP proxy active');
   });
 
@@ -419,6 +427,28 @@ describe.skipIf(!supported)('an MCP-only agent with a server that is not wrapped
       'Windsurf: 1 MCP server(s) run without node9, so their calls are not checked'
     );
     expect(doctor.stdout).not.toContain('Windsurf — MCP proxy active');
+  });
+
+  it('Windsurf with no MCP server of its own has nothing to check, like Claude Desktop', () => {
+    // `agents add windsurf` says so; the screens used to say "protected".
+    fs.mkdirSync(path.dirname(windsurfConfig()), { recursive: true });
+    const before = run(['agents', 'list']);
+    expect(rowOf(before.stdout, 'Windsurf')).toMatch(
+      /Windsurf\s+✓\s+—\s+mcp\s+nothing to check, no MCP servers$/
+    );
+    expect(before.stdout).not.toContain('node9 agents add windsurf');
+
+    const add = run(['agents', 'add', 'windsurf']);
+    expect(add.status).toBe(0);
+    expect(add.stdout).toContain('there is nothing for node9 to check yet');
+
+    expect(rowOf(run(['agents', 'list']).stdout, 'Windsurf')).toMatch(
+      /Windsurf\s+✓\s+—\s+mcp\s+nothing to check, no MCP servers$/
+    );
+    const doctor = run(['doctor']);
+    expect(doctor.stdout).toMatch(/^ {5}· Windsurf: nothing to check, no MCP servers$/m);
+    expect(doctor.stdout).not.toContain('Windsurf — MCP proxy active');
+    expect(statusTool()).toMatch(/^ {2}Windsurf: nothing to check, no MCP servers$/m);
   });
 
   it('a remote server next to wrapped ones is not a gap', () => {

@@ -249,6 +249,28 @@ describe('collectAgents', () => {
     expect(byId().windsurf).toMatchObject({ protection: 'protected' });
   });
 
+  it('Windsurf with no MCP server of its own has nothing to check', () => {
+    // The same rule as Claude Desktop: node9 reaches Windsurf only through
+    // its MCP servers, and node9's own tools entry is not one of them.
+    fs.mkdirSync(path.join(home, '.codeium', 'windsurf'), { recursive: true });
+    expect(byId().windsurf).toMatchObject({
+      protection: 'nothing-to-check',
+      reason: 'no-mcp-servers',
+    });
+    writeJson('.codeium/windsurf/mcp_config.json', {
+      mcpServers: { node9: { command: 'node9', args: ['mcp-server'] } },
+    });
+    expect(byId().windsurf).toEqual({
+      id: 'windsurf',
+      protection: 'nothing-to-check',
+      reason: 'no-mcp-servers',
+      via: 'mcp',
+    });
+    // A server it starts by itself: never set up, as before.
+    writeJson('.codeium/windsurf/mcp_config.json', { mcpServers: { git: { command: 'uvx' } } });
+    expect(byId().windsurf).toMatchObject({ protection: 'not-protected', reason: 'not-set-up' });
+  });
+
   it('sends no path, no file content and no MCP server name', async () => {
     writeJson('.claude/settings.json', { hooks: { PreToolUse: [matcher] } });
     writeJson('.cursor/mcp.json', { mcpServers: { 'secret-server-name': { command: 'npx' } } });

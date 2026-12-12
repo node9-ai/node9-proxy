@@ -147,19 +147,29 @@ export function registerAgentsCommand(program: Command): void {
         return;
       }
 
-      const unwired = statuses.filter((s) => s.state === 'unwired' || s.state === 'partly');
-      // `agents add` takes one agent, so every unwired agent gets its own command.
-      if (unwired.length === 1) {
-        console.log(
-          chalk.yellow('  1 agent not yet wired. Run: ') +
-            chalk.white(unwired[0].setupCommand) +
-            '\n'
-        );
-      } else if (unwired.length > 1) {
-        console.log(chalk.yellow(`  ${unwired.length} agents not yet wired. Run:`));
-        for (const s of unwired) console.log(chalk.white(`    ${s.setupCommand}`));
-        console.log('');
-      }
+      // `agents add` takes one agent, so every agent gets its own command.
+      // An agent node9 is on, with servers it does not check, is not "not yet
+      // wired": it gets a block of its own. The command is the same.
+      const closingBlock = (rows: typeof statuses, one: string, many: string) => {
+        if (rows.length === 1) {
+          console.log(chalk.yellow(`  ${one} Run: `) + chalk.white(rows[0].setupCommand) + '\n');
+        } else if (rows.length > 1) {
+          console.log(chalk.yellow(`  ${rows.length} ${many} Run:`));
+          for (const s of rows) console.log(chalk.white(`    ${s.setupCommand}`));
+          console.log('');
+        }
+      };
+      const needsAdd = statuses.filter((s) => s.state === 'unwired' || s.state === 'partly');
+      closingBlock(
+        needsAdd.filter((s) => s.unchecked === 0),
+        '1 agent not yet wired.',
+        'agents not yet wired.'
+      );
+      closingBlock(
+        needsAdd.filter((s) => s.unchecked > 0),
+        '1 agent has MCP servers node9 does not check.',
+        'agents have MCP servers node9 does not check.'
+      );
 
       // Gemini CLI consumer/free tiers stop serving 2026-06-18 (replaced
       // by Antigravity). Surface the migration whenever gemini is present.

@@ -282,9 +282,11 @@ export function registerDoctorCommand(program: Command, version: string): void {
           );
         } else if (v.reason === 'mcp-server-unwrapped') {
           // node9 is on the agent, and a server the app starts directly is
-          // not: with no hooks, that server's calls never reach node9.
+          // not: with no hooks, that server's calls never reach node9. A
+          // warning also when no server is wrapped: leaving one unwrapped can
+          // be the user's choice, and doctor must not exit 1 on a choice.
           const { unchecked } = wiringView(a);
-          (v.protection === 'partly' ? warn : fail)(
+          warn(
             `${a.label}: ${unchecked} MCP server(s) run without node9, so their calls are not checked`,
             `Run: ${a.setupCommand}`
           );
