@@ -20,6 +20,7 @@ import {
   type TreeListing,
 } from './agent-config';
 import { SCRIPT_EXT_RE } from './instructions';
+import { analyzeMcpServers, type McpServerSpec } from './mcp';
 import { jsonValueIndex, lineAtIndex } from './lines';
 import { safeText } from './suppress';
 
@@ -53,6 +54,10 @@ export function pluginRootOfHooksFile(hooksPath: string): string {
   return projectRootOf(hooksPath);
 }
 
+/** The plugin manifest itself: `<plugin>/.claude-plugin/plugin.json`. It can declare hooks
+ *  (inline, or as paths to hook files) and MCP servers of its own. */
+export const isPluginManifest = (p: string): boolean => PLUGIN_MANIFEST_RE.test(p);
+
 /** `hooks/hooks.json` directly inside a plugin root. The same file name under a folder with no
  *  manifest belongs to something else (other tools use it too) and is not read. */
 export function isPluginHooksFile(p: string, pluginRoots: ReadonlySet<string>): boolean {
@@ -64,21 +69,25 @@ export interface PluginHookCommand {
   command: string;
 }
 
+const asObject = (x: unknown): Record<string, unknown> | null =>
+  x && typeof x === 'object' && !Array.isArray(x) ? (x as Record<string, unknown>) : null;
+
 /** Every hook command of a plugin hooks file: `{ "hooks": { "<Event>": [...] } }`, or the event
- *  map with no wrapper. Never throws on malformed content. */
-export function pluginHookCommands(content: string): PluginHookCommand[] {
+ *  map with no wrapper. For a manifest (`manifest: true`) only what its `hooks` key holds inline
+ *  is read, in either form: the manifest's other keys are not an event map. Never throws on
+ *  malformed content. */
+export function pluginHookCommands(content: string, manifest = false): PluginHookCommand[] {
   let parsed: unknown;
   try {
     parsed = JSON.parse(content);
   } catch {
     return [];
   }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return [];
-  const doc = parsed as Record<string, unknown>;
-  const events =
-    doc.hooks && typeof doc.hooks === 'object' && !Array.isArray(doc.hooks)
-      ? (doc.hooks as Record<string, unknown>)
-      : doc;
+  const doc = asObject(parsed);
+  if (!doc) return [];
+  const declared = asObject(doc.hooks);
+  if (manifest && !declared) return [];
+  const events = declared ? (asObject(declared.hooks) ?? declared) : doc;
   const out: PluginHookCommand[] = [];
   for (const [event, groups] of Object.entries(events)) {
     if (!Array.isArray(groups)) continue;
@@ -126,7 +135,7 @@ export function pluginHookScripts(hooksPath: string, cmd: string): string[] {
 /** Every script the commands of one hooks file run from the plugin, once each. */
 export function pluginHookScriptsOf(hooksPath: string, content: string): string[] {
   const out = new Set<string>();
-  for (const { command } of pluginHookCommands(content))
+  for (const { command } of pluginHookCommands(content, isPluginManifest(hooksPath)))
     for (const s of pluginHookScripts(hooksPath, command)) out.add(s);
   return [...out];
 }
@@ -219,6 +228,92 @@ export function analyzePluginHooks(
       }))
     )
   );
+  return findings;
+}
+
+/** The hook files a manifest names by path (`"hooks": "./x.json"`, or a list of paths), inside
+ *  the plugin, other than the default `hooks/hooks.json` this scan reads by its name. */
+export function manifestHookFiles(manifestPath: string, content: string): string[] {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(content);
+  } catch {
+    return [];
+  }
+  const doc = asObject(parsed);
+  if (!doc) return [];
+  const root = pluginRootOfHooksFile(manifestPath);
+  const out: string[] = [];
+  const declared = Array.isArray(doc.hooks) ? doc.hooks : [doc.hooks];
+  for (const d of declared.slice(0, MAX_DECLARED_HOOK_FILES)) {
+    if (typeof d !== 'string' || d.length > 400 || /[$`*?\\\0]/.test(d)) continue;
+    const rel = path.posix.normalize(d);
+    if (rel === '.' || rel.startsWith('../') || rel === '..' || rel.startsWith('/')) continue;
+    if (rel === 'hooks/hooks.json') continue;
+    const full = root ? `${root}/${rel}` : rel;
+    if (!out.includes(full)) out.push(full);
+  }
+  return out;
+}
+const MAX_DECLARED_HOOK_FILES = 20;
+
+/** node9Firewall#481: what a plugin manifest declares in itself. Inline hooks are graded as the
+ *  plugin's hooks; a hook file it names at another path is listed as not read; inline MCP
+ *  servers go through the MCP rules, an unpinned launch listed under a plugin id (the plugin
+ *  runs for the people who install it) and an inline credential counted (a committed secret is
+ *  committed whoever runs the plugin). */
+export function analyzePluginManifest(
+  manifestPath: string,
+  content: string,
+  tree?: TreeListing,
+  own: ReadonlySet<string> = new Set(),
+  commands: PluginHookCommand[] = pluginHookCommands(content, true)
+): CiFinding[] {
+  const findings = analyzePluginHooks(manifestPath, content, tree, commands);
+  for (const file of manifestHookFiles(manifestPath, content)) {
+    findings.push({
+      check: 'CI-1',
+      rule: 'CI-1.plugin-hook-file-unscanned',
+      locator: file,
+      dimension: 'toolRules',
+      severity: 'advisory',
+      title: 'A plugin manifest names a hook file this scan did not read',
+      file: manifestPath,
+      signals: [
+        `\`hooks\` names \`${safeText(file, 200)}\`: this scan reads a plugin's hooks from \`hooks/hooks.json\` and from the manifest itself, so the commands in that file were not graded`,
+        PLUGIN_SIGNAL,
+      ],
+      fix: 'Review the hook file by hand: its commands run by themselves for everyone who has the plugin.',
+    });
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(content);
+  } catch {
+    return findings;
+  }
+  const declared = asObject(asObject(parsed)?.mcpServers);
+  if (!declared) return findings;
+  const servers: Record<string, McpServerSpec> = {};
+  for (const [name, spec] of Object.entries(declared)) {
+    const s = asObject(spec);
+    if (s) servers[name] = { ...(s as McpServerSpec), anchor: name };
+  }
+  for (const f of analyzeMcpServers(servers, manifestPath, content, own)) {
+    if (f.rule !== 'CI-3.mcp-unpinned') {
+      findings.push(f);
+      continue;
+    }
+    // The project explanation (everyone who opens the repository) does not hold for a plugin.
+    const rest = { ...f };
+    delete rest.explain;
+    findings.push({
+      ...rest,
+      rule: 'CI-3.plugin-mcp-unpinned',
+      title: f.title.replace(/^MCP server/, 'Plugin MCP server'),
+      signals: [...f.signals, PLUGIN_SIGNAL],
+    });
+  }
   return findings;
 }
 

@@ -158,6 +158,7 @@ const SCAN_REPO_RULE_OWASP: readonly (readonly [prefix: string, risk: AsiId])[] 
   // CI-3: MCP servers and plugins
   ['CI-3.mcp-inline-credential', 'ASI03'],
   ['CI-3.mcp-unpinned', 'ASI04'],
+  ['CI-3.plugin-mcp', 'ASI04'],
   ['CI-3.plugin-unpinned', 'ASI04'],
   // A1: a package the agent runs, or a dependency a change adds, that is malicious, unowned,
   // removed or a look-alike: the supply chain.

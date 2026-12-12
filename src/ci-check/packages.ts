@@ -90,7 +90,8 @@ function serverRefs(
   servers: Record<string, unknown>,
   file: string,
   content: string,
-  alertsOnly: boolean
+  alertsOnly: boolean,
+  autoRun = true
 ): PackageRef[] {
   const out: PackageRef[] = [];
   for (const [name, raw] of Object.entries(servers)) {
@@ -106,7 +107,7 @@ function serverRefs(
     out.push(
       ...refsFromCommand(argv.map(quoteArg).join(' '), {
         surface: 'mcp',
-        autoRun: true,
+        autoRun,
         file,
         ...(at >= 0 ? { line: lineAtIndex(content, at) } : {}),
         ...(alertsOnly ? { alertsOnly } : {}),
@@ -130,6 +131,23 @@ export function mcpPackageRefs(file: string, content: string, alertsOnly = false
   return [cfg.mcpServers, cfg.servers, cfg.mcp].flatMap((s) =>
     serverRefs(obj(s), file, content, alertsOnly)
   );
+}
+
+/** MCP servers a plugin manifest declares inline. Not auto-run: the plugin runs for the people
+ *  who install it, so a package it launches is listed like one a skill names, and counts only
+ *  when known to be malicious. */
+export function pluginMcpPackageRefs(
+  file: string,
+  content: string,
+  alertsOnly = false
+): PackageRef[] {
+  let cfg: Record<string, unknown>;
+  try {
+    cfg = obj(JSON.parse(content));
+  } catch {
+    return [];
+  }
+  return serverRefs(obj(cfg.mcpServers), file, content, alertsOnly, false);
 }
 
 /** MCP servers in a Codex `config.toml` (`[mcp_servers.<name>]`). */

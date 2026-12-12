@@ -23,6 +23,7 @@ import { analyzeAgentConfig, analyzeSkillGrants } from './agent-config';
 import { analyzeMcp, ownPackageNames } from './mcp';
 import {
   analyzePluginHooks,
+  analyzePluginManifest,
   asPluginFinding,
   pluginHookCommands,
   pluginHookScriptsOf,
@@ -61,6 +62,7 @@ import {
   codexPackageRefs,
   declaredNpmNames,
   mcpPackageRefs,
+  pluginMcpPackageRefs,
   textPackageRefs,
   triggerPackageRefs,
   type PackageRef,
@@ -74,7 +76,14 @@ import { SEVERITY_RANK } from './types';
 const CONTENT_ROUTES = new Set(['instruction', 'hook-script', 'skill-script']);
 // fw#481 S2: config an agent loads from the folder it is opened in. Under a test, fixture or
 // example tree it is a test input or a sample, not the repository's own settings.
-const CONFIG_ROUTES = new Set(['agent-config', 'codex', 'mcp', 'vscode-tasks', 'plugin-hooks']);
+const CONFIG_ROUTES = new Set([
+  'agent-config',
+  'codex',
+  'mcp',
+  'vscode-tasks',
+  'plugin-hooks',
+  'plugin-manifest',
+]);
 const FIXTURE_TREE_SIGNAL =
   'in a test, fixture or example folder: no agent loads this file when the repository root is opened';
 
@@ -312,7 +321,8 @@ export function scanTree(tree: RepoTree): ScanResult {
   // plugin's own (listed, never counted) unless a project trigger runs the same file.
   const pluginScripts = new Set<string>();
   for (const file of tree.files) {
-    if (routeOfFile(file) !== 'plugin-hooks') continue;
+    const r = routeOfFile(file);
+    if (r !== 'plugin-hooks' && r !== 'plugin-manifest') continue;
     try {
       for (const p of pluginHookScriptsOf(file.path, file.content)) pluginScripts.add(p);
     } catch {
@@ -467,6 +477,18 @@ export function scanTree(tree: RepoTree): ScanResult {
             addRefs(
               triggerPackageRefs('claude-hook', file.path, c.command, undefined, alertsOnly, false)
             );
+          break;
+        }
+        case 'plugin-manifest': {
+          const commands = pluginHookCommands(content, true);
+          findings.push(
+            ...analyzePluginManifest(file.path, content, listing, ownPackages, commands)
+          );
+          for (const c of commands)
+            addRefs(
+              triggerPackageRefs('claude-hook', file.path, c.command, undefined, alertsOnly, false)
+            );
+          addRefs(pluginMcpPackageRefs(file.path, content, alertsOnly));
           break;
         }
         case 'skill-script':

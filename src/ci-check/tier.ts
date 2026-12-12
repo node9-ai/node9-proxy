@@ -64,7 +64,7 @@ export function tierOf(f: Pick<CiFinding, 'rule' | 'severity' | 'fixtureTree'>):
     return 'review';
   // A plugin the repository ships runs for the people who install it, not for everyone who
   // opens the repository: listed like a skill's content, never counted.
-  if (rule.startsWith('CI-1.plugin-hook')) return 'review';
+  if (rule.startsWith('CI-1.plugin-hook') || rule.startsWith('CI-3.plugin-mcp')) return 'review';
   // T.5 (founder, node9Firewall#337): counted at the lowest level.
   if (
     rule === 'CI-2.trusted-trigger-reader' ||
@@ -120,8 +120,10 @@ export function reviewQuestion(rule: string): string {
     return 'Which environment values leave the machine, and to whose service?';
   if (/agent-config-write/.test(rule))
     return "Does the skill or hook say it changes the agent's own settings? A change there outlives the task.";
-  if (/plugin-hook-remote-code/.test(rule))
+  if (/plugin-hook-remote-code|plugin-mcp-unpinned/.test(rule))
     return 'This runs for everyone who installs the plugin. Can the code it fetches change without a release of the plugin?';
+  if (/plugin-hook-file-unscanned/.test(rule))
+    return 'node9 did not read this hook file. What do its commands run for the people who install the plugin?';
   if (/hook-script-missing/.test(rule))
     return 'Does this hook exist on every machine that runs it?';
   if (/hidden-chars/.test(rule))
