@@ -303,17 +303,17 @@ The comment, on a repository where anyone can open an issue that an agent reads:
 
 ### How it compares to other scanners
 
-|                                          | node9 | Snyk    | pipelock | Scorecard | HOL Guard | zizmor  |
-| ---------------------------------------- | ----- | ------- | -------- | --------- | --------- | ------- |
-| **Hijackable agent workflows**           | Yes   | No      | No       | Partial   | Partial   | Partial |
-| **Secrets the agent can reach**          | Yes   | No      | No       | Partial   | Partial   | Partial |
-| **Agent tool permissions**               | Yes   | Partial | No       | n/a       | Partial   | n/a     |
-| **Hooks that fetch and run remote code** | Yes   | No      | Partial  | n/a       | Partial   | n/a     |
-| **MCP servers**                          | Yes   | Partial | Partial  | Partial   | Partial   | n/a     |
-| **Poisoned instruction files**           | Yes   | No      | Partial  | n/a       | Partial   | n/a     |
-| **Skills, subagents and slash commands** | Yes   | Yes     | Yes      | n/a       | Yes       | n/a     |
-| **PR gate**                              | Yes   | No      | Partial  | No        | No        | No      |
-| **Live badge for any public repository** | Yes   | No      | Partial  | Yes       | No        | No      |
+|                                          | node9 | Snyk    | SkillSpector | pipelock | Scorecard | HOL Guard | zizmor  |
+| ---------------------------------------- | ----- | ------- | ------------ | -------- | --------- | --------- | ------- |
+| **Hijackable agent workflows**           | Yes   | No      | No           | No       | Partial   | Partial   | Partial |
+| **Secrets the agent can reach**          | Yes   | No      | No           | No       | Partial   | Partial   | Partial |
+| **Agent tool permissions**               | Yes   | Partial | Partial      | No       | n/a       | Partial   | n/a     |
+| **Hooks that fetch and run remote code** | Yes   | No      | Yes          | Partial  | n/a       | Partial   | n/a     |
+| **MCP servers**                          | Yes   | Partial | Partial      | Partial  | Partial   | Partial   | n/a     |
+| **Poisoned instruction files**           | Yes   | No      | Yes          | Partial  | n/a       | Partial   | n/a     |
+| **Skills, subagents and slash commands** | Yes   | Yes     | Yes          | Yes      | n/a       | Yes       | n/a     |
+| **PR gate**                              | Yes   | No      | Partial      | Partial  | No        | No        | No      |
+| **Live badge for any public repository** | Yes   | No      | No           | Partial  | Yes       | No        | No      |
 
 The source for every cell: [node9.ai/compare/repo-scanning](https://node9.ai/compare/repo-scanning).
 
