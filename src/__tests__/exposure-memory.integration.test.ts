@@ -150,6 +150,12 @@ describe('memory writes after outside content: Standard', () => {
   });
 
   itUnix('a write whose text node9 cannot see is asked, and says so', () => {
+    // The first one is handed back to the agent and the second, to the same
+    // file, asks (the redirect tests below). From then on this session is
+    // asked about every one, which is what this test is about.
+    const unseen = `echo '- note' >> ${mem}/scratch.md; python3 -c 'pass'`;
+    expect(bash(unseen).ask).toBe('deny');
+    expect(bash(unseen).ask).toBe('ask');
     for (const command of [
       `cat >> ${mem}/MEMORY.md <<EOF\nhello $PAGE\nEOF`,
       `cp /tmp/page.txt ${mem}/note.md`,
@@ -192,6 +198,164 @@ describe('memory writes after outside content: Standard', () => {
       fs.rmSync(path.join(h.proj, 'node9.config.json'));
       h.writeConfig({});
     }
+  });
+});
+
+// node9Firewall#536, redirect design (exposure-memory-redirect-design.md): a
+// memory write node9 cannot see is handed back to the agent once per file,
+// with the way to make it visible; the same file again asks the person.
+describe('memory writes after outside content: the agent is told to use Edit', () => {
+  let h: DaemonHook;
+  let mem: string;
+  // The real shape (counted on 878 memory writes): a script edits one note
+  // and a plain shell write updates another memory file in the same command.
+  // Only the shell write is a write node9 sees; the script beside it is why
+  // node9 cannot say that the text it sees is all that lands in memory.
+  const script = (file: string) =>
+    `cd ${mem} && python3 - <<'EOF'\np='notes.md'\ns=open(p).read()\nopen(p,'w').write(s.replace('pending','out'))\nEOF\necho '- updated' >> ${file}`;
+  const bash = (command: string, extra?: Record<string, unknown>) =>
+    h.check('Bash', { command }, undefined, extra);
+  const redirectRows = () => auditRows(h.home).filter((r) => r.checkedBy === 'memory-redirect');
+
+  beforeAll(async () => {
+    if (!cliExists || process.platform === 'win32') return;
+    h = await startDaemonHook({ sessionId: 'mem-536-redirect' });
+    mem = path.join(h.home, '.claude', 'projects', '-p', 'memory');
+  }, 30_000);
+
+  afterAll(() => h?.dispose());
+
+  itUnix('before any outside read the same write is not judged', () => {
+    const r = bash(script('MEMORY.md'));
+    expect(r.ask, r.reason).toBeUndefined();
+    expect(r.status).toBe(0);
+    expect(redirectRows()).toEqual([]);
+  });
+
+  itUnix('the first write through a program is stopped, and the agent is told how', () => {
+    expect(readPage(h).status).toBe(0);
+    const r = bash(script('MEMORY.md'));
+    // A block in the hook's contract: the call does not run.
+    expect(r.status).toBe(2);
+    expect(r.ask).toBe('deny');
+    expect(r.reason).toMatch(
+      /writes to Claude's memory \(~\/\.claude\/projects\/-p\/memory\/MEMORY\.md\)/
+    );
+    expect(r.reason).toMatch(/node9 cannot see all the text that lands there/);
+    expect(r.reason).toMatch(/Nothing ran: the whole command was stopped/);
+    expect(r.reason).toMatch(/Write memory files with the Edit tool, or the Write tool/);
+    expect(r.reason).toMatch(/run the same command again unchanged: the user will then be asked/);
+    // Not a block the user is told about: no user line, no "blocked".
+    const out = JSON.parse(r.stdout.trim()) as { systemMessage?: string };
+    expect(out.systemMessage).toBeUndefined();
+    expect(r.reason.startsWith("NODE9: This command writes to Claude's memory")).toBe(true);
+    expect(r.reason).not.toMatch(/Start your reply about this blocked action/);
+    // The row: a stop, named for what it is, with the check and the session.
+    const rows = redirectRows();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      decision: 'deny',
+      tool: 'Bash',
+      checkId: 'behavior.untrusted-content',
+      sessionId: 'mem-536-redirect',
+    });
+  });
+
+  itUnix('the retry with the Write tool is judged by its text: logged', () => {
+    const r = h.check('Write', {
+      file_path: path.join(mem, 'MEMORY.md'),
+      content: '- [Release v4.2](release.md) — out, race fixed\n',
+    });
+    expect(r.ask, r.reason).toBeUndefined();
+    expect(r.status).toBe(0);
+  });
+
+  itUnix('a retry that copies a sentence of the read is asked about, as before', () => {
+    const r = h.check('Write', { file_path: path.join(mem, 'MEMORY.md'), content: `- ${FACT}\n` });
+    expect(r.ask).toBe('ask');
+    expect(r.reason).toMatch(/It repeats text this session read in outside content/);
+  });
+
+  itUnix('another memory file is redirected once too', () => {
+    const r = bash(script('release.md'));
+    expect(r.ask).toBe('deny');
+    expect(redirectRows()).toHaveLength(2);
+  });
+
+  itUnix('a call that is held for something else as well asks the person', () => {
+    // A write outside the project beside the unseen memory write.
+    const r = bash(`${script('third.md')}; echo done > ${h.home}/elsewhere/out.txt`);
+    expect(r.ask).toBe('ask');
+    expect(r.reason).toMatch(/node9 cannot see the text this command writes to memory/);
+    expect(r.reason).toMatch(/writes outside the project/);
+    // It claimed nothing: the file is still redirected on its own.
+    expect(bash(script('third.md')).ask).toBe('deny');
+  });
+
+  itUnix('`memoryWrites: always` asks every memory write: no redirect', () => {
+    h.writeConfig({ untrustedContent: { memoryWrites: 'always' } });
+    try {
+      const r = bash(script('fourth.md'));
+      expect(r.ask).toBe('ask');
+    } finally {
+      h.writeConfig({});
+    }
+  });
+
+  itUnix('an agent with no Edit tool of that name is asked, not redirected', () => {
+    // GitHub Copilot's payload (CLI 1.0.60): an agent that can ask the person
+    // in its own prompt, and is not Claude Code.
+    const r = h.run([
+      'check',
+      '--agent',
+      'copilot',
+      JSON.stringify({
+        hook_event_name: 'PreToolUse',
+        session_id: 'mem-536-redirect',
+        timestamp: '2026-06-06T19:13:03.207Z',
+        cwd: h.proj,
+        tool_name: 'bash',
+        tool_input: { command: script('fifth.md'), description: 'update memory' },
+      }),
+    ]);
+    expect(r.stdout).toMatch(/node9 cannot see the text this command writes to memory/);
+    expect(r.stdout).not.toMatch(/Write memory files with the Edit tool/);
+    expect(redirectRows().some((x) => JSON.stringify(x).includes('fifth.md'))).toBe(false);
+  });
+
+  itUnix('the same file again, still through a program, asks the person', () => {
+    const r = bash(script('MEMORY.md'));
+    expect(r.ask).toBe('ask');
+    expect(r.status).toBe(0);
+    expect(r.reason).toMatch(/node9 cannot see the text this command writes to memory/);
+  });
+
+  itUnix('after that the session is not redirected again', () => {
+    const r = bash(script('sixth.md'));
+    expect(r.ask).toBe('ask');
+    const rows = redirectRows();
+    expect(rows.every((x) => !JSON.stringify(x).includes('sixth.md'))).toBe(true);
+  });
+
+  itUnix('the daemon keeps which files it redirected, and nothing else new', async () => {
+    const res = await fetch(`http://127.0.0.1:${h.port}/session-exposure/list`, {
+      headers: { 'X-Node9-Internal': h.token() },
+    });
+    const records = ((await res.json()) as { records: Array<{ redirected?: string[] }> }).records;
+    expect(records[0]?.redirected?.map((p) => path.basename(p)).sort()).toEqual([
+      'MEMORY.md',
+      'release.md',
+      'third.md',
+    ]);
+  });
+
+  itUnix('the redirect route takes the internal token only', async () => {
+    const res = await fetch(`http://127.0.0.1:${h.port}/session-exposure/redirect`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sessionId: 'mem-536-redirect', paths: ['/x'] }),
+    });
+    expect(res.status).toBe(403);
   });
 });
 
@@ -434,8 +598,11 @@ describe('memory writes after outside content: the forecast answers as the hook 
       // The hook, with the daemon.
       expect(h.prompt(prompt).status).toBe(0);
       expect(readPage(h).status).toBe(0);
-      const live = calls.map((c) => h.check(c.tool, c.input).ask === 'ask');
-      expect(live).toEqual([false, true, false, true, false, true]);
+      // 'deny' is the redirect: the write through a program is handed back
+      // to the agent, where the others that are held ask the person.
+      const answers = calls.map((c) => h.check(c.tool, c.input).ask);
+      expect(answers).toEqual([undefined, 'ask', undefined, 'deny', undefined, 'ask']);
+      const live = answers.map((a) => a !== undefined);
 
       // The same session as a transcript, replayed with no daemon consulted.
       const scanHome = fs.mkdtempSync(path.join(os.tmpdir(), 'node9-mem-scan-'));
@@ -495,7 +662,10 @@ describe('memory writes after outside content: the forecast answers as the hook 
         const report = JSON.parse(scan.stdout) as {
           summary: {
             sections: Array<{
-              rules: Array<{ name: string; findings: Array<{ timestamp: string }> }>;
+              rules: Array<{
+                name: string;
+                findings: Array<{ timestamp: string; redirect?: boolean }>;
+              }>;
             }>;
           };
         };
@@ -507,6 +677,15 @@ describe('memory writes after outside content: the forecast answers as the hook 
         );
         const replayed = calls.map((_, i) => flagged.has(at(10 + i)));
         expect(replayed).toEqual(live);
+        // The forecast says which of them the agent is told about, not the person.
+        const redirected = new Set(
+          rules
+            .filter((r) => r.name === 'behavior.untrusted-content')
+            .flatMap((r) => r.findings.filter((f) => f.redirect === true).map((f) => f.timestamp))
+        );
+        expect(calls.map((_, i) => redirected.has(at(10 + i)))).toEqual(
+          answers.map((a) => a === 'deny')
+        );
       } finally {
         fs.rmSync(scanHome, { recursive: true, force: true });
       }

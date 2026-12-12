@@ -170,6 +170,9 @@ export interface FindingRef {
   /** The call's working directory and its git repository, when known (fw#404). */
   cwd?: string;
   repo?: string;
+  /** The hook hands this call back to the agent (redo it with Edit or
+   *  Write) in place of asking the person (node9Firewall#536). */
+  redirect?: true;
 }
 
 export interface LeakRef {
@@ -528,6 +531,7 @@ function buildSections(findings: any[]): Section[] {
         toolName: f.toolName,
         ...(f.cwd && { cwd: f.cwd }),
         ...(f.repo && { repo: f.repo }),
+        ...(f.redirect === true && { redirect: true as const }),
       });
     }
 

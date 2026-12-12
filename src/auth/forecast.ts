@@ -51,6 +51,10 @@ export interface ForecastVerdict {
   /** Why a review or block is not enforced: `settings.mode=observe`, or
    *  `checks.<id>=log` for a logged finding. */
   notEnforcedBecause?: string;
+  /** A review the hook answers by telling the agent to redo the call with a
+   *  tool node9 can read (a memory write through a program), not by asking
+   *  the person (node9Firewall#536, redirect design). */
+  redirect?: true;
   checkId?: string;
   ruleName?: string;
   layer: ForecastLayer;
@@ -248,6 +252,7 @@ function toVerdict(
     decision,
     enforced,
     ...(notEnforcedBecause && { notEnforcedBecause }),
+    ...(decision === 'review' && result.memoryRedirect && { redirect: true as const }),
     ...(checkId && { checkId }),
     ...(ruleName && { ruleName }),
     layer,

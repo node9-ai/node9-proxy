@@ -52,6 +52,9 @@ export interface SessionExposureRecord {
    * (the gateway, an older hook). A send to one of them is logged.
    */
   ownRepos?: string[];
+  /** Memory files whose not-visible write was handed back to the agent
+   *  once (node9Firewall#536, redirect design). */
+  redirected?: string[];
   createdAt: number;
   expiresAt: number;
 }
@@ -79,6 +82,11 @@ interface Entry {
   unseenRead?: boolean;
   /** The fingerprints were dropped to keep the daemon's memory bounded. */
   printsDropped?: boolean;
+  /** Memory files whose not-visible write was handed back to the agent. */
+  redirected?: Set<string>;
+  /** The agent came back to one of them with a write node9 still cannot
+   *  see: no more redirects this session, the person is asked. */
+  redirectOff?: boolean;
   createdAt: number;
   expiresAt: number;
 }
@@ -88,6 +96,8 @@ interface Entry {
 export const SESSION_EXPOSURE_TTL_MS = 4 * 60 * 60 * 1000;
 export const MAX_SOURCES = 20;
 export const MAX_VALUES = 200;
+/** Memory files one session is redirected for; past it the person is asked. */
+export const MAX_REDIRECTS = 50;
 /** Sessions kept at once; the oldest record goes when a new one would exceed it. */
 export const MAX_SESSIONS = 1000;
 const MAX_SESSION_ID = 256;
@@ -261,6 +271,35 @@ export class SessionExposureStore {
     return true;
   }
 
+  /**
+   * A write to these memory files is held only because node9 cannot see its
+   * text (node9Firewall#536, redirect design R1 and R2). 'redirect': the
+   * hook stops the call and tells the agent to make the change with a tool
+   * node9 can read, and the files are remembered. 'ask': the person is
+   * asked, as before the redirect existed. Each file is redirected once; an
+   * agent that returns to one with a write node9 still cannot see has
+   * turned the hint down (or has a change the edit tools cannot make), and
+   * the session is not redirected again. No record, no redirect.
+   */
+  claimRedirect(sessionId: string, paths: readonly string[]): 'redirect' | 'ask' {
+    const e = this.live(sessionId);
+    if (!e || e.sources.length === 0 || e.redirectOff) return 'ask';
+    const keys = [...new Set(paths)];
+    if (
+      keys.length === 0 ||
+      keys.some((p) => typeof p !== 'string' || p.length === 0 || p.length > 512)
+    )
+      return 'ask';
+    const seen = (e.redirected ??= new Set());
+    if (keys.some((k) => seen.has(k))) {
+      e.redirectOff = true;
+      return 'ask';
+    }
+    if (seen.size + keys.length > MAX_REDIRECTS) return 'ask';
+    for (const k of keys) seen.add(k);
+    return 'redirect';
+  }
+
   /** The record when the session read at least one source, else null. */
   check(sessionId: string): SessionExposureRecord | null {
     const e = this.live(sessionId);
@@ -295,6 +334,7 @@ function toRecord(e: Entry): SessionExposureRecord {
     userMentioned: [...e.userMentioned],
     approved: [...e.approved],
     ...(e.ownRepos !== undefined ? { ownRepos: [...e.ownRepos] } : {}),
+    ...(e.redirected && e.redirected.size > 0 ? { redirected: [...e.redirected] } : {}),
     createdAt: e.createdAt,
     expiresAt: e.expiresAt,
   };

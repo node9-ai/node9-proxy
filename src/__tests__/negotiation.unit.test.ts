@@ -518,3 +518,37 @@ describe('an add-on the workspace did not approve (node9Firewall#376)', () => {
     expect(msg).not.toMatch(/rejected this action/);
   });
 });
+
+// node9Firewall#536, redirect design: the one deny that is not a block for
+// the user to hear about. The agent is told how to write memory so that
+// node9 can read the text; the person was not asked and nothing was lost.
+describe('a memory write handed back to the agent', () => {
+  const msg = buildNegotiationMessage('🛡️ Node9 Exposure', false, 'unused', undefined, {
+    kind: 'memory-redirect',
+    path: '~/.claude/projects/-p/memory/MEMORY.md',
+  });
+
+  it('names the file, says nothing ran, and gives the way node9 can check', () => {
+    expect(msg).toContain('(~/.claude/projects/-p/memory/MEMORY.md)');
+    expect(msg).toMatch(/Nothing ran/);
+    expect(msg).toMatch(/Edit tool, or the Write tool with the whole file/);
+    expect(msg).toMatch(/run the same command again unchanged: the user will then be asked/);
+  });
+
+  it('has no user line and does not ask the agent to report a block', () => {
+    expect(userLineOf(msg)).toBeUndefined();
+    expect(msg).not.toContain(QUOTE_INSTRUCTION);
+    expect(msg).not.toMatch(TELLS_THE_USER);
+  });
+
+  it('works without a path, and a person stopping the call still comes first', () => {
+    expect(
+      buildNegotiationMessage('🛡️ Node9 Exposure', false, '', undefined, {
+        kind: 'memory-redirect',
+      })
+    ).toMatch(/writes to Claude's memory, and node9 cannot see/);
+    expect(
+      buildNegotiationMessage('local-decision', true, 'no', undefined, { kind: 'memory-redirect' })
+    ).toMatch(/human user rejected/);
+  });
+});

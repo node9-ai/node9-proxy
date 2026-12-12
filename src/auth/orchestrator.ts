@@ -107,6 +107,7 @@ import {
   checkSessionTaint,
   checkSessionExposure,
   approveSessionExposure,
+  claimMemoryRedirect,
   notifyActivitySocket,
   checkStatePredicates,
   notifySessionTaint,
@@ -218,9 +219,12 @@ export interface AuthResult {
   /** What was protected, when the block is about a FILE rather than a value in
    *  the arguments. Chooses the agent-facing message (MSG-1); the label, which
    *  the dashboard and telemetry read, is unchanged. */
-  blockKind?: 'protected-path';
+  blockKind?: 'protected-path' | 'memory-redirect';
   /** The path as the agent wrote it, for that message. Not a secret. */
   blockedPath?: string;
+  /** A forecast only: this review would be handed back to the agent
+   *  (`blockKind: 'memory-redirect'` at the hook), not shown to the person. */
+  memoryRedirect?: boolean;
   /** Verdict was "review" and the caller opted in via `deferReview`: the caller
    *  (an ask-capable agent's hook) renders the approve/deny prompt itself. The
    *  approver race did NOT run, and no SaaS pending entry was created. */
@@ -1246,6 +1250,9 @@ export async function _authorizeHeadlessCore(
   let exposureKeys: string[] = [];
   let exposureDestinations: string[] = [];
   let exposureFromEid: string | undefined;
+  // The memory files of a call held for one reason only: node9 cannot see
+  // the text it writes to them (node9Firewall#536, redirect design R1).
+  let memoryRedirectPaths: string[] | null = null;
   // The exposure fields of this call's audit rows (fw#318 2b), kept apart
   // from the shared `meta` so a row another gate writes (a DLP block, a
   // package review) never carries them (review F5). Held: the read's eid,
@@ -1641,6 +1648,11 @@ export async function _authorizeHeadlessCore(
                     : `writes content carrying ${destinationValue(w.destination ?? '')}, ${noun(w.destination ?? 'host:x')} that appeared in that ${readWord}`
             );
           }
+          if (
+            held.length === 0 &&
+            writeHolds.every((w) => w.why === 'agent-memory' && w.memory === 'unseen')
+          )
+            memoryRedirectPaths = [...new Set(writeHolds.map((w) => w.path))];
           exposureReview =
             unknownRead && !exposure.exposed
               ? `🛡️ Node9: the node9 daemon is not running, so node9 cannot tell what this session read. This call ${parts.join('; and ')}. Start it with: node9 daemon start.`
@@ -2854,6 +2866,65 @@ export async function _authorizeHeadlessCore(
   // consequences it must not have. Nothing downgrades a block in a forecast:
   // isDaemonRunning() is false there, so `hardBlockDowngraded` is never set.
   if (forecast && approvers.cloud && !!creds?.apiKey) noteForecastUnknown('cloud-gate');
+  // ── MEMORY REDIRECT (node9Firewall#536, redirect design) ─────────────────
+  // The call is held for one thing: node9 cannot see all the text it writes
+  // to the agent's memory (a program runs beside the write, or the text
+  // comes from a variable or another file). Asking the person teaches the
+  // agent nothing (it never reads the reason of an `ask`), and the next note
+  // is written the same way. So the call is stopped and the agent is told to
+  // make the change with a tool whose text node9 reads; that write is then
+  // judged by what it carries. Once per memory file and session (the daemon
+  // keeps which): the same file again, still unseen, asks the person, as
+  // before. Nothing here lets an unseen write run without a person.
+  // Only where the person would have been asked in the agent's own prompt
+  // (an inline review of a Claude Code call), and only when no other check
+  // reviewed the call: a routed review belongs to whoever answers the card.
+  let memoryRedirected = false;
+  if (
+    memoryRedirectPaths !== null &&
+    memoryRedirectPaths.length > 0 &&
+    exposureReview &&
+    options?.deferReview &&
+    !hardBlockDowngraded &&
+    (meta?.agent === 'Claude Code' || (forecast && meta?.agent === 'claude')) &&
+    meta?.sessionId &&
+    !fileReview &&
+    !shellReview &&
+    !analysisBudgetSpent() &&
+    !dlpReviewFlagged &&
+    !appPermReview &&
+    !taintWarning &&
+    !handoffReview &&
+    !fanoutReview &&
+    !packageReview &&
+    !policyReviewRule &&
+    !policyReviewCheckId
+  ) {
+    memoryRedirected =
+      (await claimMemoryRedirect(meta.sessionId, memoryRedirectPaths)) === 'redirect';
+    if (memoryRedirected && !forecast) {
+      const home = os.homedir();
+      const shown = memoryRedirectPaths
+        .map((p) => (p.startsWith(home + '/') ? '~' + p.slice(home.length) : p))
+        .join(', ');
+      appendLocalAudit(
+        toolName,
+        args,
+        'deny',
+        'memory-redirect',
+        { ...ownRowMeta(false), checkId: 'behavior.untrusted-content' },
+        hashAuditArgs
+      );
+      return {
+        approved: false,
+        blockKind: 'memory-redirect',
+        blockedPath: shown,
+        reason: exposureReview,
+        blockedByLabel: EXPOSURE_LABEL,
+        checkId: 'behavior.untrusted-content',
+      };
+    }
+  }
   if ((options?.deferReview && !hardBlockDowngraded) || forecast) {
     return {
       approved: false,
@@ -2875,6 +2946,7 @@ export async function _authorizeHeadlessCore(
       ...(policyReviewCheckId && { checkId: policyReviewCheckId }),
       ruleDescription: policyRuleDescription,
       blockedByLabel: explainableLabel,
+      ...(memoryRedirected && { memoryRedirect: true }),
     };
   }
 

@@ -150,6 +150,17 @@ export class ForecastSessionState {
     for (const k of keys) if (!this.exposure.approved.includes(k)) this.exposure.approved.push(k);
   }
 
+  /**
+   * The daemon's claimRedirect, for a replayed session. A replay cannot
+   * follow what the agent does after it is told to use Edit: the next call
+   * in the transcript is the one it made without that hint. So every such
+   * write is reported as a redirect (node9's first answer to it), and none
+   * as the ask that follows an agent that ignores the hint.
+   */
+  claimRedirect(paths: readonly string[]): 'redirect' | 'ask' {
+    return this.exposure && paths.length > 0 ? 'redirect' : 'ask';
+  }
+
   written(paths: readonly string[]): string[] {
     return paths.filter((p) => this.writtenFiles.has(p));
   }

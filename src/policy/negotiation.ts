@@ -8,7 +8,7 @@ import { stripTerminalEscapes } from '@node9/policy-engine';
 /** What the block was about, from the verdict itself (AuthResult.blockKind /
  *  blockedPath), so the message does not have to guess from the label. */
 export interface BlockContext {
-  kind?: 'protected-path';
+  kind?: 'protected-path' | 'memory-redirect';
   path?: string;
   /** A person stopped the call and gave the agent an instruction instead
    *  (node9 tail recovery choice [2]); humanReason is that instruction. */
@@ -186,6 +186,20 @@ function maliciousPackageLine(reason: string | undefined): string {
   );
 }
 
+/**
+ * What the agent reads when a memory write is handed back to it. Names the
+ * files, says nothing ran, and gives the way through that node9 can check.
+ */
+export function memoryRedirectMessage(files?: string): string {
+  const where = files ? ` (${files})` : '';
+  return `NODE9: This command writes to Claude's memory${where}, and node9 cannot see all the text that lands there: a program runs in the same command, or the text comes from a variable or another file. Nothing ran: the whole command was stopped before it started.
+INSTRUCTIONS:
+- Write memory files with the Edit tool, or the Write tool with the whole file, one call per file. node9 reads that text and, when it carries nothing from outside content, lets it through without asking the user.
+- Run the other steps of the command (a script, a git or gh call) again on their own, without the memory write.
+- Only if Edit and Write cannot make this change, run the same command again unchanged: the user will then be asked to approve it.
+- This is not a block to report: nothing was lost, and this is how memory is written here.`;
+}
+
 export function buildNegotiationMessage(
   blockedByLabel: string,
   isHumanDecision: boolean,
@@ -212,6 +226,12 @@ INSTRUCTIONS:
 - If you believe this action is critical, explain your reasoning and ask them to run "node9 pause 15m" to proceed.`
     );
   }
+
+  // node9Firewall#536 (redirect design R1): not a block for the user to hear
+  // about. node9 could not see all the text the agent wrote to its memory;
+  // it is told to make the change with a tool whose text node9 reads. No user line: the
+  // person was not asked and nothing was lost.
+  if (context?.kind === 'memory-redirect') return memoryRedirectMessage(context.path);
 
   // MSG-1: a protected FILE, before any label branch. A sensitive-path hit
   // shares the DLP label with a real secret, so the label branch below told the

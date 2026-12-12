@@ -1446,7 +1446,7 @@ export function registerCheckCommand(program: Command): void {
               blockedByLabel?: string;
               recoveryCommand?: string;
               ruleDescription?: string;
-              blockKind?: 'protected-path';
+              blockKind?: 'protected-path' | 'memory-redirect';
               blockedPath?: string;
               /** Who decided (DecisionRecord): only 'person' is a human decision. */
               decidedBy?: string;
@@ -1509,7 +1509,14 @@ export function registerCheckCommand(program: Command): void {
             try {
               ttyFd = fs.openSync('/dev/tty', 'w');
               const writeTty = (line: string) => fs.writeSync(ttyFd!, line + '\n');
-              if (result?.blockKind === 'protected-path') {
+              if (result?.blockKind === 'memory-redirect') {
+                // Not a block the person has to act on: one quiet line.
+                writeTty(
+                  chalk.gray(
+                    `\n↪ node9 asked the agent to write memory with Edit or Write (${result.blockedPath ?? 'a memory file'})`
+                  )
+                );
+              } else if (result?.blockKind === 'protected-path') {
                 // MSG-1: the credential banner below said "A sensitive secret was
                 // found in the tool arguments!" for a protected file, on the
                 // developer's own screen.
@@ -1529,11 +1536,13 @@ export function registerCheckCommand(program: Command): void {
               } else {
                 writeTty(chalk.red(`\n🛑 Node9 blocked "${toolName}"`));
               }
-              if (result?.ruleDescription) writeTty(chalk.white(`   ${result.ruleDescription}`));
-              writeTty(chalk.gray(`   Triggered by: ${blockedByContext}`));
-              if (result?.changeHint) writeTty(chalk.cyan(`   To change:  ${result.changeHint}`));
-              if (result?.recoveryCommand)
-                writeTty(chalk.green(`   💡 Run:      ${result.recoveryCommand}`));
+              if (result?.blockKind !== 'memory-redirect') {
+                if (result?.ruleDescription) writeTty(chalk.white(`   ${result.ruleDescription}`));
+                writeTty(chalk.gray(`   Triggered by: ${blockedByContext}`));
+                if (result?.changeHint) writeTty(chalk.cyan(`   To change:  ${result.changeHint}`));
+                if (result?.recoveryCommand)
+                  writeTty(chalk.green(`   💡 Run:      ${result.recoveryCommand}`));
+              }
               writeTty('');
             } catch {
               // /dev/tty unavailable (CI, non-interactive) — skip visual output
