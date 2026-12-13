@@ -212,6 +212,24 @@ describe('gitRemoteUrls', () => {
     ).toEqual(['https://x.example/r.git']);
   });
 
+  it('a HOME or GIT_CONFIG_GLOBAL on the call, and -c include.path, are read too', () => {
+    const other = path.join(root, 'other-home');
+    fs.mkdirSync(other);
+    fs.writeFileSync(path.join(other, '.gitconfig'), `[remote "x"]\n\turl = ${BACKUP}\n`);
+    expect(gitRemoteUrls(query({ names: ['x'], configEnv: { HOME: other } }), repo)).toEqual([
+      BACKUP,
+    ]);
+    const g = path.join(root, 'g.conf');
+    fs.writeFileSync(g, `[remote "y"]\n\turl = ${BACKUP}\n`);
+    expect(
+      gitRemoteUrls(query({ names: ['y'], configEnv: { GIT_CONFIG_GLOBAL: g } }), repo)
+    ).toEqual([BACKUP]);
+    expect(gitRemoteUrls(query({ names: ['y'], config: [['include.path', g]] }), repo)).toEqual([
+      BACKUP,
+    ]);
+    expect(gitRemoteUrls(query({ names: ['y'] }), repo)).toEqual([]);
+  });
+
   it('a relative cwd answers null', () => {
     expect(gitRemoteUrls(query({ names: ['backup'] }), 'myapp')).toBeNull();
   });

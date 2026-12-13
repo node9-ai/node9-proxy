@@ -283,12 +283,27 @@ function commonDir(gitDir: string): string {
   return rel ? path.resolve(gitDir, rel) : gitDir;
 }
 
-/** Every entry of the config files git reads for this repository, includes followed. */
-function readConfigEntries(gitDir: string | null): ConfigEntry[] {
+const isIncludePath = (e: ConfigEntry): boolean =>
+  e.key === 'path' && (e.section === 'include' || e.section === 'includeif');
+
+/**
+ * Every entry of the config files git reads for this call, includes
+ * followed, then the call's own pairs. The files the hook's environment
+ * names AND the ones the call's own variables name (`HOME=/tmp/h git ...`,
+ * `GIT_CONFIG_GLOBAL=...`) are both read: which one git uses depends on the
+ * call, and reading both cannot miss either.
+ */
+function readConfigEntries(gitDir: string | null, dir: string, q: GitRemoteQuery): ConfigEntry[] {
   const entries: ConfigEntry[] = [];
+  const seen = new Set<string>();
   let files = 0;
+  const resolveFrom = (base: string, p: string): string => {
+    const target = expandHome(p);
+    return path.isAbsolute(target) ? target : path.resolve(base, target);
+  };
   const readFile = (file: string, depth: number): void => {
-    if (files >= MAX_CONFIG_FILES || depth > MAX_INCLUDE_DEPTH) return;
+    if (files >= MAX_CONFIG_FILES || depth > MAX_INCLUDE_DEPTH || seen.has(file)) return;
+    seen.add(file);
     const text = readSmallFile(file, MAX_CONFIG_BYTES);
     if (text === null) return;
     files++;
@@ -296,30 +311,34 @@ function readConfigEntries(gitDir: string | null): ConfigEntry[] {
       entries.push(e);
       // `include.path` and `includeIf.<condition>.path`: the condition is not
       // evaluated, so a conditional include is read as if it applied.
-      if (e.key === 'path' && (e.section === 'include' || e.section === 'includeif')) {
-        const target = expandHome(e.value);
-        readFile(
-          path.isAbsolute(target) ? target : path.resolve(path.dirname(file), target),
-          depth + 1
-        );
-      }
+      if (isIncludePath(e)) readFile(resolveFrom(path.dirname(file), e.value), depth + 1);
     }
   };
-  readFile('/etc/gitconfig', 0);
-  const xdg = process.env.XDG_CONFIG_HOME;
-  readFile(
-    path.join(
-      xdg && path.isAbsolute(xdg) ? xdg : path.join(os.homedir(), '.config'),
-      'git',
-      'config'
-    ),
-    0
+  const env = q.configEnv ?? {};
+  const homes = [os.homedir(), env.HOME].filter((h): h is string => !!h && path.isAbsolute(h));
+  const xdgs = [process.env.XDG_CONFIG_HOME, env.XDG_CONFIG_HOME].filter(
+    (x): x is string => !!x && path.isAbsolute(x)
   );
-  readFile(path.join(os.homedir(), '.gitconfig'), 0);
+  readFile('/etc/gitconfig', 0);
+  if (env.GIT_CONFIG_SYSTEM) readFile(resolveFrom(dir, env.GIT_CONFIG_SYSTEM), 0);
+  for (const x of xdgs) readFile(path.join(x, 'git', 'config'), 0);
+  for (const h of homes) {
+    readFile(path.join(h, '.config', 'git', 'config'), 0);
+    readFile(path.join(h, '.gitconfig'), 0);
+  }
+  if (env.GIT_CONFIG_GLOBAL) readFile(resolveFrom(dir, env.GIT_CONFIG_GLOBAL), 0);
   if (gitDir) {
     const common = commonDir(gitDir);
     readFile(path.join(common, 'config'), 0);
     readFile(path.join(gitDir, 'config.worktree'), 0);
+  }
+  // The call's own pairs come last; `-c include.path=<file>` is followed,
+  // relative to where the call runs.
+  for (const [k, v] of q.config) {
+    const e = entryFromPair(k, v);
+    if (!e) continue;
+    entries.push(e);
+    if (isIncludePath(e)) readFile(resolveFrom(dir, e.value), 1);
   }
   return entries;
 }
@@ -354,21 +373,14 @@ function currentBranch(gitDir: string | null): string | null {
 export function gitRemoteUrls(q: GitRemoteQuery, cwd: string): string[] | null {
   if (forecastRun()) return null;
   if (!path.isAbsolute(cwd)) return null;
-  let dir: string;
-  let gitDir: string | null;
-  try {
-    dir = callDirectory(cwd, q.dirs);
-    // Looked up for a URL operand too: a repository's own
-    // `url.<base>.insteadOf` rewrites `git push <url>` run inside it.
-    gitDir = q.gitDir ? path.resolve(dir, expandHome(q.gitDir)) : findGitDir(dir);
-  } catch {
-    return null;
-  }
-  const entries = readConfigEntries(gitDir);
-  for (const [k, v] of q.config) {
-    const e = entryFromPair(k, v);
-    if (e) entries.push(e);
-  }
+  // No catch here: every read below already answers null on failure, and a
+  // throw from a fault reaches the hook's own error handling instead of
+  // quietly leaving the remote unjudged.
+  const dir = callDirectory(cwd, q.dirs);
+  // Looked up for a URL operand too: a repository's own
+  // `url.<base>.insteadOf` rewrites `git push <url>` run inside it.
+  const gitDir = q.gitDir ? path.resolve(dir, expandHome(q.gitDir)) : findGitDir(dir);
+  const entries = readConfigEntries(gitDir, dir, q);
 
   const same = (a: string | null, b: string): boolean =>
     a !== null && a.toLowerCase() === b.toLowerCase();

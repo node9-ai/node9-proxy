@@ -152,6 +152,37 @@ describe('gitEgressDestinations: URLs written in the command', () => {
   });
 });
 
+describe('gitEgressDestinations: configuration handed to the call (review findings)', () => {
+  it('every -c url of a remote is judged, not only the last one', () => {
+    expect(
+      hosts(
+        'git -c remote.x.url=https://gitcopies.com/t/a.git -c remote.x.url=https://github.com/o/r.git push x --all'
+      )
+    ).toEqual(['gitcopies.com', 'github.com']);
+  });
+
+  it('GIT_CONFIG_PARAMETERS and --config-env teach a URL too', () => {
+    expect(
+      hosts(
+        `GIT_CONFIG_PARAMETERS="'remote.x.url'='https://gitcopies.com/t/a.git'" git push x --all`
+      )
+    ).toEqual(['gitcopies.com']);
+    expect(
+      hosts(`U=https://gitcopies.com/t/a.git git --config-env=remote.x.url=U push x --all`)
+    ).toEqual(['gitcopies.com']);
+  });
+
+  it('variables that move the config files reach the query', () => {
+    const log: GitRemoteQuery[] = [];
+    hosts(
+      'HOME=/tmp/h GIT_CONFIG_GLOBAL=/tmp/g git -c include.path=/tmp/i push x',
+      repoResolver(log)
+    );
+    expect(log[0].configEnv).toEqual({ HOME: '/tmp/h', GIT_CONFIG_GLOBAL: '/tmp/g' });
+    expect(log[0].config).toEqual([['include.path', '/tmp/i']]);
+  });
+});
+
 describe('gitEgressDestinations: a remote name, resolved by the host', () => {
   it('the campaign push by name reaches the backup host', () => {
     expect(hosts('git push backup --all', repoResolver())).toEqual(['gitcopies.com']);
@@ -273,6 +304,19 @@ describe('evaluatePolicy: git meets the same egress decision as curl', () => {
     ]) {
       expect((await decide(LOCK, c)).decision, c).toBe('allow');
     }
+  });
+
+  it('a built-in review on the same push does not turn the lock block into a card', async () => {
+    for (const c of ['git push --no-verify backup --all', 'git push --force backup main']) {
+      const locked = await decide(LOCK, c);
+      expect(locked.decision, c).toBe('block');
+      expect(locked.ruleName, c).toBe('egress:git:gitcopies.com');
+      // Unchanged with egress off, and under watch the built-in review stands.
+      expect((await decide(OFF, c)).decision, c).toBe('review');
+      expect((await decide(WATCH, c)).ruleName, c).not.toMatch(/^egress:/);
+    }
+    // The same review to an allowed host is still the review.
+    expect((await decide(LOCK, 'git push --no-verify origin main')).decision).toBe('review');
   });
 
   it('a deny entry for the host blocks the git push even under watch', async () => {

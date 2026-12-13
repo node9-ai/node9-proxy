@@ -1265,7 +1265,14 @@ async function evaluatePolicyCore(
     }
 
     const builtin = strictestVerdict(candidates);
-    if (builtin) return builtin;
+    // A built-in REVIEW does not stand in front of a network BLOCK when the
+    // user turned the egress policy on: `git push --no-verify backup --all`
+    // was an approvable hooks-bypass card under `egress lock`, one Enter from
+    // the push lock mode promises to stop (2026-12-13). The floor and the
+    // egress policy speak first, and the review stands only when neither
+    // blocks. With egress off nothing here changes.
+    const deferBuiltin = builtin?.decision === 'review' && !!config.policy.egress?.enabled;
+    if (builtin && !deferBuiltin) return builtin;
 
     // ── SSRF floor ──────────────────────────────────────────────────────────
     // Addresses no agent tool call has a legitimate reason to reach. Runs
@@ -1287,6 +1294,7 @@ async function evaluatePolicyCore(
         // shipped default carries allowPrivate without anyone having chosen it.
         allowPrivate: config.policy.egress?.enabled ? config.policy.egress.allowPrivate : undefined,
       });
+      if (ssrf && builtin && ssrf.decision !== 'block') return builtin;
       if (ssrf) {
         return {
           decision: ssrf.decision,
@@ -1321,9 +1329,10 @@ async function evaluatePolicyCore(
       ];
       if (dests.length > 0) {
         const eg = evaluateEgress(dests, config.policy.egress);
-        if (eg) return egressPolicyVerdict(eg);
+        if (eg && !(builtin && eg.verdict !== 'block')) return egressPolicyVerdict(eg);
       }
     }
+    if (builtin) return builtin; // the deferred review: nothing blocked
 
     // ── SSH multi-hop host extraction ─────────────────────────────────────────
     // Runs only for ssh/scp/rsync to extract all involved hosts (including jump hosts).

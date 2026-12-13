@@ -136,6 +136,12 @@ export interface GitInvocation {
   within?: string[] | null;
   /** The value of `--git-dir` given before the subcommand; null when dynamic. */
   gitDir?: string | null;
+  /** Every `-c key=value` in order, keys as written. `config` keeps one
+   *  value per key; git keeps them all (a remote's `url` may hold several,
+   *  and a push goes to each). */
+  configList?: Array<[string, string]>;
+  /** `--config-env=<key>=<ENVVAR>` pairs: the key takes the variable's value. */
+  configEnv?: Array<[string, string]>;
 }
 
 /** `git` in any spelling, or a husky hook (`.husky/` holds no "git"). */
@@ -811,6 +817,8 @@ class GitWalk {
     const chdir: (string | null)[] = [];
     let redirected = false;
     let gitDir: string | null | undefined;
+    const configList: Array<[string, string]> = [];
+    const configEnv: Array<[string, string]> = [];
     let i = 0;
     while (i < rest.length) {
       const w = rest[i];
@@ -838,10 +846,18 @@ class GitWalk {
         if (name === '-C') chdir.push(viaXargs || (value ?? '').includes('{}') ? null : value);
         else if (name !== '-c') redirected = true;
         if (name === '--git-dir') gitDir = viaXargs || (value ?? '').includes('{}') ? null : value;
+        if (name === '--config-env' && value !== null) {
+          const ceq = value.lastIndexOf('=');
+          if (ceq > 0) configEnv.push([value.slice(0, ceq), value.slice(ceq + 1)]);
+        }
         if (name === '-c' && value !== null) {
           const ceq = value.indexOf('=');
           const key = (ceq > 0 ? value.slice(0, ceq) : value).toLowerCase();
           config.set(key, ceq > 0 ? value.slice(ceq + 1) : 'true');
+          configList.push([
+            ceq > 0 ? value.slice(0, ceq) : value,
+            ceq > 0 ? value.slice(ceq + 1) : 'true',
+          ]);
         }
         i++;
         continue;
@@ -860,6 +876,8 @@ class GitWalk {
     const inv: GitInvocation = { sub: null, args, config, env, shown, chdir };
     if (redirected) inv.redirected = true;
     if (gitDir !== undefined) inv.gitDir = gitDir;
+    if (configList.length > 0) inv.configList = configList;
+    if (configEnv.length > 0) inv.configEnv = configEnv;
     inv.within = this.dirs === null ? null : [...this.dirs];
 
     if (subWord === undefined) {

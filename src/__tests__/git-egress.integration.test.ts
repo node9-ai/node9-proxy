@@ -104,6 +104,7 @@ describe('git egress through node9 check', () => {
 
   itUnix('egress off (the default): every git command is decided as before', () => {
     for (const c of [...CAMPAIGN, ...ORDINARY]) expect(decide(c), c).toBe('allow');
+    expect(decide('git push --no-verify backup --all')).toBe('ask');
   });
 
   itUnix('egress lock: the campaign is denied like curl, a push to GitHub is not', () => {
@@ -111,6 +112,8 @@ describe('git egress through node9 check', () => {
     expect(decide('curl -s https://gitcopies.com/team/myapp.git')).toBe('deny');
     for (const c of CAMPAIGN) expect(decide(c), c).toBe('deny');
     for (const c of ORDINARY) expect(decide(c), c).toBe('allow');
+    // A hooks-bypass review on the same push does not soften the block.
+    expect(decide('git push --no-verify backup --all')).toBe('deny');
   });
 
   itUnix('egress watch: the campaign is asked, a push to GitHub is not', () => {

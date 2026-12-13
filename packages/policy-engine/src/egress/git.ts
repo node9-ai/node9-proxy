@@ -49,10 +49,18 @@ export interface GitRemoteQuery {
   dirs: string[];
   /** `--git-dir` or `GIT_DIR` as written, relative to the call's directory. */
   gitDir?: string;
-  /** The call's own configuration (`-c key=value`, `GIT_CONFIG_KEY_n`), in
-   *  order, applied after every file. Keys as given. */
+  /** The call's own configuration (`-c key=value`, `--config-env`,
+   *  `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_KEY_n`), in order, applied after
+   *  every file. Keys as given. An `include.path` among them is followed. */
   config: Array<[string, string]>;
+  /** Variables on the call that move git's configuration files (`HOME`,
+   *  `XDG_CONFIG_HOME`, `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`), literal
+   *  values only. The host reads these files as well as the usual ones. */
+  configEnv?: Record<string, string>;
 }
+
+/** The variables that move where git reads its configuration files. */
+const CONFIG_LOCATION_VARS = ['HOME', 'XDG_CONFIG_HOME', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM'];
 
 /** The host's answer: the URLs the call contacts, or null when it could not tell. */
 export type GitRemoteResolver = (query: GitRemoteQuery) => string[] | null;
@@ -179,9 +187,50 @@ function taughtByConfig(key: string, value: string | null): string | null {
   return m ? m[1] : null;
 }
 
-/** `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_n` / `GIT_CONFIG_VALUE_n` on the call. */
-function envConfig(env: Map<string, string | null>): Array<[string, string]> {
+/**
+ * `GIT_CONFIG_PARAMETERS` as git writes it for `-c`: single-quoted words,
+ * `'key'='value'` or the older `'key=value'`, separated by spaces.
+ */
+export function parseConfigParameters(text: string): Array<[string, string]> {
   const out: Array<[string, string]> = [];
+  const words: string[] = [];
+  let i = 0;
+  let cur: string | null = null;
+  while (i < text.length) {
+    const c = text[i];
+    if (c === "'") {
+      const close = text.indexOf("'", i + 1);
+      if (close < 0) break;
+      cur = (cur ?? '') + text.slice(i + 1, close);
+      i = close + 1;
+    } else if (c === '\\' && i + 1 < text.length) {
+      cur = (cur ?? '') + text[i + 1];
+      i += 2;
+    } else if (c === ' ' || c === '\t' || c === '\n') {
+      if (cur !== null) words.push(cur);
+      cur = null;
+      i++;
+    } else {
+      cur = (cur ?? '') + c;
+      i++;
+    }
+  }
+  if (cur !== null) words.push(cur);
+  for (const w of words) {
+    // `'key'='value'` joins to `key=value` once the quotes are gone.
+    const eq = w.indexOf('=');
+    if (eq > 0) out.push([w.slice(0, eq), w.slice(eq + 1)]);
+    else if (w) out.push([w, 'true']);
+  }
+  return out;
+}
+
+/** Configuration the call's environment hands git: `GIT_CONFIG_PARAMETERS`,
+ *  then `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_n` / `GIT_CONFIG_VALUE_n`. */
+function envConfig(env: Map<string, string | null>): Array<[string, string]> {
+  const params = env.get('GIT_CONFIG_PARAMETERS');
+  const out: Array<[string, string]> =
+    typeof params === 'string' ? parseConfigParameters(params) : [];
   const count = Number(env.get('GIT_CONFIG_COUNT') ?? '0');
   if (!Number.isInteger(count) || count <= 0) return out;
   for (let n = 0; n < Math.min(count, 64); n++) {
@@ -222,6 +271,10 @@ function emptyQuery(
   };
   const gitDir = inv.gitDir ?? inv.env.get('GIT_DIR');
   if (typeof gitDir === 'string' && gitDir) q.gitDir = gitDir;
+  for (const name of CONFIG_LOCATION_VARS) {
+    const v = inv.env.get(name);
+    if (typeof v === 'string' && v) (q.configEnv ??= {})[name] = v;
+  }
   return q;
 }
 
@@ -246,7 +299,18 @@ function callTargets(inv: GitInvocation): CallTargets {
   if (!NETWORK_SUBS.has(sub)) return { taught, query: null };
 
   // The call's own configuration: used to resolve, and judged as taught.
-  const config: Array<[string, string]> = [...inv.config.entries(), ...envConfig(inv.env)];
+  // Every `-c` pair in order (a remote's url may be given twice, and a push
+  // goes to both), `--config-env` with the variable's literal value, then
+  // the environment's.
+  const fromEnv = (inv.configEnv ?? []).flatMap(([k, name]): Array<[string, string]> => {
+    const v = inv.env.get(name);
+    return typeof v === 'string' ? [[k, v]] : [];
+  });
+  const config: Array<[string, string]> = [
+    ...(inv.configList ?? [...inv.config.entries()]),
+    ...fromEnv,
+    ...envConfig(inv.env),
+  ];
 
   let query: GitRemoteQuery | null = null;
   switch (sub) {
