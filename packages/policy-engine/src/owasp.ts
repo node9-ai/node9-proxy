@@ -142,6 +142,8 @@ const SCAN_REPO_RULE_OWASP: readonly (readonly [prefix: string, risk: AsiId])[] 
   // A11: a hook's script that fetches and runs remote code, and a committed SessionStart hook:
   // code that runs by itself on every machine that opens the repository.
   ['CI-1.hook-runs-remote-code', 'ASI05'],
+  ['CI-1.hook-runs-reverse-shell', 'ASI05'],
+  ['CI-1.hook-runs-decoded-code', 'ASI05'],
   ['CI-1.session-start-hook', 'ASI05'],
   // Settings keys beyond hooks and allow rules: a command-valued setting runs by itself;
   // servers approved by the repository are its supply chain; a model endpoint on another

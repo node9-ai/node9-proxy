@@ -160,6 +160,41 @@ function hookRunsRemote(f: CiFinding, bySettingOnly = false): CiFinding {
   };
 }
 
+/** node9Firewall#481 G2 (founder, 2026-12-13): a shell opened to another host, or decoded text
+ *  run, in a script a committed hook or folder-open task runs, counts at medium, like a download
+ *  that is run there (hookRunsRemote). The same shapes in a skill's script stay listed: a skill
+ *  runs when an agent follows it, a hook runs by itself on every machine. */
+const HIDDEN_RUN: Record<string, { rule: string; what: string }> = {
+  'reverse-shell': {
+    rule: 'CI-1.hook-runs-reverse-shell',
+    what: 'opens a shell to another host',
+  },
+  'decode-exec': {
+    rule: 'CI-1.hook-runs-decoded-code',
+    what: 'decodes text and runs it',
+  },
+};
+function hookRunsHidden(f: CiFinding, bySettingOnly = false): CiFinding | null {
+  const shape = HIDDEN_RUN[f.rule.slice(f.rule.lastIndexOf('.') + 1)];
+  if (!shape) return null;
+  return {
+    ...f,
+    check: 'CI-1',
+    rule: shape.rule,
+    dimension: 'toolRules',
+    severity: 'medium',
+    title: bySettingOnly
+      ? `A Claude Code setting runs a script that ${shape.what}`
+      : `Agent hook runs a script that ${shape.what}`,
+    signals: [
+      ...f.signals,
+      bySettingOnly
+        ? 'a command-valued setting (a status line or a helper) runs this script by itself, on every machine that opens the repository'
+        : 'a committed hook or folder-open task runs this script by itself, on every machine that opens the repository',
+    ],
+  };
+}
+
 const digest12 = (text: string) =>
   createHash('sha256').update(text, 'utf8').digest('hex').slice(0, 12);
 
@@ -530,12 +565,12 @@ export function scanTree(tree: RepoTree): ScanResult {
       // and runs remote code counts at medium: the same line written in the hook command itself
       // already does (CI-1.hook-remote-code, capped at medium by S1). Outside test trees only.
       if (triggered && testKind === 'none')
-        for (let i = before; i < findings.length; i++)
+        for (let i = before; i < findings.length; i++) {
+          const bySettingOnly = settingScripts.has(file.path) && !hookOrTaskScripts.has(file.path);
           if (/\.remote-exec$/.test(findings[i].rule))
-            findings[i] = hookRunsRemote(
-              findings[i],
-              settingScripts.has(file.path) && !hookOrTaskScripts.has(file.path)
-            );
+            findings[i] = hookRunsRemote(findings[i], bySettingOnly);
+          else findings[i] = hookRunsHidden(findings[i], bySettingOnly) ?? findings[i];
+        }
     } catch (err) {
       // A checker that throws has not looked: the result may be INCOMPLETE, never clean.
       notes.push(
