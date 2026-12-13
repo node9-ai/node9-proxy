@@ -151,9 +151,24 @@ export function validateSmartRule(input: unknown): SmartRuleValidation {
           ok = false;
         }
       }
-      if (flags !== undefined && (typeof flags !== 'string' || !FLAGS.test(flags))) {
-        problems.push(`${at}: flags may only use i, m, s, u`);
+      const flagsOk =
+        flags === undefined ||
+        (typeof flags === 'string' && FLAGS.test(flags) && new Set(flags).size === flags.length);
+      if (!flagsOk) {
+        problems.push(`${at}: flags may only use i, m, s, u, each once`);
         ok = false;
+      } else if (ok && REGEX_OPS.has(o) && typeof value === 'string' && flags) {
+        // validateRegex compiles without flags; a machine compiles WITH them
+        // (getCompiledRegex), and `u` refuses escapes plain mode accepts
+        // (`\-`, a lone `{`). A pattern that fails here would never match.
+        try {
+          new RegExp(value, flags);
+        } catch (e) {
+          problems.push(
+            `${at}: the pattern does not compile with flags ${flags}: ${(e as Error).message}`
+          );
+          ok = false;
+        }
       }
       if (reading !== undefined && reading !== 'access') {
         problems.push(`${at}: reading may only be access`);

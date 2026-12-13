@@ -130,6 +130,16 @@ describe('validateSmartRule', () => {
       'flags may only use',
     ],
     [
+      'a repeated flag',
+      { ...base, conditions: [{ ...base.conditions[0], flags: 'ii' }] },
+      'each once',
+    ],
+    [
+      'a pattern the u flag cannot compile',
+      { ...base, conditions: [{ field: 'command', op: 'matches', value: 'a\\-b', flags: 'u' }] },
+      'does not compile with flags u',
+    ],
+    [
       'an unknown reading',
       { ...base, conditions: [{ ...base.conditions[0], reading: 'raw' }] },
       'reading may only be access',
@@ -149,6 +159,14 @@ describe('validateSmartRule', () => {
 
   it('reports every problem, not only the first', () => {
     expect(problems({ tool: '', verdict: 'x', conditions: 'x' }).length).toBe(3);
+  });
+
+  it('accepts what a machine compiles: the pattern with its flags', () => {
+    const r = validateSmartRule({
+      ...base,
+      conditions: [{ field: 'command', op: 'matches', value: 'a-b', flags: 'iu' }],
+    });
+    expect(r.ok).toBe(true);
   });
 
   it('accepts a whole-tool rule (no conditions), as the engine runs it', () => {

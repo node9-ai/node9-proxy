@@ -145,6 +145,16 @@ describe('validateSmartRule against the proxy schema', () => {
       'flags may only use',
     ],
     [
+      'a repeated flag (compiles to null)',
+      cond({ op: 'matches', value: 'x', flags: 'ii' }),
+      'each once',
+    ],
+    [
+      'a pattern the u flag refuses (compiles to null)',
+      cond({ op: 'matches', value: 'a\\-b', flags: 'u' }),
+      'does not compile',
+    ],
+    [
       'a blank tool (throws in the matcher)',
       { ...cond({ op: 'exists' }), tool: ' ' },
       'tool must not be empty',
