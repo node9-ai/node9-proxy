@@ -33,7 +33,6 @@ import {
   inlineExecDescription,
   toolMatchesRule,
   AST_FS_REGEX_RULES,
-  extractShellDestinations,
   type ShellCommandAnalysis,
 } from '../shell';
 import { analyzeGit } from '../shell/git';
@@ -51,7 +50,8 @@ import {
 import { analyzePipeChain } from './pipe-chain';
 import { extractAllSshHosts } from './ssh-parser';
 import { evaluateEgress, type EgressPolicy, type EgressVerdict } from '../egress';
-import { gitEgressDestinations, type GitRemoteQuery } from '../egress/git';
+import type { GitRemoteQuery } from '../egress/git';
+import { evaluateCommandEgress } from '../egress/command';
 import {
   checkIdForRule,
   checkValue,
@@ -1319,18 +1319,16 @@ async function evaluatePolicyCore(
     // git is a carrier too (2026-12-13): `git push <url>`, a remote name read
     // from the repository's config, `git remote add <name> <url>`. Its hosts
     // join the shell's here, so they meet the same policy at the same point.
+    //
+    // One list of destinations for every judge (egress/command.ts): the
+    // host's taint x egress check reads the same one.
     if (config.policy.egress?.enabled) {
-      const dests = [
-        ...extractShellDestinations(shellCommand),
-        ...gitEgressDestinations(
-          shellCommand,
-          gitRemoteUrls && cwd ? (q) => gitRemoteUrls(q, cwd) : undefined
-        ),
-      ];
-      if (dests.length > 0) {
-        const eg = evaluateEgress(dests, config.policy.egress);
-        if (eg && !(builtin && eg.verdict !== 'block')) return egressPolicyVerdict(eg);
-      }
+      const eg = evaluateCommandEgress(
+        shellCommand,
+        config.policy.egress,
+        gitRemoteUrls && cwd ? (q) => gitRemoteUrls(q, cwd) : undefined
+      );
+      if (eg && !(builtin && eg.verdict !== 'block')) return egressPolicyVerdict(eg);
     }
     if (builtin) return builtin; // the deferred review: nothing blocked
 

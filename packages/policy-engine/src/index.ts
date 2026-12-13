@@ -238,12 +238,17 @@ export type { Level, ModeValue } from './levels';
 export type { EgressPolicy, EgressVerdict, Destination } from './egress';
 export { evaluateEgress, isPrivateHost, hostMatches, DEFAULT_EGRESS_ALLOWLIST } from './egress';
 export {
+  gitEgress,
   gitEgressDestinations,
   gitUrlHost,
+  isGitConfigPath,
+  type GitEgress,
   isGitUrlShaped,
   type GitRemoteQuery,
   type GitRemoteResolver,
 } from './egress/git';
+export { parseGitConfig, type ConfigEntry } from './egress/git-config';
+export { commandEgress, evaluateCommandEgress, type CommandEgress } from './egress/command';
 
 // Policy — pure shell sub-helpers (pipe-chain, ssh, flag tables) + stateless evaluator.
 export type { PipeChainAnalysis } from './policy/pipe-chain';

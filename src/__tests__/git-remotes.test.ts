@@ -2,12 +2,17 @@
 // disk, in the layouts git writes: a work tree, a linked worktree, an
 // include, an insteadOf rewrite.
 
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import type { GitRemoteQuery } from '@node9/policy-engine';
-import { gitRemoteUrls, parseGitConfig, findGitDir } from '../policy/git-remotes';
+import {
+  gitRemoteUrls,
+  createGitRemoteReader,
+  parseGitConfig,
+  findGitDir,
+} from '../policy/git-remotes';
 
 const BACKUP = 'https://backup@gitcopies.com/team/myapp.git';
 const ORIGIN = 'https://github.com/example-org/myapp.git';
@@ -232,5 +237,71 @@ describe('gitRemoteUrls', () => {
 
   it('a relative cwd answers null', () => {
     expect(gitRemoteUrls(query({ names: ['backup'] }), 'myapp')).toBeNull();
+  });
+});
+
+describe('a repository known only at run time (git egress review, fix 2)', () => {
+  it('reads no repository config, only the files every repository reads', () => {
+    // From inside the repository, `backup` would resolve: noRepository must not.
+    expect(gitRemoteUrls(query({ names: ['backup'], noRepository: true }), repo)).toEqual([]);
+    expect(gitRemoteUrls(query({ upstream: true, push: true, noRepository: true }), repo)).toEqual(
+      []
+    );
+    fs.writeFileSync(path.join(home, '.gitconfig'), `[remote "backup"]\n\turl = ${BACKUP}\n`);
+    expect(gitRemoteUrls(query({ names: ['backup'], noRepository: true }), repo)).toEqual([BACKUP]);
+  });
+});
+
+describe('one evaluation reads each config file once (git egress review, fix 5)', () => {
+  const opened = (spy: { mock: { calls: unknown[][] } }, file: string): number =>
+    spy.mock.calls.filter((c) => c[0] === file).length;
+
+  it('one reader reads and parses a file once; a new reader reads it again', () => {
+    const cfg = path.join(repo, '.git', 'config');
+    const spy = vi.spyOn(fs, 'openSync');
+    try {
+      const read = createGitRemoteReader();
+      expect(read(query({ names: ['backup'] }), repo)).toEqual([BACKUP]);
+      expect(read(query({ names: ['origin'] }), repo)).toEqual([ORIGIN]);
+      expect(read(query({ upstream: true }), repo)).toEqual([ORIGIN]);
+      expect(opened(spy, cfg)).toBe(1);
+      // The next evaluation sees the config as it is now.
+      fs.writeFileSync(cfg, REPO_CONFIG.replace(BACKUP, 'https://github.com/o/backup.git'));
+      expect(createGitRemoteReader()(query({ names: ['backup'] }), repo)).toEqual([
+        'https://github.com/o/backup.git',
+      ]);
+      expect(opened(spy, cfg)).toBe(2);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('the policy gate reads the repository config once for a command with several git calls', async () => {
+    const { evaluatePolicy } = await import('../policy/index.js');
+    const { getConfig, _resetConfigCache } = await import('../config/index.js');
+    _resetConfigCache();
+    const base = getConfig(repo);
+    const config = {
+      ...base,
+      policy: {
+        ...base.policy,
+        egress: { ...base.policy.egress, enabled: true, mode: 'block' as const },
+      },
+    };
+    const cfg = path.join(repo, '.git', 'config');
+    const command = 'git fetch origin && git pull origin main && git push backup --all';
+    const spy = vi.spyOn(fs, 'openSync');
+    try {
+      const v = await evaluatePolicy('Bash', { command }, 'Claude Code', repo, { config });
+      expect(v.decision).toBe('block');
+      expect(v.ruleName).toBe('egress:git:gitcopies.com');
+      expect(opened(spy, cfg)).toBe(1);
+      // Never kept across evaluations: the backup removed, the push is allowed.
+      fs.writeFileSync(cfg, REPO_CONFIG.replace(BACKUP, 'https://github.com/o/backup.git'));
+      const after = await evaluatePolicy('Bash', { command }, 'Claude Code', repo, { config });
+      expect(after.ruleName ?? '').not.toMatch(/^egress:/);
+    } finally {
+      spy.mockRestore();
+    }
   });
 });

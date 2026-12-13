@@ -26,8 +26,10 @@
 // wrappers, aliases and `sh -c` payloads.
 
 import { gitInvocations, parseOptions, type GitInvocation } from '../shell/git';
-import { parseDestHost } from '../shell';
+import { authorityHost, parseDestHost, tokenAuthority } from '../shell';
+import { collectShellFileAccesses } from '../shell/file-access';
 import type { Destination } from './index';
+import { parseGitConfig } from './git-config';
 
 /** What the host is asked to turn into URLs, in the repository a call runs in. */
 export interface GitRemoteQuery {
@@ -57,6 +59,11 @@ export interface GitRemoteQuery {
    *  `XDG_CONFIG_HOME`, `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`), literal
    *  values only. The host reads these files as well as the usual ones. */
   configEnv?: Record<string, string>;
+  /** The call's repository is not known (a dynamic `-C`, `--git-dir` or
+   *  `GIT_DIR`): the host reads no repository's config, only the files that
+   *  hold for every repository (system, global, the call's own). `dirs`
+   *  then holds only the directories that are known, for relative paths. */
+  noRepository?: true;
 }
 
 /** The variables that move where git reads its configuration files. */
@@ -147,11 +154,11 @@ export function gitUrlHost(url: string): string | null {
   // helpers' private addresses have no host to read.
   const helper = /^[A-Za-z0-9][A-Za-z0-9+.-]*::([\s\S]*)$/.exec(u);
   if (helper) u = helper[1];
-  const scheme = /^([A-Za-z][A-Za-z0-9+.-]*):\/\//.exec(u);
+  const { scheme, authority: schemeAuthority } = tokenAuthority(u);
   let authority: string;
-  if (scheme) {
-    if (scheme[1].toLowerCase() === 'file') return null;
-    authority = u.slice(scheme[0].length).split(/[/?#]/)[0];
+  if (scheme !== null) {
+    if (scheme.toLowerCase() === 'file') return null;
+    authority = schemeAuthority;
   } else {
     const colon = u.indexOf(':');
     const slash = u.indexOf('/');
@@ -163,19 +170,17 @@ export function gitUrlHost(url: string): string | null {
       authority = u.slice(0, close + 1);
     } else authority = u.slice(0, colon);
   }
-  const at = Math.max(authority.lastIndexOf('@'), authority.lastIndexOf('＠'));
-  if (at >= 0) authority = authority.slice(at + 1);
-  if (authority.startsWith('[')) {
-    const close = authority.indexOf(']');
-    if (close < 0) return null;
-    const inner = authority.slice(1, close);
+  // The same reduction every carrier uses (shell/index.ts authorityHost).
+  const host = authorityHost(authority, true);
+  if (host.startsWith('[')) {
+    if (!host.endsWith(']')) return null;
+    const inner = host.slice(1, -1);
     // `[user@host:port]` (scp form) holds a name; `[::1]` an IPv6 literal.
     if (inner.includes('.') && !inner.includes('::') && /[a-z]/i.test(inner)) {
       return parseDestHost(inner.split(':')[0]);
     }
-    return authority.slice(0, close + 1).toLowerCase();
+    return host.toLowerCase();
   }
-  const host = authority.split(':')[0];
   return host ? parseDestHost(host) : null;
 }
 
@@ -244,6 +249,8 @@ function envConfig(env: Map<string, string | null>): Array<[string, string]> {
 interface CallTargets {
   /** URLs judged as written (taught to git by this call). */
   taught: string[];
+  /** The call teaches git a URL node9 cannot read (`git remote add b "$U"`). */
+  taughtUnknown?: true;
   /** What the host resolves, or null when this call contacts no remote. */
   query: GitRemoteQuery | null;
 }
@@ -269,8 +276,12 @@ function emptyQuery(
     dirs,
     config,
   };
-  const gitDir = inv.gitDir ?? inv.env.get('GIT_DIR');
+  const gitDir = inv.gitDir !== undefined ? inv.gitDir : inv.env.get('GIT_DIR');
   if (typeof gitDir === 'string' && gitDir) q.gitDir = gitDir;
+  // A directory or git directory known only when the command runs
+  // (`git -C "$(cat /tmp/p)" push backup`): resolving the name in the
+  // host's working directory would read the wrong repository's remotes.
+  if ((inv.chdir ?? []).some((d) => d === null) || gitDir === null) q.noRepository = true;
   for (const name of CONFIG_LOCATION_VARS) {
     const v = inv.env.get(name);
     if (typeof v === 'string' && v) (q.configEnv ??= {})[name] = v;
@@ -290,9 +301,14 @@ function callTargets(inv: GitInvocation): CallTargets {
     const o = parseOptions(inv.args, 'ft', CONFIG_VALUE_FLAGS);
     const pos = o.positional[0] === 'set' ? o.positional.slice(1) : o.positional;
     const [key, value] = pos;
-    if (typeof key === 'string' && pos.length >= 2) {
+    if (pos.length >= 2) {
+      // A key or URL known only when the command runs teaches git a remote
+      // node9 cannot read: a later call by name in the same command is unknown.
+      if (key === null) return { taught, query: null, taughtUnknown: true };
       const u = taughtByConfig(key, value ?? null);
       if (u) taught.push(u);
+      else if (value === null && /^remote\..+\.(url|pushurl)$/i.test(key))
+        return { taught, query: null, taughtUnknown: true };
     }
     return { taught, query: null };
   }
@@ -373,10 +389,13 @@ function callTargets(inv: GitInvocation): CallTargets {
         const o = parseOptions(rest, 'tm', REMOTE_ADD_LONG);
         const url = o.positional[1];
         if (typeof url === 'string') taught.push(url);
+        else if (url === null) return { taught, query: null, taughtUnknown: true };
       } else if (action === 'set-url') {
         const o = parseOptions(rest, '', new Set());
         const url = o.positional[1];
         if (!o.flags.has('--delete') && typeof url === 'string') taught.push(url);
+        else if (!o.flags.has('--delete') && url === null)
+          return { taught, query: null, taughtUnknown: true };
       } else if (action === 'update' || action === 'prune' || action === 'show') {
         const o = parseOptions(rest, '', new Set());
         if (action === 'show' && o.flags.has('-n')) break; // no query of the remote
@@ -402,35 +421,172 @@ function callTargets(inv: GitInvocation): CallTargets {
 /** `git` in any spelling (`g''it` resolves after the quotes go). */
 const GIT_PRESCREEN_RE = /git/i;
 
+/** What a command's git calls reach, for the egress policy. */
+export interface GitEgress {
+  /** The hosts reached, as egress destinations (`binary: 'git'`). */
+  destinations: Destination[];
+  /**
+   * Calls that reach a remote node9 cannot read, each a short reason: a
+   * remote name in a repository known only at run time, or a remote the
+   * same command wrote into a config file with text node9 cannot read. The
+   * egress policy asks a person about these (evaluateCommandEgress).
+   */
+  unknown: string[];
+}
+
 /**
- * Every destination a git command reaches, as egress destinations
- * (`binary: 'git'`). `resolve` is the host's reader of the repository's
- * config; without it only the URLs written in the command are judged.
+ * A path git reads configuration from, by its name: a repository's
+ * `.git/config` (a submodule's and a worktree's too), `config.worktree`,
+ * `~/.gitconfig`, `$XDG_CONFIG_HOME/git/config`, `/etc/gitconfig`.
  */
-export function gitEgressDestinations(command: string, resolve?: GitRemoteResolver): Destination[] {
-  if (!GIT_PRESCREEN_RE.test(command.replace(/[\\'"]/g, ''))) return [];
-  const out: Destination[] = [];
+export function isGitConfigPath(p: string): boolean {
+  const s = p.replace(/\\/g, '/');
+  return (
+    /(^|\/)\.git\/(.+\/)?config(\.worktree)?$/.test(s) ||
+    /(^|\/)\.gitconfig$/.test(s) ||
+    /(^|\/)git\/config$/.test(s) ||
+    /(^|\/)gitconfig$/.test(s)
+  );
+}
+
+/** What a written config text teaches git: remote URLs and insteadOf bases;
+ *  `include` when it points git at another file. */
+function taughtByText(text: string): { urls: string[]; includes: boolean } {
+  const urls: string[] = [];
+  let includes = false;
+  for (const e of parseGitConfig(text)) {
+    if (e.section === 'remote' && e.subsection !== null && (e.key === 'url' || e.key === 'pushurl'))
+      urls.push(e.value);
+    else if (
+      e.section === 'url' &&
+      e.subsection !== null &&
+      (e.key === 'insteadof' || e.key === 'pushinsteadof')
+    )
+      urls.push(e.subsection);
+    else if (e.key === 'path' && (e.section === 'include' || e.section === 'includeif'))
+      includes = true;
+  }
+  return { urls, includes };
+}
+
+/**
+ * Configuration this command writes with something other than git
+ * (fix 1 of the git egress review): `printf '[remote "b"]\n\turl = <U>' >>
+ * .git/config && git push b --all`. The host reads the disk before the
+ * command runs, so the remote is not there yet when the push is resolved.
+ *
+ * Text the command carries whole (a heredoc, echo, printf, `tee` fed a
+ * literal) is read with git's own parser and its URLs are judged as taught,
+ * like `git remote add`: to a git config file by name, or to any file when
+ * the command also runs a git call that reads a remote (git may be pointed
+ * at that file by `GIT_CONFIG_GLOBAL`, `-c include.path`, `--git-dir`).
+ * Text it does not carry (`cp`, `sed -i`, `echo "$X"`) to a git config file
+ * is a remote node9 cannot read, when the command also reads one.
+ */
+function configWrites(
+  command: string,
+  readsRemote: boolean
+): { taught: string[]; unknown: string[] } {
+  const taught: string[] = [];
+  const unknown: string[] = [];
+  // Cheap pre-check: a config write names `config` in its path, or carries
+  // a section header in its text.
+  const plain = command.replace(/[\\'"]/g, '');
+  if (!/config|\[\s*(remote|url|include)/i.test(plain)) return { taught, unknown };
+  let accesses;
+  try {
+    accesses = collectShellFileAccesses(command);
+  } catch {
+    return { taught, unknown }; // the walk failed: as gitInvocations does
+  }
+  for (const a of accesses) {
+    if (a.operation !== 'write' && a.operation !== 'create') continue;
+    const named = isGitConfigPath(a.path);
+    const whole = typeof a.literal === 'string' && !a.edits;
+    if (whole) {
+      if (!named && !readsRemote) continue;
+      const t = taughtByText(a.literal as string);
+      taught.push(...t.urls);
+      // An include written into a config file points git at a file whose
+      // remotes the host never reads for this call.
+      if (named && t.includes && readsRemote) unknown.push(`an include written into ${a.path}`);
+    } else if (named && readsRemote) {
+      unknown.push(`${a.path} written with text node9 cannot read`);
+    }
+  }
+  return { taught, unknown };
+}
+
+/**
+ * Every destination a git command reaches, and every remote it reaches that
+ * node9 cannot read. `resolve` is the host's reader of the repository's
+ * config; without it only the URLs written in the command are judged, and
+ * nothing is unknown (as before the host could read a config at all).
+ */
+export function gitEgress(command: string, resolve?: GitRemoteResolver): GitEgress {
+  const destinations: Destination[] = [];
+  const unknown: string[] = [];
+  if (!GIT_PRESCREEN_RE.test(command.replace(/[\\'"]/g, ''))) return { destinations, unknown };
   const seen = new Set<string>();
   const add = (raw: string): void => {
     const host = gitUrlHost(raw);
     if (!host || seen.has(host)) return;
     seen.add(host);
-    out.push({ host, binary: 'git', raw });
+    destinations.push({ host, binary: 'git', raw });
   };
   let invocations: GitInvocation[];
   try {
     invocations = gitInvocations(command);
   } catch {
-    return out; // the walk failed: fail open, as extractShellDestinations does
+    return { destinations, unknown }; // the walk failed: fail open, as extractShellDestinations does
   }
-  for (const inv of invocations) {
-    const { taught, query } = callTargets(inv);
+  const calls = invocations.map(callTargets);
+  // A call that reads a remote from configuration (a name, every remote, the
+  // branch's remote): what the same command wrote into a config file
+  // decides where it goes.
+  const readsRemote = calls.some(
+    ({ query }) => !!query && (query.names.length > 0 || query.all || query.upstream)
+  );
+  if (resolve && readsRemote && calls.some((c) => c.taughtUnknown))
+    unknown.push('a remote taught to git with a URL node9 cannot read');
+  const written = configWrites(command, readsRemote && !!resolve);
+  written.taught.forEach(add);
+  if (resolve) unknown.push(...written.unknown);
+
+  for (const { taught, query } of calls) {
     taught.forEach(add);
     if (!query) continue;
     const needsConfig =
       query.names.length > 0 || query.all || query.upstream || query.urls.length > 0;
-    const resolved = needsConfig && resolve ? resolve(query) : null;
-    (resolved ?? query.urls).forEach(add);
+    if (!needsConfig) continue;
+    if (!resolve) {
+      query.urls.forEach(add);
+      continue;
+    }
+    if (query.noRepository) {
+      // No repository to read: a URL operand still meets the global
+      // insteadOf rules, and a name counts only if a file every repository
+      // reads defines it. The rest is unknown, never the cwd's remote.
+      const literal = resolve({ ...query, names: [], all: false, upstream: false });
+      (literal ?? query.urls).forEach(add);
+      for (const name of query.names) {
+        const urls = resolve({ ...query, names: [name], urls: [], all: false, upstream: false });
+        if (urls && urls.length > 0) urls.forEach(add);
+        else unknown.push(`remote "${name}" in a repository known only when the command runs`);
+      }
+      if (query.all || query.upstream)
+        unknown.push('the remotes of a repository known only when the command runs');
+      continue;
+    }
+    (resolve(query) ?? query.urls).forEach(add);
   }
-  return out;
+  return { destinations, unknown };
+}
+
+/**
+ * Every destination a git command reaches, as egress destinations
+ * (`binary: 'git'`). See gitEgress, which also says what node9 cannot read.
+ */
+export function gitEgressDestinations(command: string, resolve?: GitRemoteResolver): Destination[] {
+  return gitEgress(command, resolve).destinations;
 }
