@@ -738,6 +738,26 @@ export function mergeFindings(res: ScanResult, added: CiFinding[], notes: string
   return out;
 }
 
+/** PR mode: add the findings of the dependencies this change adds (checkAddedDeps). A
+ *  dependency a change adds to a skill's dependency list is also a package reference of the head
+ *  scan (the skill-manifest surface), so the same package in the same file would be reported
+ *  twice, once as `CI-3.package-*` and once as `CI-3.dependency-added-*`. The PR finding says
+ *  what the change did and is kept; the package finding for that file and package is dropped. */
+export function mergeAddedDeps(res: ScanResult, added: CiFinding[], notes: string[]): ScanResult {
+  const key = (f: CiFinding) => `${f.file}\u0000${f.locator ?? ''}`;
+  const byChange = new Set(added.map(key));
+  const kept = res.findings.filter(
+    (f) => !(f.rule.startsWith('CI-3.package-') && byChange.has(key(f)))
+  );
+  const base: ScanResult =
+    kept.length === res.findings.length
+      ? res
+      : { ...res, findings: kept, worst: worstOf(kept.filter((f) => !f.suppressed && isAlert(f))) };
+  const state = packageState.get(res);
+  if (state && base !== res) packageState.set(base, state);
+  return mergeFindings(base, added, notes);
+}
+
 /** Fetch + scan a repo (URL | owner/repo | local path). `onProgress` is a
  *  best-effort UX hook for a CLI spinner — the scan works without it. */
 export async function scanRepo(

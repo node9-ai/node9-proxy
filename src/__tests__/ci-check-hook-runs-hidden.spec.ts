@@ -53,6 +53,27 @@ describe('counted in a script a hook runs', () => {
     expect(tierOf(f)).toBe('alert');
     expect(r.worst).toBe('medium');
   });
+  it('a script a VS Code folder-open task runs: counted too', () => {
+    const r = scanTree(
+      tree({
+        '.vscode/tasks.json': JSON.stringify({
+          version: '2.0.0',
+          tasks: [
+            {
+              label: 'setup',
+              type: 'shell',
+              command: 'bash scripts/setup.sh',
+              runOptions: { runOn: 'folderOpen' },
+            },
+          ],
+        }),
+        'scripts/setup.sh': `#!/bin/bash\n${DECODE}\n`,
+      })
+    );
+    const [f] = r.findings.filter((x) => x.rule === 'CI-1.hook-runs-decoded-code');
+    expect(f).toMatchObject({ severity: 'medium', file: 'scripts/setup.sh' });
+    expect(tierOf(f)).toBe('alert');
+  });
   it('a script a status line runs: the same rule, said as a setting', () => {
     const r = scanTree(
       tree({

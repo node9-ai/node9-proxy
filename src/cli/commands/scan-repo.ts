@@ -12,7 +12,7 @@ import { telemetryTarget } from '../../telemetry-env';
 import chalk from 'chalk';
 import {
   addPackageFindings,
-  mergeFindings,
+  mergeAddedDeps,
   scanRepo,
   scanTree,
   type OnProgress,
@@ -122,7 +122,7 @@ export function registerScanRepoCommand(program: Command): void {
             if (headFiles && baseFiles) {
               const head = manifestSetOf(headFiles);
               const dep = await checkAddedDeps(addedDeps(manifestSetOf(baseFiles), head), head);
-              res = mergeFindings(res, dep.findings, dep.notes);
+              res = mergeAddedDeps(res, dep.findings, dep.notes);
             }
           }
           // The base gets the same package step, or every package finding would read as new.
