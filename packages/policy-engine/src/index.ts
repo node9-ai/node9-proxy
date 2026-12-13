@@ -342,6 +342,12 @@ export {
 
 // Regex utilities — ReDoS-safe validation + LRU-cached compilation.
 export { validateRegex, getCompiledRegex } from './utils/regex';
+export {
+  validateSmartRule,
+  SMART_RULE_LIMITS,
+  STATE_PREDICATES,
+  type SmartRuleValidation,
+} from './rules/validate';
 
 // Control-character / terminal-escape sanitizers. One home for what used to be
 // nine copies of three regexes across the proxy and the engine. Three
