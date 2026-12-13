@@ -126,6 +126,22 @@ export interface GitInvocation {
   /** A global option that points git at another repository or environment
    *  (`--git-dir`, `--work-tree`, `--namespace`, `--config-env`, ...). */
   redirected?: boolean;
+  /**
+   * The directories the command entered before this call, as `dir` holds
+   * them, but set on every call whatever else ran before it; null once a
+   * directory change could not be followed. For a reading that only needs
+   * to know which repository the call talks about (the egress check reads
+   * its remotes), not whether its refs moved.
+   */
+  within?: string[] | null;
+  /** The value of `--git-dir` given before the subcommand; null when dynamic. */
+  gitDir?: string | null;
+  /** Every `-c key=value` in order, keys as written. `config` keeps one
+   *  value per key; git keeps them all (a remote's `url` may hold several,
+   *  and a push goes to each). */
+  configList?: Array<[string, string]>;
+  /** `--config-env=<key>=<ENVVAR>` pairs: the key takes the variable's value. */
+  configEnv?: Array<[string, string]>;
 }
 
 /** `git` in any spelling, or a husky hook (`.husky/` holds no "git"). */
@@ -800,6 +816,9 @@ class GitWalk {
     const config = new Map<string, string>();
     const chdir: (string | null)[] = [];
     let redirected = false;
+    let gitDir: string | null | undefined;
+    const configList: Array<[string, string]> = [];
+    const configEnv: Array<[string, string]> = [];
     let i = 0;
     while (i < rest.length) {
       const w = rest[i];
@@ -826,10 +845,19 @@ class GitWalk {
         // is filled in at run time, so it is dynamic.
         if (name === '-C') chdir.push(viaXargs || (value ?? '').includes('{}') ? null : value);
         else if (name !== '-c') redirected = true;
+        if (name === '--git-dir') gitDir = viaXargs || (value ?? '').includes('{}') ? null : value;
+        if (name === '--config-env' && value !== null) {
+          const ceq = value.lastIndexOf('=');
+          if (ceq > 0) configEnv.push([value.slice(0, ceq), value.slice(ceq + 1)]);
+        }
         if (name === '-c' && value !== null) {
           const ceq = value.indexOf('=');
           const key = (ceq > 0 ? value.slice(0, ceq) : value).toLowerCase();
           config.set(key, ceq > 0 ? value.slice(ceq + 1) : 'true');
+          configList.push([
+            ceq > 0 ? value.slice(0, ceq) : value,
+            ceq > 0 ? value.slice(ceq + 1) : 'true',
+          ]);
         }
         i++;
         continue;
@@ -847,6 +875,10 @@ class GitWalk {
     const args = rest.slice(i + 1);
     const inv: GitInvocation = { sub: null, args, config, env, shown, chdir };
     if (redirected) inv.redirected = true;
+    if (gitDir !== undefined) inv.gitDir = gitDir;
+    if (configList.length > 0) inv.configList = configList;
+    if (configEnv.length > 0) inv.configEnv = configEnv;
+    inv.within = this.dirs === null ? null : [...this.dirs];
 
     if (subWord === undefined) {
       // `git` alone prints help; `… | xargs git` reads the subcommand from
@@ -1208,12 +1240,18 @@ function shownOf(words: (string | null)[]): string {
 
 // ── Options as git reads them ────────────────────────────────────────────────
 
-interface ParsedOptions {
+export interface ParsedOptions {
   /** Long options and single short letters, `-f`, `--force`; `--x=v` keeps only `--x`. */
   flags: Set<string>;
   operands: string[];
   /** True when a word in an option position was dynamic. */
   dynamic: boolean;
+  /** The operands in order with a dynamic word kept as null, so a caller
+   *  that reads "the first operand" does not take the second for it. */
+  positional: (string | null)[];
+  /** The value of each value option (`--repo=x`, `--repo x`, `-ox`, `-o x`),
+   *  the last one given; null when the value word is dynamic. */
+  values: Map<string, string | null>;
 }
 
 /**
@@ -1222,13 +1260,15 @@ interface ParsedOptions {
  * its bundle or the next word (`-m "msg"`, `-mmsg`), `--opt=value` and
  * `--opt value` for long value options, `--` ends the options.
  */
-function parseOptions(
+export function parseOptions(
   args: (string | null)[],
   shortValue: string,
   longValue: ReadonlySet<string>
 ): ParsedOptions {
   const flags = new Set<string>();
   const operands: string[] = [];
+  const positional: (string | null)[] = [];
+  const values = new Map<string, string | null>();
   let dynamic = false;
   let i = 0;
   let optionsOver = false;
@@ -1236,10 +1276,12 @@ function parseOptions(
     const w = args[i++];
     if (w === null) {
       dynamic = true;
+      positional.push(null);
       continue;
     }
     if (optionsOver || !w.startsWith('-') || w === '-') {
       operands.push(w);
+      positional.push(w);
       continue;
     }
     if (w === '--') {
@@ -1250,19 +1292,28 @@ function parseOptions(
       const eq = w.indexOf('=');
       const name = eq > 0 ? w.slice(0, eq) : w;
       flags.add(name);
-      if (eq < 0 && longValue.has(name)) i++; // the next word is its value
+      if (eq > 0) values.set(name, w.slice(eq + 1));
+      else if (longValue.has(name)) {
+        // the next word is its value
+        values.set(name, i < args.length ? args[i] : null);
+        i++;
+      }
       continue;
     }
     for (let k = 1; k < w.length; k++) {
       const letter = w[k];
       flags.add(`-${letter}`);
       if (shortValue.includes(letter)) {
-        if (k + 1 >= w.length) i++; // value is the next word
-        break; // or the rest of this bundle
+        if (k + 1 >= w.length) {
+          // value is the next word
+          values.set(`-${letter}`, i < args.length ? args[i] : null);
+          i++;
+        } else values.set(`-${letter}`, w.slice(k + 1)); // or the rest of this bundle
+        break;
       }
     }
   }
-  return { flags, operands, dynamic };
+  return { flags, operands, dynamic, positional, values };
 }
 
 // ── Part 1: destructive ──────────────────────────────────────────────────────
