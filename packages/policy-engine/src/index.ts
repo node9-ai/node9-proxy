@@ -237,6 +237,13 @@ export type { Level, ModeValue } from './levels';
 // Egress / destination policy (GAP-5).
 export type { EgressPolicy, EgressVerdict, Destination } from './egress';
 export { evaluateEgress, isPrivateHost, hostMatches, DEFAULT_EGRESS_ALLOWLIST } from './egress';
+export {
+  gitEgressDestinations,
+  gitUrlHost,
+  isGitUrlShaped,
+  type GitRemoteQuery,
+  type GitRemoteResolver,
+} from './egress/git';
 
 // Policy — pure shell sub-helpers (pipe-chain, ssh, flag tables) + stateless evaluator.
 export type { PipeChainAnalysis } from './policy/pipe-chain';
