@@ -1,0 +1,68 @@
+{
+  "about": "fw#550 step A: full rules as a person writes them in config.json. node9-proxy runs them from config.json and as workspace rules; node9Firewall stores them and must ship each one as written. Keep this file identical in both repositories (node9-proxy src/__tests__/fixtures, node9Firewall be/test/fixtures).",
+  "rules": [
+    {
+      "name": "allow-zz-staging",
+      "tool": "Bash",
+      "conditions": [{ "field": "command", "op": "matches", "value": "^zzdeploy staging" }],
+      "verdict": "allow",
+      "reason": "staging deploys are fine"
+    },
+    {
+      "name": "block-zz-deploy",
+      "tool": "Bash",
+      "conditionMode": "all",
+      "conditions": [
+        { "field": "command", "op": "contains", "value": "zzdeploy" },
+        { "field": "command", "op": "notContains", "value": "--dry-run" }
+      ],
+      "verdict": "block",
+      "reason": "deploys go through CI"
+    },
+    {
+      "name": "block-zz-wipe-or-glob",
+      "tool": "*",
+      "conditionMode": "any",
+      "conditions": [
+        { "field": "command", "op": "matches", "value": "zzwipe" },
+        { "field": "command", "op": "matchesGlob", "value": "zzglob *" }
+      ],
+      "verdict": "block"
+    },
+    {
+      "name": "block-zz-case-sensitive",
+      "tool": "Bash",
+      "conditions": [{ "field": "command", "op": "matches", "value": "ZZCASE" }],
+      "verdict": "block"
+    },
+    {
+      "name": "block-github-secret-title",
+      "tool": "*",
+      "server": "github",
+      "conditions": [{ "field": "title", "op": "contains", "value": "zzsecret" }],
+      "verdict": "block",
+      "reason": "no secrets in issue titles"
+    },
+    {
+      "name": "block-push-without-branch",
+      "tool": "mcp__*__zz_push",
+      "conditions": [{ "field": "branch", "op": "notExists" }],
+      "verdict": "block",
+      "recoveryCommand": "name the branch"
+    }
+  ],
+  "corpus": [
+    { "tool": "Bash", "input": { "command": "zzdeploy staging now" }, "blocked": false },
+    { "tool": "Bash", "input": { "command": "zzdeploy prod" }, "blocked": true },
+    { "tool": "Bash", "input": { "command": "zzdeploy prod --dry-run" }, "blocked": false },
+    { "tool": "Bash", "input": { "command": "zzwipe all" }, "blocked": true },
+    { "tool": "Bash", "input": { "command": "zzglob x" }, "blocked": true },
+    { "tool": "Bash", "input": { "command": "ZZCASE run" }, "blocked": true },
+    { "tool": "Bash", "input": { "command": "zzcase run" }, "blocked": false },
+    { "tool": "Bash", "input": { "command": "echo hello" }, "blocked": false },
+    { "tool": "mcp__github__zz_tool", "input": { "title": "a zzsecret here" }, "blocked": true },
+    { "tool": "mcp__gitlab__zz_tool", "input": { "title": "a zzsecret here" }, "blocked": false },
+    { "tool": "mcp__github__zz_push", "input": {}, "blocked": true },
+    { "tool": "mcp__github__zz_push", "input": { "branch": "main" }, "blocked": false }
+  ]
+}
