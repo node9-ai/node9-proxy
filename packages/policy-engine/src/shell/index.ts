@@ -4364,6 +4364,45 @@ export function parseDestHost(token: string): string | null {
   return null;
 }
 
+/**
+ * The authority of a destination token: its scheme cut, then the rest ended
+ * at the first `/`, `?` or `#`. `scheme` is null when the token has none
+ * (`host`, `host:port`, scp's `host:path`). Shared by every carrier that
+ * reduces a token to a host by hand (extractShellDestTokens, gitUrlHost).
+ */
+export function tokenAuthority(token: string): { scheme: string | null; authority: string } {
+  const m = /^([a-z][a-z0-9+.-]*):\/\//i.exec(token);
+  const rest = m ? token.slice(m[0].length) : token;
+  return { scheme: m ? m[1] : null, authority: rest.split(/[/?#]/)[0] };
+}
+
+/**
+ * The host part of an authority, in the order RFC 3986 defines it. ORDER IS
+ * LOAD-BEARING and three bypasses came from getting it wrong:
+ *   - the authority is cut BEFORE the userinfo (tokenAuthority), because '@'
+ *     is legal in a path or query and `.../meta-data/?a=@` otherwise ate the
+ *     host; the userinfo then ends at the LAST '@';
+ *   - a bracketed IPv6 literal keeps its brackets and drops its port AFTER
+ *     the closing ']', or `[fd00:ec2::254]:80` never classifies;
+ *   - an unbracketed authority ends at the first ':', which covers both
+ *     host:port and scp's host:path form.
+ * `fullwidthAt` also ends the userinfo at U+FF20, which git's reader wants
+ * (URL() rejects it, and the host after it is the one a reader sees).
+ * Not lowercased, not validated: each caller does its own.
+ */
+export function authorityHost(authority: string, fullwidthAt = false): string {
+  const at = fullwidthAt
+    ? Math.max(authority.lastIndexOf('@'), authority.lastIndexOf('\uFF20'))
+    : authority.lastIndexOf('@');
+  const a = at >= 0 ? authority.slice(at + 1) : authority;
+  if (a.startsWith('[')) {
+    // Keep the brackets; normalizeIpLiteral strips them itself.
+    const close = a.indexOf(']');
+    return close > 0 ? a.slice(0, close + 1) : a;
+  }
+  return a.split(':')[0];
+}
+
 // Per-binary destination extraction from an ordered, literal-resolved arg list
 // (null entries = dynamic args). Returns raw destination tokens (host parsing
 // happens in the caller so `raw` is preserved).
@@ -4536,28 +4575,11 @@ export function extractShellDestTokens(command: string): ShellDestToken[] {
         const rest = words.slice(head + 1);
         for (const raw of destTokensForBinary(name, rest)) {
           if (!raw) continue;
-          // Reduce the token to the authority, in the order RFC 3986 defines it.
-          // ORDER IS LOAD-BEARING and three bypasses came from getting it wrong:
-          //   - the authority must be cut BEFORE userinfo, because '@' is legal
-          //     in a path or query and `…/meta-data/?a=@` otherwise ate the host
-          //   - a bracketed IPv6 literal must have its port dropped AFTER the
-          //     closing ']', or `[fd00:ec2::254]:80` never classifies
-          //   - an unbracketed token ends at the first ':', which covers both
-          //     host:port and scp's host:path form
-          let tok = raw.trim();
-          const scheme = /^[a-z][a-z0-9+.-]*:\/\//i.exec(tok);
+          // Reduce the token to the authority, in the order RFC 3986 defines it
+          // (tokenAuthority, authorityHost: the order there is load-bearing).
+          const { scheme, authority } = tokenAuthority(raw.trim());
           const hasScheme = scheme !== null;
-          if (hasScheme) tok = tok.slice(scheme![0].length);
-          tok = tok.split(/[/?#]/)[0];
-          const at = tok.lastIndexOf('@');
-          if (at >= 0) tok = tok.slice(at + 1);
-          if (tok.startsWith('[')) {
-            // Keep the brackets; normalizeIpLiteral strips them itself.
-            const close = tok.indexOf(']');
-            if (close > 0) tok = tok.slice(0, close + 1);
-          } else {
-            tok = tok.split(':')[0];
-          }
+          const tok = authorityHost(authority);
           if (!tok) continue;
           // A bare decimal with no scheme is nearly always a numeric flag value
           // that VALUE_FLAGS does not happen to cover (`--max-redirs 0`, `-w 0`),

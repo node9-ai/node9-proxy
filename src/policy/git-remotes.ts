@@ -21,8 +21,8 @@
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import type { GitRemoteQuery } from '@node9/policy-engine';
-import { isGitUrlShaped } from '@node9/policy-engine';
+import type { ConfigEntry, GitRemoteQuery } from '@node9/policy-engine';
+import { isGitUrlShaped, parseGitConfig } from '@node9/policy-engine';
 import { readSmallFile } from '../utils/read-small-file';
 import { forecastRun } from '../auth/forecast-context';
 
@@ -35,185 +35,46 @@ const MAX_INCLUDE_DEPTH = 10;
 /** The most directories walked up looking for the repository. */
 const MAX_WALK_UP = 64;
 
-/** One `key = value` of a config file, names as git compares them. */
-export interface ConfigEntry {
-  /** Lowercased section (`remote`, `url`, `branch`). */
-  section: string;
-  /** The subsection as written (`backup`, `https://host/`), or null. */
-  subsection: string | null;
-  /** Lowercased key (`url`, `pushurl`, `insteadof`). */
-  key: string;
-  /** The value, unquoted and unescaped; 'true' for a bare key. */
-  value: string;
-}
+// The parser lives in the engine, which reads the text a command writes to a
+// config file with it too.
+export { parseGitConfig, type ConfigEntry };
+
+/** How this answer reads a file: `readSmallFile`, or a memo of it. */
+type ReadText = (file: string, maxBytes: number) => string | null;
 
 /**
- * Parse git config text (git-config(1), "CONFIGURATION FILE"): sections
- * `[section]`, `[section "subsection"]` and the old `[section.subsection]`,
- * `key = value` with quotes, escapes, comments and line continuations, a
- * bare key as true. Lines that do not parse are skipped.
+ * One evaluation's reads (fix 5 of the git egress review): a command with
+ * several git calls asks once per call, and each asked for the same
+ * /etc/gitconfig, ~/.gitconfig, repository config and HEAD again. Within one
+ * evaluation a file is read and parsed once. Never kept across evaluations:
+ * the gateway is long-lived and a config changes between calls.
  */
-export function parseGitConfig(text: string): ConfigEntry[] {
-  const out: ConfigEntry[] = [];
-  let section: string | null = null;
-  let subsection: string | null = null;
-  const src = text.replace(/^﻿/, '');
-  let i = 0;
-  const n = src.length;
-  const skipBlank = (): void => {
-    while (i < n && (src[i] === ' ' || src[i] === '\t' || src[i] === '\r')) i++;
-  };
-  const skipLine = (): void => {
-    while (i < n && src[i] !== '\n') i++;
-    i++;
-  };
-  while (i < n) {
-    skipBlank();
-    if (i >= n) break;
-    const c = src[i];
-    if (c === '\n') {
-      i++;
-      continue;
-    }
-    if (c === '#' || c === ';') {
-      skipLine();
-      continue;
-    }
-    if (c === '[') {
-      const close = src.indexOf(']', i);
-      const eol = src.indexOf('\n', i);
-      if (close < 0 || (eol >= 0 && eol < close)) {
-        section = null;
-        skipLine();
-        continue;
-      }
-      // A quoted subsection may hold `]`: read it char by char.
-      const header = readHeader(src, i + 1);
-      if (!header) {
-        section = null;
-        skipLine();
-        continue;
-      }
-      section = header.section;
-      subsection = header.subsection;
-      i = header.end;
-      continue; // a key may follow on the same line
-    }
-    // key [= value]
-    const km = /^[A-Za-z][A-Za-z0-9-]*/.exec(src.slice(i, i + 256));
-    if (!km || section === null) {
-      skipLine();
-      continue;
-    }
-    const key = km[0].toLowerCase();
-    i += km[0].length;
-    skipBlank();
-    if (i >= n || src[i] === '\n' || src[i] === '#' || src[i] === ';') {
-      out.push({ section, subsection, key, value: 'true' });
-      skipLine();
-      continue;
-    }
-    if (src[i] !== '=') {
-      skipLine();
-      continue;
-    }
-    i++;
-    const { value, end } = readValue(src, i);
-    i = end;
-    out.push({ section, subsection, key, value });
-  }
-  return out;
+interface ReadMemo {
+  text: ReadText;
+  /** Parsed entries of a config file, by path; null when it could not be read. */
+  parsed: (file: string) => ConfigEntry[] | null;
 }
 
-function readHeader(
-  src: string,
-  start: number
-): { section: string; subsection: string | null; end: number } | null {
-  let i = start;
-  let name = '';
-  while (i < src.length && /[A-Za-z0-9.-]/.test(src[i])) name += src[i++];
-  if (!name) return null;
-  while (src[i] === ' ' || src[i] === '\t') i++;
-  if (src[i] === ']') {
-    const dot = name.indexOf('.');
-    // `[section.subsection]`: the old form, subsection lowercased.
-    if (dot > 0) {
-      return {
-        section: name.slice(0, dot).toLowerCase(),
-        subsection: name.slice(dot + 1).toLowerCase(),
-        end: i + 1,
-      };
-    }
-    return { section: name.toLowerCase(), subsection: null, end: i + 1 };
-  }
-  if (src[i] !== '"') return null;
-  i++;
-  let sub = '';
-  while (i < src.length && src[i] !== '"') {
-    if (src[i] === '\n') return null;
-    if (src[i] === '\\' && i + 1 < src.length) i++;
-    sub += src[i++];
-  }
-  if (src[i] !== '"') return null;
-  i++;
-  while (src[i] === ' ' || src[i] === '\t') i++;
-  if (src[i] !== ']') return null;
-  return { section: name.toLowerCase(), subsection: sub, end: i + 1 };
-}
-
-function readValue(src: string, start: number): { value: string; end: number } {
-  let i = start;
-  let out = '';
-  let pendingSpace = '';
-  let quoted = false;
-  let begun = false;
-  while (i < src.length) {
-    const c = src[i];
-    if (c === '\n') {
-      if (!quoted) break;
-      break; // an unterminated quote ends at the line, as git rejects it
-    }
-    if (!quoted && (c === '#' || c === ';')) {
-      while (i < src.length && src[i] !== '\n') i++;
-      break;
-    }
-    if (c === '\\') {
-      const d = src[i + 1];
-      if (d === '\n') {
-        i += 2; // continuation
-        continue;
-      }
-      if (d === '\r' && src[i + 2] === '\n') {
-        i += 3;
-        continue;
-      }
-      const esc: Record<string, string> = { n: '\n', t: '\t', b: '\b', '"': '"', '\\': '\\' };
-      out += pendingSpace + (d !== undefined && d in esc ? esc[d] : (d ?? ''));
-      pendingSpace = '';
-      begun = true;
-      i += 2;
-      continue;
-    }
-    if (c === '"') {
-      quoted = !quoted;
-      out += pendingSpace;
-      pendingSpace = '';
-      begun = true;
-      i++;
-      continue;
-    }
-    if (!quoted && (c === ' ' || c === '\t' || c === '\r')) {
-      if (begun) pendingSpace += c === '\r' ? '' : c;
-      i++;
-      continue;
-    }
-    out += pendingSpace + c;
-    pendingSpace = '';
-    begun = true;
-    i++;
-  }
-  if (src[i] === '\n') i++;
-  return { value: out, end: i };
+function newReadMemo(): ReadMemo {
+  const texts = new Map<string, string | null>();
+  const parsed = new Map<string, ConfigEntry[] | null>();
+  const text: ReadText = (file, maxBytes) => {
+    const key = `${maxBytes}\0${file}`;
+    if (texts.has(key)) return texts.get(key) ?? null;
+    const t = readSmallFile(file, maxBytes);
+    texts.set(key, t);
+    return t;
+  };
+  return {
+    text,
+    parsed: (file) => {
+      if (parsed.has(file)) return parsed.get(file) ?? null;
+      const t = text(file, MAX_CONFIG_BYTES);
+      const entries = t === null ? null : parseGitConfig(t);
+      parsed.set(file, entries);
+      return entries;
+    },
+  };
 }
 
 function expandHome(p: string): string {
@@ -241,8 +102,8 @@ function isDir(p: string): boolean {
 }
 
 /** `gitdir: <path>` of a `.git` file (a linked worktree or a submodule). */
-function gitFileTarget(file: string): string | null {
-  const text = readSmallFile(file, 4096);
+function gitFileTarget(file: string, read: ReadText): string | null {
+  const text = read(file, 4096);
   if (text === null) return null;
   const m = /^gitdir:\s*(.+?)\s*$/m.exec(text);
   if (!m) return null;
@@ -250,7 +111,7 @@ function gitFileTarget(file: string): string | null {
 }
 
 /** The git directory of the repository `dir` is in, as git discovers it, or null. */
-export function findGitDir(dir: string): string | null {
+export function findGitDir(dir: string, read: ReadText = readSmallFile): string | null {
   let p = dir;
   for (let k = 0; k < MAX_WALK_UP; k++) {
     const dotGit = path.join(p, '.git');
@@ -261,7 +122,7 @@ export function findGitDir(dir: string): string | null {
       st = null;
     }
     if (st?.isDirectory()) return dotGit;
-    if (st?.isFile()) return gitFileTarget(dotGit);
+    if (st?.isFile()) return gitFileTarget(dotGit, read);
     // A bare repository: the directory itself.
     if (
       isDir(path.join(p, 'objects')) &&
@@ -277,8 +138,8 @@ export function findGitDir(dir: string): string | null {
 }
 
 /** The shared directory of a linked worktree (`commondir`), else the git dir itself. */
-function commonDir(gitDir: string): string {
-  const text = readSmallFile(path.join(gitDir, 'commondir'), 4096);
+function commonDir(gitDir: string, read: ReadText): string {
+  const text = read(path.join(gitDir, 'commondir'), 4096);
   const rel = text?.trim();
   return rel ? path.resolve(gitDir, rel) : gitDir;
 }
@@ -293,7 +154,12 @@ const isIncludePath = (e: ConfigEntry): boolean =>
  * `GIT_CONFIG_GLOBAL=...`) are both read: which one git uses depends on the
  * call, and reading both cannot miss either.
  */
-function readConfigEntries(gitDir: string | null, dir: string, q: GitRemoteQuery): ConfigEntry[] {
+function readConfigEntries(
+  gitDir: string | null,
+  dir: string,
+  q: GitRemoteQuery,
+  memo: ReadMemo
+): ConfigEntry[] {
   const entries: ConfigEntry[] = [];
   const seen = new Set<string>();
   let files = 0;
@@ -304,10 +170,10 @@ function readConfigEntries(gitDir: string | null, dir: string, q: GitRemoteQuery
   const readFile = (file: string, depth: number): void => {
     if (files >= MAX_CONFIG_FILES || depth > MAX_INCLUDE_DEPTH || seen.has(file)) return;
     seen.add(file);
-    const text = readSmallFile(file, MAX_CONFIG_BYTES);
-    if (text === null) return;
+    const parsed = memo.parsed(file);
+    if (parsed === null) return;
     files++;
-    for (const e of parseGitConfig(text)) {
+    for (const e of parsed) {
       entries.push(e);
       // `include.path` and `includeIf.<condition>.path`: the condition is not
       // evaluated, so a conditional include is read as if it applied.
@@ -328,7 +194,7 @@ function readConfigEntries(gitDir: string | null, dir: string, q: GitRemoteQuery
   }
   if (env.GIT_CONFIG_GLOBAL) readFile(resolveFrom(dir, env.GIT_CONFIG_GLOBAL), 0);
   if (gitDir) {
-    const common = commonDir(gitDir);
+    const common = commonDir(gitDir, memo.text);
     readFile(path.join(common, 'config'), 0);
     readFile(path.join(gitDir, 'config.worktree'), 0);
   }
@@ -357,9 +223,9 @@ function entryFromPair(key: string, value: string): ConfigEntry | null {
 }
 
 /** The current branch, from HEAD (`ref: refs/heads/<b>`), or null when detached. */
-function currentBranch(gitDir: string | null): string | null {
+function currentBranch(gitDir: string | null, read: ReadText): string | null {
   if (!gitDir) return null;
-  const head = readSmallFile(path.join(gitDir, 'HEAD'), 4096);
+  const head = read(path.join(gitDir, 'HEAD'), 4096);
   const m = head ? /^ref:\s*refs\/heads\/(.+?)\s*$/m.exec(head) : null;
   return m ? m[1] : null;
 }
@@ -371,6 +237,20 @@ function currentBranch(gitDir: string | null): string | null {
  * judges the URLs written in the command alone.
  */
 export function gitRemoteUrls(q: GitRemoteQuery, cwd: string): string[] | null {
+  return answerQuery(q, cwd, newReadMemo());
+}
+
+/**
+ * A reader for one evaluation: gitRemoteUrls with every file read and parsed
+ * once, however many git calls the command makes. Make a new one per
+ * evaluation; never keep one (see ReadMemo).
+ */
+export function createGitRemoteReader(): (q: GitRemoteQuery, cwd: string) => string[] | null {
+  const memo = newReadMemo();
+  return (q, cwd) => answerQuery(q, cwd, memo);
+}
+
+function answerQuery(q: GitRemoteQuery, cwd: string, memo: ReadMemo): string[] | null {
   if (forecastRun()) return null;
   if (!path.isAbsolute(cwd)) return null;
   // No catch here: every read below already answers null on failure, and a
@@ -379,8 +259,14 @@ export function gitRemoteUrls(q: GitRemoteQuery, cwd: string): string[] | null {
   const dir = callDirectory(cwd, q.dirs);
   // Looked up for a URL operand too: a repository's own
   // `url.<base>.insteadOf` rewrites `git push <url>` run inside it.
-  const gitDir = q.gitDir ? path.resolve(dir, expandHome(q.gitDir)) : findGitDir(dir);
-  const entries = readConfigEntries(gitDir, dir, q);
+  // No repository when the engine could not tell which one the call runs in:
+  // only the files every repository reads (and the call's own pairs) count.
+  const gitDir = q.noRepository
+    ? null
+    : q.gitDir
+      ? path.resolve(dir, expandHome(q.gitDir))
+      : findGitDir(dir, memo.text);
+  const entries = readConfigEntries(gitDir, dir, q, memo);
 
   const same = (a: string | null, b: string): boolean =>
     a !== null && a.toLowerCase() === b.toLowerCase();
@@ -443,7 +329,7 @@ export function gitRemoteUrls(q: GitRemoteQuery, cwd: string): string[] | null {
   for (const name of q.names) addRemote(name);
   if (q.all) for (const name of remoteNames()) addRemote(name);
   if (q.upstream) {
-    const branch = currentBranch(gitDir);
+    const branch = currentBranch(gitDir, memo.text);
     const chosen =
       (branch !== null && q.push ? lastOf('branch', branch, 'pushremote') : undefined) ??
       (q.push ? lastOf('remote', null, 'pushdefault') : undefined) ??

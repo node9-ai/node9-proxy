@@ -22,7 +22,7 @@ import os from 'os';
 import { readSmallFile } from '../utils/read-small-file';
 import { forecastRun } from '../auth/forecast-context';
 import { worktreeState, branchState } from './worktree-state';
-import { gitRemoteUrls } from './git-remotes';
+import { createGitRemoteReader } from './git-remotes';
 import { scanArgumentSecrets, scanFilePath, detectArgsPii } from '../dlp';
 import {
   runStatelessGates,
@@ -125,7 +125,8 @@ export async function evaluatePolicy(
       isGitWorkTreeTop,
       worktreeState,
       branchState,
-      gitRemoteUrls,
+      // One reader per evaluation: each config file read once, never kept.
+      gitRemoteUrls: createGitRemoteReader(),
       daemonPid: daemonPidFromFile,
     }
   );

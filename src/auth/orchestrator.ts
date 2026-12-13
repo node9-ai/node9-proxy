@@ -44,11 +44,8 @@ import {
   redactText,
   boostsHandoffAfterExposure,
 } from '@node9/policy-engine';
-import {
-  extractShellDestinations,
-  extractToolDestinations,
-  evaluateEgress,
-} from '@node9/policy-engine';
+import { extractToolDestinations, evaluateCommandEgress } from '@node9/policy-engine';
+import { createGitRemoteReader } from '../policy/git-remotes';
 import { analysisBudgetSpent, endAnalysisBudget } from '@node9/policy-engine';
 import { appendHookDebug, appendLocalAudit, appendToLog, HOOK_DEBUG_LOG } from '../audit';
 import {
@@ -943,11 +940,23 @@ export async function _authorizeHeadlessCore(
         // A CONFIRMED-tainted file heading to an UNTRUSTED host is the highest-
         // confidence local exfil signal — upgrade from the soft taint review to
         // a hard block. Only when egress is enabled and the destination isn't on
-        // the allow list / private (evaluateEgress returns non-null).
+        // the allow list / private (evaluateCommandEgress returns non-null).
+        //
+        // The destinations are the policy's own (evaluateCommandEgress), git
+        // remotes included, so the two cannot disagree: an upload of a flagged
+        // file next to `git push <remote>` meets the git host too. A remote
+        // node9 cannot read names no untrusted host: it stays the soft review.
+        // (A git call alone does not enter this block: git is not of
+        // NET_BINARIES and names no uploaded file.)
+        const cwd = options?.cwd && path.isAbsolute(options.cwd) ? options.cwd : undefined;
         if (config.policy.egress?.enabled) {
-          const dests = extractShellDestinations(shellInput.command);
-          const eg = dests.length > 0 ? evaluateEgress(dests, config.policy.egress) : null;
-          if (eg) {
+          const reader = createGitRemoteReader();
+          const eg = evaluateCommandEgress(
+            shellInput.command,
+            config.policy.egress,
+            cwd ? (q) => reader(q, cwd) : undefined
+          );
+          if (eg && !eg.unreadable) {
             if (!isManual)
               appendLocalAudit(
                 toolName,

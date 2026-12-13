@@ -45,6 +45,9 @@ export interface EgressVerdict {
   host: string;
   binary: string;
   reason: string;
+  /** The call reaches a destination node9 cannot read (evaluateCommandEgress):
+   *  `host` names no host. Only ever a review. */
+  unreadable?: true;
 }
 
 // Curated default allowlist of common dev / package / API hosts so turning
