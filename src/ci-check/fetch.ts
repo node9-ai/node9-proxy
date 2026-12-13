@@ -24,6 +24,7 @@ import {
 } from './plugin-hooks';
 import {
   isInstructionFile,
+  isSkillManifest,
   isSkillSupportFile,
   skillDirsOf,
   appSkillDirsOf,
@@ -123,14 +124,18 @@ export function selectSurface(paths: string[]): string[] {
   // displaces a file that is always graded.
   const pluginRoots = pluginRootsOf(paths);
   const isPluginFile = (p: string) => isPluginHooksFile(p, pluginRoots) || isPluginManifest(p);
+  // A skill's dependency list yields listed items only (a known malicious name aside): last too.
   const rank = (p: string) =>
-    isAppDoc(p, skillDirs, appDirs) || isPluginFile(p) ? 2 : Number(isLate(p));
+    isAppDoc(p, skillDirs, appDirs) || isPluginFile(p) || isSkillManifest(p, skillDirs)
+      ? 2
+      : Number(isLate(p));
   return paths
     .filter(
       (p) =>
         isInstructionFile(p, skillDirs, appDirs) ||
         CONFIG_FILE_RE.test(p) ||
         isPluginFile(p) ||
+        isSkillManifest(p, skillDirs) ||
         isHookScript(p) ||
         isSkillScript(p, skillDirs) ||
         isStartupScript(p) ||

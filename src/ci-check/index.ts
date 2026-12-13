@@ -56,6 +56,7 @@ import {
 import { tierOf, isAlert } from './tier';
 import { testPathKind } from './harmless';
 import { compiledCodeInSkills } from './skill-binaries';
+import { manifestSetOf } from './deps';
 import { analyzeScript } from './scripts';
 import { SUPPRESSIONS_FILE, parseSuppressions, applySuppressions } from './suppress';
 import { assignOrdinals } from './diff';
@@ -64,6 +65,7 @@ import {
   declaredNpmNames,
   mcpPackageRefs,
   pluginMcpPackageRefs,
+  skillManifestPackageRefs,
   textPackageRefs,
   triggerPackageRefs,
   type PackageRef,
@@ -74,7 +76,7 @@ import { createHash } from 'node:crypto';
 import { SEVERITY_RANK } from './types';
 
 // The routes whose findings are about file CONTENT: graded per tier, skipped in fixture trees.
-const CONTENT_ROUTES = new Set(['instruction', 'hook-script', 'skill-script']);
+const CONTENT_ROUTES = new Set(['instruction', 'hook-script', 'skill-script', 'skill-manifest']);
 // fw#481 S2: config an agent loads from the folder it is opened in. Under a test, fixture or
 // example tree it is a test input or a sample, not the repository's own settings.
 const CONFIG_ROUTES = new Set([
@@ -490,6 +492,12 @@ export function scanTree(tree: RepoTree): ScanResult {
               triggerPackageRefs('claude-hook', file.path, c.command, undefined, alertsOnly, false)
             );
           addRefs(pluginMcpPackageRefs(file.path, content, alertsOnly));
+          break;
+        }
+        case 'skill-manifest': {
+          // R7: read for the packages it names; the file itself yields no finding.
+          const set = manifestSetOf(new Map([[file.path, content]]));
+          addRefs(skillManifestPackageRefs(set.deps, set.ownNames, alertsOnly));
           break;
         }
         case 'skill-script':

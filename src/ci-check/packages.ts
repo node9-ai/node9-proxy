@@ -13,8 +13,10 @@
 import { extractPackageInstalls, type PackageEcosystem } from '@node9/policy-engine';
 import { parse as parseToml } from 'smol-toml';
 import { lineAtIndex } from './lines';
+import type { DeclaredDep } from './deps';
 
-export type PackageSurface = 'mcp' | 'hook' | 'task' | 'hook-script' | 'skill-script' | 'doc';
+export type PackageSurface =
+  'mcp' | 'hook' | 'task' | 'hook-script' | 'skill-script' | 'skill-manifest' | 'doc';
 
 export interface PackageRef {
   ecosystem: PackageEcosystem;
@@ -248,6 +250,34 @@ export function textPackageRefs(
         ...(alertsOnly ? { alertsOnly } : {}),
       })
     );
+  }
+  return out;
+}
+
+/** node9Firewall#481 R7: the registry packages a dependency list inside a skill names. Not
+ *  auto-run: the list is installed when someone sets the skill up, so a name is listed like one
+ *  a skill's doc names, and counts only when known to be malicious. A package the same file
+ *  publishes itself (a workspace sibling) is not a registry dependency. */
+export function skillManifestPackageRefs(
+  deps: readonly DeclaredDep[],
+  ownNames: ReadonlySet<string>,
+  alertsOnly = false
+): PackageRef[] {
+  const out: PackageRef[] = [];
+  for (const d of deps) {
+    if (!IN_SCOPE.has(d.ecosystem) || ownNames.has(d.name)) continue;
+    out.push({
+      ecosystem: d.ecosystem,
+      name: d.name,
+      ...(d.version ? { version: d.version } : {}),
+      manager: d.ecosystem === 'npm' ? 'npm' : 'pip',
+      surface: 'skill-manifest',
+      autoRun: false,
+      file: d.file,
+      ...(d.line ? { line: d.line } : {}),
+      command: d.spec,
+      ...(alertsOnly ? { alertsOnly } : {}),
+    });
   }
   return out;
 }
