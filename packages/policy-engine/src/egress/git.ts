@@ -301,7 +301,19 @@ function callTargets(inv: GitInvocation): CallTargets {
     const o = parseOptions(inv.args, 'ft', CONFIG_VALUE_FLAGS);
     const pos = o.positional[0] === 'set' ? o.positional.slice(1) : o.positional;
     const [key, value] = pos;
-    if (pos.length >= 2) {
+    // Reading, unsetting or listing teaches git nothing: the second word of
+    // `--get-regexp <name> <pattern>` or `--unset <key> <pattern>` is a
+    // pattern, not a value (`git config get|unset|list` likewise).
+    const readOnly =
+      [...o.flags].some((f) =>
+        /^--(get|get-all|get-regexp|get-urlmatch|unset|unset-all|list|remove-section|rename-section)$/.test(
+          f
+        )
+      ) ||
+      ['get', 'unset', 'list', 'remove-section', 'rename-section'].includes(
+        String(o.positional[0])
+      );
+    if (pos.length >= 2 && !readOnly) {
       // A key or URL known only when the command runs teaches git a remote
       // node9 cannot read: a later call by name in the same command is unknown.
       if (key === null) return { taught, query: null, taughtUnknown: true };
@@ -469,6 +481,16 @@ function taughtByText(text: string): { urls: string[]; includes: boolean } {
   return { urls, includes };
 }
 
+/** True when config text holds a `key = value` line before its first section header. */
+function keysBeforeHeader(text: string): boolean {
+  for (const line of text.split('\n')) {
+    const t = line.trim();
+    if (!t || t.startsWith('#') || t.startsWith(';')) continue;
+    return !t.startsWith('[');
+  }
+  return false;
+}
+
 /**
  * Configuration this command writes with something other than git
  * (fix 1 of the git egress review): `printf '[remote "b"]\n\turl = <U>' >>
@@ -507,6 +529,11 @@ function configWrites(
       if (!named && !readsRemote) continue;
       const t = taughtByText(a.literal as string);
       taught.push(...t.urls);
+      // Keys appended before any section header belong to the section the
+      // file already ends with (`\tpushurl = <U>` after `[remote "origin"]`),
+      // which only the disk knows: a remote node9 cannot read.
+      if (named && a.append && readsRemote && keysBeforeHeader(a.literal as string))
+        unknown.push(`${a.path} appended to under a section node9 cannot see`);
       // An include written into a config file points git at a file whose
       // remotes the host never reads for this call.
       if (named && t.includes && readsRemote) unknown.push(`an include written into ${a.path}`);
@@ -541,11 +568,13 @@ export function gitEgress(command: string, resolve?: GitRemoteResolver): GitEgre
     return { destinations, unknown }; // the walk failed: fail open, as extractShellDestinations does
   }
   const calls = invocations.map(callTargets);
-  // A call that reads a remote from configuration (a name, every remote, the
-  // branch's remote): what the same command wrote into a config file
-  // decides where it goes.
+  // A call whose destination configuration decides (a name, every remote,
+  // the branch's remote, or a URL operand that `url.<base>.insteadOf` may
+  // rewrite): what the same command wrote into a config file decides where
+  // it goes.
   const readsRemote = calls.some(
-    ({ query }) => !!query && (query.names.length > 0 || query.all || query.upstream)
+    ({ query }) =>
+      !!query && (query.names.length > 0 || query.all || query.upstream || query.urls.length > 0)
   );
   if (resolve && readsRemote && calls.some((c) => c.taughtUnknown))
     unknown.push('a remote taught to git with a URL node9 cannot read');

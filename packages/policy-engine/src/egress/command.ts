@@ -33,11 +33,13 @@ export function commandEgress(command: string, resolve?: GitRemoteResolver): Com
 }
 
 /**
- * The egress verdict for a shell command. A destination's block wins (a
- * deny entry, an unknown host under `block`); then a destination node9
- * cannot read is a review, in `review` and `block` mode alike: it names no
- * host to block, and measured on real history it is a handful of commands
- * (git egress review, fixes 1 and 2); then a destination's review.
+ * The egress verdict for a shell command. A destination's verdict comes
+ * first (a deny entry, an unknown host under `block`, an unknown host under
+ * `review`): it names a host, which the taint x egress check needs to turn a
+ * flagged upload into a block. Only when no destination speaks, a
+ * destination node9 cannot read is a review, in `review` and `block` mode
+ * alike: it names no host to block, and measured on real history it is a
+ * handful of commands (git egress review, fixes 1 and 2).
  */
 export function evaluateCommandEgress(
   command: string,
@@ -47,7 +49,7 @@ export function evaluateCommandEgress(
   if (!policy.enabled) return null;
   const { destinations, unknown } = commandEgress(command, resolve);
   const eg = destinations.length > 0 ? evaluateEgress(destinations, policy) : null;
-  if (eg?.verdict === 'block') return eg;
+  if (eg) return eg;
   if (unknown.length > 0 && policy.mode !== 'off') {
     return {
       verdict: 'review',
@@ -57,5 +59,5 @@ export function evaluateCommandEgress(
       unreadable: true,
     };
   }
-  return eg;
+  return null;
 }
