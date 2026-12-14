@@ -30,6 +30,7 @@ import { mcpLaunchHealth, readMcpNodeFailures, launcherState } from '../../mcp-l
 import { isShimTargetStale, pinsNode, readShimTargets, shimPath } from '../../node9-shim';
 import { codexSessionsDir } from '../../cost-codex';
 import { describeHookErrorPolicy, readHookErrorPolicy, recentHookErrors } from '../../hook-error';
+import { installCommand } from '../../install-method';
 
 /**
  * Did the cloud REJECT this machine's key? A 401 in the sync-health record is
@@ -150,7 +151,7 @@ export function registerDoctorCommand(program: Command, version: string): void {
             `node9 is not on this shell's PATH. Agent hooks are not affected: they run ${hookShim}`
           );
         } else {
-          warn('node9 not found in $PATH — hooks may not find it', 'Run: npm install -g node9-ai');
+          warn('node9 not found in $PATH — hooks may not find it', `Run: ${installCommand()}`);
         }
       }
 

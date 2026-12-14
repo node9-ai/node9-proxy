@@ -83,8 +83,20 @@ npx node9-ai scan-repo owner/repo
 ### On your machine
 
 ```bash
-brew tap node9-ai/node9 && brew install node9   # macOS / Linux
-npm install -g node9-ai                         # any platform
+curl -fsSL https://node9.ai/install.sh | sh                # macOS / Linux
+```
+
+```powershell
+powershell -c "irm https://node9.ai/install.ps1 | iex"     # Windows (PowerShell or cmd)
+```
+
+The installer brings its own Node.js, puts `node9` on your PATH and starts setup. Running it again upgrades. Read it first: [install.sh](install/install.sh), [install.ps1](install/install.ps1).
+
+Or with a package manager (needs Node.js 22.12+):
+
+```bash
+npm install -g node9-ai
+brew tap node9-ai/node9 && brew install node9
 ```
 
 Then, in any project:
@@ -94,8 +106,6 @@ node9            # first run: choose dashboard connection or local protection
 node9 posture    # scores this machine 0-100: what a compromised agent could read, reach and run
 node9 login      # optional: adds this machine to a shared dashboard
 ```
-
-Requires Node.js 22+.
 
 Local protection needs no account and works offline.
 

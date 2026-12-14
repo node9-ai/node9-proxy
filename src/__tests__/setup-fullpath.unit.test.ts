@@ -114,6 +114,19 @@ describe('fullPathCommand', () => {
     expect(fullPathCommand('check', 'win32')).toBe('node9 check');
   });
 
+  it('uses the launcher on PATH for a one-line-installer install on Windows (fw#572)', () => {
+    // The installer's Node is private: `node` may not be on PATH at all, so
+    // the `node "<cli.js>"` form would fail every hook. The installer puts
+    // node9.cmd (and an sh script for Git Bash) on PATH instead.
+    restoreProcess = stubProcess(
+      'C:\\Users\\nadav\\.node9\\runtime\\node\\node.exe',
+      'C:\\Users\\nadav\\.node9\\runtime\\pkg\\node_modules\\@node9\\proxy\\dist\\cli.js'
+    );
+    expect(fullPathCommand('check', 'win32', 'C:\\Users\\nadav')).toBe('node9 check');
+    // Another user's home does not make it a script install.
+    expect(fullPathCommand('check', 'win32', 'C:\\Users\\other')).toMatch(/^node "/);
+  });
+
   it('never begins a Windows hook command with a quote (the cmd invariant)', () => {
     // One assertion standing for the whole class of regressions: whatever
     // shape this function grows on Windows, a leading quote reintroduces
