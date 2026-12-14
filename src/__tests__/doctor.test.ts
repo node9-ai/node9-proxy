@@ -10,6 +10,7 @@ import path from 'path';
 import os from 'os';
 import { renderOpencodeShim } from '../setup-opencode-shim';
 import { shimBody } from '../node9-shim';
+import { codexUsedSince } from '../cli/commands/doctor';
 
 const CLI = path.resolve(__dirname, '../../dist/cli.js');
 const NODE = process.execPath;
@@ -729,5 +730,29 @@ describe.skipIf(process.platform === 'win32')('node9 doctor — node9 not on PAT
     const home = fs.mkdtempSync(path.join(tmpBase, 'no-shim-'));
     const { output } = runDoctor(home, undefined, { PATH: '/usr/bin:/bin' });
     expect(output).toMatch(/node9 not found in \$PATH/);
+  });
+});
+
+describe('codexUsedSince', () => {
+  it('finds a rollout newer than the hooks, in sessions or the archive', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'n9-codex-'));
+    try {
+      const sessions = path.join(root, 'sessions');
+      const since = new Date(Date.now() - 60_000).toISOString();
+      expect(codexUsedSince(since, sessions)).toBe(false); // no directory at all
+      const old = path.join(sessions, '2026', '12', '01', 'rollout-old.jsonl');
+      fs.mkdirSync(path.dirname(old), { recursive: true });
+      fs.writeFileSync(old, '{}\n');
+      const past = new Date(Date.now() - 3_600_000);
+      fs.utimesSync(old, past, past);
+      expect(codexUsedSince(since, sessions)).toBe(false);
+      const archived = path.join(root, 'archived_sessions', 'rollout-new.jsonl');
+      fs.mkdirSync(path.dirname(archived), { recursive: true });
+      fs.writeFileSync(archived, '{}\n');
+      expect(codexUsedSince(since, sessions)).toBe(true);
+      expect(codexUsedSince(null, sessions)).toBe(true); // unknown: cautious
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   });
 });

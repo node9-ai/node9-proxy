@@ -10,6 +10,7 @@ import { writeCredentialsAndConfig } from '../credentials';
 import { setupDetectedAgents } from '../setup';
 import { runCloudSync, runPolicyPush } from '../daemon/sync';
 import { isTestingMode } from '../cli/daemon-starter';
+import { writeConfigFile } from '../config/write';
 
 vi.mock('../config/write', () => ({
   globalConfigPath: () => '/test/config.json',
@@ -109,12 +110,19 @@ describe('onboardMachine', () => {
 
 describe('coverageLines (fw#572)', () => {
   it('names the hooked agents and says chat is not shown', () => {
-    const lines = coverageLines(['claude', 'codex']);
+    const lines = coverageLines(['claude', 'gemini']);
     expect(lines[0]).toBe(
-      "Protected: Claude Code (terminal and the Claude app's Code tab), Codex."
+      "Protected: Claude Code (terminal and the Claude app's Code tab), Gemini CLI."
     );
     expect(lines[1]).toContain('not chat');
-    expect(lines.join('\n')).not.toContain('Claude app: Chat');
+    expect(lines.join('\n')).not.toContain('Claude app:');
+  });
+  it('does not call Codex protected before its hooks are trusted', () => {
+    const lines = coverageLines(['claude', 'codex']);
+    expect(lines[0]).toBe("Protected: Claude Code (terminal and the Claude app's Code tab).");
+    expect(lines).toContain(
+      'Codex: protected after you approve node9 once. Open Codex and choose "Trust all and continue".'
+    );
   });
   it('says what the Claude app is and is not covered for', () => {
     const lines = coverageLines(['claude', 'claudeDesktop']);
@@ -288,6 +296,14 @@ describe('dashboard login service prompt', () => {
     vi.mocked(autostartState).mockReturnValue('enabled');
     await onboardMachine('n9_live_x');
     expect(installDaemonService).not.toHaveBeenCalled();
+  });
+  it('keeps a successful login when writing config.json throws', async () => {
+    vi.mocked(writeConfigFile).mockImplementationOnce(() => {
+      throw new Error('config.json is not valid JSON');
+    });
+    const out = await onboardMachine('n9_live_x');
+    expect(out.ok).toBe(true);
+    expect(step(out, 'daemon')?.ok).toBe(false);
   });
   it('keeps a successful login when the service install fails', async () => {
     vi.mocked(installDaemonService).mockReturnValue({

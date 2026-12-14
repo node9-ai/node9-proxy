@@ -28,7 +28,7 @@ import { undoLeftoverPaths } from '../../utils/undo-leftovers';
 import { locatorCommand } from '../../utils/platform-shell';
 import { mcpLaunchHealth, readMcpNodeFailures, launcherState } from '../../mcp-launch-health';
 import { isShimTargetStale, pinsNode, readShimTargets, shimPath } from '../../node9-shim';
-import { listCodexSessionFiles } from '../../cost-codex';
+import { codexSessionsDir } from '../../cost-codex';
 import { describeHookErrorPolicy, readHookErrorPolicy, recentHookErrors } from '../../hook-error';
 
 /**
@@ -59,18 +59,35 @@ function readJsonFile(filePath: string): Record<string, unknown> | null {
  */
 export function codexUsedSince(
   since: string | null,
-  files: () => string[] = () => listCodexSessionFiles()
+  sessionsDir: string = codexSessionsDir()
 ): boolean {
   if (!since) return true; // unknown: keep the cautious warning
   const t = Date.parse(since);
   if (Number.isNaN(t)) return true;
-  return files().some((f) => {
+  // mtimes only, and stop at the first newer rollout: a heavy Codex user has
+  // thousands of them. The archive is a sibling of sessions/.
+  const newer = (dir: string): boolean => {
+    let entries: fs.Dirent[];
     try {
-      return fs.statSync(f).mtimeMs > t;
+      entries = fs.readdirSync(dir, { withFileTypes: true });
     } catch {
       return false;
     }
-  });
+    for (const e of entries) {
+      const p = path.join(dir, e.name);
+      if (e.isDirectory()) {
+        if (newer(p)) return true;
+      } else if (e.isFile() && e.name.endsWith('.jsonl')) {
+        try {
+          if (fs.statSync(p).mtimeMs > t) return true;
+        } catch {
+          /* vanished */
+        }
+      }
+    }
+    return false;
+  };
+  return newer(sessionsDir) || newer(path.join(path.dirname(sessionsDir), 'archived_sessions'));
 }
 
 export function registerDoctorCommand(program: Command, version: string): void {
@@ -462,6 +479,9 @@ export function registerDoctorCommand(program: Command, version: string): void {
         fs.existsSync(path.join(homeDir, '.node9', 'credentials.json')) &&
         !!getConfig().settings.approvers?.cloud;
       section(cloudOn ? 'Daemon' : 'Daemon (optional)');
+      // Probed once: the enabled check spawns systemctl or launchctl.
+      const serviceInstalled = isDaemonServiceInstalled();
+      const serviceEnabled = serviceInstalled && isDaemonServiceEnabled();
       if (isDaemonRunning()) {
         pass(
           `Daemon running on ${DAEMON_HOST}:${DAEMON_PORT} — terminal & native approvals enabled`
@@ -498,7 +518,7 @@ export function registerDoctorCommand(program: Command, version: string): void {
         // enforces cached policy, so doctor's exit code must not flip).
         // Installed or not decides what happens at the next login (fw#572).
         // A missing service gets its own warning below (autostartAdvice).
-        if (cloudOn && isDaemonServiceInstalled() && isDaemonServiceEnabled()) {
+        if (cloudOn && serviceInstalled && serviceEnabled) {
           console.log(
             chalk.gray(
               '       The background service is installed: the daemon starts at login, and has stopped since.'
@@ -534,8 +554,8 @@ export function registerDoctorCommand(program: Command, version: string): void {
       // policy for 6 days. warn (not fail) so a still-enforcing machine's doctor
       // exit code doesn't flip red; Commit 1's `Policy sync STALE` is the "now" signal.
       const autostart = autostartAdvice({
-        installed: isDaemonServiceInstalled(),
-        enabled: isDaemonServiceEnabled(),
+        installed: serviceInstalled,
+        enabled: serviceEnabled,
         cloudEnabled: !!getConfig().settings.approvers?.cloud,
       });
       if (autostart) warn(autostart.message, autostart.hint);

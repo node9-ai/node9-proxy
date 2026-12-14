@@ -220,16 +220,23 @@ export async function onboardMachine(
       !isLoginServiceOptedOut() &&
       autostartState() === 'absent'
     ) {
-      const installed = installDaemonService();
-      if (installed.ok)
-        writeConfigFile(globalConfigPath(), (config) => {
-          config.settings ??= {};
-          config.settings.autoStartDaemon = true;
-        });
-      daemonOk = installed.ok;
-      detail = installed.ok
-        ? 'background service installed (starts at login; turn off: node9 daemon uninstall)'
-        : `${installed.reason} (retry: node9 daemon install)`;
+      try {
+        const installed = installDaemonService();
+        if (installed.ok)
+          writeConfigFile(globalConfigPath(), (config) => {
+            config.settings ??= {};
+            config.settings.autoStartDaemon = true;
+          });
+        daemonOk = installed.ok;
+        detail = installed.ok
+          ? 'background service installed (starts at login; turn off: node9 daemon uninstall)'
+          : `${installed.reason} (retry: node9 daemon install)`;
+      } catch {
+        // A config.json that cannot be written must not fail a login whose
+        // credentials are already saved: the service step reports it instead.
+        daemonOk = false;
+        detail = 'Background service setup failed; run node9 daemon install';
+      }
     }
     steps.push({ name: 'daemon', ok: daemonOk, detail });
   }
@@ -267,6 +274,9 @@ export function coverageLines(wired: string[]): string[] {
   const seesToolCalls = wired
     .map((id) => byId.get(id))
     .filter((s): s is NonNullable<typeof s> => !!s && (s.hookEvents.length > 0 || !!s.shimFile))
+    // Codex runs a hook only after the user trusts it, and this login just
+    // rewrote hooks.json, so it is not protected yet: its own line says so.
+    .filter((s) => s.id !== 'codex')
     .map((s) =>
       s.id === 'claude' ? "Claude Code (terminal and the Claude app's Code tab)" : s.label
     );
@@ -274,6 +284,11 @@ export function coverageLines(wired: string[]): string[] {
   if (seesToolCalls.length) {
     lines.push(`Protected: ${seesToolCalls.join(', ')}.`);
     lines.push('Mission Control shows their actions (commands, file reads and edits), not chat.');
+  }
+  if (wired.includes('codex')) {
+    lines.push(
+      'Codex: protected after you approve node9 once. Open Codex and choose "Trust all and continue".'
+    );
   }
   if (wired.includes('claudeDesktop')) {
     lines.push(

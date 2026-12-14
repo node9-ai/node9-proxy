@@ -195,3 +195,10 @@ describe('isDashboardMachine (fw#572: no idle exit)', () => {
     expect(isDashboardMachine({ NODE9_API_KEY: 'k' }, {})).toBe(false);
   });
 });
+
+describe('installDaemonServiceForNextLogin on macOS (fw#572 review)', () => {
+  it('is unsupported, not a failure to retry', () => {
+    setPlatform('darwin');
+    expect(installDaemonServiceForNextLogin()).toMatchObject({ ok: false, unsupported: true });
+  });
+});

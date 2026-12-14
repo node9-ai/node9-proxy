@@ -372,7 +372,7 @@ function isWindowsStartupInstalled(): boolean {
 
 export type ServiceInstallResult =
   | { ok: true; platform: 'launchd' | 'systemd' | 'startup-folder'; alreadyInstalled: boolean }
-  | { ok: false; reason: string };
+  | { ok: false; reason: string; unsupported?: boolean };
 
 /**
  * Stop any manually-started daemon process so the service becomes the sole owner.
@@ -491,7 +491,10 @@ export function installDaemonServiceForNextLogin(): ServiceInstallResult {
         encoding: 'utf8',
         timeout: 2000,
       });
-      if (check.status !== 0) return { ok: false, reason: 'systemd not available' };
+      // No user systemd (WSL, containers): this machine can never have the
+      // unit, which is not a failure to retry (fw#572 review).
+      if (check.status !== 0)
+        return { ok: false, reason: 'systemd not available', unsupported: true };
       writeSystemdUnit(binary);
       const enable = spawnSync('systemctl', ['--user', 'enable', 'node9-daemon'], {
         encoding: 'utf8',
@@ -507,7 +510,7 @@ export function installDaemonServiceForNextLogin(): ServiceInstallResult {
       return { ok: true, platform: 'startup-folder', alreadyInstalled: false };
     }
     // macOS: see autostartRepairDecision. Login installs and loads the agent.
-    return { ok: false, reason: `not supported on ${process.platform}` };
+    return { ok: false, reason: `not supported on ${process.platform}`, unsupported: true };
   } catch (err) {
     return { ok: false, reason: err instanceof Error ? err.message : String(err) };
   }
@@ -703,7 +706,10 @@ export function ensureAutostartHealthy(
     installMissing: opts.installMissing,
   });
   if (decision === 'repair') return enableDaemonServiceQuiet() ? 'repaired' : 'failed';
-  if (decision === 'install') return installDaemonServiceForNextLogin().ok ? 'installed' : 'failed';
+  if (decision === 'install') {
+    const r = installDaemonServiceForNextLogin();
+    return r.ok ? 'installed' : r.unsupported ? 'unsupported' : 'failed';
+  }
   return decision === 'ok' ? 'ok' : decision === 'unsupported' ? 'unsupported' : 'skipped';
 }
 

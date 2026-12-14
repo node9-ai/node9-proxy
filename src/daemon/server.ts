@@ -8,6 +8,7 @@ import {
   scheduleAutostartSelfHeal,
   shouldInstallMissingAutostart,
 } from './service';
+import { onIdleTimeout, spawnDaemonRefresh } from './idle';
 import { startAppDetection } from '../apps/daemon';
 import { startAddonsIndexRefresh } from './addons-index';
 import http from 'http';
@@ -408,27 +409,19 @@ export function startDaemon(): void {
     if (watchMode) return; // Watch mode — never idle-timeout
     if (idleTimer) clearTimeout(idleTimer);
     idleTimer = setTimeout(() => {
-      // fw#572: a dashboard machine's daemon is its heartbeat, policy sync and
-      // audit shipper. Exiting after 12 quiet hours left two Windows machines
-      // offline with a stale policy: their logon Startup entry does not bring
-      // a daemon back until the next logon. Read at fire time, so a login or
-      // logout while the daemon runs is honoured.
-      let dashboard = false;
-      try {
-        dashboard = isDashboardMachine(process.env, getCredentials());
-      } catch {
-        /* unreadable credentials: keep the old idle exit */
-      }
-      if (dashboard) {
-        resetIdleTimer();
-        return;
-      }
-      if (autoStarted) {
-        try {
-          fs.unlinkSync(DAEMON_PID_FILE);
-        } catch {}
-      }
-      process.exit(0);
+      onIdleTimeout({
+        dashboard: () => isDashboardMachine(process.env, getCredentials()),
+        refresh: () => spawnDaemonRefresh(),
+        keepRunning: resetIdleTimer,
+        exit: () => {
+          if (autoStarted) {
+            try {
+              fs.unlinkSync(DAEMON_PID_FILE);
+            } catch {}
+          }
+          process.exit(0);
+        },
+      });
     }, IDLE_TIMEOUT_MS);
     idleTimer.unref(); // Don't hold the process open just for the timer
   }
