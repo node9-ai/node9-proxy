@@ -119,6 +119,59 @@ describe('renderOnboardOutcome', () => {
   });
 });
 
+// fw#550 step B: the dashboard says how many of the person's own rules it
+// does not have; login prints the one line that matches their role.
+describe('renderOnboardOutcome: own rules not in the workspace', () => {
+  const answer = (canImport: boolean, pending = 3) => ({
+    pending,
+    canImport,
+    reviewUrl: 'https://app.example.test/platform/import-rules?machine=k1&workspace=w1',
+  });
+  const member = { connected: true, kept: false, ownRules: 3 };
+
+  it('an admin gets the link to the page that adds them', async () => {
+    vi.mocked(runPolicyPush).mockResolvedValue({ ok: true, localRules: answer(true) });
+    vi.mocked(getConfig).mockReturnValue({
+      settings: { autoStartDaemon: true },
+      localPolicy: { connected: true, kept: true, ownRules: 3 },
+    } as never);
+    const out = await onboardMachine('n9_live_x');
+    const text = renderOnboardOutcome(out);
+    expect(text).toContain(
+      '3 local rules are not in the dashboard. Review and add them: https://app.example.test/platform/import-rules?machine=k1&workspace=w1'
+    );
+    // The sole member's own line stays: their rules still apply.
+    expect(text).toContain('Your local policy stays on');
+  });
+
+  it('a member is told only an admin can add them, in place of the inert line', async () => {
+    vi.mocked(runPolicyPush).mockResolvedValue({ ok: true, localRules: answer(false, 1) });
+    vi.mocked(getConfig).mockReturnValue({
+      settings: { autoStartDaemon: true },
+      localPolicy: member,
+    } as never);
+    const text = renderOnboardOutcome(await onboardMachine('n9_live_x'));
+    expect(text).toContain(
+      'Your 1 local rule does not apply in this workspace. Only a workspace admin can add it, from Machines in the dashboard.'
+    );
+    expect(text).not.toContain('They come back after node9 logout');
+    expect(text).not.toContain('https://');
+  });
+
+  it('nothing pending, or an older dashboard: the lines as before', async () => {
+    vi.mocked(getConfig).mockReturnValue({
+      settings: { autoStartDaemon: true },
+      localPolicy: member,
+    } as never);
+    for (const push of [{ ok: true, localRules: answer(true, 0) }, { ok: true }] as const) {
+      vi.mocked(runPolicyPush).mockResolvedValue(push);
+      const text = renderOnboardOutcome(await onboardMachine('n9_live_x'));
+      expect(text).toContain('They come back after node9 logout');
+      expect(text).not.toContain('not in the dashboard');
+    }
+  });
+});
+
 describe('dashboard login service prompt', () => {
   const input = Object.getOwnPropertyDescriptor(process.stdin, 'isTTY');
   const output = Object.getOwnPropertyDescriptor(process.stdout, 'isTTY');

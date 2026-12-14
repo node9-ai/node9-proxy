@@ -10,6 +10,9 @@ import {
   readPolicyCacheRaw,
 } from '../../daemon/sync';
 import { policyStateLine, readPolicyChange } from '../../daemon/policy-change';
+import { localRulesPendingLine } from '../../local-policy-notice';
+import { isInteractive } from '../interactive';
+import { openBrowser } from '../../utils/open-browser';
 
 /** "just now", "3 min ago", "2 h ago": how long since a recorded policy change. */
 function ago(at: string): string {
@@ -50,6 +53,15 @@ export function registerSyncCommand(program: Command): void {
       }
       console.log(chalk.green('✓ Policy mirrored to the dashboard'));
       console.log(chalk.gray('  See it under Security Policy → Machines'));
+      // fw#550 step B: the person's own rules the workspace does not have.
+      // The page opens only for an admin at a terminal; nothing changes in
+      // the workspace until they click there.
+      const answer = result.localRules;
+      const line = localRulesPendingLine(answer);
+      if (!answer || !line) return;
+      console.log(answer.canImport ? chalk.cyan(`  ${line}`) : chalk.yellow(`  ${line}`));
+      if (answer.canImport && isInteractive() && openBrowser(answer.reviewUrl))
+        console.log(chalk.gray('  Opened it in your browser.'));
     });
 
   policy

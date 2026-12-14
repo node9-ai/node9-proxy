@@ -9,7 +9,11 @@ import { isInteractive, isCI, mayChangeService, isPromptCancellation } from './c
 import { isDaemonRunning } from './auth/daemon';
 import { isTestingMode } from './cli/daemon-starter';
 import { getConfig, _resetConfigCache } from './config';
-import { localPolicyLoginLine } from './local-policy-notice';
+import {
+  localPolicyLoginLine,
+  localRulesPendingLine,
+  type PendingLocalRules,
+} from './local-policy-notice';
 
 // THE machine-onboarding routine (login-v2 design §2.1 step 8). Every way a
 // machine gets connected to the cloud ends here: `node9 connect` (token),
@@ -38,6 +42,8 @@ export interface OnboardOutcome {
   /** Warnings the agent wiring printed (setup ran quietly), shown after the
    *  scorecard. Absent from callers that built an outcome themselves. */
   warnings?: string[];
+  /** fw#550 step B: the dashboard's answer about the person's own rules. */
+  localRules?: PendingLocalRules;
 }
 
 /**
@@ -108,6 +114,7 @@ export async function onboardMachine(
   const wired: string[] = [];
   const warnings: string[] = [];
   const namedProfile = !!opts.profileName && opts.profileName !== 'default';
+  let localRules: PendingLocalRules | undefined;
 
   // 1. Credentials + config (single approvers seed, cloud on — credentials.ts).
   try {
@@ -174,6 +181,7 @@ export async function onboardMachine(
     // machines list is keyed off this snapshot row. Claiming "Connected"
     // blind — ignoring this exact failure — was the old connect bug.
     const push = await runPolicyPush();
+    if (push.ok && push.localRules) localRules = push.localRules;
     steps.push(
       push.ok
         ? { name: 'register', ok: true, detail: 'machine visible in the dashboard' }
@@ -230,7 +238,13 @@ export async function onboardMachine(
 
   const required: OnboardStep['name'][] = ['credentials', 'policy-sync', 'register'];
   const ok = steps.filter((s) => required.includes(s.name)).every((s) => s.ok);
-  return { ok, steps, wired, ...(warnings.length ? { warnings } : {}) };
+  return {
+    ok,
+    steps,
+    wired,
+    ...(warnings.length ? { warnings } : {}),
+    ...(localRules ? { localRules } : {}),
+  };
 }
 
 const STEP_LABELS: Record<OnboardStep['name'], string> = {
@@ -258,13 +272,19 @@ export function renderOnboardOutcome(
     try {
       _resetConfigCache();
       const lp = getConfig().localPolicy;
-      const line = localPolicyLoginLine(lp);
+      // fw#550 step B: rules the workspace does not have yet. A member's line
+      // replaces the "do not apply" line (one line to read, not two).
+      const pending = localRulesPendingLine(out.localRules);
+      const memberPending = !!pending && out.localRules?.canImport === false;
+      const line = memberPending ? null : localPolicyLoginLine(lp);
+      if (line || pending) lines.push('');
       if (line)
+        lines.push(lp?.kept ? chalk.green(`   ${line}`) : chalk.yellow.bold(`   ⚠ ${line}`));
+      if (pending)
         lines.push(
-          '',
-          lp?.kept ? chalk.green(`   ${line}`) : chalk.yellow.bold(`   ⚠ ${line}`),
-          ''
+          memberPending ? chalk.yellow.bold(`   ⚠ ${pending}`) : chalk.cyan(`   ${pending}`)
         );
+      if (line || pending) lines.push('');
     } catch {
       /* a status line must never fail a login */
     }

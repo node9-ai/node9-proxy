@@ -47,6 +47,30 @@ export function localPolicyLoginLine(lp: LocalPolicyState | undefined): string |
   return `Your ${rulesWord(n)} ${n === 1 ? 'does' : 'do'} not apply while this machine is in the workspace: the workspace policy governs it. ${n === 1 ? 'It comes' : 'They come'} back after node9 logout.`;
 }
 
+/** fw#550 step B: what the dashboard said about the person's own rules
+ *  (policy-snapshot/ship.ts LocalRulesAnswer; kept structural here so the
+ *  notice has no network import). */
+export interface PendingLocalRules {
+  pending: number;
+  canImport: boolean;
+  reviewUrl: string;
+}
+
+/**
+ * The line after a login or `node9 policy push` when some of the person's own
+ * rules are not in the workspace, or null. An admin gets the link to the page
+ * that adds them; a member is told only an admin can, since the page would
+ * refuse them. No em dash: it is product copy.
+ */
+export function localRulesPendingLine(a: PendingLocalRules | undefined): string | null {
+  if (!a || a.pending <= 0) return null;
+  const n = a.pending;
+  const them = n === 1 ? 'it' : 'them';
+  if (a.canImport)
+    return `${n === 1 ? '1 local rule is' : `${n} local rules are`} not in the dashboard. Review and add ${them}: ${a.reviewUrl}`;
+  return `Your ${rulesWord(n)} ${n === 1 ? 'does' : 'do'} not apply in this workspace. Only a workspace admin can add ${them}, from Machines in the dashboard.`;
+}
+
 /** For `node9 status` / `node9 doctor`: own rules that are not in force, or null. */
 export function localRulesInertLine(lp: LocalPolicyState | undefined): string | null {
   if (!lp?.connected || lp.kept || lp.ownRules <= 0) return null;

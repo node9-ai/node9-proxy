@@ -15,7 +15,7 @@ import { isVerdict, configurableValues, trustedEntryOf, type Verdict } from '@no
 import https from 'https';
 import os from 'os';
 import path from 'path';
-import { getConfig, getCredentials } from '../config/index.js';
+import { getConfig, getCredentials, readOwnLocalRules } from '../config/index.js';
 import { runBlast } from '../cli/commands/blast.js';
 import { runPosture } from '../posture/index.js';
 import { shipPosture } from '../posture/ship.js';
@@ -24,7 +24,11 @@ import { readMcpToolsConfig } from './mcp-tools.js';
 import { readTrustedRecipients } from '../auth/trusted-recipients.js';
 import { atomicWriteSync } from './state.js';
 import { resolveMcpStatus } from '../mcp-status.js';
-import { shipPolicySnapshot } from '../policy-snapshot/ship.js';
+import {
+  shipPolicySnapshot,
+  shipPolicySnapshotWithAnswer,
+  type LocalRulesAnswer,
+} from '../policy-snapshot/ship.js';
 import { readActiveShields, readShieldOverrides } from '../shields.js';
 import {
   summarizeBlast,
@@ -1313,6 +1317,8 @@ async function pushPolicySnapshot(creds: { apiKey: string; apiUrl: string }): Pr
     body.apps = snapshotApps(readAppsFile());
     // fw#376 item 6: skills, plugins and MCP servers, names and hashes only.
     body.addons = await collectAddonsAndIndex();
+    // fw#550 step B: the person's own rules, for an admin to import.
+    body.localRules = readOwnLocalRules();
     await shipPolicySnapshot(body, creds);
   } catch {
     // Silent — never break sync over a policy-mirror push.
@@ -1350,7 +1356,9 @@ async function collectAddonsAndIndex(): Promise<ReturnType<typeof collectAddons>
 }
 
 /** `node9 policy push` — mirror this machine's policy to the dashboard now. */
-export async function runPolicyPush(): Promise<{ ok: true } | { ok: false; reason: string }> {
+export async function runPolicyPush(): Promise<
+  { ok: true; localRules?: LocalRulesAnswer } | { ok: false; reason: string }
+> {
   const creds = readCredentials();
   if (!creds) {
     return {
@@ -1383,8 +1391,11 @@ export async function runPolicyPush(): Promise<{ ok: true } | { ok: false; reaso
     body.apps = snapshotApps(readAppsFile());
     // fw#376 item 6: skills, plugins and MCP servers, names and hashes only.
     body.addons = await collectAddonsAndIndex();
-    const sent = await shipPolicySnapshot(body, creds);
-    return sent ? { ok: true } : { ok: false, reason: 'Push failed (network or server error)' };
+    // fw#550 step B: the person's own rules, for an admin to import.
+    body.localRules = readOwnLocalRules();
+    const sent = await shipPolicySnapshotWithAnswer(body, creds);
+    if (!sent.ok) return { ok: false, reason: 'Push failed (network or server error)' };
+    return sent.localRules ? { ok: true, localRules: sent.localRules } : { ok: true };
   } catch (e) {
     return { ok: false, reason: e instanceof Error ? e.message : String(e) };
   }
