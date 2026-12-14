@@ -150,11 +150,12 @@ jobs:
             env -i HOME="$home" PATH=/usr/bin:/bin SHELL=/bin/bash \
               NODE9_INSTALL_PACKAGE="$tgz" sh install/install.sh </dev/null
           done
-          lines=$(cat "$home"/.bashrc "$home"/.bash_profile 2>/dev/null | grep -c 'added by the node9 installer')
+          # Only one of the two files exists (the step runs with pipefail).
+          lines=$( (cat "$home"/.bashrc "$home"/.bash_profile 2>/dev/null || true) | grep -c 'added by the node9 installer')
           test "$lines" = 1 || { echo "expected one PATH line, found $lines"; exit 1; }
           # A new terminal: Linux reads .bashrc (interactive), macOS .bash_profile (login).
           if [ "$RUNNER_OS" = macOS ]; then flags=-lc; else flags=-ic; fi
-          got=$(env -i HOME="$home" PATH=/usr/bin:/bin TERM=dumb bash $flags 'node9 --version' 2>/dev/null | tail -n 1)
+          got=$( (env -i HOME="$home" PATH=/usr/bin:/bin TERM=dumb bash $flags 'node9 --version' 2>/dev/null || true) | tail -n 1)
           want=$(node -p "require('./package.json').version")
           test "$got" = "$want" || { echo "node9 --version gave '$got', expected '$want'"; exit 1; }
 
