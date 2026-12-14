@@ -49,6 +49,11 @@ function Install-Node9 {
   function Invoke-Postinstall([string]$Node9Cmd) {
     if ($NoSetup) { return }
     & $Node9Cmd postinstall
+    if ($LASTEXITCODE -ne 0) {
+      # The install itself worked; only the setup step after it did not.
+      Write-Host 'node9 is installed, but its setup step did not finish (see the message above).'
+      Write-Host 'Check this machine with: node9 doctor'
+    }
   }
 
   # ── Platform ──────────────────────────────────────────────────────────────
@@ -86,7 +91,10 @@ function Install-Node9 {
         & $npm.Source install -g --no-fund --no-audit --loglevel=error node9-ai@latest | Out-Null
         if ($LASTEXITCODE -ne 0) { Write-Host 'npm could not upgrade node9. Run in cmd: npm install -g node9-ai'; return }
         # node9.cmd, not node9.ps1: the execution policy blocks the .ps1.
-        Invoke-Postinstall (Join-Path $existingDir 'node9.cmd')
+        $npmNode9 = Join-Path $existingDir 'node9.cmd'
+        $installed = (& $npmNode9 --version 2>$null)
+        Write-Host "node9 $installed is installed."
+        Invoke-Postinstall $npmNode9
         return
       }
       Write-Host "node9 is already installed at $($existing.Source), not by this installer."
