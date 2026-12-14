@@ -9,12 +9,18 @@ import fs from 'fs';
 import path from 'path';
 import os from 'os';
 import { renderOpencodeShim } from '../setup-opencode-shim';
+import { shimBody } from '../node9-shim';
+import { codexUsedSince } from '../cli/commands/doctor';
 
 const CLI = path.resolve(__dirname, '../../dist/cli.js');
 const NODE = process.execPath;
 
 /** Run `node9 doctor` with an isolated HOME. Returns stdout+stderr and exit code. */
-function runDoctor(homeDir: string, cwd?: string): { output: string; exitCode: number } {
+function runDoctor(
+  homeDir: string,
+  cwd?: string,
+  extraEnv: Record<string, string> = {}
+): { output: string; exitCode: number } {
   const result = spawnSync(NODE, [CLI, 'doctor'], {
     env: {
       ...process.env,
@@ -22,6 +28,8 @@ function runDoctor(homeDir: string, cwd?: string): { output: string; exitCode: n
       USERPROFILE: homeDir,
       NODE9_TESTING: '1',
       XDG_CONFIG_HOME: '', // OpenCode's config dir must come from the temp HOME
+      CODEX_HOME: '', // Codex sessions must come from the temp HOME
+      ...extraEnv,
     },
     cwd: cwd ?? homeDir,
     encoding: 'utf-8',
@@ -529,12 +537,26 @@ describe('node9 doctor — Codex trust', () => {
     expect(output).toMatch(/Trust all and continue/);
   });
 
-  it('warns when trust entries exist but nothing from Codex has arrived since the rewrite', () => {
+  it('warns when Codex ran since the rewrite but nothing from it reached node9', () => {
     const home = codexHome('codex-unverified', trusted);
+    // A Codex session newer than hooks.json: Codex ran, and its hooks did not.
+    const day = path.join(home, '.codex', 'sessions', '2026', '12', '14');
+    fs.mkdirSync(day, { recursive: true });
+    const rollout = path.join(day, 'rollout-test.jsonl');
+    fs.writeFileSync(rollout, '{"type":"session_meta","payload":{"id":"s1"}}\n');
+    const later = new Date(Date.now() + 60_000);
+    fs.utimesSync(rollout, later, later);
     const { output } = runDoctor(home);
     expect(output).toMatch(/Codex — hooks written .*; no Codex activity has reached node9 since/);
     expect(output).toMatch(/NOT trusted/);
     expect(output).not.toMatch(/Codex — PreToolUse hook active/);
+  });
+
+  it('does not warn when Codex has not run since the hooks were written (fw#572)', () => {
+    const home = codexHome('codex-unused', trusted);
+    const { output } = runDoctor(home);
+    expect(output).toMatch(/Codex: hooks ready; Codex has not been used since they were written/);
+    expect(output).not.toMatch(/NOT trusted/);
   });
 
   it('passes only when a Codex audit row is newer than hooks.json', () => {
@@ -688,4 +710,49 @@ describe.skipIf(process.platform === 'win32')('node9 doctor — MCP servers', ()
     const home = homeWith('mcp-none', { plain: { command: 'npx', args: ['plain-mcp'] } });
     expect(runDoctor(home).output).not.toContain('MCP servers');
   }, 20000);
+});
+
+// fw#572: run from the Claude app, doctor told the user node9 was missing and
+// to reinstall, while every hook ran through the shim's absolute paths.
+describe.skipIf(process.platform === 'win32')('node9 doctor — node9 not on PATH', () => {
+  it('is an info line, not a warning, when the hook shim is healthy', () => {
+    const home = fs.mkdtempSync(path.join(tmpBase, 'no-path-'));
+    const shim = path.join(home, '.node9', 'bin', 'hook');
+    fs.mkdirSync(path.dirname(shim), { recursive: true });
+    fs.writeFileSync(shim, shimBody('hook', NODE, CLI), { mode: 0o755 });
+    const { output } = runDoctor(home, undefined, { PATH: '/usr/bin:/bin' });
+    expect(output).toMatch(/node9 is not on this shell's PATH\. Agent hooks are not affected/);
+    expect(output).not.toMatch(/node9 not found in \$PATH/);
+    expect(output).not.toMatch(/not recognized|which: no node9/);
+  });
+
+  it('still warns when there is no hook shim', () => {
+    const home = fs.mkdtempSync(path.join(tmpBase, 'no-shim-'));
+    const { output } = runDoctor(home, undefined, { PATH: '/usr/bin:/bin' });
+    expect(output).toMatch(/node9 not found in \$PATH/);
+  });
+});
+
+describe('codexUsedSince', () => {
+  it('finds a rollout newer than the hooks, in sessions or the archive', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'n9-codex-'));
+    try {
+      const sessions = path.join(root, 'sessions');
+      const since = new Date(Date.now() - 60_000).toISOString();
+      expect(codexUsedSince(since, sessions)).toBe(false); // no directory at all
+      const old = path.join(sessions, '2026', '12', '01', 'rollout-old.jsonl');
+      fs.mkdirSync(path.dirname(old), { recursive: true });
+      fs.writeFileSync(old, '{}\n');
+      const past = new Date(Date.now() - 3_600_000);
+      fs.utimesSync(old, past, past);
+      expect(codexUsedSince(since, sessions)).toBe(false);
+      const archived = path.join(root, 'archived_sessions', 'rollout-new.jsonl');
+      fs.mkdirSync(path.dirname(archived), { recursive: true });
+      fs.writeFileSync(archived, '{}\n');
+      expect(codexUsedSince(since, sessions)).toBe(true);
+      expect(codexUsedSince(null, sessions)).toBe(true); // unknown: cautious
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
 });

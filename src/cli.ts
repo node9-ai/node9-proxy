@@ -29,6 +29,7 @@ import { getAgentWiring } from './agent-wiring';
 import { writeCredentialsAndConfig } from './credentials';
 import { stopDaemon } from './daemon/index';
 import chalk from 'chalk';
+import { isScriptInstall, removeDirWithRunningNode, removeScriptInstall } from './install-method';
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
@@ -346,6 +347,10 @@ program
   .option('--purge', 'Also delete ~/.node9/ directory (config, audit log, credentials)')
   .action(async (options: { purge?: boolean }) => {
     console.log(chalk.cyan('\n🛡️  Node9 Uninstall\n'));
+    const scriptInstall = isScriptInstall();
+    // True once the purge below has taken care of ~/.node9 (and with it the
+    // runtime of a script install).
+    let node9DirHandled = false;
 
     // 0. Cloud disconnect — FIRST, while the key still exists locally
     //    (--purge deletes credentials below; a machine that uninstalls without
@@ -517,7 +522,17 @@ program
           message: `Permanently delete ${node9Dir} (config, audit log, credentials${alsoSnapshots})?`,
           default: false,
         });
-        if (confirmed) {
+        if (confirmed && scriptInstall && process.platform === 'win32') {
+          // The node.exe running this command lives in ~/.node9/runtime and
+          // cannot be deleted while it runs: the whole folder goes after exit.
+          const r = removeDirWithRunningNode(node9Dir);
+          console.log(
+            r === 'scheduled'
+              ? chalk.green(`\n  ✅ ~/.node9/ will be deleted when this command exits`)
+              : chalk.red('\n  ⚠️  ~/.node9/ could not be deleted — remove it manually.')
+          );
+          node9DirHandled = true;
+        } else if (confirmed) {
           fs.rmSync(node9Dir, { recursive: true });
           // Verify deletion succeeded — force:true would swallow errors and
           // print a false success if a file was locked or permission-denied.
@@ -554,7 +569,15 @@ program
       console.error(chalk.red('\n  ⚠️  Some hooks could not be removed — see errors above.'));
       process.exit(1);
     }
-    console.log(chalk.green.bold('\n🛡️  Node9 removed. Run: npm uninstall -g node9-ai'));
+    if (scriptInstall) {
+      // Installed by the one-line installer: remove the program too.
+      for (const w of removeScriptInstall({ node9DirGone: node9DirHandled })) {
+        console.error(chalk.yellow(`  ⚠️  ${w}`));
+      }
+      console.log(chalk.green.bold('\n🛡️  Node9 removed.'));
+    } else {
+      console.log(chalk.green.bold('\n🛡️  Node9 removed. Run: npm uninstall -g node9-ai'));
+    }
     console.log(chalk.gray('   Restart any open AI agent sessions for changes to take effect.\n'));
   });
 
@@ -691,6 +714,13 @@ registerInitCommand(program);
 registerTelemetryCommand(program);
 registerHealCommand(program);
 registerConnectCommand(program);
+program
+  .command('postinstall', { hidden: true })
+  .description('Last step of the node9 installer: point hooks and service here, then set up')
+  .action(async () => {
+    const { postinstallAction } = await import('./cli/commands/postinstall.js');
+    await postinstallAction(version);
+  });
 registerLogoutCommand(program);
 
 // 4. AUDIT

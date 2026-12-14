@@ -13,7 +13,11 @@ import {
   installDaemonService,
   uninstallDaemonService,
 } from '../../daemon/index';
-import { ensureAutostartHealthy, restartDaemonService } from '../../daemon/service';
+import {
+  ensureAutostartHealthy,
+  restartDaemonService,
+  setLoginServiceOptOut,
+} from '../../daemon/service';
 import { getConfig } from '../../config';
 import { describeRefresh, runDaemonRefresh } from '../../daemon/refresh';
 const VALID_ACTIONS = 'start | stop | restart | refresh | status | install | uninstall';
@@ -39,6 +43,7 @@ export function registerDaemonCommand(program: Command): void {
             console.error(chalk.red(`✗ ${result.reason}`));
             process.exit(1);
           }
+          setLoginServiceOptOut(false);
           if (result.alreadyInstalled) {
             console.log(chalk.green(`✓ Daemon service reinstalled (${result.platform})`));
           } else {
@@ -55,8 +60,13 @@ export function registerDaemonCommand(program: Command): void {
             console.error(chalk.red(`✗ ${result.reason}`));
             process.exit(1);
           }
+          // Remembered, so the daemon does not install it again (fw#572).
+          setLoginServiceOptOut(true);
           console.log(chalk.green(`✓ Daemon service removed (${result.platform})`));
           console.log(chalk.gray('  The daemon will no longer start automatically on login.'));
+          console.log(
+            chalk.gray('  node9 will not reinstall it. To turn it back on: node9 daemon install')
+          );
           console.log(chalk.gray('  To stop the running daemon: node9 daemon stop'));
           process.exit(0);
         }

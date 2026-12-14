@@ -18,7 +18,9 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-        node: [22]
+        # 24: the one-line installer ships Node 24 (fw#572). 22 reaches end
+        # of life on 2027-04-30 and stays until then for npm installs.
+        node: [22, 24]
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -108,6 +110,78 @@ jobs:
         env:
           NODE9_TESTING: '1'
         run: npm test -- src/__tests__/hook-command-windows-shells.test.ts
+
+  installer:
+    # The one-line installer (install/install.sh, install/install.ps1, fw#572):
+    # run it for real on each OS, on a tarball of this commit, into a throwaway
+    # home, twice (the second run is an upgrade and must not add a second PATH
+    # entry), then run the node9 command it wrote.
+    name: Installer (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Build and pack this commit
+        shell: bash
+        run: |
+          npm ci
+          npm --workspace @node9/policy-engine run build
+          npm run build
+          npm pack --pack-destination "$RUNNER_TEMP"
+
+      - name: Install twice (macOS, Linux)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          home="$RUNNER_TEMP/home"
+          mkdir -p "$home"
+          tgz=$(ls "$RUNNER_TEMP"/node9-proxy-*.tgz)
+          # No Node on this PATH: the script must bring its own.
+          for run in 1 2; do
+            env -i HOME="$home" PATH=/usr/bin:/bin SHELL=/bin/bash \
+              NODE9_INSTALL_PACKAGE="$tgz" sh install/install.sh </dev/null
+          done
+          # Only one of the two files exists (the step runs with pipefail).
+          lines=$( (cat "$home"/.bashrc "$home"/.bash_profile 2>/dev/null || true) | grep -c 'added by the node9 installer')
+          test "$lines" = 1 || { echo "expected one PATH line, found $lines"; exit 1; }
+          # A new terminal: Linux reads .bashrc (interactive), macOS .bash_profile (login).
+          if [ "$RUNNER_OS" = macOS ]; then flags=-lc; else flags=-ic; fi
+          got=$( (env -i HOME="$home" PATH=/usr/bin:/bin TERM=dumb bash $flags 'node9 --version' 2>/dev/null || true) | tail -n 1)
+          want=$(node -p "require('./package.json').version")
+          test "$got" = "$want" || { echo "node9 --version gave '$got', expected '$want'"; exit 1; }
+
+      - name: Install twice (Windows PowerShell 5.1)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $userHome = Join-Path $env:RUNNER_TEMP 'home'
+          New-Item -ItemType Directory -Force $userHome | Out-Null
+          $env:USERPROFILE = $userHome
+          $env:NODE9_INSTALL_PACKAGE = (Get-ChildItem "$env:RUNNER_TEMP\node9-proxy-*.tgz").FullName
+          # A fresh Windows client runs with the Restricted policy, which
+          # refuses script modules (Expand-Archive, Get-FileHash in 5.1). The
+          # runner is more permissive: put this session where users are.
+          Set-ExecutionPolicy -Scope Process -ExecutionPolicy Restricted -Force
+          1..2 | ForEach-Object { Get-Content -Raw install\install.ps1 | Invoke-Expression }
+          $raw = (Get-Item 'HKCU:\Environment').GetValue('Path', '', 'DoNotExpandEnvironmentNames')
+          $entries = @($raw -split ';' | Where-Object { $_ -eq '%USERPROFILE%\.local\bin' })
+          if ($entries.Count -ne 1) { throw "expected one PATH entry, found $($entries.Count)" }
+          $want = node -p "require('./package.json').version"
+          $got = & "$userHome\.local\bin\node9.cmd" --version
+          if ($got -ne $want) { throw "node9.cmd --version gave '$got', expected '$want'" }
+          # Git Bash, where Claude Code runs hooks, runs the extensionless launcher.
+          $sh = (& 'C:\Program Files\Git\usr\bin\cygpath.exe' -u "$userHome\.local\bin\node9")
+          $got = & 'C:\Program Files\Git\bin\bash.exe' -c "`"$sh`" --version"
+          if ($got -ne $want) { throw "Git Bash node9 --version gave '$got', expected '$want'" }
 
   e2e:
     # The release used to be the FIRST place `test:e2e` ever ran: CI checked

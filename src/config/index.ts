@@ -951,6 +951,28 @@ function ruleIdentity(rule: unknown): string {
   return JSON.stringify(stable(rest));
 }
 
+/** fw#550 step B: most rules a snapshot reports (the dashboard's cap too). */
+export const OWN_LOCAL_RULES_MAX = 500;
+
+/**
+ * fw#550 step B: the rules the person wrote in ~/.node9/config.json, as
+ * written (a v2 file translated, the shipped rules node9 init copied in left
+ * out), whether they are in force on this machine or not. The policy
+ * snapshot reports them so an admin can bring them into the workspace.
+ * Project files are not read: they belong to a repository, not the person.
+ * Never throws; an unreadable file reports nothing.
+ */
+export function readOwnLocalRules(home: string = os.homedir()): unknown[] {
+  try {
+    const layer = tryLoadConfig(path.join(home, '.node9', 'config.json'));
+    const rules = (layer?.policy as { smartRules?: unknown } | undefined)?.smartRules;
+    if (!Array.isArray(rules)) return [];
+    return userRulesOf(rules).slice(0, OWN_LOCAL_RULES_MAX);
+  } catch {
+    return [];
+  }
+}
+
 /** fw#550: how many rules a config layer holds that the person wrote. */
 export function ownRuleCount(layer: Record<string, unknown> | null): number {
   const rules = (layer?.policy as { smartRules?: unknown } | undefined)?.smartRules;

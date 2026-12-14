@@ -27,8 +27,10 @@ import { readStartupCause } from '../../daemon/startup-log';
 import { undoLeftoverPaths } from '../../utils/undo-leftovers';
 import { locatorCommand } from '../../utils/platform-shell';
 import { mcpLaunchHealth, readMcpNodeFailures, launcherState } from '../../mcp-launch-health';
-import { pinsNode } from '../../node9-shim';
+import { isShimTargetStale, pinsNode, readShimTargets, shimPath } from '../../node9-shim';
+import { codexSessionsDir } from '../../cost-codex';
 import { describeHookErrorPolicy, readHookErrorPolicy, recentHookErrors } from '../../hook-error';
+import { installCommand } from '../../install-method';
 
 /**
  * Did the cloud REJECT this machine's key? A 401 in the sync-health record is
@@ -49,6 +51,44 @@ function readJsonFile(filePath: string): Record<string, unknown> | null {
   } catch {
     return null;
   }
+}
+
+/**
+ * Has Codex run since `since`? A Codex session (CLI, IDE extension or app)
+ * writes a rollout file under ~/.codex/sessions. No file newer than the hooks
+ * means Codex was not used since, as opposed to untrusted hooks it skipped.
+ */
+export function codexUsedSince(
+  since: string | null,
+  sessionsDir: string = codexSessionsDir()
+): boolean {
+  if (!since) return true; // unknown: keep the cautious warning
+  const t = Date.parse(since);
+  if (Number.isNaN(t)) return true;
+  // mtimes only, and stop at the first newer rollout: a heavy Codex user has
+  // thousands of them. The archive is a sibling of sessions/.
+  const newer = (dir: string): boolean => {
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return false;
+    }
+    for (const e of entries) {
+      const p = path.join(dir, e.name);
+      if (e.isDirectory()) {
+        if (newer(p)) return true;
+      } else if (e.isFile() && e.name.endsWith('.jsonl')) {
+        try {
+          if (fs.statSync(p).mtimeMs > t) return true;
+        } catch {
+          /* vanished */
+        }
+      }
+    }
+    return false;
+  };
+  return newer(sessionsDir) || newer(path.join(path.dirname(sessionsDir), 'archived_sessions'));
 }
 
 export function registerDoctorCommand(program: Command, version: string): void {
@@ -73,6 +113,10 @@ export function registerDoctorCommand(program: Command, version: string): void {
         if (hint) console.log(chalk.gray('       ' + hint));
         warnings++;
       }
+      /** A fact, not a finding: gray, and it does not count as a warning. */
+      function info(msg: string) {
+        console.log(chalk.gray('     · ' + msg));
+      }
       function section(title: string) {
         console.log('\n' + chalk.bold(title));
       }
@@ -89,12 +133,26 @@ export function registerDoctorCommand(program: Command, version: string): void {
         const found = execSync(`${locatorCommand()} node9`, {
           encoding: 'utf-8',
           timeout: 3000,
+          // A miss must not print the shell's own error ("'node9' is not
+          // recognized..." on Windows) above doctor's line (fw#572).
+          stdio: ['ignore', 'pipe', 'pipe'],
         })
           .split(/\r?\n/)[0]
           .trim();
         pass(`node9 found at ${found}`);
       } catch {
-        warn('node9 not found in $PATH — hooks may not find it', 'Run: npm install -g node9-ai');
+        // Hooks do not look node9 up on PATH when the hook shim exists: agents
+        // run ~/.node9/bin/hook, which names node and node9 by absolute path.
+        // Run from the Claude app (no nvm in its PATH) this used to warn and
+        // say "reinstall", which fixed nothing (fw#572).
+        const hookShim = shimPath('hook', homeDir);
+        if (readShimTargets(hookShim) && !isShimTargetStale(hookShim)) {
+          info(
+            `node9 is not on this shell's PATH. Agent hooks are not affected: they run ${hookShim}`
+          );
+        } else {
+          warn('node9 not found in $PATH — hooks may not find it', `Run: ${installCommand()}`);
+        }
       }
 
       const nodeMajor = parseInt(process.versions.node.split('.')[0], 10);
@@ -108,7 +166,11 @@ export function registerDoctorCommand(program: Command, version: string): void {
       }
 
       try {
-        const gitVersion = execSync('git --version', { encoding: 'utf-8', timeout: 3000 }).trim();
+        const gitVersion = execSync('git --version', {
+          encoding: 'utf-8',
+          timeout: 3000,
+          stdio: ['ignore', 'pipe', 'pipe'],
+        }).trim();
         pass(gitVersion);
       } catch {
         // The undo wording that used to live here recommended git for a feature
@@ -242,6 +304,14 @@ export function registerDoctorCommand(program: Command, version: string): void {
             fail(
               `${a.label} — hooks wired but Codex has never trusted them (no [hooks.state] in config.toml)`,
               codexTrustInstruction().trim()
+            );
+          } else if (!codexUsedSince(t.hooksWrittenAt)) {
+            // No Codex session file is newer than the hooks: Codex simply has
+            // not run since. Nothing to fix yet, so no warning (fw#572: a Mac
+            // where Codex was never used showed a trust warning with a path
+            // inside ChatGPT.app).
+            info(
+              `${a.label}: hooks ready; Codex has not been used since they were written ${wrote}`
             );
           } else {
             warn(
@@ -410,6 +480,9 @@ export function registerDoctorCommand(program: Command, version: string): void {
         fs.existsSync(path.join(homeDir, '.node9', 'credentials.json')) &&
         !!getConfig().settings.approvers?.cloud;
       section(cloudOn ? 'Daemon' : 'Daemon (optional)');
+      // Probed once: the enabled check spawns systemctl or launchctl.
+      const serviceInstalled = isDaemonServiceInstalled();
+      const serviceEnabled = serviceInstalled && isDaemonServiceEnabled();
       if (isDaemonRunning()) {
         pass(
           `Daemon running on ${DAEMON_HOST}:${DAEMON_PORT} — terminal & native approvals enabled`
@@ -444,6 +517,15 @@ export function registerDoctorCommand(program: Command, version: string): void {
         // A detail line on the warning above — deliberately not a second warn()
         // (it isn't a second finding) and never a fail() (a dead daemon still
         // enforces cached policy, so doctor's exit code must not flip).
+        // Installed or not decides what happens at the next login (fw#572).
+        // A missing service gets its own warning below (autostartAdvice).
+        if (cloudOn && serviceInstalled && serviceEnabled) {
+          console.log(
+            chalk.gray(
+              '       The background service is installed: the daemon starts at login, and has stopped since.'
+            )
+          );
+        }
         const cause = readStartupCause();
         if (cause) {
           // Carry the age: the window is 24h, so without it a cause from
@@ -473,8 +555,8 @@ export function registerDoctorCommand(program: Command, version: string): void {
       // policy for 6 days. warn (not fail) so a still-enforcing machine's doctor
       // exit code doesn't flip red; Commit 1's `Policy sync STALE` is the "now" signal.
       const autostart = autostartAdvice({
-        installed: isDaemonServiceInstalled(),
-        enabled: isDaemonServiceEnabled(),
+        installed: serviceInstalled,
+        enabled: serviceEnabled,
         cloudEnabled: !!getConfig().settings.approvers?.cloud,
       });
       if (autostart) warn(autostart.message, autostart.hint);

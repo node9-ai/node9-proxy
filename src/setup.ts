@@ -58,6 +58,7 @@ import {
   refuseUnparseableInUnattended,
   UNATTENDED_BACKUP_SUFFIX,
 } from './utils/unattended';
+import { isScriptInstall } from './install-method';
 
 // Non-interactive guard for setup prompts. Under `curl | sh` (no TTY) or when a
 // caller (e.g. `node9 connect`, or an installer one-liner) sets
@@ -448,6 +449,11 @@ export function fullPathCommand(
   // its global bin dir on PATH at install time; this is the form verified
   // end-to-end against Codex Desktop on 2026-09-22.
   const isJs = cliScript.endsWith('.js');
+  // A one-line-installer install runs on a private Node that is not on PATH,
+  // so `node` may not exist for the agent. Its launcher, node9.cmd (and an sh
+  // script for Git Bash) in ~/.local/bin, is on PATH and names that Node and
+  // cli.js by absolute path (fw#572).
+  if (isWindows && isScriptInstall(process.argv[1], home, platform)) return `node9 ${subcommand}`;
   if (isWindows) return isJs ? `node "${cliScript}" ${subcommand}` : `node9 ${subcommand}`;
   // POSIX global install (npm, bun, npm link): argv[1] is <prefix>/bin/node9, a
   // link to dist/cli.js that runs through `#!/usr/bin/env node`. That shebang

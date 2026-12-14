@@ -2,14 +2,23 @@ import chalk from 'chalk';
 import { globalConfigPath, writeConfigFile } from './config/write';
 import { writeCredentialsAndConfig } from './credentials';
 import { setupDetectedAgents } from './setup';
+import { AGENT_SPECS } from './agent-wiring';
 import { runCloudSync, runPolicyPush } from './daemon/sync';
-import { ensureAutostartHealthy, autostartState, installDaemonService } from './daemon/service';
-import { confirm } from '@inquirer/prompts';
-import { isInteractive, isCI, mayChangeService, isPromptCancellation } from './cli/interactive';
+import {
+  ensureAutostartHealthy,
+  autostartState,
+  installDaemonService,
+  isLoginServiceOptedOut,
+} from './daemon/service';
+import { isInteractive, isCI, mayChangeService } from './cli/interactive';
 import { isDaemonRunning } from './auth/daemon';
 import { isTestingMode } from './cli/daemon-starter';
 import { getConfig, _resetConfigCache } from './config';
-import { localPolicyLoginLine } from './local-policy-notice';
+import {
+  localPolicyLoginLine,
+  localRulesPendingLine,
+  type PendingLocalRules,
+} from './local-policy-notice';
 
 // THE machine-onboarding routine (login-v2 design §2.1 step 8). Every way a
 // machine gets connected to the cloud ends here: `node9 connect` (token),
@@ -38,6 +47,8 @@ export interface OnboardOutcome {
   /** Warnings the agent wiring printed (setup ran quietly), shown after the
    *  scorecard. Absent from callers that built an outcome themselves. */
   warnings?: string[];
+  /** fw#550 step B: the dashboard's answer about the person's own rules. */
+  localRules?: PendingLocalRules;
 }
 
 /**
@@ -108,6 +119,7 @@ export async function onboardMachine(
   const wired: string[] = [];
   const warnings: string[] = [];
   const namedProfile = !!opts.profileName && opts.profileName !== 'default';
+  let localRules: PendingLocalRules | undefined;
 
   // 1. Credentials + config (single approvers seed, cloud on — credentials.ts).
   try {
@@ -133,7 +145,7 @@ export async function onboardMachine(
     // warnings among the per-hook narration are shown (renderOnboardOutcome).
     const { result, out } = await withCapturedLog(() => setupDetectedAgents());
     wired.push(...result);
-    warnings.push(...warningBlocks(out));
+    warnings.push(...warningBlocks(out).filter((b) => !b.includes(CLAUDE_DESKTOP_HOOK_NOTE)));
     steps.push({
       name: 'agents',
       ok: true,
@@ -174,6 +186,7 @@ export async function onboardMachine(
     // machines list is keyed off this snapshot row. Claiming "Connected"
     // blind — ignoring this exact failure — was the old connect bug.
     const push = await runPolicyPush();
+    if (push.ok && push.localRules) localRules = push.localRules;
     steps.push(
       push.ok
         ? { name: 'register', ok: true, detail: 'machine visible in the dashboard' }
@@ -193,36 +206,36 @@ export async function onboardMachine(
             ? 'no background service on this platform: starts on agent activity'
             : 'starts on agent activity (make it survive reboots: node9 daemon install)';
     let daemonOk = true;
+    // fw#572: a dashboard machine gets the login service without a question.
+    // Asked once, a skipped or declined prompt was never asked again, and the
+    // machine then showed a stale policy after every reboot. A person who
+    // removed it with `node9 daemon uninstall` (the opt-out marker) or turned
+    // the daemon off (`autoStartDaemon: false`) is left alone.
     if (
       sync.ok &&
       push.ok &&
       isInteractive() &&
       mayChangeService({ stdoutTTY: !!process.stdout.isTTY, ci: isCI() }) &&
+      getConfig().settings.autoStartDaemon !== false &&
+      !isLoginServiceOptedOut() &&
       autostartState() === 'absent'
     ) {
       try {
-        if (
-          await confirm({
-            message: 'Run node9 in the background when this computer starts?',
-            default: true,
-          })
-        ) {
-          const installed = installDaemonService();
-          if (installed.ok)
-            writeConfigFile(globalConfigPath(), (config) => {
-              config.settings ??= {};
-              config.settings.autoStartDaemon = true;
-            });
-          daemonOk = installed.ok;
-          detail = installed.ok
-            ? 'background service installed (starts at login)'
-            : installed.reason;
-        }
-      } catch (error) {
-        if (!isPromptCancellation(error)) {
-          daemonOk = false;
-          detail = 'Background service setup failed; run node9 daemon install';
-        }
+        const installed = installDaemonService();
+        if (installed.ok)
+          writeConfigFile(globalConfigPath(), (config) => {
+            config.settings ??= {};
+            config.settings.autoStartDaemon = true;
+          });
+        daemonOk = installed.ok;
+        detail = installed.ok
+          ? 'background service installed (starts at login; turn off: node9 daemon uninstall)'
+          : `${installed.reason} (retry: node9 daemon install)`;
+      } catch {
+        // A config.json that cannot be written must not fail a login whose
+        // credentials are already saved: the service step reports it instead.
+        daemonOk = false;
+        detail = 'Background service setup failed; run node9 daemon install';
       }
     }
     steps.push({ name: 'daemon', ok: daemonOk, detail });
@@ -230,7 +243,13 @@ export async function onboardMachine(
 
   const required: OnboardStep['name'][] = ['credentials', 'policy-sync', 'register'];
   const ok = steps.filter((s) => required.includes(s.name)).every((s) => s.ok);
-  return { ok, steps, wired, ...(warnings.length ? { warnings } : {}) };
+  return {
+    ok,
+    steps,
+    wired,
+    ...(warnings.length ? { warnings } : {}),
+    ...(localRules ? { localRules } : {}),
+  };
 }
 
 const STEP_LABELS: Record<OnboardStep['name'], string> = {
@@ -241,13 +260,52 @@ const STEP_LABELS: Record<OnboardStep['name'], string> = {
   daemon: 'Daemon',
 };
 
+/** The Claude Desktop setup note. Its two lines say nothing a non-developer can
+ *  act on; `coverageLines` says what the Claude app is covered for instead. */
+const CLAUDE_DESKTOP_HOOK_NOTE = 'does not support pre-execution hooks';
+
+/**
+ * What node9 sees after this login, in words a non-developer can check against
+ * what they do (fw#572: a Mac where the only use was the Claude app's Chat tab
+ * looked fully green and showed nothing in Mission Control).
+ */
+export function coverageLines(wired: string[]): string[] {
+  const byId = new Map<string, (typeof AGENT_SPECS)[number]>(AGENT_SPECS.map((s) => [s.id, s]));
+  const seesToolCalls = wired
+    .map((id) => byId.get(id))
+    .filter((s): s is NonNullable<typeof s> => !!s && (s.hookEvents.length > 0 || !!s.shimFile))
+    // Codex runs a hook only after the user trusts it, and this login just
+    // rewrote hooks.json, so it is not protected yet: its own line says so.
+    .filter((s) => s.id !== 'codex')
+    .map((s) =>
+      s.id === 'claude' ? "Claude Code (terminal and the Claude app's Code tab)" : s.label
+    );
+  const lines: string[] = [];
+  if (seesToolCalls.length) {
+    lines.push(`Protected: ${seesToolCalls.join(', ')}.`);
+    lines.push('Mission Control shows their actions (commands, file reads and edits), not chat.');
+  }
+  if (wired.includes('codex')) {
+    lines.push(
+      'Codex: protected after you approve node9 once. Open Codex and choose "Trust all and continue".'
+    );
+  }
+  if (wired.includes('claudeDesktop')) {
+    lines.push(
+      'Claude app: only its Code tab and local MCP servers run through node9, not Chat or Cowork.'
+    );
+  }
+  return lines;
+}
+
 /** Render the onboarding scorecard. The headline claims success only when the
  *  routine verified it; every failed line carries its reason. */
 export function renderOnboardOutcome(
   out: OnboardOutcome,
   opts: { workspaceName?: string } = {}
 ): string {
-  const suffix = opts.workspaceName ? ` to ${opts.workspaceName}` : '';
+  // "Connected to Laptop" read as a machine name; it is the workspace (fw#572).
+  const suffix = opts.workspaceName ? ` to workspace "${opts.workspaceName}"` : '';
   const lines: string[] = [
     out.ok ? chalk.green(`✅ Connected${suffix}`) : chalk.red(`✗ Connection incomplete${suffix}`),
   ];
@@ -258,13 +316,19 @@ export function renderOnboardOutcome(
     try {
       _resetConfigCache();
       const lp = getConfig().localPolicy;
-      const line = localPolicyLoginLine(lp);
+      // fw#550 step B: rules the workspace does not have yet. A member's line
+      // replaces the "do not apply" line (one line to read, not two).
+      const pending = localRulesPendingLine(out.localRules);
+      const memberPending = !!pending && out.localRules?.canImport === false;
+      const line = memberPending ? null : localPolicyLoginLine(lp);
+      if (line || pending) lines.push('');
       if (line)
+        lines.push(lp?.kept ? chalk.green(`   ${line}`) : chalk.yellow.bold(`   ⚠ ${line}`));
+      if (pending)
         lines.push(
-          '',
-          lp?.kept ? chalk.green(`   ${line}`) : chalk.yellow.bold(`   ⚠ ${line}`),
-          ''
+          memberPending ? chalk.yellow.bold(`   ⚠ ${pending}`) : chalk.cyan(`   ${pending}`)
         );
+      if (line || pending) lines.push('');
     } catch {
       /* a status line must never fail a login */
     }
@@ -275,6 +339,10 @@ export function renderOnboardOutcome(
   }
   if (!out.ok) {
     lines.push(chalk.yellow('   Fix the failed step, then verify with: node9 sync'));
+  }
+  if (out.ok) {
+    const coverage = coverageLines(out.wired);
+    if (coverage.length) lines.push('', ...coverage.map((l) => chalk.cyan(`   ${l}`)));
   }
   if (out.warnings?.length) lines.push('', ...out.warnings);
   return lines.join('\n');

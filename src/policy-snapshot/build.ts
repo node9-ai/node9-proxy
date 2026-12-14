@@ -83,6 +83,10 @@ export interface PolicySnapshotBody {
   /** fw#376 item 6: the skills, Claude Code plugins and MCP servers this
    *  machine's agents load. Names, hashes and rule ids only (addons/collect.ts). */
   addons?: AddonsReport;
+  /** fw#550 step B: the person's own rules from ~/.node9/config.json as
+   *  written, in force or not (config readOwnLocalRules). An admin can bring
+   *  them into the workspace from the dashboard; the machine never does. */
+  localRules?: unknown[];
 }
 
 export interface SnapshotApp {

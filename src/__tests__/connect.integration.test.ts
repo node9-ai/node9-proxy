@@ -87,7 +87,7 @@ describe('node9 connect (integration)', () => {
     mode = 'ok';
     const r = await runConnect('n9_connect_valid');
     expect(r.status).toBe(0);
-    expect(r.stdout).toMatch(/Connected to Acme/);
+    expect(r.stdout).toMatch(/Connected to workspace "Acme"/);
     const creds = JSON.parse(fs.readFileSync(credsPath(), 'utf-8'));
     expect(creds.default.apiKey).toBe('n9_live_test');
   });

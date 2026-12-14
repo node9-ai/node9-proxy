@@ -1,7 +1,14 @@
 // src/daemon/server.ts
 // HTTP server for the Node9 localhost approval daemon.
 // All route handlers live here; shared state is in daemon/state.ts.
-import { scheduleAutostartSelfHeal } from './service';
+import {
+  ensureAutostartHealthy,
+  isDashboardMachine,
+  isLoginServiceOptedOut,
+  scheduleAutostartSelfHeal,
+  shouldInstallMissingAutostart,
+} from './service';
+import { onIdleTimeout, spawnDaemonRefresh } from './idle';
 import { startAppDetection } from '../apps/daemon';
 import { startAddonsIndexRefresh } from './addons-index';
 import http from 'http';
@@ -24,7 +31,13 @@ import {
 } from '../auth/decision-record';
 import type { Card, CardKind, CardRequest } from './cards';
 import chalk from 'chalk';
-import { authorizeHeadless, getGlobalSettings, getConfig, _resetConfigCache } from '../core';
+import {
+  authorizeHeadless,
+  getGlobalSettings,
+  getConfig,
+  getCredentials,
+  _resetConfigCache,
+} from '../core';
 import { isKeyedForPolicy } from '../config/keyed-guard';
 // SHIELDS / readActiveShields no longer used in server.ts after the
 // /shields route was removed (v3 browser-removal). CLI shield commands
@@ -302,8 +315,20 @@ export function startDaemon(): void {
     startHookHeal();
     startAppDetection(); // fw#390: found = protected
     loadInsightCounts(); // restore persisted nudge counters across restarts
-    // fw#409: keep the autostart unit enabled while the daemon runs.
-    scheduleAutostartSelfHeal(() => getConfig().settings.autoStartDaemon !== false);
+    // fw#409: keep the autostart unit enabled while the daemon runs. fw#572: on a
+    // dashboard machine, also install a missing unit for the next login, so an
+    // upgrade fixes a machine that never got one.
+    scheduleAutostartSelfHeal(
+      () => getConfig().settings.autoStartDaemon !== false,
+      (autoStartDaemon) =>
+        ensureAutostartHealthy(autoStartDaemon, {
+          installMissing: shouldInstallMissingAutostart({
+            env: process.env,
+            credentials: getCredentials(),
+            optedOut: isLoginServiceOptedOut(),
+          }),
+        })
+    );
   } catch (err) {
     // Preserve the FULL stack: to stderr (captured by the auto-start path's fd
     // redirect → daemon-startup.log, and shown for a foreground `node9 daemon`),
@@ -384,12 +409,19 @@ export function startDaemon(): void {
     if (watchMode) return; // Watch mode — never idle-timeout
     if (idleTimer) clearTimeout(idleTimer);
     idleTimer = setTimeout(() => {
-      if (autoStarted) {
-        try {
-          fs.unlinkSync(DAEMON_PID_FILE);
-        } catch {}
-      }
-      process.exit(0);
+      onIdleTimeout({
+        dashboard: () => isDashboardMachine(process.env, getCredentials()),
+        refresh: () => spawnDaemonRefresh(),
+        keepRunning: resetIdleTimer,
+        exit: () => {
+          if (autoStarted) {
+            try {
+              fs.unlinkSync(DAEMON_PID_FILE);
+            } catch {}
+          }
+          process.exit(0);
+        },
+      });
     }, IDLE_TIMEOUT_MS);
     idleTimer.unref(); // Don't hold the process open just for the timer
   }

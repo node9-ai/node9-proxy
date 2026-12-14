@@ -11,6 +11,7 @@ import os from 'os';
 import { spawnSync, execFileSync } from 'child_process';
 import { DAEMON_STARTUP_LOG, capStartupLog } from './startup-log';
 import { HOST_ALLOW_ENV } from '../auth/api-url';
+import { isCI } from '../cli/interactive';
 
 // ── Paths ──────────────────────────────────────────────────────────────────
 
@@ -187,17 +188,12 @@ WantedBy=default.target
 `;
 }
 
-function installSystemd(binaryPath: string): void {
+/** Write the unit and make systemd read it. Starts nothing. */
+function writeSystemdUnit(binaryPath: string): void {
   if (!fs.existsSync(SYSTEMD_UNIT_DIR)) {
     fs.mkdirSync(SYSTEMD_UNIT_DIR, { recursive: true });
   }
   fs.writeFileSync(SYSTEMD_UNIT, systemdUnit(binaryPath), 'utf-8');
-  // Enable lingering so the service starts without a full login (useful in CI/servers)
-  try {
-    execFileSync('loginctl', ['enable-linger', os.userInfo().username], { timeout: 3000 });
-  } catch {
-    /* non-fatal — linger not available in all envs */
-  }
   const reload = spawnSync('systemctl', ['--user', 'daemon-reload'], {
     encoding: 'utf8',
     timeout: 5000,
@@ -205,6 +201,16 @@ function installSystemd(binaryPath: string): void {
   if (reload.status !== 0) {
     throw new Error(`systemctl daemon-reload failed: ${reload.stderr}`);
   }
+}
+
+function installSystemd(binaryPath: string): void {
+  // Enable lingering so the service starts without a full login (useful in CI/servers)
+  try {
+    execFileSync('loginctl', ['enable-linger', os.userInfo().username], { timeout: 3000 });
+  } catch {
+    /* non-fatal — linger not available in all envs */
+  }
+  writeSystemdUnit(binaryPath);
   // Stop any manually-started daemon so the service becomes the sole owner.
   // If this fails (e.g. not running), that's fine — ignore the error.
   spawnSync('systemctl', ['--user', 'stop', 'node9-daemon'], { encoding: 'utf8', timeout: 3000 });
@@ -334,11 +340,17 @@ export function windowsLauncherVbs(nodePath: string, scriptPath: string): string
   ].join('\r\n');
 }
 
-function installWindowsStartup(binaryPath: string): void {
+/** Write the Startup entry only. Windows runs it at the next logon. */
+function writeWindowsLauncher(binaryPath: string): string {
   const target = WIN_LAUNCHER();
   const dir = path.dirname(target);
   if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(target, windowsLauncherVbs(process.execPath, binaryPath), 'utf-8');
+  return target;
+}
+
+function installWindowsStartup(binaryPath: string): void {
+  const target = writeWindowsLauncher(binaryPath);
   // Start it now — parity with systemd's `enable --now` and launchd's `load`.
   // Best-effort: the logon entry is installed either way.
   spawnSync('wscript.exe', ['//B', target], { encoding: 'utf8', timeout: 10_000 });
@@ -360,7 +372,7 @@ function isWindowsStartupInstalled(): boolean {
 
 export type ServiceInstallResult =
   | { ok: true; platform: 'launchd' | 'systemd' | 'startup-folder'; alreadyInstalled: boolean }
-  | { ok: false; reason: string };
+  | { ok: false; reason: string; unsupported?: boolean };
 
 /**
  * Stop any manually-started daemon process so the service becomes the sole owner.
@@ -460,6 +472,121 @@ export function installDaemonService(): ServiceInstallResult {
 }
 
 /**
+ * Install the login service for the NEXT login, without stopping or starting
+ * anything now. The running daemon calls this on itself (fw#572): the full
+ * `installDaemonService()` stops the running daemon from its pid file and
+ * starts the unit, which from inside the daemon would kill the caller or start
+ * a second daemon on the same port. Here the files are written and enabled
+ * only; the current process keeps running until the next reboot or login,
+ * when the service manager starts the daemon. Never throws.
+ */
+export function installDaemonServiceForNextLogin(): ServiceInstallResult {
+  const binary = resolveNode9Binary();
+  if (!binary) {
+    return { ok: false, reason: 'Could not locate the node9 binary. Is it in your PATH?' };
+  }
+  try {
+    if (process.platform === 'linux') {
+      const check = spawnSync('systemctl', ['--user', '--version'], {
+        encoding: 'utf8',
+        timeout: 2000,
+      });
+      // No user systemd (WSL, containers): this machine can never have the
+      // unit, which is not a failure to retry (fw#572 review).
+      if (check.status !== 0)
+        return { ok: false, reason: 'systemd not available', unsupported: true };
+      writeSystemdUnit(binary);
+      const enable = spawnSync('systemctl', ['--user', 'enable', 'node9-daemon'], {
+        encoding: 'utf8',
+        timeout: 5000,
+      });
+      if (enable.status !== 0) {
+        return { ok: false, reason: `systemctl enable failed: ${enable.stderr}` };
+      }
+      return { ok: true, platform: 'systemd', alreadyInstalled: false };
+    }
+    if (process.platform === 'win32') {
+      writeWindowsLauncher(binary);
+      return { ok: true, platform: 'startup-folder', alreadyInstalled: false };
+    }
+    // macOS: see autostartRepairDecision. Login installs and loads the agent.
+    return { ok: false, reason: `not supported on ${process.platform}`, unsupported: true };
+  } catch (err) {
+    return { ok: false, reason: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+// ── Opt-out of the login service ────────────────────────────────────────────
+// `settings.autoStartDaemon` cannot carry this: false there also stops the hook
+// from starting the daemon on agent activity. A marker file records only "do
+// not install the login service for me": written by `node9 daemon uninstall`,
+// removed by `node9 daemon install`.
+
+export function loginServiceOptOutPath(homeDir: string = os.homedir()): string {
+  return path.join(homeDir, '.node9', 'login-service-off');
+}
+
+export function isLoginServiceOptedOut(homeDir?: string): boolean {
+  try {
+    return fs.existsSync(loginServiceOptOutPath(homeDir));
+  } catch {
+    return false;
+  }
+}
+
+/** Best effort: a failed write leaves the previous choice in place. */
+export function setLoginServiceOptOut(optedOut: boolean, homeDir?: string): void {
+  const file = loginServiceOptOutPath(homeDir);
+  try {
+    if (optedOut) {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(
+        file,
+        'Written by `node9 daemon uninstall`. node9 will not install its login service while this file exists. `node9 daemon install` removes it.\n',
+        'utf-8'
+      );
+    } else if (fs.existsSync(file)) {
+      fs.unlinkSync(file);
+    }
+  } catch {
+    /* best effort */
+  }
+}
+
+/**
+ * May the running daemon install a missing login service on this machine?
+ * Only a machine a person connected to the dashboard (credentials file, not a
+ * local-only key), outside CI and env-key automation, that has not opted out.
+ * A dashboard machine whose daemon dies at reboot shows a stale policy and
+ * ships nothing until an agent happens to run (fw#572), and a login prompt
+ * skipped once was never asked again.
+ */
+export function shouldInstallMissingAutostart(opts: {
+  env: NodeJS.ProcessEnv;
+  credentials: { localOnly?: boolean } | null;
+  optedOut: boolean;
+}): boolean {
+  if (opts.env.NODE9_TESTING === '1') return false;
+  if (opts.optedOut) return false;
+  return isDashboardMachine(opts.env, opts.credentials);
+}
+
+/**
+ * A machine a person connected to the dashboard: a credentials file with a
+ * key that is not local-only, outside CI and env-key automation. Its daemon
+ * carries the heartbeat, the policy sync and the audit shipper, so it is meant
+ * to run all the time, not only around agent activity.
+ */
+export function isDashboardMachine(
+  env: NodeJS.ProcessEnv,
+  credentials: { localOnly?: boolean } | null
+): boolean {
+  if (env.NODE9_API_KEY) return false; // env-key machines are automation
+  if (isCI(env)) return false;
+  return !!credentials && !credentials.localOnly;
+}
+
+/**
  * Remove the daemon login service. Does not stop the currently running daemon process.
  */
 export function uninstallDaemonService(): ServiceInstallResult {
@@ -499,14 +626,17 @@ export function isDaemonServiceInstalled(): boolean {
 }
 
 /** Pure decision for the self-heal. `repair` = re-enable an already-installed but
- *  DISABLED unit (the incident state) — deliberately NOT when the unit is absent:
- *  we never silently INSTALL a new service from login/init (that surprised users),
- *  we only re-enable one the user already had. No I/O — testable. */
+ *  DISABLED unit (the incident state). A missing unit is installed (`install`)
+ *  only when the caller says this machine may get one (`installMissing`: the
+ *  running daemon of a dashboard-connected machine, fw#572). `init` and local
+ *  machines never pass it: a local user was surprised by a service they did
+ *  not ask for. No I/O — testable. */
 export function autostartRepairDecision(opts: {
   installed: boolean;
   enabled: boolean;
   autoStartDaemon: boolean;
-}): 'ok' | 'repair' | 'skip' | 'unsupported' {
+  installMissing?: boolean;
+}): 'ok' | 'repair' | 'install' | 'skip' | 'unsupported' {
   if (!opts.autoStartDaemon) return 'skip'; // user opted out — never touch the service
   if (
     process.platform !== 'linux' &&
@@ -515,7 +645,12 @@ export function autostartRepairDecision(opts: {
   ) {
     return 'unsupported';
   }
-  if (!opts.installed) return 'skip'; // no unit → advise (doctor), don't auto-install
+  // Not on macOS: a plist written but not loaded reads as "installed but
+  // disabled" until the next login, and loading it from inside the running
+  // daemon starts a second one (RunAtLoad + KeepAlive) on the same port. There,
+  // login installs the agent, and launchd restarts it after any exit.
+  if (!opts.installed)
+    return opts.installMissing && process.platform !== 'darwin' ? 'install' : 'skip';
   return opts.enabled ? 'ok' : 'repair'; // installed-but-disabled → re-enable
 }
 
@@ -537,8 +672,8 @@ function enableDaemonServiceQuiet(): boolean {
     }
     if (process.platform === 'win32') {
       // Nothing to re-enable: the Startup entry is present or absent, and
-      // installing a missing one is deliberately not this function's job
-      // (see autostartRepairDecision — we never silently install).
+      // installing a missing one is not this function's job
+      // (see autostartRepairDecision's `install`).
       return isWindowsStartupInstalled();
     }
     // darwin: `load -w` (done at install) already sets RunAtLoad persistently.
@@ -550,22 +685,31 @@ function enableDaemonServiceQuiet(): boolean {
 
 /** `failed`: the unit needed a repair and the enable did not go through
  *  (distinct from `skipped`, where nothing was to be done). */
-export type HealResult = 'ok' | 'repaired' | 'skipped' | 'failed' | 'unsupported';
+export type HealResult = 'ok' | 'repaired' | 'installed' | 'skipped' | 'failed' | 'unsupported';
 
 /**
  * Best-effort, NON-DISRUPTIVE self-heal called from `init`/`login`: if autostart is
  * wanted and the service is installed-but-DISABLED (the state that silently staled
  * policy for 6 days), re-enable it for next boot without restarting the running
- * daemon. Does NOT install a missing unit and does NOT stop a live daemon. Respects
+ * daemon. With `installMissing`, a missing unit is installed for the next login
+ * (`installDaemonServiceForNextLogin`); it never stops a live daemon. Respects
  * the `autoStartDaemon` opt-out. Never throws. Returns what happened.
  */
-export function ensureAutostartHealthy(autoStartDaemon: boolean): HealResult {
+export function ensureAutostartHealthy(
+  autoStartDaemon: boolean,
+  opts: { installMissing?: boolean } = {}
+): HealResult {
   const decision = autostartRepairDecision({
     installed: isDaemonServiceInstalled(),
     enabled: isDaemonServiceEnabled(),
     autoStartDaemon,
+    installMissing: opts.installMissing,
   });
   if (decision === 'repair') return enableDaemonServiceQuiet() ? 'repaired' : 'failed';
+  if (decision === 'install') {
+    const r = installDaemonServiceForNextLogin();
+    return r.ok ? 'installed' : r.unsupported ? 'unsupported' : 'failed';
+  }
   return decision === 'ok' ? 'ok' : decision === 'unsupported' ? 'unsupported' : 'skipped';
 }
 
@@ -581,7 +725,7 @@ export const AUTOSTART_HEAL_RETRY_MS = [10 * 60 * 1000, 60 * 60 * 1000];
  *  points at. `ok` and `skipped` write nothing: a daily line on every healthy
  *  machine is noise. Never throws. */
 function logAutostartHeal(result: HealResult): void {
-  if (result !== 'repaired' && result !== 'failed') return;
+  if (result !== 'repaired' && result !== 'installed' && result !== 'failed') return;
   try {
     const file = DAEMON_STARTUP_LOG();
     fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -597,8 +741,9 @@ function logAutostartHeal(result: HealResult): void {
  * start and once a day, re-enable an installed-but-DISABLED unit for the next
  * boot, without touching the running process. Before, the repair ran only at
  * `login` / `connect`, so a unit disabled later stayed disabled until a reboot
- * silently left the policy stale. Never runs under test, never installs a
- * missing unit (`ensureAutostartHealthy`'s rule), timers are unref'd.
+ * silently left the policy stale. The daemon passes a `heal` that also installs
+ * a missing unit for the next login on a dashboard machine (fw#572,
+ * `shouldInstallMissingAutostart`). Never runs under test, timers are unref'd.
  */
 export function scheduleAutostartSelfHeal(
   autoStartDaemon: () => boolean,
