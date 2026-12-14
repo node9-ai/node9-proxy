@@ -69,7 +69,11 @@ function Install-Node9 {
   $existing = Get-Command node9 -All -ErrorAction SilentlyContinue | Select-Object -First 1
   if ($existing -and $existing.Source) {
     $existingDir = Split-Path -Parent $existing.Source
-    if ($existingDir.TrimEnd('\') -ne $BinDir.TrimEnd('\')) {
+    if (($existingDir.TrimEnd('\') -ne $BinDir.TrimEnd('\')) -and (Test-Path $Cli)) {
+      # This installer's copy exists but another node9 comes first on PATH:
+      # upgrade this one (postinstall moves the hooks to it) and say so.
+      Write-Host "Note: $($existing.Source) comes before this installer's node9 on your PATH."
+    } elseif ($existingDir.TrimEnd('\') -ne $BinDir.TrimEnd('\')) {
       $npm = Get-Command npm.cmd -ErrorAction SilentlyContinue | Select-Object -First 1
       $fromNpm = $false
       if ($npm) {
@@ -110,30 +114,40 @@ function Install-Node9 {
       $sums = Invoke-WebRequest -UseBasicParsing -ErrorAction Stop "https://nodejs.org/dist/$version/SHASUMS256.txt"
       $expected = ($sums.Content -split "`n" | Where-Object { $_ -match "\s$([Regex]::Escape("$name.zip"))$" } | Select-Object -First 1)
       if ($expected) { $expected = ($expected -split '\s+')[0].ToLower() }
-      $actual = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower()
+      # .NET, not Get-FileHash or Expand-Archive: in Windows PowerShell 5.1
+      # those live in script modules, which the default Restricted execution
+      # policy refuses to load.
+      $sha = [Security.Cryptography.SHA256]::Create()
+      $stream = [IO.File]::OpenRead($zip)
+      try { $actual = -join ($sha.ComputeHash($stream) | ForEach-Object { $_.ToString('x2') }) } finally { $stream.Dispose(); $sha.Dispose() }
       if (-not $expected -or $expected -ne $actual) {
         Write-Host 'node9 install: the Node.js download does not match its published checksum; nothing was installed'
         return
       }
-      Expand-Archive -Path $zip -DestinationPath $Tmp -Force -ErrorAction Stop
+      Add-Type -AssemblyName System.IO.Compression.FileSystem
+      [IO.Compression.ZipFile]::ExtractToDirectory($zip, $Tmp)
       New-Item -ItemType Directory -Force -Path $Runtime | Out-Null
       foreach ($d in @("$NodeDir.new", "$NodeDir.old")) { if (Test-Path $d) { Remove-Item -Recurse -Force $d } }
       Move-Item (Join-Path $Tmp $name) "$NodeDir.new" -ErrorAction Stop
+      $moved = $true
       if (Test-Path $NodeDir) {
         # A running node.exe cannot be moved: stop the daemon first, and retry
-        # while a hook that is running right now finishes.
+        # while a hook that is running right now finishes. An open agent's
+        # node9 MCP server keeps node.exe running for as long as the agent
+        # is open: then the current Node stays, and only node9 is upgraded.
         if (Test-Path $Cli) { & $nodeExe $Cli daemon stop *> $null }
         $moved = $false
-        for ($i = 0; $i -lt 10 -and -not $moved; $i++) {
+        for ($i = 0; $i -lt 3 -and -not $moved; $i++) {
           try { Move-Item $NodeDir "$NodeDir.old" -ErrorAction Stop; $moved = $true } catch { Start-Sleep -Seconds 1 }
         }
-        if (-not $moved) {
-          Write-Host "node9 install: $NodeDir is in use. Close your AI agents and run the installer again."
-          return
-        }
       }
-      Move-Item "$NodeDir.new" $NodeDir -ErrorAction Stop
-      if (Test-Path "$NodeDir.old") { Remove-Item -Recurse -Force "$NodeDir.old" -ErrorAction SilentlyContinue }
+      if ($moved) {
+        Move-Item "$NodeDir.new" $NodeDir -ErrorAction Stop
+        if (Test-Path "$NodeDir.old") { Remove-Item -Recurse -Force "$NodeDir.old" -ErrorAction SilentlyContinue }
+      } else {
+        Remove-Item -Recurse -Force "$NodeDir.new" -ErrorAction SilentlyContinue
+        Write-Host "Node.js $current is in use by an open agent, so it stays for now; $version comes with the next run."
+      }
     }
 
     # ── node9 ───────────────────────────────────────────────────────────────

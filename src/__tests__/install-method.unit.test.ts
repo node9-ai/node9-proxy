@@ -15,8 +15,10 @@ import {
   installMethod,
   isScriptInstall,
   launcherPaths,
+  delayedRmdirArgs,
   removeDirWithRunningNode,
   removeInstallerFiles,
+  removeScriptInstall,
   runtimeDir,
 } from '../install-method';
 
@@ -125,23 +127,94 @@ describe('removeDirWithRunningNode', () => {
   });
 
   it('on Windows leaves the deletion to a detached cmd that waits for this process', () => {
-    const calls: Array<{ cmd: string; args: string[] }> = [];
-    const r = removeDirWithRunningNode('C:\\Users\\u\\.node9\\runtime', 'win32', (cmd, args) =>
-      calls.push({ cmd, args })
+    const calls: Array<{ cmd: string; args: string[]; opts: object }> = [];
+    const r = removeDirWithRunningNode(
+      'C:\\Users\\u\\.node9\\runtime',
+      'win32',
+      (cmd, args, opts) => calls.push({ cmd, args, opts })
     );
     expect(r).toBe('scheduled');
     expect(calls).toHaveLength(1);
     expect(calls[0].cmd).toBe('cmd.exe');
-    expect(calls[0].args.at(-1)).toBe(
-      'ping -n 4 127.0.0.1 >nul & rmdir /s /q "C:\\Users\\u\\.node9\\runtime"'
-    );
+    // Verbatim, with /s and one outer pair of quotes: Node's own quoting
+    // would turn the inner quotes into \" and cmd would rmdir a bad path.
+    expect(calls[0].opts).toMatchObject({ windowsVerbatimArguments: true });
+    expect(calls[0].args).toEqual([
+      '/d',
+      '/s',
+      '/c',
+      '"ping -n 4 127.0.0.1 >nul & rmdir /s /q "C:\\Users\\u\\.node9\\runtime""',
+    ]);
+    // Not inside the folder it deletes.
+    expect((calls[0].opts as { cwd?: string }).cwd).toBe(os.tmpdir());
   });
+
+  it('runs the delayed rmdir for real through cmd.exe', () => {
+    if (process.platform !== 'win32') return;
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'node9 rm test '));
+    fs.writeFileSync(path.join(dir, 'f'), '');
+    const r = spawnSync('cmd.exe', delayedRmdirArgs(dir), {
+      windowsVerbatimArguments: true,
+      encoding: 'utf8',
+    });
+    expect(r.error).toBeUndefined();
+    expect(fs.existsSync(dir)).toBe(false);
+  }, 20_000);
 
   it('reports a failed spawn', () => {
     const r = removeDirWithRunningNode('C:\\x', 'win32', () => {
       throw new Error('spawn failed');
     });
     expect(r).toBe('failed');
+  });
+});
+
+describe('removeScriptInstall (the end of node9 uninstall)', () => {
+  function scriptInstallHome(): string {
+    const home = freshHome();
+    fs.mkdirSync(path.join(runtimeDir(home), 'node', 'bin'), { recursive: true });
+    fs.mkdirSync(path.join(home, '.local', 'bin'), { recursive: true });
+    fs.writeFileSync(
+      path.join(home, '.local', 'bin', 'node9'),
+      `# ${LAUNCHER_MARK}. Do not edit:\n`
+    );
+    fs.writeFileSync(path.join(home, '.local', 'bin', 'other-tool'), '');
+    return home;
+  }
+
+  it('removes the launcher and the runtime, and leaves the rest of ~/.local/bin', () => {
+    const home = scriptInstallHome();
+    expect(removeScriptInstall({ node9DirGone: false, home, platform: 'linux' })).toEqual([]);
+    expect(fs.existsSync(path.join(home, '.local', 'bin', 'node9'))).toBe(false);
+    expect(fs.existsSync(runtimeDir(home))).toBe(false);
+    expect(fs.existsSync(path.join(home, '.local', 'bin', 'other-tool'))).toBe(true);
+    // ~/.node9 itself (config, audit log) is the purge's decision, not this one.
+    expect(fs.existsSync(path.join(home, '.node9'))).toBe(true);
+  });
+
+  it('leaves the runtime to a purge that already took all of ~/.node9', () => {
+    const home = scriptInstallHome();
+    const spawned: string[] = [];
+    removeScriptInstall({
+      node9DirGone: true,
+      home,
+      platform: 'win32',
+      spawnDetached: (cmd) => spawned.push(cmd),
+    });
+    expect(spawned).toEqual([]);
+  });
+
+  it('on Windows schedules the runtime deletion', () => {
+    const home = scriptInstallHome();
+    const spawned: string[][] = [];
+    removeScriptInstall({
+      node9DirGone: false,
+      home,
+      platform: 'win32',
+      spawnDetached: (_cmd, args) => spawned.push(args),
+    });
+    expect(spawned).toHaveLength(1);
+    expect(spawned[0].at(-1)).toContain(runtimeDir(home));
   });
 });
 

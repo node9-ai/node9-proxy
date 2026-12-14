@@ -166,6 +166,10 @@ jobs:
           New-Item -ItemType Directory -Force $userHome | Out-Null
           $env:USERPROFILE = $userHome
           $env:NODE9_INSTALL_PACKAGE = (Get-ChildItem "$env:RUNNER_TEMP\node9-proxy-*.tgz").FullName
+          # A fresh Windows client runs with the Restricted policy, which
+          # refuses script modules (Expand-Archive, Get-FileHash in 5.1). The
+          # runner is more permissive: put this session where users are.
+          Set-ExecutionPolicy -Scope Process -ExecutionPolicy Restricted -Force
           1..2 | ForEach-Object { Get-Content -Raw install\install.ps1 | Invoke-Expression }
           $raw = (Get-Item 'HKCU:\Environment').GetValue('Path', '', 'DoNotExpandEnvironmentNames')
           $entries = @($raw -split ';' | Where-Object { $_ -eq '%USERPROFILE%\.local\bin' })

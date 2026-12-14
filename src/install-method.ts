@@ -120,6 +120,24 @@ export function removeInstallerFiles(
   return report;
 }
 
+/** Starts a process that outlives this one. */
+export type SpawnDetached = (
+  cmd: string,
+  args: string[],
+  opts: { windowsVerbatimArguments?: boolean; cwd?: string }
+) => void;
+
+/**
+ * The cmd.exe arguments that wait a few seconds (until this process has
+ * exited) and then delete `dir`. Passed verbatim: Node's own quoting would
+ * escape the inner quotes as \", which cmd does not understand, and the
+ * rmdir would get a path with quotes in it. `/s` strips the outer pair.
+ */
+export function delayedRmdirArgs(dir: string): string[] {
+  const safe = dir.replace(/"/g, '');
+  return ['/d', '/s', '/c', `"ping -n 4 127.0.0.1 >nul & rmdir /s /q "${safe}""`];
+}
+
 /**
  * Delete `dir`, which holds the Node that runs this process on a script
  * install. POSIX removes it now: a running binary survives its unlink. On
@@ -129,15 +147,15 @@ export function removeInstallerFiles(
 export function removeDirWithRunningNode(
   dir: string,
   platform: NodeJS.Platform = process.platform,
-  spawnDetached: (cmd: string, args: string[]) => void = defaultSpawnDetached
+  spawnDetached: SpawnDetached = defaultSpawnDetached
 ): 'removed' | 'scheduled' | 'failed' {
   if (platform === 'win32') {
     try {
-      spawnDetached('cmd.exe', [
-        '/d',
-        '/c',
-        `ping -n 4 127.0.0.1 >nul & rmdir /s /q "${dir.replace(/"/g, '')}"`,
-      ]);
+      // cwd outside the folder: a process cannot remove its own cwd.
+      spawnDetached('cmd.exe', delayedRmdirArgs(dir), {
+        windowsVerbatimArguments: true,
+        cwd: os.tmpdir(),
+      });
       return 'scheduled';
     } catch {
       return 'failed';
@@ -151,8 +169,39 @@ export function removeDirWithRunningNode(
   return fs.existsSync(dir) ? 'failed' : 'removed';
 }
 
-function defaultSpawnDetached(cmd: string, args: string[]): void {
-  const child = spawn(cmd, args, { detached: true, stdio: 'ignore', windowsHide: true });
+function defaultSpawnDetached(
+  cmd: string,
+  args: string[],
+  opts: { windowsVerbatimArguments?: boolean; cwd?: string }
+): void {
+  const child = spawn(cmd, args, { ...opts, detached: true, stdio: 'ignore', windowsHide: true });
   child.on('error', () => {});
   child.unref();
+}
+
+/**
+ * The end of `node9 uninstall` on a script install: remove the program too,
+ * so no second command is needed. `node9DirGone` is true when the purge
+ * already removed (or scheduled) all of ~/.node9, the runtime included. The
+ * PATH line for ~/.local/bin stays (that folder is shared with other tools).
+ * Returns the lines to print as warnings.
+ */
+export function removeScriptInstall(opts: {
+  node9DirGone: boolean;
+  home?: string;
+  platform?: NodeJS.Platform;
+  spawnDetached?: SpawnDetached;
+}): string[] {
+  const home = opts.home ?? os.homedir();
+  const platform = opts.platform ?? process.platform;
+  const warnings: string[] = [];
+  for (const f of removeInstallerFiles(home, platform).failed) {
+    warnings.push(`Could not remove ${f}`);
+  }
+  if (!opts.node9DirGone) {
+    const dir = runtimeDir(home);
+    const r = removeDirWithRunningNode(dir, platform, opts.spawnDetached);
+    if (r === 'failed') warnings.push(`Could not remove ${dir}. Delete it manually.`);
+  }
+  return warnings;
 }

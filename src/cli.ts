@@ -29,12 +29,7 @@ import { getAgentWiring } from './agent-wiring';
 import { writeCredentialsAndConfig } from './credentials';
 import { stopDaemon } from './daemon/index';
 import chalk from 'chalk';
-import {
-  isScriptInstall,
-  removeDirWithRunningNode,
-  removeInstallerFiles,
-  runtimeDir,
-} from './install-method';
+import { isScriptInstall, removeDirWithRunningNode, removeScriptInstall } from './install-method';
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
@@ -575,17 +570,9 @@ program
       process.exit(1);
     }
     if (scriptInstall) {
-      // Installed by the one-line installer: remove the program too, so no
-      // second command is needed. The PATH line for ~/.local/bin stays (that
-      // folder is shared with other tools).
-      const files = removeInstallerFiles();
-      for (const f of files.failed) console.error(chalk.yellow(`  ⚠️  Could not remove ${f}`));
-      if (!node9DirHandled) {
-        const r = removeDirWithRunningNode(runtimeDir());
-        if (r === 'failed')
-          console.error(
-            chalk.yellow(`  ⚠️  Could not remove ${runtimeDir()}. Delete it manually.`)
-          );
+      // Installed by the one-line installer: remove the program too.
+      for (const w of removeScriptInstall({ node9DirGone: node9DirHandled })) {
+        console.error(chalk.yellow(`  ⚠️  ${w}`));
       }
       console.log(chalk.green.bold('\n🛡️  Node9 removed.'));
     } else {

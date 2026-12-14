@@ -103,6 +103,12 @@ handle_existing_install() {
   if [ -f "$existing" ] && grep -q "$LAUNCHER_MARK" "$existing" 2>/dev/null; then
     return 0
   fi
+  # This installer's copy exists but another node9 comes first on PATH:
+  # upgrade this one (postinstall moves the hooks to it) and say so.
+  if [ -f "$CLI" ]; then
+    say "Note: $existing comes before this installer's node9 on your PATH."
+    return 0
+  fi
   if command -v npm >/dev/null 2>&1 && npm ls -g --depth=0 node9-ai >/dev/null 2>&1; then
     say "node9 is installed with npm ($existing). Upgrading it with npm."
     NPM_CONFIG_UPDATE_NOTIFIER=false npm install -g --no-fund --no-audit --loglevel=error \
