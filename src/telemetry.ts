@@ -6,8 +6,9 @@
 //
 // What a ping carries: the random install id from ~/.node9/machine-id, the OS,
 // the node9 version, the agents detected on the machine, the event name and,
-// for `wizard_started`, the path chosen (local or dashboard). Never a path, a
-// command, a repository name, a hostname or account data.
+// for `wizard_started`, the path chosen (local or dashboard), and for
+// `login_finished`, how the browser login ended. Never a path, a command, a
+// repository name, a hostname or account data.
 //
 // When it is on: only after this machine has shown a notice (or the user ran
 // `node9 telemetry on`). A new machine sees the first-run notice in the wizard,
@@ -44,8 +45,10 @@ export {
 export type { TelemetryChoice, TelemetryStatus } from './telemetry-switch';
 export { telemetryTarget } from './telemetry-env';
 
-export type TelemetryEvent = 'wizard_started' | 'daily_active';
+export type TelemetryEvent = 'wizard_started' | 'daily_active' | 'login_started' | 'login_finished';
 export type WizardChoice = 'local' | 'dashboard';
+/** How a browser login ended: the BrowserLoginOutcome kinds (fw#503 B3). */
+export type LoginResult = 'connected' | 'partial' | 'failed' | 'cancelled';
 
 export interface TelemetryPing {
   event: TelemetryEvent;
@@ -55,6 +58,8 @@ export interface TelemetryPing {
   agents_detected: string[];
   /** `wizard_started` only. */
   choice?: WizardChoice;
+  /** `login_finished` only. */
+  result?: LoginResult;
 }
 
 /** Printed once, on the first run of a fresh machine. */
@@ -85,7 +90,11 @@ export function showTelemetryNoticeOnce(
   }
 }
 
-export function buildTelemetryPing(event: TelemetryEvent, choice?: WizardChoice): TelemetryPing {
+export function buildTelemetryPing(
+  event: TelemetryEvent,
+  choice?: WizardChoice,
+  result?: LoginResult
+): TelemetryPing {
   const detected = detectAgents();
   const ping: TelemetryPing = {
     event,
@@ -97,6 +106,7 @@ export function buildTelemetryPing(event: TelemetryEvent, choice?: WizardChoice)
     ),
   };
   if (choice) ping.choice = choice;
+  if (result) ping.result = result;
   return ping;
 }
 
@@ -107,15 +117,21 @@ export function buildTelemetryPing(event: TelemetryEvent, choice?: WizardChoice)
 export async function sendTelemetry(
   event: TelemetryEvent,
   choice?: WizardChoice,
-  opts: SendOptions = {}
+  opts: SendOptions = {},
+  result?: LoginResult
 ): Promise<void> {
   try {
     // Checked before the body is built: detecting agents reads the disk.
     if (!telemetryStatus().on) return;
-    await post(buildTelemetryPing(event, choice), opts);
+    await post(buildTelemetryPing(event, choice, result), opts);
   } catch {
     /* best effort */
   }
+}
+
+/** `login_finished` with how the browser login ended (fw#503 B3). */
+export function sendLoginFinished(result: LoginResult, opts: SendOptions = {}): Promise<void> {
+  return sendTelemetry('login_finished', undefined, opts, result);
 }
 
 /**

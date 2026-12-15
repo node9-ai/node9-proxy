@@ -114,7 +114,8 @@ handle_existing_install() {
     NPM_CONFIG_UPDATE_NOTIFIER=false npm install -g --no-fund --no-audit --loglevel=error \
       node9-ai@latest >/dev/null ||
       fail "npm could not upgrade node9. Run: npm install -g node9-ai"
-    finish_with "node9"
+    say "node9 $("$existing" --version 2>/dev/null || echo '') is installed."
+    finish_with "$existing"
     exit 0
   fi
   if command -v brew >/dev/null 2>&1 && brew list --formula node9 >/dev/null 2>&1; then
@@ -237,10 +238,16 @@ finish_with() {
   if [ "${NODE9_INSTALL_NO_SETUP:-}" = 1 ]; then return 0; fi
   # Piped into sh, stdin is the script itself: setup reads the terminal.
   if [ -t 1 ] && (: </dev/tty) 2>/dev/null; then
-    "$1" postinstall </dev/tty || true
+    "$1" postinstall </dev/tty || setup_failed
   else
-    "$1" postinstall </dev/null || true
+    "$1" postinstall </dev/null || setup_failed
   fi
+}
+
+# The install itself worked; only the setup step after it did not.
+setup_failed() {
+  say "node9 is installed, but its setup step did not finish (see the message above)."
+  say "Check this machine with: node9 doctor"
 }
 
 main() {
