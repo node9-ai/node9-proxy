@@ -47,6 +47,41 @@ export function atomicWriteSync(
   }
 }
 
+/**
+ * Like atomicWriteSync, but only when `filePath` does not exist yet: returns
+ * false, and leaves the file as it is, when it does. A hard link of a complete
+ * temp file is created or refused in one step, so a reader never sees a torn
+ * file and a writer never replaces one that appeared in the meantime. Where
+ * hard links are not supported it falls back to a check, then a write.
+ */
+export function writeFileIfAbsentSync(
+  filePath: string,
+  data: string,
+  options?: fs.WriteFileOptions
+): boolean {
+  const dir = path.dirname(filePath);
+  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+  const tmpPath = `${filePath}.${randomUUID()}.tmp`;
+  try {
+    fs.writeFileSync(tmpPath, data, options);
+    try {
+      fs.linkSync(tmpPath, filePath);
+      return true;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'EEXIST') return false;
+      if (fs.existsSync(filePath)) return false;
+      atomicWriteSync(filePath, data, options);
+      return true;
+    }
+  } finally {
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch {
+      /* best-effort cleanup */
+    }
+  }
+}
+
 /** How long a rename keeps retrying a target Windows has locked for a moment. */
 const RENAME_RETRY_MS = 250;
 

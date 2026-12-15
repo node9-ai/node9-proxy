@@ -33,6 +33,23 @@ export function readPidBuild(home: string = os.homedir()): PidBuild {
 }
 
 /**
+ * True when the pid file names a daemon but carries no takeover token: the
+ * pid file of an adopted orphan (server.ts). A newer daemon asks the holder
+ * to yield with that token, so it can never take such a daemon over; only
+ * `node9 daemon restart` replaces it. Never throws: no pid file, or one that
+ * does not parse, is false.
+ */
+export function pidFileLacksToken(home: string = os.homedir()): boolean {
+  try {
+    const raw = fs.readFileSync(path.join(home, '.node9', 'daemon.pid'), 'utf-8');
+    const pid = JSON.parse(raw) as { pid?: unknown; internalToken?: unknown };
+    return typeof pid.pid === 'number' && typeof pid.internalToken !== 'string';
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Should a hook of build `mine` ask for the running daemon to be replaced.
  *
  * - A daemon of an older VERSION: yes, whichever install it runs from (the

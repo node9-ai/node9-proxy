@@ -407,6 +407,21 @@ describe('node9 daemon refresh, by hand', () => {
     expect(fs.existsSync(lock)).toBe(false); // released
   }, 60_000);
 
+  it('a daemon adopted without its token: says to restart at once, signals nothing', async () => {
+    const b = await boot(OLD_BUILD);
+    // What the orphan adopt writes (server.ts): the holder's pid, no token.
+    const { pid, port } = b.pidFile();
+    b.writePidFile({ pid, port, internalToken: null, autoStarted: true });
+
+    const started = Date.now();
+    const r = b.refresh();
+    expect(Date.now() - started).toBeLessThan(8_000); // not the verify window
+    expect(r.stdout + r.stderr).toContain('adopted without its takeover key');
+    expect(r.stdout + r.stderr).toContain('node9 daemon restart');
+    expect((await b.health())?.buildId).toBe(OLD_BUILD);
+    expect(b.first.exitCode).toBeNull(); // never signalled
+  }, 40_000);
+
   it('says so when no daemon is running', async () => {
     const b = await boot(OLD_BUILD);
     b.first.kill('SIGTERM');

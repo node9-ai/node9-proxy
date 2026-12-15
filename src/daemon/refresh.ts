@@ -14,7 +14,12 @@ import path from 'path';
 import { DAEMON_HOST, DAEMON_PORT } from '../auth/daemon';
 import { CURRENT_BUILD, buildIdString, compareBuild, parseBuildId } from './build-id';
 import { isUnverifiedHolder, loadDaemonKey, probePortHolder } from './daemon-key';
-import { clearRefreshStamp, deferRefresh, noteRefreshFailure } from './refresh-stamp';
+import {
+  clearRefreshStamp,
+  deferRefresh,
+  noteRefreshFailure,
+  pidFileLacksToken,
+} from './refresh-stamp';
 import {
   isDaemonServiceEnabled,
   resolveNode9Binary,
@@ -225,6 +230,14 @@ async function refreshUnderLock(): Promise<RefreshResult> {
       // No plain daemon next to a launchd job that restarts itself.
       return fail('launchctl could not restart the login service; run: node9 daemon restart');
     }
+  }
+  // A new daemon takes the port over with the token in the pid file. With
+  // none (an adopted orphan) it would yield, and this would wait the whole
+  // verify window for nothing (fw#572).
+  if (via === 'spawn' && pidFileLacksToken(home)) {
+    return fail(
+      `the daemon on :${DAEMON_PORT} (${from}) was adopted without its takeover key, so a new build cannot replace it; run: node9 daemon restart`
+    );
   }
   if (via === 'spawn' && !spawnDaemon(autoStarted)) {
     return fail('could not start a new daemon process; run: node9 daemon restart');
