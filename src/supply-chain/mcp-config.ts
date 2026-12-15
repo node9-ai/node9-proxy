@@ -18,6 +18,13 @@
 // patch hunk that does not apply, a file that is not valid JSON), the written
 // text alone is scanned for `command` / `args` pairs.
 //
+// A shell command can write the same file with no file tool. Its operations
+// are followed in order to what each file ends up holding: a heredoc, echo,
+// printf or tee spell the content out (a whole write or an append); a copy or
+// a move brings another file's content; a jq, sed, python or node one-liner
+// carries the entry in its words, which are scanned as written text. Only a
+// command that writes a config file is read: one that names or quotes it is not.
+//
 // Contract: reads at most the files the call names, and returns nothing for a
 // file that is not JSON or TOML by its extension. What it could not read is
 // returned as `misses`, never passed over in silence. It throws only on a bug;
@@ -32,6 +39,7 @@ import {
   fileToolOperation,
   mcpLaunchCommandLine,
   mcpServerLaunches,
+  shellFileOps,
   type McpLaunch,
   type PackageInstallRequest,
 } from '@node9/policy-engine';
@@ -72,6 +80,12 @@ export interface McpConfigInstalls {
   commandLine: string;
   /** What could not be read, in words; the caller records it. */
   misses: string[];
+  /**
+   * An MCP config file is written with content node9 could not follow (the
+   * command is past what the shell reader takes in, or the file's place or
+   * source is not known): the caller asks rather than allows.
+   */
+  unreadable?: string[];
 }
 
 const NONE: McpConfigInstalls = { requests: [], commandLine: '', misses: [] };
@@ -90,7 +104,8 @@ function targetPath(a: Args, cwd: string | undefined): string | null {
 }
 
 function absolute(p: string, cwd: string | undefined): string | null {
-  let v = p;
+  // `$HOME` is how a shell command spells what a file tool spells `~`.
+  let v = p.replace(/^(?:\$HOME|\$\{HOME\})(?=\/|$)/, '~');
   if (v === '~' || v.startsWith('~/')) v = path.join(os.homedir(), v.slice(1));
   if (path.isAbsolute(v)) return path.normalize(v);
   return cwd && path.isAbsolute(cwd) ? path.resolve(cwd, v) : null;
@@ -205,7 +220,7 @@ interface Token {
  * over the text, every character read once: the text may be hostile, and this
  * runs on the hook's path.
  */
-function scanKeys(text: string, toml: boolean): Token[] {
+function scanKeys(text: string, toml: boolean, loose: boolean): Token[] {
   const tokens: Token[] = [];
   const n = text.length;
   const sep = toml ? '=' : ':';
@@ -250,7 +265,10 @@ function scanKeys(text: string, toml: boolean): Token[] {
       return { value: raw.slice(1, -1), end: j + 1 }; // an escape JSON does not know
     }
   };
-  const isQuote = (c: string): boolean => c === '"' || (toml && c === "'");
+  // Loose: text out of a program (a jq filter, a JS or Python literal), where
+  // strings may be single-quoted and keys bare.
+  const bare = toml || loose;
+  const isQuote = (c: string): boolean => c === '"' || (bare && c === "'");
   /** The strings of the array starting at `at`, nested ones included. An array
    *  that never closes ends with the text. */
   const readArray = (at: number): { values: string[]; end: number } => {
@@ -320,7 +338,7 @@ function scanKeys(text: string, toml: boolean): Token[] {
       const j = skipBlank(s.end);
       const kind = text[j] === sep ? keyKind(s.value) : null;
       i = kind ? readValue(kind, j + 1) : s.end;
-    } else if (toml && /[A-Za-z_]/.test(c)) {
+    } else if (bare && /[A-Za-z_]/.test(c)) {
       // A bare key, dotted or not: `command`, `mcp_servers.x.command`.
       lineStart = false;
       let j = i;
@@ -348,16 +366,29 @@ function scanKeys(text: string, toml: boolean): Token[] {
  * `args` on each side (up to the neighbouring command), both when both exist.
  * A wrong pairing can only add a lookup; a missed one would hide a package.
  */
-export function fragmentLaunches(text: string, toml: boolean): McpLaunch[] {
-  if (text.length > MAX_FRAGMENT_CHARS || !mayNameCommand(text)) return [];
+export function fragmentLaunches(
+  text: string,
+  toml: boolean,
+  loose = false,
+  /** Commands to read an `args` with when its own object names none: a text
+   *  that changes only the arguments of an entry the file already has. */
+  orphanCommands: string[] = []
+): McpLaunch[] {
+  if (text.length > MAX_FRAGMENT_CHARS) return [];
+  if (!mayNameCommand(text) && !(orphanCommands.length > 0 && text.includes('args'))) return [];
   const byScope = new Map<number, Token[]>();
-  for (const t of scanKeys(text, toml)) {
+  for (const t of scanKeys(text, toml, loose)) {
     const list = byScope.get(t.scope);
     if (list) list.push(t);
     else byScope.set(t.scope, [t]);
   }
   const out: McpLaunch[] = [];
   for (const list of byScope.values()) {
+    if (!list.some((t) => t.kind === 'command')) {
+      for (const t of list)
+        for (const command of orphanCommands) out.push({ command, args: t.values });
+      continue;
+    }
     for (let k = 0; k < list.length; k++) {
       if (list[k].kind !== 'command') continue;
       const [command, ...own] = list[k].values;
@@ -396,6 +427,13 @@ interface FileWrite {
   parts: string[];
   edits: Edit[] | null;
   hunks?: Hunk[];
+  /** Text added to the end of the file (a shell `>>`). */
+  append?: string;
+  /** The launches found in `parts` when they are words of a shell command,
+   *  not config text (read once, for every file the command names). */
+  carried?: McpLaunch[];
+  /** The file is not read: where it is cannot be told from the command. */
+  noDisk?: boolean;
 }
 
 /** The argument names for an edit's old and new text, by tool family. */
@@ -562,7 +600,7 @@ function newLaunches(w: FileWrite, fileUnknown: boolean, misses: string[]): McpL
   // A whole file that cannot hold a server entry: no read at all.
   if (w.whole !== null && !mayHoldServers(w.whole, file)) return [];
   const read = (p: string): string | null => {
-    if (fileUnknown) return null;
+    if (fileUnknown || w.noDisk) return null;
     const got = readCapped(p);
     if (got !== 'too-large') return got;
     // An edit cannot be applied to a file that is not read. Whatever its own
@@ -584,10 +622,12 @@ function newLaunches(w: FileWrite, fileUnknown: boolean, misses: string[]): McpL
       after = w.hunks.length > 0 ? applyHunks(base, w.hunks) : base;
       if (after === null)
         misses.push(`a patch hunk for ${name} did not apply: it was checked on its own lines only`);
-    } else if (w.edits) after = applyEdits(base, w.edits);
+    } else if (w.append !== undefined) after = base + w.append;
+    else if (w.edits) after = applyEdits(base, w.edits);
   }
   // Neither the result nor anything the call wrote can hold a server entry.
-  if (after !== null ? !mayHoldServers(after, file) : !texts.some(mayNameCommand)) return [];
+  if (after !== null ? !mayHoldServers(after, file) : !(w.carried || texts.some(mayNameCommand)))
+    return [];
   let found = after !== null ? launchesOf(after, file, misses) : null;
   if (found === null) {
     // The result is not a document we can parse: read what was written.
@@ -601,10 +641,15 @@ function newLaunches(w: FileWrite, fileUnknown: boolean, misses: string[]): McpL
         `${name} does not parse and is over ${MAX_FRAGMENT_CHARS >> 20} MB: it was not read`
       );
     const toml = /\.toml$/i.test(file);
-    found = texts.flatMap((t) => fragmentLaunches(t, toml));
+    found = w.carried ?? texts.flatMap((t) => fragmentLaunches(t, toml));
   }
   if (found.length === 0) return [];
-  const had = new Set((there !== null ? (launchesOf(there, file, []) ?? []) : []).map(keyOf));
+  // A file that cannot hold a server entry has none to compare with: not parsed.
+  const had = new Set(
+    (there !== null && mayHoldServers(there, file) ? (launchesOf(there, file, []) ?? []) : []).map(
+      keyOf
+    )
+  );
   return found.filter((l) => !had.has(keyOf(l)));
 }
 
@@ -632,7 +677,18 @@ export function mcpConfigInstalls(
         ? patchWrites(a.input, cwd)
         : []
       : toolWrites(a, cwd);
-  const misses: string[] = [];
+  return installsOf(writes, cwd, opts.fileUnknown === true, [], true);
+}
+
+/** The packages the new server entries of these writes would fetch. */
+function installsOf(
+  writes: FileWrite[],
+  cwd: string | undefined,
+  fileUnknown: boolean,
+  misses: string[],
+  /** The servers of a config in the working directory start there. */
+  startsInCwd: boolean
+): McpConfigInstalls {
   const seen = new Set<string>();
   const requests: PackageInstallRequest[] = [];
   const lines: string[] = [];
@@ -642,8 +698,12 @@ export function mcpConfigInstalls(
     // start there, so a copy in the project's node_modules counts, as it does
     // for a plain `npx`. Anywhere else the start directory is not known.
     const rel = cwd && path.isAbsolute(cwd) ? path.relative(cwd, w.file) : '..';
-    const local = rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
-    for (const l of newLaunches(w, opts.fileUnknown === true, misses)) {
+    const local = startsInCwd && rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
+    const fresh = new Set<string>();
+    for (const l of newLaunches(w, fileUnknown, misses)) {
+      const key = keyOf(l);
+      if (fresh.has(key)) continue;
+      fresh.add(key);
       if (++count > MAX_NEW_LAUNCHES) continue;
       lines.push(mcpLaunchCommandLine(l));
       for (const r of extractMcpLaunchInstalls(l.command, l.args, { local })) {
@@ -658,4 +718,307 @@ export function mcpConfigInstalls(
     misses.push(`${count} new MCP server entries: only the first ${MAX_NEW_LAUNCHES} were read`);
   if (requests.length === 0 && misses.length === 0) return NONE;
   return { requests, commandLine: lines.join('\n'), misses };
+}
+
+// ── A config file written by a shell command ────────────────────────────────
+
+/** Files one command's operations are followed for; a command writes one or two. */
+const MAX_SHELL_FILES = 64;
+const CONFIG_NAME_END_RE = /\.(?:jsonc?|toml)(?![\w.-])/gi;
+const PATH_CHAR_RE = /[\w@%+~${}./-]/;
+/** Verbs that bring a file's content from another file: no `command` is spelled. */
+const COPY_HINT_RE = /(?:^|[\s;&|(])(?:cp|mv|install|ln|rsync|scp|cat)\s/;
+/** A command that can assemble a key or a path the text does not spell whole:
+ *  printf, or an expansion in a command that writes. */
+const assembles = (command: string): boolean =>
+  command.includes('printf') ||
+  (command.includes('$') &&
+    /[^&0-9]>|(?:^|[\s;&|(])(?:cp|mv|install|ln|rsync|scp|tee|dd|sponge)\s/.test(command));
+/** A file an MCP host reads its servers from, by name: where a write node9
+ *  cannot follow is asked about rather than let through. */
+const MCP_FILE_RE =
+  /(?:^|\/)(?:[^/]*mcp[^/]*\.jsonc?|\.claude\.json|claude_desktop_config\.json|config\.toml)$/i;
+
+/** The config file paths spelled inside a piece of code. Each match is walked
+ *  back over a bounded run, so a hostile text costs its length. */
+function configPathsIn(text: string, into: Set<string>): void {
+  CONFIG_NAME_END_RE.lastIndex = 0;
+  for (let m = CONFIG_NAME_END_RE.exec(text); m; m = CONFIG_NAME_END_RE.exec(text)) {
+    if (into.size >= MAX_SHELL_FILES) return;
+    let start = m.index;
+    const floor = Math.max(0, m.index - 1024);
+    while (start > floor && PATH_CHAR_RE.test(text[start - 1])) start--;
+    // A brace before the path is the text around it (`{x.json`), not `${HOME}`.
+    while (text[start] === '{' || text[start] === '}') start++;
+    into.add(text.slice(start, m.index + m[0].length));
+  }
+}
+
+/** What a command's operations leave in one file. Paths are keys (see `place`). */
+type Landed =
+  | { kind: 'text'; text: string; dynamic: boolean }
+  /** The content of `base` on disk, then these texts. */
+  | { kind: 'appended'; base: string; texts: string[]; dynamic: boolean }
+  /** The content of another file on disk. */
+  | { kind: 'copy'; from: string }
+  /** Computed by a program: all that is known are the words it was given. */
+  | { kind: 'carried'; parts: string[]; inPlace: boolean };
+
+const cloneLanded = (v: Landed): Landed =>
+  v.kind === 'appended'
+    ? { ...v, texts: [...v.texts] }
+    : v.kind === 'carried'
+      ? { ...v, parts: [...v.parts] }
+      : { ...v };
+
+/** A path the command computes (`$OUT`, `$(mktemp)`): not a place to read. */
+const isComputed = (spelled: string): boolean =>
+  /[$`]/.test(spelled.replace(/^(?:\$HOME|\$\{HOME\})(?=\/|$)/, ''));
+
+/** Where a path lands is not known: its key is the path as spelled, marked. */
+const UNPLACED = '\0';
+const isUnplaced = (key: string): boolean => key.startsWith(UNPLACED);
+const spelledOf = (key: string): string => (isUnplaced(key) ? key.slice(1) : key);
+
+function isDirectory(file: string | null): boolean {
+  try {
+    return file !== null && fs.statSync(file).isDirectory();
+  } catch {
+    return false; // absent: not a directory
+  }
+}
+
+/**
+ * The registry packages the MCP servers a shell command writes into a config
+ * file would fetch. Empty for a command that names no JSON or TOML file, which
+ * is nearly every command: those cost one regex test.
+ */
+export function mcpShellInstalls(
+  command: string,
+  /** The hook's validated absolute working directory. */
+  cwd?: string,
+  opts: { fileUnknown?: boolean } = {}
+): McpConfigInstalls {
+  // The cheap tests read the words as the shell joins them: a quote or a
+  // backslash inside a word (`.mcp.js""on`, `"comm"'and'`) is not a gap.
+  const plain = command.replace(/[\\'"]/g, '');
+  CONFIG_NAME_END_RE.lastIndex = 0;
+  const assembled = assembles(command);
+  if (!CONFIG_NAME_END_RE.test(plain) && !assembled) return NONE;
+  const namesEntry = mayNameCommand(plain) || plain.includes('args');
+  if (!namesEntry && !assembled && !COPY_HINT_RE.test(plain)) return NONE;
+  const got = shellFileOps(command);
+  if (!got) {
+    // A command that may write a server entry, past what the reader takes in:
+    // padding a command must not wave its config write through.
+    if (!namesEntry) return NONE;
+    const why = 'the command does not parse or is too large: a config file it writes was not read';
+    return { ...NONE, misses: [why], unreadable: [why] };
+  }
+  if (got.ops.length === 0) return NONE;
+  const fileUnknown = opts.fileUnknown === true;
+  const misses: string[] = [];
+  const unreadable: string[] = [];
+
+  // Where the shell is, as the operations run: the hook's directory, then
+  // each `cd`. null once a `cd` goes somewhere the command does not spell.
+  let dir: string | null = cwd && path.isAbsolute(cwd) ? cwd : null;
+  /** The key of a path at this point of the command: absolute, or unplaced. */
+  const place = (spelled: string): string => {
+    if (isComputed(spelled)) return UNPLACED + spelled;
+    const home = spelled.replace(/^(?:\$HOME|\$\{HOME\})(?=\/|$)/, '~');
+    if (home === '~' || home.startsWith('~/') || path.isAbsolute(home))
+      return absolute(home, undefined) ?? UNPLACED + spelled;
+    return dir ? path.resolve(dir, spelled) : UNPLACED + spelled;
+  };
+
+  // Follow the operations to what each file ends up holding.
+  const landed = new Map<string, Landed>();
+  let dropped = false;
+  const put = (key: string, v: Landed): void => {
+    if (landed.has(key) || landed.size < MAX_SHELL_FILES) landed.set(key, v);
+    else dropped = true;
+  };
+  const carry = (to: string, texts: string[], inPlace: boolean): void => {
+    const cur = landed.get(to);
+    if (cur?.kind === 'carried') cur.parts.push(...texts);
+    else put(to, { kind: 'carried', parts: [...texts], inPlace });
+  };
+  const addText = (to: string, text: string, append: boolean, dynamic: boolean): void => {
+    const cur = landed.get(to);
+    if (!append) put(to, { kind: 'text', text, dynamic });
+    else if (cur?.kind === 'text') {
+      cur.text += text;
+      cur.dynamic = cur.dynamic || dynamic;
+    } else if (cur?.kind === 'appended') {
+      cur.texts.push(text);
+      cur.dynamic = cur.dynamic || dynamic;
+    } else if (cur?.kind === 'carried') cur.parts.push(text);
+    else
+      put(to, {
+        kind: 'appended',
+        base: cur?.kind === 'copy' ? cur.from : to,
+        texts: [text],
+        dynamic,
+      });
+  };
+  for (const o of got.ops) {
+    if (o.op === 'cd') {
+      const k = o.to === null ? null : place(o.to);
+      dir = k === null || isUnplaced(k) ? null : k;
+    } else if (o.op === 'text') addText(place(o.path), o.text, o.append, o.dynamic);
+    else if (o.op === 'copy') {
+      const from = place(o.from);
+      const src = landed.get(from);
+      // `cp a.json dir/`: the file keeps its name.
+      const toKey = place(o.to);
+      const into =
+        o.to.endsWith('/') ||
+        (!CONFIG_EXT_RE.test(o.to) &&
+          (src !== undefined || CONFIG_EXT_RE.test(o.from)) &&
+          !isUnplaced(toKey) &&
+          isDirectory(toKey));
+      const to = into ? place(path.posix.join(o.to, path.basename(o.from))) : toKey;
+      if (!o.append) {
+        put(to, src ? cloneLanded(src) : { kind: 'copy', from });
+        if (o.move && src) landed.delete(from);
+        continue;
+      }
+      // `cat A >> F`: A's content, as this command left it or as it is on disk.
+      if (src?.kind === 'text') addText(to, src.text, true, src.dynamic);
+      else if (src?.kind === 'carried') carry(to, src.parts, true);
+      else {
+        const file = src?.kind === 'copy' ? src.from : src?.kind === 'appended' ? null : from;
+        const text = file === null || isUnplaced(file) || fileUnknown ? null : readCapped(file);
+        if (typeof text === 'string' && text !== 'too-large') addText(to, text, true, false);
+        else if (MCP_FILE_RE.test(spelledOf(to)))
+          unreadable.push(
+            `${path.basename(spelledOf(to))} is appended to from a file node9 could not read`
+          );
+      }
+    } else if (o.op === 'filter') carry(place(o.to), o.texts, o.inPlace);
+    else if (o.op === 'code') {
+      // Code may write any file it spells.
+      const spelled = new Set<string>();
+      for (const t of o.texts) configPathsIn(t, spelled);
+      for (const to of spelled) carry(place(to), o.texts, true);
+    } else if (CONFIG_EXT_RE.test(o.to) && /mcp/i.test(path.basename(o.to)))
+      misses.push(`${path.basename(o.to)} is downloaded: its content was not read`);
+    else if (MCP_FILE_RE.test(o.to))
+      unreadable.push(`${path.basename(o.to)} is written with content node9 could not read`);
+  }
+  if (dropped)
+    unreadable.push(
+      `the command writes more than ${MAX_SHELL_FILES} files: the rest were not read`
+    );
+
+  const writes: FileWrite[] = [];
+  for (const [key, v] of landed) {
+    const spelled = spelledOf(key);
+    const computed = isUnplaced(key);
+    let file: string | null = computed ? null : key;
+    const noDisk = computed;
+    /** A copy into a place node9 cannot tell: its source's content, when known. */
+    let copiedText: string | null = null;
+    if (computed) {
+      // Where it lands is not known. A text that is a server config by its own
+      // keys is still checked, whole: nothing can be said of what it replaces.
+      let text = v.kind === 'text' ? v.text : v.kind === 'appended' ? v.texts.join('') : null;
+      if (v.kind === 'copy') {
+        // The source is known: its content is checked whole, as a text is.
+        const read = isUnplaced(v.from) || fileUnknown ? null : readCapped(v.from);
+        if (typeof read === 'string' && read !== 'too-large') text = copiedText = read;
+        else if (fileUnknown && MCP_FILE_RE.test(spelled))
+          misses.push(
+            `${spelled} is copied from ${path.basename(spelledOf(v.from))}: not read here`
+          );
+        else if (MCP_FILE_RE.test(spelled))
+          unreadable.push(`${spelled} is copied from a place node9 could not tell`);
+      }
+      const marked = text !== null ? MCP_MARKER_RE.test(text) : v.kind === 'carried';
+      if (!marked || !cwd || !path.isAbsolute(cwd)) continue;
+      const toml =
+        text !== null &&
+        parseConfig(text, 'x.json') === undefined &&
+        parseConfig(text, 'x.toml') !== undefined;
+      file = path.join(cwd, toml ? '.node9-computed-path.toml' : '.node9-computed-path.json');
+    }
+    if (!file || !CONFIG_EXT_RE.test(file)) continue;
+    const name = computed ? spelled : path.basename(file);
+    if (computed && v.kind === 'copy') {
+      // Read above: its content stands for the file, whole.
+      if (copiedText !== null)
+        writes.push({ file, whole: copiedText, parts: [], edits: null, noDisk });
+    } else if (v.kind === 'text' || v.kind === 'appended') {
+      const text = v.kind === 'text' ? v.text : v.texts.join('');
+      if ((v.dynamic || computed) && mayHoldServers(text, file))
+        misses.push(
+          computed
+            ? `a config is written to a path the command computes (${name}): it was checked whole`
+            : `${name} is written with shell expansions: it was read as the command spells it`
+        );
+      if (v.kind === 'text' || computed)
+        writes.push({ file, whole: text, parts: [], edits: null, noDisk });
+      else {
+        const source = v.base === key || isUnplaced(v.base) ? undefined : v.base;
+        if (isUnplaced(v.base) && MCP_FILE_RE.test(file))
+          unreadable.push(`${name} is appended to after a copy from a place node9 could not tell`);
+        writes.push({
+          file,
+          source,
+          whole: null,
+          parts: [text],
+          edits: null,
+          append: text,
+          noDisk,
+        });
+      }
+    } else if (v.kind === 'copy') {
+      // The content comes from a file on disk: read it as what is written.
+      if (fileUnknown) {
+        if (MCP_FILE_RE.test(file))
+          misses.push(`${name} is copied from ${path.basename(spelledOf(v.from))}: not read here`);
+        continue;
+      }
+      if (isUnplaced(v.from)) {
+        if (MCP_FILE_RE.test(file))
+          unreadable.push(`${name} is copied from a place node9 could not tell`);
+        continue;
+      }
+      const text = v.from === file ? null : readCapped(v.from);
+      if (text === 'too-large')
+        misses.push(`${path.basename(v.from)} is over ${MAX_FILE_BYTES >> 20} MB: not read`);
+      else if (text !== null) writes.push({ file, whole: text, parts: [], edits: null, noDisk });
+    } else {
+      // A program's words, read three ways: a JSON literal, a `key = value`
+      // path, an object with bare keys or single quotes.
+      const parts = [...new Set(v.parts)].filter((t) => mayNameCommand(t) || t.includes('args'));
+      if (parts.length === 0) continue;
+      if (parts.some((t) => t.length > MAX_FRAGMENT_CHARS))
+        misses.push(
+          `a word of the command is over ${MAX_FRAGMENT_CHARS >> 20} MB: it was not read`
+        );
+      // An `args` with no command beside it changes an entry the file has.
+      const existing = fileUnknown || noDisk ? null : readCapped(file);
+      const holds =
+        typeof existing === 'string' && existing !== 'too-large' && mayHoldServers(existing, file);
+      const commands = holds
+        ? [...new Set((launchesOf(existing, file, []) ?? []).map((l) => l.command))].slice(0, 8)
+        : [];
+      const carried = parts.flatMap((t) => [
+        ...fragmentLaunches(t, false, false, commands),
+        ...fragmentLaunches(t, true, false, commands),
+        ...fragmentLaunches(t, false, true, commands),
+      ]);
+      if (carried.length === 0) {
+        if (v.inPlace && holds && !parts.some(mayNameCommand))
+          misses.push(`${name} is edited by a command whose result is not read`);
+        continue;
+      }
+      writes.push({ file, whole: null, parts, edits: null, carried, noDisk });
+    }
+  }
+  const out = installsOf(writes, cwd, fileUnknown, misses, !got.changesDir);
+  if (unreadable.length === 0) return out;
+  return { ...out, misses: [...out.misses, ...unreadable], unreadable };
 }

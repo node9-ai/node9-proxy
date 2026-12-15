@@ -51,7 +51,7 @@ import { resolveInstalled, LOCAL_FIRST_MANAGERS } from './local-resolve';
 import { configuredRegistryHosts } from './registries';
 import { describeNearMiss, nearMiss } from './lookalike';
 import { endpoints } from './net';
-import { mcpConfigInstalls } from './mcp-config';
+import { mcpConfigInstalls, mcpShellInstalls } from './mcp-config';
 
 export interface PackageCheckConfig {
   enabled: boolean;
@@ -159,6 +159,17 @@ function publicRegistryOnly(command: string, cwd: string | undefined): boolean {
     if (!isPublicRegistryHost(host)) return false;
   }
   return true;
+}
+
+/** The same request named twice (by the command and by a file it writes) is one. */
+function withoutRepeats(requests: PackageInstallRequest[]): PackageInstallRequest[] {
+  const seen = new Set<string>();
+  return requests.filter((r) => {
+    const k = JSON.stringify([r.ecosystem, r.manager, r.name, r.raw, r.localCwd, r.via]);
+    if (seen.has(k)) return false;
+    seen.add(k);
+    return true;
+  });
 }
 
 function contextFor(command: string, cwd: string | undefined): CheckContext {
@@ -609,15 +620,31 @@ export async function runPackageCheck(
   if (!cfg.enabled) return ALLOW;
   try {
     const command = commandOf(toolName, args);
-    // Not a shell command: a file write that adds an MCP server names the
-    // package that server will run (mcp-config.ts). Anything else is nothing.
+    // A write that adds an MCP server names the package that server will run
+    // (mcp-config.ts), whether a file tool or a shell command does the writing.
     const written = command
-      ? null
+      ? mcpShellInstalls(command, cwd, { fileUnknown: opts.fileUnknown })
       : mcpConfigInstalls(toolName, args, cwd, { fileUnknown: opts.fileUnknown });
-    const named = command ? extractPackageInstalls(command) : (written?.requests ?? []);
+    const named = command
+      ? withoutRepeats([...extractPackageInstalls(command), ...written.requests])
+      : written.requests;
     // What the write reader could not read is recorded even when nothing else is found.
-    const unread = written?.misses ?? [];
-    const nothing = unread.length > 0 ? { ...ALLOW, misses: unread } : ALLOW;
+    const unread = written.misses;
+    // An MCP config written with content node9 could not follow is asked about:
+    // a server it cannot see may launch anything.
+    const blind = written.unreadable ?? [];
+    const nothing: PackageCheckResult =
+      blind.length > 0
+        ? {
+            verdict: 'review',
+            reason: `📦 Package check: an MCP server config is written that node9 could not read (${blind.join('; ')})`,
+            findings: [],
+            misses: unread,
+            checked: 0,
+          }
+        : unread.length > 0
+          ? { ...ALLOW, misses: unread }
+          : ALLOW;
     if (named.length === 0) return nothing;
     const isAllowed = cfg.allow.length > 0 ? picomatch(cfg.allow) : () => false;
     const requests = named.filter((p) => !isAllowed(p.name));
@@ -625,7 +652,8 @@ export async function runPackageCheck(
 
     const misses: string[] = [...unread];
     const checked = requests;
-    const ctx = contextFor(command ?? written?.commandLine ?? '', cwd);
+    // Registry flags are read off the command and off the launch lines it writes.
+    const ctx = contextFor([command, written.commandLine].filter(Boolean).join('\n'), cwd);
     const settled = await Promise.allSettled(
       checked.map((p, i) =>
         checkOne(p, cfg, misses, opts.offline === true || i >= MAX_NETWORK_PACKAGES, ctx)
@@ -656,6 +684,7 @@ export async function runPackageCheck(
         checked: checked.length,
       };
     }
+    if (blind.length > 0) return { ...nothing, findings, misses, checked: checked.length };
     return { verdict: 'allow', findings, misses, checked: checked.length };
   } catch (err) {
     // The check itself failed: fail open, and say so.

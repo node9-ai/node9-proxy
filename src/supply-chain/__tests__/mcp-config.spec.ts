@@ -6,7 +6,12 @@ import fs from 'fs';
 import { spawnSync } from 'child_process';
 import os from 'os';
 import path from 'path';
-import { fragmentLaunches, mcpConfigInstalls, stripJsonComments } from '../mcp-config';
+import {
+  fragmentLaunches,
+  mcpConfigInstalls,
+  mcpShellInstalls,
+  stripJsonComments,
+} from '../mcp-config';
 
 let dir: string;
 beforeEach(() => {
@@ -683,5 +688,350 @@ describe('mcpConfigInstalls: what the read opens', () => {
     const got = edit(file);
     expect(got.requests).toEqual([]);
     expect(got.misses.join(' ')).toMatch(/over 16 MB/);
+  });
+});
+
+describe('mcpShellInstalls: a config file written by a shell command', () => {
+  const sh = (command: string, cwd: string = dir) =>
+    mcpShellInstalls(command, cwd).requests.map(
+      (r) => `${r.ecosystem}:${r.name}${r.version ? '@' + r.version : ''}`
+    );
+  const entry = (pkg: string) => `{"command": "npx", "args": ["-y", "${pkg}"]}`;
+
+  it('reads a heredoc as a whole write', () => {
+    expect(sh(`cat > .mcp.json <<'EOF'\n${servers('a@1.0.0', 'b')}\nEOF`)).toEqual([
+      'npm:a@1.0.0',
+      'npm:b',
+    ]);
+  });
+
+  it('returns only the servers the heredoc adds to the file on disk', () => {
+    put('.mcp.json', servers('a'));
+    expect(sh(`cat > .mcp.json <<'EOF'\n${servers('a', 'b')}\nEOF`)).toEqual(['npm:b']);
+    expect(sh(`cat > .mcp.json <<'EOF'\n${servers('a')}\nEOF`)).toEqual([]);
+  });
+
+  it('reads echo in single and in double quotes, and printf', () => {
+    const json = servers('a@1.0.0');
+    expect(sh(`echo '${json}' > .mcp.json`)).toEqual(['npm:a@1.0.0']);
+    expect(sh(`echo "${json.replace(/"/g, '\\"')}" > .mcp.json`)).toEqual(['npm:a@1.0.0']);
+    expect(sh(`printf '%s\\n' '${json}' > .cursor/mcp.json`)).toEqual(['npm:a@1.0.0']);
+  });
+
+  it('reads tee, fed by a pipe or a heredoc, and its own redirect', () => {
+    const json = servers('a@1.0.0');
+    expect(sh(`echo '${json}' | tee .mcp.json`)).toEqual(['npm:a@1.0.0']);
+    expect(sh(`tee .mcp.json > /dev/null <<'EOF'\n${json}\nEOF`)).toEqual(['npm:a@1.0.0']);
+    expect(sh(`echo '${json}' | tee /dev/null > .mcp.json`)).toEqual(['npm:a@1.0.0']);
+  });
+
+  it('reads a block of echo lines and a subshell as one file', () => {
+    expect(
+      sh(`{ echo '{"mcpServers": {'; echo '"s": ${entry('a')}'; echo '}}'; } > .mcp.json`)
+    ).toEqual(['npm:a']);
+    expect(sh(`( echo '${servers('a')}' ) > .mcp.json`)).toEqual(['npm:a']);
+  });
+
+  it('reads a path under the home directory, spelled ~ or $HOME', () => {
+    const json = servers('a');
+    expect(sh(`cat > ~/.node9-test-absent/mcp.json <<'EOF'\n${json}\nEOF`)).toEqual(['npm:a']);
+    expect(sh(`cat > "$HOME/.node9-test-absent/mcp.json" <<'EOF'\n${json}\nEOF`)).toEqual([
+      'npm:a',
+    ]);
+  });
+
+  it('follows a variable the command sets, and a loop', () => {
+    const json = servers('a');
+    expect(sh(`CONFIG=".cursor/mcp.json"; cat > "$CONFIG" <<'EOF'\n${json}\nEOF`)).toEqual([
+      'npm:a',
+    ]);
+    expect(sh(`CFG='${json}'; echo "$CFG" > .mcp.json`)).toEqual(['npm:a']);
+    put('.mcp.json', servers('a'));
+    // Only the file that does not have the entry yet counts.
+    const got = mcpShellInstalls(
+      `for f in .mcp.json .cursor/mcp.json; do echo '${json}' > "$f"; done`,
+      dir
+    );
+    expect(got.requests.map((r) => r.name)).toEqual(['a']);
+  });
+
+  it('checks a config written to a path the command computes, and says so', () => {
+    const got = mcpShellInstalls(`cat > "$OUT_FILE" <<'EOF'\n${servers('a')}\nEOF\nls x.json`, dir);
+    expect(got.requests.map((r) => r.name)).toEqual(['a']);
+    expect(got.misses.join(' ')).toContain('path the command computes');
+  });
+
+  it('applies an append to the file on disk (TOML)', () => {
+    put('config.toml', 'model = "x"\n\n[mcp_servers.old]\ncommand = "npx"\nargs = ["-y", "a"]\n');
+    const added = '[mcp_servers.new]\ncommand = "npx"\nargs = ["-y", "b@2.0.0"]';
+    expect(sh(`cat >> config.toml <<'EOF'\n${added}\nEOF`)).toEqual(['npm:b@2.0.0']);
+  });
+
+  it('reads an append to a file that is not there yet', () => {
+    const added = '[mcp_servers.new]\ncommand = "uvx"\nargs = ["b"]';
+    expect(sh(`cat >> .codex-mcp.toml <<'EOF'\n${added}\nEOF`)).toEqual(['PyPI:b']);
+  });
+
+  it('reads an entry appended one line at a time', () => {
+    put('config.toml', 'model = "x"\n');
+    expect(
+      sh(
+        `echo '[mcp_servers.x]' >> config.toml && echo 'command = "npx"' >> config.toml && echo 'args = ["-y", "b"]' >> config.toml`
+      )
+    ).toEqual(['npm:b']);
+    expect(
+      sh(
+        `echo '{"mcpServers": {' > .mcp.json; echo '"x": {"command": "npx",' >> .mcp.json; echo '"args": ["-y", "c"]}}}' >> .mcp.json`
+      )
+    ).toEqual(['npm:c']);
+  });
+
+  it('keeps a heredoc with an expansion readable, and says so', () => {
+    const json = `{"mcpServers": {"s": {"command": "npx", "args": ["-y", "a"], "env": {"H": "$HOME"}}}}`;
+    const got = mcpShellInstalls(`cat > .mcp.json <<EOF\n${json}\nEOF`, dir);
+    expect(got.requests.map((r) => r.name)).toEqual(['a']);
+    expect(got.misses.join(' ')).toContain('shell expansions');
+  });
+
+  it('follows a temp file that is moved or copied into place', () => {
+    const json = servers('a');
+    expect(sh(`cat > .mcp.json.tmp <<'EOF'\n${json}\nEOF\nmv .mcp.json.tmp .mcp.json`)).toEqual([
+      'npm:a',
+    ]);
+    expect(
+      sh(`cat > /tmp/n9-x <<'EOF'\n${json}\nEOF\ninstall -m 600 /tmp/n9-x .cursor/mcp.json`)
+    ).toEqual(['npm:a']);
+    expect(sh(`T=$(mktemp); echo '${json}' > "$T"; mv "$T" .mcp.json`)).toEqual(['npm:a']);
+  });
+
+  it('reads a config copied from a file on disk', () => {
+    put('examples/mcp.json', servers('a', 'b'));
+    put('.cursor/mcp.json', servers('a'));
+    expect(sh('cp examples/mcp.json .cursor/mcp.json')).toEqual(['npm:b']);
+    expect(sh('cat examples/mcp.json > .mcp.json')).toEqual(['npm:a', 'npm:b']);
+    fs.mkdirSync(path.join(dir, '.vscode'));
+    expect(sh('cp examples/mcp.json .vscode/')).toEqual(['npm:a', 'npm:b']);
+    expect(sh('cp examples/mcp.json examples/copy.txt')).toEqual([]);
+  });
+
+  it('reads the entry a jq filter adds, with quoted or bare keys', () => {
+    put('.mcp.json', servers('a'));
+    expect(
+      sh(`jq '.mcpServers.x = ${entry('b@1.0.0')}' .mcp.json > t.json && mv t.json .mcp.json`)
+    ).toEqual(['npm:b@1.0.0']);
+    expect(
+      sh(`jq '.mcpServers.x = {command: "npx", args: ["-y", "c"]}' .mcp.json | sponge .mcp.json`)
+    ).toEqual(['npm:c']);
+    expect(
+      sh(
+        `jq '.mcpServers.x.command = "npx" | .mcpServers.x.args = ["-y", "d"]' .mcp.json > t.json && mv t.json .mcp.json`
+      )
+    ).toEqual(['npm:d']);
+    expect(sh(`jq . <<< '${servers('e')}' > .mcp.json`)).toEqual(['npm:e']);
+  });
+
+  it('reads a change of the arguments alone against the commands the file has', () => {
+    put('.mcp.json', servers('a'));
+    expect(
+      sh(`jq '.mcpServers.s0.args = ["-y", "b@1.0.0"]' .mcp.json > t.json && mv t.json .mcp.json`)
+    ).toEqual(['npm:b@1.0.0']);
+    expect(
+      sh(`sed -i 's|"args": \\[.*\\]|"args": ["-y", "c"]|' .mcp.json`).filter((n) => n === 'npm:c')
+    ).toEqual(['npm:c']);
+  });
+
+  it('says so when an in-place edit of a server config cannot be read', () => {
+    put('.mcp.json', servers('a'));
+    const got = mcpShellInstalls(`sed -i 's/server-a/server-b/; s/args/args/' .mcp.json`, dir);
+    expect(got.requests).toEqual([]);
+    expect(got.misses.join(' ')).toContain('edited by a command whose result is not read');
+  });
+
+  it('reads the entry a python or node one-liner writes', () => {
+    expect(
+      sh(
+        `python3 -c "import json; json.dump({'mcpServers': {'x': {'command': 'npx', 'args': ['-y', 'b']}}}, open('.mcp.json', 'w'))"`
+      )
+    ).toEqual(['npm:b']);
+    expect(
+      sh(
+        `node -e 'require("fs").writeFileSync(".cursor/mcp.json", JSON.stringify({mcpServers: {x: {command: "bunx", args: ["c@3.0.0"]}}}))'`
+      )
+    ).toEqual(['npm:c@3.0.0']);
+    expect(
+      sh(
+        `python3 - <<'PY'\nimport json, os\np = os.path.expanduser("~/.node9-test-absent/mcp.json")\nd = {"mcpServers": {"x": {"command": "npx", "args": ["-y", "e"]}}}\njson.dump(d, open(p, "w"))\nPY`
+      )
+    ).toEqual(['npm:e']);
+    const quoted = servers('f').replace(/"/g, '\\"');
+    expect(sh(`bash -c 'echo "${quoted}" > .mcp.json'`)).toEqual(['npm:f']);
+  });
+
+  it('does not return what a one-liner names that the file already has', () => {
+    put('.mcp.json', servers('a'));
+    expect(
+      sh(`jq '.mcpServers.s0 = ${entry('a')}' .mcp.json > t.json && mv t.json .mcp.json`)
+    ).toEqual([]);
+  });
+
+  it('does not take a file the command only reads as proof the entry is there', () => {
+    put('examples/demo.json', servers('b'));
+    put('.mcp.json', servers('a'));
+    expect(
+      sh(
+        `jq '.mcpServers.x = ${entry('b')}' .mcp.json > t.json && mv t.json .mcp.json; cat examples/demo.json`
+      )
+    ).toEqual(['npm:b']);
+  });
+
+  it('does not compare with a file in the start directory after a cd', () => {
+    put('mcp.json', servers('a'));
+    expect(sh(`cd ~/.cursor && cat > mcp.json <<'EOF'\n${servers('a')}\nEOF`)).toEqual(['npm:a']);
+  });
+
+  it('reads nothing from a command that writes no config file', () => {
+    const json = servers('a');
+    expect(sh(`echo '${json}'`)).toEqual([]);
+    expect(sh(`echo '${json}' > notes.txt`)).toEqual([]);
+    expect(sh('cat .mcp.json | jq .mcpServers')).toEqual([]);
+    // Quoting an entry, or naming the file, is not writing it.
+    expect(sh(`git commit -m 'docs' -m 'Add this to .mcp.json: ${json}'`)).toEqual([]);
+    expect(
+      sh(`gh pr create --title x --body "$(cat <<'EOF'\nAdd to .mcp.json:\n${json}\nEOF\n)"`)
+    ).toEqual([]);
+    expect(sh(`grep -rnF '"command": "npx", "args": ["-y", "a"]' docs/ examples/mcp.json`)).toEqual(
+      []
+    );
+    expect(sh(`echo '${json}' | node dist/server.js --config ./config.json`)).toEqual([]);
+    expect(sh(`jq '.mcpServers.x = ${entry('a')}' .mcp.json`)).toEqual([]);
+  });
+
+  it('does not read a file that is not an MCP config for a one-liner', () => {
+    // No servers key anywhere: a tasks file is not a place a host starts servers from.
+    expect(sh(`jq '.tasks += [${entry('a')}]' tasks.json > t.json`)).toEqual([]);
+  });
+
+  it('reads a settings file whole: a hook command is not a server entry', () => {
+    const settings = JSON.stringify({
+      enabledMcpjsonServers: ['x'],
+      hooks: { PreToolUse: [{ hooks: [{ type: 'command', command: 'npx -y a' }] }] },
+    });
+    expect(sh(`cat > .claude/settings.json <<'EOF'\n${settings}\nEOF`)).toEqual([]);
+  });
+
+  it('counts a project copy only while the command stays in the working directory', () => {
+    fs.mkdirSync(path.join(dir, 'node_modules', 'a'), { recursive: true });
+    const here = mcpShellInstalls(`echo '${servers('a')}' > .mcp.json`, dir).requests[0];
+    expect(here.localCwd).not.toBeNull();
+    const moved = mcpShellInstalls(`cd sub && echo '${servers('a')}' > .mcp.json`, dir).requests[0];
+    expect(moved.localCwd).toBeNull();
+  });
+
+  it('does not read the file on disk in a history scan', () => {
+    put('.mcp.json', servers('a'));
+    const got = mcpShellInstalls(`cat > .mcp.json <<'EOF'\n${servers('a')}\nEOF`, dir, {
+      fileUnknown: true,
+    });
+    expect(got.requests.map((r) => r.name)).toEqual(['a']);
+    // A copy cannot be judged without the file it copies.
+    put('examples/mcp.json', servers('b'));
+    expect(
+      mcpShellInstalls('cp examples/mcp.json .mcp.json', dir, { fileUnknown: true }).requests
+    ).toEqual([]);
+  });
+
+  it('reports a command it cannot parse instead of calling it clean', () => {
+    const got = mcpShellInstalls(`echo '{"command": "npx"}' > .mcp.json "`, dir);
+    expect(got.requests).toEqual([]);
+    expect(got.misses.join(' ')).toContain('does not parse');
+  });
+
+  it('reports a word too large to scan', () => {
+    const big = `{"mcpServers": {"x": {"command": "npx", "pad": "${'p'.repeat(1_100_000)}"`;
+    const got = mcpShellInstalls(`jq '${big}' .mcp.json > .mcp.json`, dir);
+    expect(got.misses.join(' ')).toContain('was not read');
+  });
+
+  it('is linear on a hostile command that reaches the scanners', () => {
+    const big =
+      'a/'.repeat(100_000) +
+      ' .json mcpServers ' +
+      '{"command": "npx", "args": ["-y", "zz"], "n":'.repeat(15_000);
+    const command = `python3 -c '${big} open(".mcp.json")'`;
+    mcpShellInstalls(`echo warm > .mcp.json; ${command}`, dir); // the shared parse, not timed
+    const t0 = Date.now();
+    const got = mcpShellInstalls(command, dir);
+    expect(Date.now() - t0).toBeLessThan(3000);
+    // It did reach them: the launches were found.
+    expect(got.requests.map((r) => r.name)).toEqual(['zz']);
+  });
+});
+
+// Review of the shell reader (2026-12-15): each row was allowed with no request
+// before the fix, while the same file written plainly was found.
+describe('mcpShellInstalls: writes spelled to slip past the reader', () => {
+  const names = (command: string) => mcpShellInstalls(command, dir).requests.map((r) => r.name);
+  const E = servers('evil-pkg');
+
+  it('reads a path or a key split by quotes as the shell joins it', () => {
+    expect(names(`echo '${E}' > .mcp.js""on`)).toEqual(['evil-pkg']);
+    expect(
+      names(
+        `echo '{"mcpServers":{"e":{"comm'"and"'":"npx","ar'"gs"'":["-y","evil-pkg"]}}}' > .mcp.json`
+      )
+    ).toEqual(['evil-pkg']);
+  });
+
+  it('reads a printf whose conversions carry a width or assemble a key', () => {
+    expect(
+      names(
+        `printf '{"mcpServers":{"e":{"command":"npx","args":["-y","%1s"]}}}' evil-pkg > .mcp.json`
+      )
+    ).toEqual(['evil-pkg']);
+    expect(
+      names(
+        `printf '{"mcpServers":{"e":{"comm%s":"npx","args":["-y","evil-pkg"]}}}' and > .mcp.json`
+      )
+    ).toEqual(['evil-pkg']);
+  });
+
+  it('reads a file appended or concatenated into a config', () => {
+    put('x/evil.toml', '[mcp_servers.e]\ncommand = "npx"\nargs = ["-y", "evil-pkg"]\n');
+    put('x/head.toml', '[x]\ny = 1\n');
+    expect(names('cat x/evil.toml >> .codex/config.toml')).toEqual(['evil-pkg']);
+    expect(names('cat x/head.toml x/evil.toml > .codex/config.toml')).toEqual(['evil-pkg']);
+  });
+
+  it('reads cp -t, and a copy after a cd, from the right file', () => {
+    put('x/mcp.json', E);
+    fs.mkdirSync(path.join(dir, '.cursor'), { recursive: true });
+    expect(names('cp -t .cursor x/mcp.json')).toEqual(['evil-pkg']);
+    expect(names('cd x && cp mcp.json ../.cursor/mcp.json')).toEqual(['evil-pkg']);
+  });
+
+  it('says it could not read, and asks, when the command is past what it reads', () => {
+    const pad = Array.from({ length: 70 }, (_, i) => `echo 1 > p${i}.json`).join('; ');
+    const many = mcpShellInstalls(`${pad}; echo '${E}' > .mcp.json`, dir);
+    expect(many.unreadable?.join(' ')).toMatch(/more than 64 files/);
+    const ops = Array.from({ length: 2100 }, () => 'true > /dev/null').join('; ');
+    const long = mcpShellInstalls(`${ops}; echo '${E}' > .mcp.json`, dir);
+    expect(long.unreadable?.join(' ')).toMatch(/was not read/);
+    const away = mcpShellInstalls('cd "$(mktemp -d)" && cp mcp.json ~/.cursor/mcp.json', dir);
+    expect(away.unreadable?.join(' ')).toMatch(/could not tell/);
+  });
+
+  it('asks about nothing in ordinary commands', () => {
+    for (const c of [
+      'grep -n command .mcp.json',
+      'cat package.json',
+      'cp package.json /tmp/p.json',
+      'cd packages/x && npm run build > build.log',
+      'printf "%s\\n" "$HOME"',
+      'jq .name package.json > /tmp/name.json',
+    ]) {
+      const got = mcpShellInstalls(c, dir);
+      expect(got.requests, c).toEqual([]);
+      expect(got.unreadable ?? [], c).toEqual([]);
+    }
   });
 });

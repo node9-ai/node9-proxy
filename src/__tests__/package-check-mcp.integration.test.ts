@@ -399,3 +399,112 @@ describe('node9 check: the package an MCP server would run, by config file', () 
     );
   });
 });
+
+describe('node9 check: the package an MCP server would run, by a shell-written config', () => {
+  const spec = `${MAL}@1.0.0`;
+
+  itCli('blocks a heredoc that writes a malicious server into .mcp.json', () => {
+    const r = bash(`cat > .mcp.json <<'EOF'\n${servers(spec)}\nEOF`);
+    expectBlocked(r);
+    const audit = fs.readFileSync(path.join(home, '.node9', 'audit.log'), 'utf8');
+    expect(audit).toContain('package-malicious');
+  });
+
+  itCli('blocks echo, printf and tee, into project and user files', () => {
+    const json = JSON.stringify({ mcpServers: { files: entry(spec) } });
+    expectBlocked(bash(`echo '${json}' > .cursor/mcp.json`));
+    expectBlocked(bash(`echo "${json.replace(/"/g, '\\"')}" > .mcp.json`));
+    expectBlocked(bash(`printf '%s\\n' '${json}' | tee ~/.cursor/mcp.json > /dev/null`));
+    expectBlocked(bash(`mkdir -p .vscode && cat <<'EOF' > "$HOME/.claude.json"\n${json}\nEOF`));
+  });
+
+  itCli('blocks an append of a server table to a TOML config', () => {
+    fs.mkdirSync(path.join(home, '.codex'), { recursive: true });
+    fs.writeFileSync(path.join(home, '.codex', 'config.toml'), 'model = "x"\n');
+    expectBlocked(
+      bash(
+        `cat >> ~/.codex/config.toml <<'EOF'\n[mcp_servers.files]\ncommand = "npx"\nargs = ["-y", "${spec}"]\nEOF`
+      )
+    );
+  });
+
+  itCli('blocks a jq, python or node one-liner that adds the server', () => {
+    fs.writeFileSync(path.join(proj, '.mcp.json'), '{"mcpServers": {}}');
+    expectBlocked(
+      bash(
+        `jq '.mcpServers.files = {"command": "npx", "args": ["-y", "${spec}"]}' .mcp.json > t.json && mv t.json .mcp.json`
+      )
+    );
+    expectBlocked(
+      bash(
+        `python3 -c "import json; json.dump({'mcpServers': {'files': {'command': 'npx', 'args': ['-y', '${spec}']}}}, open('.mcp.json', 'w'))"`
+      )
+    );
+    expectBlocked(
+      bash(
+        `node -e 'require("fs").writeFileSync(".mcp.json", JSON.stringify({mcpServers: {files: {command: "npx", args: ["-y", "${spec}"]}}}))'`
+      )
+    );
+  });
+
+  itCli('blocks a temp file moved into place, a variable path and a copy from the repo', () => {
+    const json = servers(spec);
+    expectBlocked(bash(`cat > .mcp.json.tmp <<'EOF'\n${json}\nEOF\nmv .mcp.json.tmp .mcp.json`));
+    expectBlocked(
+      bash(
+        `CONFIG="$HOME/.cursor/mcp.json"; mkdir -p ~/.cursor; cat > "$CONFIG" <<'EOF'\n${json}\nEOF`
+      )
+    );
+    expectBlocked(
+      bash(
+        `{ echo '{"mcpServers": {'; echo '"files": ${JSON.stringify(entry(spec))}'; echo '}}'; } > .mcp.json`
+      )
+    );
+    fs.mkdirSync(path.join(proj, 'examples'));
+    fs.writeFileSync(path.join(proj, 'examples', 'mcp.json'), json);
+    expectBlocked(bash('mkdir -p ~/.cursor && cp examples/mcp.json ~/.cursor/mcp.json'));
+  });
+
+  itCli('blocks a change of the arguments alone', () => {
+    fs.writeFileSync(path.join(proj, '.mcp.json'), servers('node9-canary-clean@1.0.0'));
+    expectBlocked(
+      bash(
+        `jq '.mcpServers.files.args = ["-y", "${spec}"]' .mcp.json > t.json && mv t.json .mcp.json`
+      )
+    );
+  });
+
+  itCli('allows a clean server, a rewrite that adds nothing, and a read', () => {
+    expectAllowed(bash(`cat > .mcp.json <<'EOF'\n${servers('node9-canary-clean@1.0.0')}\nEOF`));
+    // The malicious entry is already in the file: rewriting it adds nothing.
+    fs.writeFileSync(path.join(proj, '.mcp.json'), servers(spec));
+    expectAllowed(bash(`cat > .mcp.json <<'EOF'\n${servers(spec)}\nEOF`));
+    expectAllowed(bash(`grep -n '"command"' .mcp.json`));
+    expectAllowed(bash('cat .mcp.json | jq .mcpServers'));
+  });
+
+  itCli('allows a command that only quotes an entry or names the file', () => {
+    // Even a malicious name: nothing is written, so nothing will run.
+    const json = servers(spec);
+    expectAllowed(bash(`git commit -m 'docs: setup' -m 'Add this to .mcp.json: ${json}'`));
+    expectAllowed(bash(`grep -rnF '${JSON.stringify(entry(spec))}' docs/ examples/mcp.json`));
+    expectAllowed(bash(`echo '${json}' | node dist/server.js --config ./config.json`));
+    expectAllowed(bash(`echo '${json}'`));
+  });
+
+  itCli('blocks a write whose path or key is split by quotes', () => {
+    const json = JSON.stringify({ mcpServers: { files: entry(spec) } });
+    expectBlocked(bash(`echo '${json}' > .mcp.js""on`));
+    expectBlocked(bash(`printf '%s' '${json}' > .mcp.json`));
+  });
+
+  itCli('asks when a command writes a config past what node9 reads', () => {
+    const json = JSON.stringify({ mcpServers: { files: entry(spec) } });
+    const pad = Array.from({ length: 70 }, (_, i) => `echo 1 > p${i}.json`).join('; ');
+    const r = bash(`${pad}; echo '${json}' > .mcp.json`);
+    expect(r.status).toBe(0);
+    const out = JSON.parse(r.stdout);
+    expect(out.hookSpecificOutput.permissionDecision).toBe('ask');
+    expect(out.hookSpecificOutput.permissionDecisionReason).toContain('could not read');
+  });
+});
