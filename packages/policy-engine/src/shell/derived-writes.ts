@@ -41,7 +41,7 @@ export interface DerivedWrite {
 }
 
 /** UTF-8 byte offset to character index for `text`; identity for ASCII. */
-function offsetMapper(text: string): (byteOffset: number) => number {
+export function offsetMapper(text: string): (byteOffset: number) => number {
   // eslint-disable-next-line no-control-regex
   if (!/[^\u0000-\u007f]/.test(text)) return (b) => b;
   const starts: number[] = [];
@@ -56,9 +56,15 @@ function offsetMapper(text: string): (byteOffset: number) => number {
     }
   }
   starts.push(bytes);
+  // Byte offset to index, built on the first lookup: a command with many
+  // expansions asks thousands of times.
+  let table: Int32Array | null = null;
   return (b) => {
-    const i = starts.indexOf(b);
-    return i < 0 ? -1 : i;
+    if (!table) {
+      table = new Int32Array(bytes + 1).fill(-1);
+      for (let i = 0; i < starts.length; i++) if (starts[i] >= 0) table[starts[i]] = i;
+    }
+    return b >= 0 && b <= bytes ? table[b] : -1;
   };
 }
 
