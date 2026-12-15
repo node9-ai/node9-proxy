@@ -491,4 +491,20 @@ describe('node9 check: the package an MCP server would run, by a shell-written c
     expectAllowed(bash(`echo '${json}' | node dist/server.js --config ./config.json`));
     expectAllowed(bash(`echo '${json}'`));
   });
+
+  itCli('blocks a write whose path or key is split by quotes', () => {
+    const json = JSON.stringify({ mcpServers: { files: entry(spec) } });
+    expectBlocked(bash(`echo '${json}' > .mcp.js""on`));
+    expectBlocked(bash(`printf '%s' '${json}' > .mcp.json`));
+  });
+
+  itCli('asks when a command writes a config past what node9 reads', () => {
+    const json = JSON.stringify({ mcpServers: { files: entry(spec) } });
+    const pad = Array.from({ length: 70 }, (_, i) => `echo 1 > p${i}.json`).join('; ');
+    const r = bash(`${pad}; echo '${json}' > .mcp.json`);
+    expect(r.status).toBe(0);
+    const out = JSON.parse(r.stdout);
+    expect(out.hookSpecificOutput.permissionDecision).toBe('ask');
+    expect(out.hookSpecificOutput.permissionDecisionReason).toContain('could not read');
+  });
 });

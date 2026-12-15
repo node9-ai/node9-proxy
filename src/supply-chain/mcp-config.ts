@@ -80,6 +80,12 @@ export interface McpConfigInstalls {
   commandLine: string;
   /** What could not be read, in words; the caller records it. */
   misses: string[];
+  /**
+   * An MCP config file is written with content node9 could not follow (the
+   * command is past what the shell reader takes in, or the file's place or
+   * source is not known): the caller asks rather than allows.
+   */
+  unreadable?: string[];
 }
 
 const NONE: McpConfigInstalls = { requests: [], commandLine: '', misses: [] };
@@ -722,6 +728,16 @@ const CONFIG_NAME_END_RE = /\.(?:jsonc?|toml)(?![\w.-])/gi;
 const PATH_CHAR_RE = /[\w@%+~${}./-]/;
 /** Verbs that bring a file's content from another file: no `command` is spelled. */
 const COPY_HINT_RE = /(?:^|[\s;&|(])(?:cp|mv|install|ln|rsync|scp|cat)\s/;
+/** A command that can assemble a key or a path the text does not spell whole:
+ *  printf, or an expansion in a command that writes. */
+const assembles = (command: string): boolean =>
+  command.includes('printf') ||
+  (command.includes('$') &&
+    /[^&0-9]>|(?:^|[\s;&|(])(?:cp|mv|install|ln|rsync|scp|tee|dd|sponge)\s/.test(command));
+/** A file an MCP host reads its servers from, by name: where a write node9
+ *  cannot follow is asked about rather than let through. */
+const MCP_FILE_RE =
+  /(?:^|\/)(?:[^/]*mcp[^/]*\.jsonc?|\.claude\.json|claude_desktop_config\.json|config\.toml)$/i;
 
 /** The config file paths spelled inside a piece of code. Each match is walked
  *  back over a bounded run, so a hostile text costs its length. */
@@ -738,7 +754,7 @@ function configPathsIn(text: string, into: Set<string>): void {
   }
 }
 
-/** What a command's operations leave in one file, by the path it spells. */
+/** What a command's operations leave in one file. Paths are keys (see `place`). */
 type Landed =
   | { kind: 'text'; text: string; dynamic: boolean }
   /** The content of `base` on disk, then these texts. */
@@ -759,6 +775,11 @@ const cloneLanded = (v: Landed): Landed =>
 const isComputed = (spelled: string): boolean =>
   /[$`]/.test(spelled.replace(/^(?:\$HOME|\$\{HOME\})(?=\/|$)/, ''));
 
+/** Where a path lands is not known: its key is the path as spelled, marked. */
+const UNPLACED = '\0';
+const isUnplaced = (key: string): boolean => key.startsWith(UNPLACED);
+const spelledOf = (key: string): string => (isUnplaced(key) ? key.slice(1) : key);
+
 function isDirectory(file: string | null): boolean {
   try {
     return file !== null && fs.statSync(file).isDirectory();
@@ -778,83 +799,142 @@ export function mcpShellInstalls(
   cwd?: string,
   opts: { fileUnknown?: boolean } = {}
 ): McpConfigInstalls {
+  // The cheap tests read the words as the shell joins them: a quote or a
+  // backslash inside a word (`.mcp.js""on`, `"comm"'and'`) is not a gap.
+  const plain = command.replace(/[\\'"]/g, '');
   CONFIG_NAME_END_RE.lastIndex = 0;
-  if (!CONFIG_NAME_END_RE.test(command)) return NONE;
-  const namesEntry = mayNameCommand(command) || command.includes('args');
-  if (!namesEntry && !COPY_HINT_RE.test(command)) return NONE;
+  const assembled = assembles(command);
+  if (!CONFIG_NAME_END_RE.test(plain) && !assembled) return NONE;
+  const namesEntry = mayNameCommand(plain) || plain.includes('args');
+  if (!namesEntry && !assembled && !COPY_HINT_RE.test(plain)) return NONE;
   const got = shellFileOps(command);
-  if (!got)
-    return namesEntry
-      ? {
-          ...NONE,
-          misses: [
-            'the command does not parse or is too large: a config file it writes was not read',
-          ],
-        }
-      : NONE;
+  if (!got) {
+    // A command that may write a server entry, past what the reader takes in:
+    // padding a command must not wave its config write through.
+    if (!namesEntry) return NONE;
+    const why = 'the command does not parse or is too large: a config file it writes was not read';
+    return { ...NONE, misses: [why], unreadable: [why] };
+  }
   if (got.ops.length === 0) return NONE;
   const fileUnknown = opts.fileUnknown === true;
   const misses: string[] = [];
+  const unreadable: string[] = [];
+
+  // Where the shell is, as the operations run: the hook's directory, then
+  // each `cd`. null once a `cd` goes somewhere the command does not spell.
+  let dir: string | null = cwd && path.isAbsolute(cwd) ? cwd : null;
+  /** The key of a path at this point of the command: absolute, or unplaced. */
+  const place = (spelled: string): string => {
+    if (isComputed(spelled)) return UNPLACED + spelled;
+    const home = spelled.replace(/^(?:\$HOME|\$\{HOME\})(?=\/|$)/, '~');
+    if (home === '~' || home.startsWith('~/') || path.isAbsolute(home))
+      return absolute(home, undefined) ?? UNPLACED + spelled;
+    return dir ? path.resolve(dir, spelled) : UNPLACED + spelled;
+  };
 
   // Follow the operations to what each file ends up holding.
   const landed = new Map<string, Landed>();
-  const put = (spelled: string, v: Landed): void => {
-    if (landed.has(spelled) || landed.size < MAX_SHELL_FILES) landed.set(spelled, v);
+  let dropped = false;
+  const put = (key: string, v: Landed): void => {
+    if (landed.has(key) || landed.size < MAX_SHELL_FILES) landed.set(key, v);
+    else dropped = true;
   };
   const carry = (to: string, texts: string[], inPlace: boolean): void => {
     const cur = landed.get(to);
     if (cur?.kind === 'carried') cur.parts.push(...texts);
     else put(to, { kind: 'carried', parts: [...texts], inPlace });
   };
+  const addText = (to: string, text: string, append: boolean, dynamic: boolean): void => {
+    const cur = landed.get(to);
+    if (!append) put(to, { kind: 'text', text, dynamic });
+    else if (cur?.kind === 'text') {
+      cur.text += text;
+      cur.dynamic = cur.dynamic || dynamic;
+    } else if (cur?.kind === 'appended') {
+      cur.texts.push(text);
+      cur.dynamic = cur.dynamic || dynamic;
+    } else if (cur?.kind === 'carried') cur.parts.push(text);
+    else
+      put(to, {
+        kind: 'appended',
+        base: cur?.kind === 'copy' ? cur.from : to,
+        texts: [text],
+        dynamic,
+      });
+  };
   for (const o of got.ops) {
-    if (o.op === 'text') {
-      const cur = landed.get(o.path);
-      if (!o.append) put(o.path, { kind: 'text', text: o.text, dynamic: o.dynamic });
-      else if (cur?.kind === 'text') {
-        cur.text += o.text;
-        cur.dynamic = cur.dynamic || o.dynamic;
-      } else if (cur?.kind === 'appended') {
-        cur.texts.push(o.text);
-        cur.dynamic = cur.dynamic || o.dynamic;
-      } else if (cur?.kind === 'carried') cur.parts.push(o.text);
-      else
-        put(o.path, {
-          kind: 'appended',
-          base: cur?.kind === 'copy' ? cur.from : o.path,
-          texts: [o.text],
-          dynamic: o.dynamic,
-        });
-    } else if (o.op === 'copy') {
-      const src = landed.get(o.from);
+    if (o.op === 'cd') {
+      const k = o.to === null ? null : place(o.to);
+      dir = k === null || isUnplaced(k) ? null : k;
+    } else if (o.op === 'text') addText(place(o.path), o.text, o.append, o.dynamic);
+    else if (o.op === 'copy') {
+      const from = place(o.from);
+      const src = landed.get(from);
       // `cp a.json dir/`: the file keeps its name.
+      const toKey = place(o.to);
       const into =
         o.to.endsWith('/') ||
         (!CONFIG_EXT_RE.test(o.to) &&
           (src !== undefined || CONFIG_EXT_RE.test(o.from)) &&
-          isDirectory(absolute(o.to, cwd)));
-      const to = into ? path.posix.join(o.to, path.basename(o.from)) : o.to;
-      put(to, src ? cloneLanded(src) : { kind: 'copy', from: o.from });
-      if (o.move && src) landed.delete(o.from);
-    } else if (o.op === 'filter') carry(o.to, o.texts, o.inPlace);
+          !isUnplaced(toKey) &&
+          isDirectory(toKey));
+      const to = into ? place(path.posix.join(o.to, path.basename(o.from))) : toKey;
+      if (!o.append) {
+        put(to, src ? cloneLanded(src) : { kind: 'copy', from });
+        if (o.move && src) landed.delete(from);
+        continue;
+      }
+      // `cat A >> F`: A's content, as this command left it or as it is on disk.
+      if (src?.kind === 'text') addText(to, src.text, true, src.dynamic);
+      else if (src?.kind === 'carried') carry(to, src.parts, true);
+      else {
+        const file = src?.kind === 'copy' ? src.from : src?.kind === 'appended' ? null : from;
+        const text = file === null || isUnplaced(file) || fileUnknown ? null : readCapped(file);
+        if (typeof text === 'string' && text !== 'too-large') addText(to, text, true, false);
+        else if (MCP_FILE_RE.test(spelledOf(to)))
+          unreadable.push(
+            `${path.basename(spelledOf(to))} is appended to from a file node9 could not read`
+          );
+      }
+    } else if (o.op === 'filter') carry(place(o.to), o.texts, o.inPlace);
     else if (o.op === 'code') {
       // Code may write any file it spells.
       const spelled = new Set<string>();
       for (const t of o.texts) configPathsIn(t, spelled);
-      for (const to of spelled) carry(to, o.texts, true);
+      for (const to of spelled) carry(place(to), o.texts, true);
     } else if (CONFIG_EXT_RE.test(o.to) && /mcp/i.test(path.basename(o.to)))
       misses.push(`${path.basename(o.to)} is downloaded: its content was not read`);
+    else if (MCP_FILE_RE.test(o.to))
+      unreadable.push(`${path.basename(o.to)} is written with content node9 could not read`);
   }
+  if (dropped)
+    unreadable.push(
+      `the command writes more than ${MAX_SHELL_FILES} files: the rest were not read`
+    );
 
   const writes: FileWrite[] = [];
-  for (const [spelled, v] of landed) {
-    const computed = isComputed(spelled);
-    let file = computed ? null : absolute(spelled, cwd);
-    // A relative path after a `cd` is not under the hook's directory.
-    const noDisk = computed || (got.changesDir && !/^(?:[~/]|\$HOME|\$\{HOME\})/.test(spelled));
+  for (const [key, v] of landed) {
+    const spelled = spelledOf(key);
+    const computed = isUnplaced(key);
+    let file: string | null = computed ? null : key;
+    const noDisk = computed;
+    /** A copy into a place node9 cannot tell: its source's content, when known. */
+    let copiedText: string | null = null;
     if (computed) {
       // Where it lands is not known. A text that is a server config by its own
       // keys is still checked, whole: nothing can be said of what it replaces.
-      const text = v.kind === 'text' ? v.text : v.kind === 'appended' ? v.texts.join('') : null;
+      let text = v.kind === 'text' ? v.text : v.kind === 'appended' ? v.texts.join('') : null;
+      if (v.kind === 'copy') {
+        // The source is known: its content is checked whole, as a text is.
+        const read = isUnplaced(v.from) || fileUnknown ? null : readCapped(v.from);
+        if (typeof read === 'string' && read !== 'too-large') text = copiedText = read;
+        else if (fileUnknown && MCP_FILE_RE.test(spelled))
+          misses.push(
+            `${spelled} is copied from ${path.basename(spelledOf(v.from))}: not read here`
+          );
+        else if (MCP_FILE_RE.test(spelled))
+          unreadable.push(`${spelled} is copied from a place node9 could not tell`);
+      }
       const marked = text !== null ? MCP_MARKER_RE.test(text) : v.kind === 'carried';
       if (!marked || !cwd || !path.isAbsolute(cwd)) continue;
       const toml =
@@ -865,7 +945,11 @@ export function mcpShellInstalls(
     }
     if (!file || !CONFIG_EXT_RE.test(file)) continue;
     const name = computed ? spelled : path.basename(file);
-    if (v.kind === 'text' || v.kind === 'appended') {
+    if (computed && v.kind === 'copy') {
+      // Read above: its content stands for the file, whole.
+      if (copiedText !== null)
+        writes.push({ file, whole: copiedText, parts: [], edits: null, noDisk });
+    } else if (v.kind === 'text' || v.kind === 'appended') {
       const text = v.kind === 'text' ? v.text : v.texts.join('');
       if ((v.dynamic || computed) && mayHoldServers(text, file))
         misses.push(
@@ -876,7 +960,9 @@ export function mcpShellInstalls(
       if (v.kind === 'text' || computed)
         writes.push({ file, whole: text, parts: [], edits: null, noDisk });
       else {
-        const source = v.base === spelled ? undefined : (absolute(v.base, cwd) ?? undefined);
+        const source = v.base === key || isUnplaced(v.base) ? undefined : v.base;
+        if (isUnplaced(v.base) && MCP_FILE_RE.test(file))
+          unreadable.push(`${name} is appended to after a copy from a place node9 could not tell`);
         writes.push({
           file,
           source,
@@ -889,9 +975,17 @@ export function mcpShellInstalls(
       }
     } else if (v.kind === 'copy') {
       // The content comes from a file on disk: read it as what is written.
-      if (fileUnknown) continue;
-      const from = isComputed(v.from) ? null : absolute(v.from, cwd);
-      const text = from === null || from === file ? null : readCapped(from);
+      if (fileUnknown) {
+        if (MCP_FILE_RE.test(file))
+          misses.push(`${name} is copied from ${path.basename(spelledOf(v.from))}: not read here`);
+        continue;
+      }
+      if (isUnplaced(v.from)) {
+        if (MCP_FILE_RE.test(file))
+          unreadable.push(`${name} is copied from a place node9 could not tell`);
+        continue;
+      }
+      const text = v.from === file ? null : readCapped(v.from);
       if (text === 'too-large')
         misses.push(`${path.basename(v.from)} is over ${MAX_FILE_BYTES >> 20} MB: not read`);
       else if (text !== null) writes.push({ file, whole: text, parts: [], edits: null, noDisk });
@@ -924,5 +1018,7 @@ export function mcpShellInstalls(
       writes.push({ file, whole: null, parts, edits: null, carried, noDisk });
     }
   }
-  return installsOf(writes, cwd, fileUnknown, misses, !got.changesDir);
+  const out = installsOf(writes, cwd, fileUnknown, misses, !got.changesDir);
+  if (unreadable.length === 0) return out;
+  return { ...out, misses: [...out.misses, ...unreadable], unreadable };
 }

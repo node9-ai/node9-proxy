@@ -630,7 +630,21 @@ export async function runPackageCheck(
       : written.requests;
     // What the write reader could not read is recorded even when nothing else is found.
     const unread = written.misses;
-    const nothing = unread.length > 0 ? { ...ALLOW, misses: unread } : ALLOW;
+    // An MCP config written with content node9 could not follow is asked about:
+    // a server it cannot see may launch anything.
+    const blind = written.unreadable ?? [];
+    const nothing: PackageCheckResult =
+      blind.length > 0
+        ? {
+            verdict: 'review',
+            reason: `📦 Package check: an MCP server config is written that node9 could not read (${blind.join('; ')})`,
+            findings: [],
+            misses: unread,
+            checked: 0,
+          }
+        : unread.length > 0
+          ? { ...ALLOW, misses: unread }
+          : ALLOW;
     if (named.length === 0) return nothing;
     const isAllowed = cfg.allow.length > 0 ? picomatch(cfg.allow) : () => false;
     const requests = named.filter((p) => !isAllowed(p.name));
@@ -670,6 +684,7 @@ export async function runPackageCheck(
         checked: checked.length,
       };
     }
+    if (blind.length > 0) return { ...nothing, findings, misses, checked: checked.length };
     return { verdict: 'allow', findings, misses, checked: checked.length };
   } catch (err) {
     // The check itself failed: fail open, and say so.

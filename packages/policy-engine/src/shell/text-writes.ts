@@ -9,7 +9,10 @@
 // The answer is a list of operations in command order:
 //   text    the command spells the file's new content out (a heredoc, what
 //           echo or printf prints), whole or appended;
-//   copy    one file's content lands in another (cp, mv, install, `cat A > B`);
+//   copy    one file's content lands in another (cp, mv, install, `cat A > B`),
+//           or is added to its end (`cat A >> B`, the second file of `cat A B > C`);
+//   cd      the shell's directory changes: later relative paths are under it
+//           (`to` is null when the command does not spell where);
 //   filter  a statement writes the file, and what it writes is computed: the
 //           literal words of its pipeline are all that can be read;
 //   code    an interpreter runs code given on the command line: any path the
@@ -37,7 +40,15 @@ export type ShellFileOp =
       /** The text holds an expansion, kept as written (`$HOME`, `$(…)`). */
       dynamic: boolean;
     }
-  | { op: 'copy'; from: string; to: string; move: boolean }
+  | {
+      op: 'copy';
+      from: string;
+      to: string;
+      move: boolean;
+      /** Added to the end of `to` rather than replacing it. */
+      append: boolean;
+    }
+  | { op: 'cd'; to: string | null }
   | {
       op: 'filter';
       to: string;
@@ -95,6 +106,105 @@ const OPS = lazy(() => {
 const SHELLS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'ash']);
 /** Verbs that put one file's bytes into another: the last operand is the target. */
 const COPY_VERBS = new Set(['cp', 'mv', 'install', 'ln', 'rsync', 'scp']);
+/** The flags of each copy verb that take a value, so the value is not read as a
+ *  path. `-t DIR` / `--target-directory` names the target instead. */
+const COPY_VALUE_FLAGS: Record<string, Set<string>> = {
+  cp: new Set(['-S', '--suffix', '-t', '--target-directory']),
+  mv: new Set(['-S', '--suffix', '-t', '--target-directory']),
+  ln: new Set(['-S', '--suffix', '-t', '--target-directory']),
+  install: new Set([
+    '-m',
+    '--mode',
+    '-o',
+    '--owner',
+    '-g',
+    '--group',
+    '-S',
+    '--suffix',
+    '-t',
+    '--target-directory',
+  ]),
+  rsync: new Set([
+    '-e',
+    '--rsh',
+    '-f',
+    '--filter',
+    '--exclude',
+    '--include',
+    '--exclude-from',
+    '--include-from',
+    '--files-from',
+    '--chmod',
+    '--chown',
+    '-B',
+    '--block-size',
+    '--suffix',
+    '--backup-dir',
+    '-T',
+    '--temp-dir',
+    '--partial-dir',
+    '--compare-dest',
+    '--copy-dest',
+    '--link-dest',
+    '--log-file',
+    '--max-size',
+    '--min-size',
+    '--timeout',
+    '--bwlimit',
+    '--port',
+    '-M',
+    '--remote-option',
+  ]),
+  scp: new Set(['-P', '-i', '-o', '-c', '-F', '-J', '-l', '-S', '-D', '-X']),
+};
+
+/** A copy verb's sources and target, with its value flags skipped. */
+function copyOperands(
+  verb: string,
+  words: string[],
+  known: boolean[]
+): { sources: string[]; target: string | null } | null {
+  const valued = COPY_VALUE_FLAGS[verb] ?? new Set<string>();
+  const shortValued = new Set([...valued].filter((f) => /^-[A-Za-z]$/.test(f)).map((f) => f[1]));
+  const operands: string[] = [];
+  let target: string | null = null;
+  let flags = true;
+  for (let k = 0; k < words.length; k++) {
+    const w = words[k];
+    if (!known[k]) {
+      // A word with an expansion is an operand as written (`"$T"`): the
+      // reader of the result treats such a path as one it cannot place.
+      operands.push(w);
+      continue;
+    }
+    if (flags && w === '--') {
+      flags = false;
+      continue;
+    }
+    if (flags && w.startsWith('--')) {
+      const eq = w.indexOf('=');
+      const name = eq < 0 ? w : w.slice(0, eq);
+      const value = eq < 0 ? (valued.has(name) ? (words[++k] ?? '') : null) : w.slice(eq + 1);
+      if (name === '--target-directory' && value !== null) target = `${value.replace(/\/+$/, '')}/`;
+      continue;
+    }
+    if (flags && w.startsWith('-') && w !== '-') {
+      // A cluster (`-vt DIR`, `-m644`): the first letter that takes a value
+      // takes the rest of the word, or the next word.
+      for (let j = 1; j < w.length; j++) {
+        if (!shortValued.has(w[j])) continue;
+        const value = j + 1 < w.length ? w.slice(j + 1) : (words[++k] ?? '');
+        if (w[j] === 't') target = `${value.replace(/\/+$/, '')}/`;
+        break;
+      }
+      continue;
+    }
+    operands.push(w);
+  }
+  if (target !== null) return { sources: operands, target };
+  if (operands.length < 2) return null;
+  return { sources: operands.slice(0, -1), target: operands[operands.length - 1] };
+}
 /** Interpreters, and the flags whose value is code. */
 const CODE_FLAGS: Array<[RegExp, RegExp]> = [
   [/^python[\d.]*$/, /^-[A-Za-z]*c$/],
@@ -461,7 +571,14 @@ class Reader {
     const { verb } = c;
     let copied = false;
 
-    if (verb === 'cd' || verb === 'pushd') this.shared.changesDir = true;
+    if (verb === 'cd' || verb === 'pushd') {
+      this.shared.changesDir = true;
+      // `cd` alone goes home; `cd -`, a flag-only call or a word node9 cannot
+      // read leaves the directory unknown.
+      const where = rest.filter((p, k) => !(p && /^-[LPe@]+$/.test(words[k])));
+      const p = where.length === 0 ? { text: '~', dynamic: false } : where[0];
+      this.push({ op: 'cd', to: p && !p.dynamic && p.text !== '-' ? p.text : null });
+    }
 
     if (SHELLS.has(verb) || verb === 'eval') {
       // `bash -c '…'`, `eval "…"`, `sh <<EOF`: the script is a command.
@@ -474,18 +591,33 @@ class Reader {
           if (fed) this.nested(fed.text);
         }
       }
-    } else if (COPY_VERBS.has(verb) && operands.length >= 2) {
-      const to = operands[operands.length - 1];
-      for (const from of operands.slice(0, -1))
-        this.push({ op: 'copy', from, to, move: verb === 'mv' });
-    } else if (verb === 'cat' && operands.length === 1 && targets.length > 0) {
-      // `cat A > B`: a copy, unless something else feeds it.
+    } else if (COPY_VERBS.has(verb)) {
+      const known = rest.map((p) => p !== null && !p.dynamic);
+      const got = copyOperands(verb, words, known);
+      if (got && got.target)
+        for (const from of got.sources)
+          this.push({ op: 'copy', from, to: got.target, move: verb === 'mv', append: false });
+    } else if (
+      verb === 'cat' &&
+      operands.length >= 1 &&
+      targets.length > 0 &&
+      operands.length === words.filter((w, k) => rest[k] && w !== '').length &&
+      !operands.includes('-')
+    ) {
+      // `cat A > B`, `cat A >> B`, `cat A B > C`: the files, in order, unless
+      // something else feeds it or a flag (`-n`) changes what is printed.
       if (!this.pipeTexts.has(stmt.pos)) {
         for (const t of targets)
-          if (!t.append) {
-            this.push({ op: 'copy', from: operands[0], to: t.path.text, move: false });
-            copied = true;
-          }
+          operands.forEach((from, k) =>
+            this.push({
+              op: 'copy',
+              from,
+              to: t.path.text,
+              move: false,
+              append: t.append || k > 0,
+            })
+          );
+        copied = true;
       }
     } else if (verb === 'tee' || verb === 'sponge') {
       for (let k = 0; k < rest.length; k++) {
@@ -594,14 +726,32 @@ function unescape(text: string): string {
   );
 }
 
-/** printf's output for the conversions a config text is written with (`%s`,
- *  `%b`, `%%`); the format is reused while arguments remain, as printf does. */
+/** printf's output: every conversion takes the next argument, with its flags,
+ *  width and precision (`%s`, `%-20s`, `%.3s`, `%*s`, `%c`, `%d`); the format is
+ *  reused while arguments remain, as printf does. A number is printed as given. */
 function formatted(format: string, args: string[]): string {
   let next = 0;
   // The format's own escapes first: an argument's backslashes are its content.
   const plain = unescape(format);
+  const arg = (): string => args[next++] ?? '';
+  const num = (spec: string | undefined): number | null =>
+    spec === undefined || spec === '' ? null : spec === '*' ? Number(arg()) || 0 : Number(spec);
   const once = (): string =>
-    plain.replace(/%([sbdq%])/g, (_, c: string) => (c === '%' ? '%' : (args[next++] ?? '')));
+    plain.replace(
+      /%([-+ #0]*)(\*|\d*)(?:\.(\*|\d*))?([a-zA-Z%])/g,
+      (whole, flags: string, width: string, precision: string | undefined, c: string) => {
+        if (c === '%') return '%';
+        const w = num(width);
+        const p = precision === undefined ? null : (num(precision) ?? 0);
+        let v = arg();
+        if (c === 'b') v = unescape(v);
+        else if (c === 'c') v = v.slice(0, 1);
+        if ((c === 's' || c === 'b' || c === 'q') && p !== null) v = v.slice(0, p);
+        if (w !== null && w > v.length && w < MAX_FILE_OPS_COMMAND)
+          v = flags.includes('-') ? v.padEnd(w) : v.padStart(w);
+        return /[a-zA-Z]/.test(c) ? v : whole;
+      }
+    );
   let out = once();
   // A format that takes no argument is printed once.
   while (next > 0 && next < args.length && out.length < MAX_FILE_OPS_COMMAND) out += once();

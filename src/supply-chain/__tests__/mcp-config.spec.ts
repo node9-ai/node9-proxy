@@ -966,3 +966,72 @@ describe('mcpShellInstalls: a config file written by a shell command', () => {
     expect(got.requests.map((r) => r.name)).toEqual(['zz']);
   });
 });
+
+// Review of the shell reader (2026-12-15): each row was allowed with no request
+// before the fix, while the same file written plainly was found.
+describe('mcpShellInstalls: writes spelled to slip past the reader', () => {
+  const names = (command: string) => mcpShellInstalls(command, dir).requests.map((r) => r.name);
+  const E = servers('evil-pkg');
+
+  it('reads a path or a key split by quotes as the shell joins it', () => {
+    expect(names(`echo '${E}' > .mcp.js""on`)).toEqual(['evil-pkg']);
+    expect(
+      names(
+        `echo '{"mcpServers":{"e":{"comm'"and"'":"npx","ar'"gs"'":["-y","evil-pkg"]}}}' > .mcp.json`
+      )
+    ).toEqual(['evil-pkg']);
+  });
+
+  it('reads a printf whose conversions carry a width or assemble a key', () => {
+    expect(
+      names(
+        `printf '{"mcpServers":{"e":{"command":"npx","args":["-y","%1s"]}}}' evil-pkg > .mcp.json`
+      )
+    ).toEqual(['evil-pkg']);
+    expect(
+      names(
+        `printf '{"mcpServers":{"e":{"comm%s":"npx","args":["-y","evil-pkg"]}}}' and > .mcp.json`
+      )
+    ).toEqual(['evil-pkg']);
+  });
+
+  it('reads a file appended or concatenated into a config', () => {
+    put('x/evil.toml', '[mcp_servers.e]\ncommand = "npx"\nargs = ["-y", "evil-pkg"]\n');
+    put('x/head.toml', '[x]\ny = 1\n');
+    expect(names('cat x/evil.toml >> .codex/config.toml')).toEqual(['evil-pkg']);
+    expect(names('cat x/head.toml x/evil.toml > .codex/config.toml')).toEqual(['evil-pkg']);
+  });
+
+  it('reads cp -t, and a copy after a cd, from the right file', () => {
+    put('x/mcp.json', E);
+    fs.mkdirSync(path.join(dir, '.cursor'), { recursive: true });
+    expect(names('cp -t .cursor x/mcp.json')).toEqual(['evil-pkg']);
+    expect(names('cd x && cp mcp.json ../.cursor/mcp.json')).toEqual(['evil-pkg']);
+  });
+
+  it('says it could not read, and asks, when the command is past what it reads', () => {
+    const pad = Array.from({ length: 70 }, (_, i) => `echo 1 > p${i}.json`).join('; ');
+    const many = mcpShellInstalls(`${pad}; echo '${E}' > .mcp.json`, dir);
+    expect(many.unreadable?.join(' ')).toMatch(/more than 64 files/);
+    const ops = Array.from({ length: 2100 }, () => 'true > /dev/null').join('; ');
+    const long = mcpShellInstalls(`${ops}; echo '${E}' > .mcp.json`, dir);
+    expect(long.unreadable?.join(' ')).toMatch(/was not read/);
+    const away = mcpShellInstalls('cd "$(mktemp -d)" && cp mcp.json ~/.cursor/mcp.json', dir);
+    expect(away.unreadable?.join(' ')).toMatch(/could not tell/);
+  });
+
+  it('asks about nothing in ordinary commands', () => {
+    for (const c of [
+      'grep -n command .mcp.json',
+      'cat package.json',
+      'cp package.json /tmp/p.json',
+      'cd packages/x && npm run build > build.log',
+      'printf "%s\\n" "$HOME"',
+      'jq .name package.json > /tmp/name.json',
+    ]) {
+      const got = mcpShellInstalls(c, dir);
+      expect(got.requests, c).toEqual([]);
+      expect(got.unreadable ?? [], c).toEqual([]);
+    }
+  });
+});

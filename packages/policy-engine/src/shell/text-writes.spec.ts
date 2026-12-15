@@ -121,7 +121,7 @@ describe('shellFileOps: text the command spells out', () => {
     const got = ops(`T=$(mktemp); echo '{}' > "$T"; mv "$T" a.json`);
     expect(got).toEqual([
       text('$(mktemp)', '{}\n'),
-      { op: 'copy', from: '$(mktemp)', to: 'a.json', move: true },
+      { op: 'copy', from: '$(mktemp)', to: 'a.json', move: true, append: false },
     ]);
   });
 });
@@ -129,29 +129,71 @@ describe('shellFileOps: text the command spells out', () => {
 describe('shellFileOps: other writes', () => {
   it('reads cp, mv and install as copies into the last operand', () => {
     expect(ops('cp -f examples/a.json ~/.x/a.json')).toEqual([
-      { op: 'copy', from: 'examples/a.json', to: '~/.x/a.json', move: false },
+      { op: 'copy', from: 'examples/a.json', to: '~/.x/a.json', move: false, append: false },
     ]);
     expect(ops('mv t.json a.json')).toEqual([
-      { op: 'copy', from: 't.json', to: 'a.json', move: true },
+      { op: 'copy', from: 't.json', to: 'a.json', move: true, append: false },
     ]);
-    expect(ops('install -m 600 /tmp/x ~/.x/a.json')).toContainEqual({
-      op: 'copy',
-      from: '/tmp/x',
-      to: '~/.x/a.json',
-      move: false,
-    });
+    // The value of `-m` is not a source.
+    expect(ops('install -m 600 /tmp/x ~/.x/a.json')).toEqual([
+      { op: 'copy', from: '/tmp/x', to: '~/.x/a.json', move: false, append: false },
+    ]);
+  });
+
+  it('reads -t and --target-directory as the target, in any position', () => {
+    expect(ops('cp -t .cursor x/mcp.json')).toEqual([
+      { op: 'copy', from: 'x/mcp.json', to: '.cursor/', move: false, append: false },
+    ]);
+    expect(ops('mv --target-directory=~/.cursor/ a.json b.json')).toEqual([
+      { op: 'copy', from: 'a.json', to: '~/.cursor/', move: true, append: false },
+      { op: 'copy', from: 'b.json', to: '~/.cursor/', move: true, append: false },
+    ]);
+    expect(ops('cp -vt dir --suffix .bak a.json')).toEqual([
+      { op: 'copy', from: 'a.json', to: 'dir/', move: false, append: false },
+    ]);
+  });
+
+  it('reads cat >> and cat of several files as copies that append', () => {
+    expect(ops('cat x/evil.toml >> ~/.codex/config.toml')).toEqual([
+      { op: 'copy', from: 'x/evil.toml', to: '~/.codex/config.toml', move: false, append: true },
+    ]);
+    expect(ops('cat a.toml b.toml > c.toml')).toEqual([
+      { op: 'copy', from: 'a.toml', to: 'c.toml', move: false, append: false },
+      { op: 'copy', from: 'b.toml', to: 'c.toml', move: false, append: true },
+    ]);
+    // A flag changes what cat prints: not a copy.
+    expect(ops('cat -n a.json > b.json')).toEqual([
+      { op: 'filter', to: 'b.json', texts: ['cat', '-n', 'a.json'], inPlace: false },
+    ]);
+  });
+
+  it('records each cd, with the directory when the command spells it', () => {
+    expect(ops('cd x && cd "$(mktemp -d)" && cd && echo a > b.json')).toEqual([
+      { op: 'cd', to: 'x' },
+      { op: 'cd', to: null },
+      { op: 'cd', to: '~' },
+      text('b.json', 'a\n'),
+    ]);
+  });
+
+  it('expands printf conversions with flags, width and precision', () => {
+    const p = (cmd: string) => (ops(cmd)[0] as { text: string }).text;
+    expect(p(`printf '["%1s","%-4s|","%3s","%.2s","%c"]' evil a b xyz qq > f.json`)).toBe(
+      '["evil","a   |","  b","xy","q"]'
+    );
+    expect(p(`printf '%*s|%.*s' 3 a 1 bc > f.json`)).toBe('  a|b');
   });
 
   it('reads cat of one file into another as a copy', () => {
     expect(ops('cat other.json > a.json')).toEqual([
-      { op: 'copy', from: 'other.json', to: 'a.json', move: false },
+      { op: 'copy', from: 'other.json', to: 'a.json', move: false, append: false },
     ]);
   });
 
   it('gives a filter the words of its whole pipeline', () => {
     expect(ops(`jq '.a = {b: 1}' a.json > t.json && mv t.json a.json`)).toEqual([
       { op: 'filter', to: 't.json', texts: ['jq', '.a = {b: 1}', 'a.json'], inPlace: false },
-      { op: 'copy', from: 't.json', to: 'a.json', move: true },
+      { op: 'copy', from: 't.json', to: 'a.json', move: true, append: false },
     ]);
     expect(ops(`echo '{}' | jq . | tee a.json`)).toEqual([
       {
