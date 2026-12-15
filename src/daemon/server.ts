@@ -118,6 +118,7 @@ import { startDlpScanner } from './dlp-scanner.js';
 import { startMcpReconciler } from './mcp-reconciler.js';
 import { startHookHeal } from './hook-heal.js';
 import { logDaemonStartup, recordStartupState } from './startup-log.js';
+import { writeFileIfAbsentSync } from '../utils/atomic-write';
 import {
   readMcpToolsConfig,
   updateServerDiscovery,
@@ -1782,24 +1783,45 @@ export function startDaemon(): void {
         }
         if (holder.proof !== 'valid' || holder.pid === null) return refuseUnverifiedHolder();
         let adopted = false;
+        let ownerWroteIt = false;
         try {
           process.kill(holder.pid, 0);
           // G2 (task #18): internalToken is null, NOT this process's token
           // — the holder never knew our token, and writing it would make
           // a later /shutdown 401 against a healthy daemon. null tells
           // readers "cannot token-auth; use the pid" (restart's fallback).
-          atomicWriteSync(
-            DAEMON_PID_FILE,
-            JSON.stringify({
-              pid: holder.pid,
-              port: DAEMON_PORT,
-              internalToken: null,
-              autoStarted,
-            }),
-            { mode: 0o600 }
-          );
-          adopted = true;
+          //
+          // Only into an absent pid file (fw#572): two daemons started at
+          // once (the login entry and a hook at logon) race here. The winner
+          // writes its own pid file, with its token, once it listens; an
+          // adopt that lands after that would replace it with this tokenless
+          // one, and no newer build could take that daemon over again.
+          if (
+            writeFileIfAbsentSync(
+              DAEMON_PID_FILE,
+              JSON.stringify({
+                pid: holder.pid,
+                port: DAEMON_PORT,
+                internalToken: null,
+                autoStarted,
+              }),
+              { mode: 0o600 }
+            )
+          ) {
+            adopted = true;
+          } else {
+            ownerWroteIt = true;
+          }
         } catch {}
+        if (ownerWroteIt) {
+          logDaemonStartup(
+            'port-in-use',
+            `the daemon on :${DAEMON_PORT} wrote its own pid file meanwhile; left as it is`
+          );
+          recordStartupState('ok-elsewhere');
+          process.exit(0);
+          return;
+        }
         // The two outcomes here are NOT the same, and recording them
         // identically is how a silent failure loop gets built:
         if (adopted) {

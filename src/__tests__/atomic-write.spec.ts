@@ -4,7 +4,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { atomicWriteSync } from '../utils/atomic-write';
+import { atomicWriteSync, writeFileIfAbsentSync } from '../utils/atomic-write';
 
 let dir: string;
 const target = () => path.join(dir, 'state.json');
@@ -70,5 +70,31 @@ describe('atomicWriteSync', () => {
     const left = renameFails(1);
     expect(() => atomicWriteSync(target(), 'new')).toThrow(/EPERM/);
     expect(left()).toBe(0);
+  });
+});
+
+describe('writeFileIfAbsentSync', () => {
+  it('writes a file that does not exist yet, and leaves no temp file', () => {
+    expect(writeFileIfAbsentSync(target(), '{"a":1}')).toBe(true);
+    expect(fs.readFileSync(target(), 'utf-8')).toBe('{"a":1}');
+    expect(fs.readdirSync(dir)).toEqual(['state.json']);
+  });
+
+  it('never replaces a file that is already there', () => {
+    fs.writeFileSync(target(), '{"owner":true}');
+    expect(writeFileIfAbsentSync(target(), '{"adopter":true}')).toBe(false);
+    expect(fs.readFileSync(target(), 'utf-8')).toBe('{"owner":true}');
+    expect(fs.readdirSync(dir)).toEqual(['state.json']);
+  });
+
+  it('without hard links: checks, then writes', () => {
+    const noLinks = () => {
+      throw Object.assign(new Error('ENOTSUP'), { code: 'ENOTSUP' });
+    };
+    vi.spyOn(fs, 'linkSync').mockImplementation(noLinks);
+    expect(writeFileIfAbsentSync(target(), 'first')).toBe(true);
+    expect(writeFileIfAbsentSync(target(), 'second')).toBe(false);
+    expect(fs.readFileSync(target(), 'utf-8')).toBe('first');
+    expect(fs.readdirSync(dir)).toEqual(['state.json']);
   });
 });

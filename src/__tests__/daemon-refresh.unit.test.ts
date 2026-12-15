@@ -19,6 +19,7 @@ import {
   deferRefresh,
   isDaemonStale,
   noteRefreshFailure,
+  pidFileLacksToken,
   readPidBuild,
   readRefreshStamp,
   refreshDelayMs,
@@ -184,6 +185,34 @@ describe('the refresh stamp on disk', () => {
     expect(readPidBuild(home)).toEqual(nothing);
     fs.writeFileSync(pid, 'not json');
     expect(readPidBuild(home)).toEqual(nothing);
+  });
+});
+
+describe('pidFileLacksToken', () => {
+  let home: string;
+  beforeEach(() => {
+    home = fs.mkdtempSync(path.join(os.tmpdir(), 'n9-pid-token-'));
+  });
+  afterEach(() => {
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+
+  it('is true only for a pid file that names a daemon without a token', () => {
+    expect(pidFileLacksToken(home)).toBe(false); // no pid file
+    fs.mkdirSync(path.join(home, '.node9'), { recursive: true });
+    const pid = path.join(home, '.node9', 'daemon.pid');
+    // What the orphan adopt writes.
+    fs.writeFileSync(pid, JSON.stringify({ pid: 12, port: 7391, internalToken: null }));
+    expect(pidFileLacksToken(home)).toBe(true);
+    fs.writeFileSync(pid, JSON.stringify({ pid: 12, port: 7391 }));
+    expect(pidFileLacksToken(home)).toBe(true);
+    // What a daemon writes about itself.
+    fs.writeFileSync(pid, JSON.stringify({ pid: 12, port: 7391, internalToken: 'abc' }));
+    expect(pidFileLacksToken(home)).toBe(false);
+    fs.writeFileSync(pid, JSON.stringify({ internalToken: null }));
+    expect(pidFileLacksToken(home)).toBe(false);
+    fs.writeFileSync(pid, 'not json');
+    expect(pidFileLacksToken(home)).toBe(false);
   });
 });
 
