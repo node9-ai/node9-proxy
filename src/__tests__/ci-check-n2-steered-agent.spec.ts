@@ -177,13 +177,56 @@ jobs:
     expect(f.severity).toBe('medium');
   });
 
-  it('a triage bot that can rewrite any issue (update_issue, gh issue edit) is high', () => {
+  // D9 (founder, 2026-12-15): changed from high. The MCP server's `update_issue` alone rewrites,
+  // closes or relabels issues and posts nothing new; two hand reads graded this medium.
+  it('a triage bot whose only write tool is update_issue is medium', () => {
     const perms = '      contents: read\n      issues: write';
     for (const tools of [
       'mcp__github__get_issue,mcp__github__update_issue',
-      'Bash(gh label list),Bash(gh issue edit:*)',
+      'Bash(gh label list),mcp__github__get_issue_comments,mcp__github__update_issue',
     ])
-      expect(ci2(issueAgent({ perms, tools })).severity).toBe('high');
+      expect(ci2(issueAgent({ perms, tools })).severity, tools).toBe('medium');
+  });
+
+  // `gh issue edit --body-file /proc/self/environ` publishes a local file; `close` and `reopen`
+  // take `--comment`. They stay write channels.
+  it('gh issue edit, close or reopen stays high', () => {
+    const perms = '      contents: read\n      issues: write';
+    for (const tools of [
+      'Bash(gh label list),Bash(gh issue edit:*)',
+      'Bash(gh issue view:*),Bash(gh issue close:*)',
+      'Bash(gh issue reopen:*)',
+    ])
+      expect(ci2(issueAgent({ perms, tools })).severity, tools).toBe('high');
+  });
+
+  it('an issue editor with pull-requests write too is still medium', () => {
+    const f = ci2(
+      issueAgent({ perms: WRITE, tools: 'mcp__github__get_issue,mcp__github__update_issue' })
+    );
+    expect(f.severity).toBe('medium');
+  });
+
+  it('an issue editor next to a tool that posts text is high', () => {
+    const perms = '      contents: read\n      issues: write';
+    for (const tools of [
+      'mcp__github__update_issue,mcp__github__add_issue_comment',
+      'mcp__github__update_issue,mcp__github__create_issue',
+      'Bash(gh issue edit:*),Bash(gh issue comment:*)',
+      'Bash(gh issue:*)',
+      'Bash(gh issue edit:*),Bash(gh pr review:*)',
+    ])
+      expect(ci2(issueAgent({ perms, tools })).severity, tools).toBe('high');
+  });
+
+  it('an issue editor with a shell keeps the shell grade', () => {
+    const f = ci2(
+      issueAgent({
+        perms: '      contents: read\n      issues: write',
+        tools: 'Bash,mcp__github__update_issue',
+      })
+    );
+    expect(SEVERITY_RANK[f.severity]).toBeGreaterThanOrEqual(SEVERITY_RANK.high);
   });
 
   it('a grant that only sets labels stays medium', () => {
@@ -197,13 +240,23 @@ jobs:
       expect(ci2(issueAgent({ perms, tools })).severity).toBe('medium');
   });
 
-  it('a label grant that also pins --body or --title writes text: high', () => {
+  it('a label grant that also pins --body or --title on a pull request writes text: high', () => {
+    for (const tools of [
+      'Bash(gh pr edit * --body * --add-label *)',
+      'Bash(gh pr edit 12 --title * --remove-label:*)',
+    ]) {
+      const f = ci2(issueAgent({ perms: WRITE, tools }));
+      expect(f.severity, tools).toBe('high');
+    }
+  });
+
+  it('a label grant that also pins --body or --title on an issue writes text: high', () => {
     for (const tools of [
       'Bash(gh issue edit * --body * --add-label *)',
       'Bash(gh issue edit 12 --title * --remove-label:*)',
     ]) {
       const f = ci2(issueAgent({ perms: '      contents: read\n      issues: write', tools }));
-      expect(f.severity).toBe('high');
+      expect(f.severity, tools).toBe('high');
     }
   });
 

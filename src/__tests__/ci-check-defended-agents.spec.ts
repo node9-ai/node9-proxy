@@ -31,6 +31,7 @@ const TEXT_ONLY = /can only produce text/;
 
 describe('C4-a: Gemini tool grants are read', () => {
   // fw#481 N2 (2026-11-21): a stranger who can make it write with an issues-write token: high.
+  // Not changed by D9: `gh issue edit --body-file` publishes a local file.
   it('a gh write command with an issue-write token is high and is named', () => {
     expect(rank('gemini-shell-gh-edit.yml')).toBe(SEVERITY_RANK.high);
     expect(signals('gemini-shell-gh-edit.yml')).toMatch(/gh issue edit/);
