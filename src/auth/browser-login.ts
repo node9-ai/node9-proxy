@@ -5,6 +5,7 @@ import { runDeviceLogin } from './device-login';
 import { onboardMachine, type OnboardOutcome } from '../onboarding';
 import { _resetConfigCache } from '../config';
 import { safeMessage } from '../utils/safe-text';
+import { sendLoginFinished, sendTelemetry } from '../telemetry';
 
 export type BrowserLoginOutcome =
   | { kind: 'cancelled'; reason: string }
@@ -29,7 +30,33 @@ function attemptKeySaved(apiKey: string): boolean {
     return false;
   }
 }
+/**
+ * The browser login that `node9 login` and the wizard's "Connect to dashboard"
+ * both run. It counts its start and how it ended through the opt-out usage
+ * count (fw#503 B3): the server cannot tell a cancelled login from one that
+ * never reached it. One attempt, one pair: a retry after a partial result is
+ * not counted again. Neither ping is awaited; each is capped at 1.5 s and
+ * never delays the login or its message.
+ */
 export async function loginViaBrowser(opts: {
+  apiUrl?: string;
+  noBrowser?: boolean;
+  cliVersion: string;
+}): Promise<BrowserLoginOutcome> {
+  void sendTelemetry('login_started');
+  let outcome: BrowserLoginOutcome;
+  try {
+    outcome = await attemptBrowserLogin(opts);
+  } catch (error) {
+    // A rejected --api-url throws before any request; still one pair.
+    void sendLoginFinished('failed');
+    throw error;
+  }
+  void sendLoginFinished(outcome.kind);
+  return outcome;
+}
+
+async function attemptBrowserLogin(opts: {
   apiUrl?: string;
   noBrowser?: boolean;
   cliVersion: string;
