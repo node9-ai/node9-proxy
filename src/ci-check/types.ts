@@ -167,6 +167,10 @@ export interface RepoTree {
   /** C6-c: the agent jobs' GitHub environments that require a reviewer, when the reader asked
    *  GitHub (hosted scan, CLI by URL, the Action). Absent = not read. */
   environments?: { protected: string[] };
+  /** fw#481 A9 part 2: scripts a start-up trigger runs that are over LARGE_STARTUP_SCRIPT, by
+   *  path, with their size in bytes. The readers size them from the listing and never read or
+   *  download them; the start-up check judges them by size. */
+  largeScripts?: Record<string, number>;
 }
 
 export interface ScanResult {

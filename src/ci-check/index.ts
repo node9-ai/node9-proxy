@@ -47,7 +47,11 @@ import { routeOf } from './route';
 import {
   analyzeStartup,
   claudeHookTriggers,
+  cursorRuleTriggers,
+  geminiHookTriggers,
+  GEMINI_SETTINGS_RE,
   inspectStartupScript,
+  LARGE_STARTUP_SCRIPT,
   triggerScriptKindsOf,
   vscodeTaskTriggers,
   type StartupScriptInfo,
@@ -84,6 +88,7 @@ const CONFIG_ROUTES = new Set([
   'codex',
   'mcp',
   'vscode-tasks',
+  'cursor-rule',
   'plugin-hooks',
   'plugin-manifest',
 ]);
@@ -337,6 +342,9 @@ export function scanTree(tree: RepoTree): ScanResult {
   // together after the loop (a trigger and its loader are different files).
   const startupTriggers: StartupTrigger[] = [];
   const startupScripts = new Map<string, StartupScriptInfo>();
+  // A9 part 2: start-up scripts over LARGE_STARTUP_SCRIPT, sized by the readers (never read) or
+  // measured here when a reader did read one.
+  const startupSizes = new Map<string, number>(Object.entries(tree.largeScripts ?? {}));
   // A11: the scripts a start-up trigger runs are graded as hook scripts wherever they are
   // committed (the readers fetch them). Collected first: a script may come before its trigger.
   const triggerScripts = new Set<string>();
@@ -345,7 +353,8 @@ export function scanTree(tree: RepoTree): ScanResult {
   const hookOrTaskScripts = new Set<string>();
   for (const file of tree.files) {
     const r = routeOfFile(file);
-    if (r !== 'agent-config' && r !== 'vscode-tasks') continue;
+    const gemini = r === 'mcp' && GEMINI_SETTINGS_RE.test(file.path);
+    if (r !== 'agent-config' && r !== 'vscode-tasks' && !gemini) continue;
     try {
       for (const t of triggerScriptKindsOf(file.path, file.content)) {
         triggerScripts.add(t.script);
@@ -472,14 +481,18 @@ export function scanTree(tree: RepoTree): ScanResult {
           findings.push(...analyzeAgentConfig(file.path, content, listing));
           for (const t of claudeHookTriggers(file.path, content)) {
             startupTriggers.push(t);
-            addRefs(triggerPackageRefs(t.kind, t.file, t.command, t.line, alertsOnly));
+            addRefs(triggerPackageRefs('claude-hook', t.file, t.command, t.line, alertsOnly));
           }
           break;
         case 'vscode-tasks':
           for (const t of vscodeTaskTriggers(file.path, content)) {
             startupTriggers.push(t);
-            addRefs(triggerPackageRefs(t.kind, t.file, t.command, t.line, alertsOnly));
+            addRefs(triggerPackageRefs('vscode-task', t.file, t.command, t.line, alertsOnly));
           }
+          break;
+        case 'cursor-rule':
+          // A9 part 2: read only for the start-up check; a rule runs nothing by itself.
+          startupTriggers.push(...cursorRuleTriggers(file.path, content));
           break;
         case 'startup-script':
           startupScripts.set(file.path, inspectStartupScript(content));
@@ -542,6 +555,12 @@ export function scanTree(tree: RepoTree): ScanResult {
         case 'mcp':
           findings.push(...analyzeMcp(file.path, content, ownPackages));
           addRefs(mcpPackageRefs(file.path, content, alertsOnly));
+          // A9 part 2: Gemini CLI keeps its hooks in the same file as its MCP servers.
+          if (GEMINI_SETTINGS_RE.test(file.path))
+            for (const t of geminiHookTriggers(file.path, content)) {
+              startupTriggers.push(t);
+              addRefs(triggerPackageRefs('claude-hook', t.file, t.command, t.line, alertsOnly));
+            }
           break;
         case 'codex':
           findings.push(...analyzeCodexConfig(file.path, content, ownPackages)); // CI-3 + CI-1 (1c-A)
@@ -561,6 +580,10 @@ export function scanTree(tree: RepoTree): ScanResult {
       // holds for a script a plugin hook runs.
       if (triggered || pluginScripts.has(file.path))
         triggerDigests.set(file.path, digest12(content));
+      if (triggered && content.length > LARGE_STARTUP_SCRIPT / 4) {
+        const bytes = Buffer.byteLength(content, 'utf8');
+        if (bytes > LARGE_STARTUP_SCRIPT) startupSizes.set(file.path, bytes);
+      }
       // A11 (founder, 2026-11-23): a script a committed hook or folder-open task runs that fetches
       // and runs remote code counts at medium: the same line written in the hook command itself
       // already does (CI-1.hook-remote-code, capped at medium by S1). Outside test trees only.
@@ -590,7 +613,9 @@ export function scanTree(tree: RepoTree): ScanResult {
   }
 
   try {
-    const startup = analyzeStartup(startupTriggers, startupScripts, listing, triggerDigests);
+    const startup = analyzeStartup(startupTriggers, startupScripts, listing, triggerDigests, {
+      sizes: startupSizes,
+    });
     // A11: a hook whose script was read and graded is not "not graded".
     for (let i = findings.length - 1; i >= 0; i--) {
       const f = findings[i];

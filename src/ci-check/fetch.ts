@@ -15,7 +15,13 @@ import { request } from 'undici';
 import { TarReader, TarError } from './tar';
 import type { RepoTree, RepoFile, UnfollowedLink } from './types';
 import { routeOf, type Route, ISSUE_FORM_RE } from './route';
-import { isStartupScript, triggerScriptsOf } from './startup';
+import {
+  CURSOR_RULE_RE,
+  GEMINI_SETTINGS_RE,
+  isStartupScript,
+  LARGE_STARTUP_SCRIPT,
+  triggerScriptsOf,
+} from './startup';
 import {
   isPluginHooksFile,
   isPluginManifest,
@@ -125,8 +131,12 @@ export function selectSurface(paths: string[]): string[] {
   const pluginRoots = pluginRootsOf(paths);
   const isPluginFile = (p: string) => isPluginHooksFile(p, pluginRoots) || isPluginManifest(p);
   // A skill's dependency list yields listed items only (a known malicious name aside): last too.
+  // A Cursor rule yields a finding only beside a worm trigger (A9 part 2): last too.
   const rank = (p: string) =>
-    isAppDoc(p, skillDirs, appDirs) || isPluginFile(p) || isSkillManifest(p, skillDirs)
+    isAppDoc(p, skillDirs, appDirs) ||
+    isPluginFile(p) ||
+    isSkillManifest(p, skillDirs) ||
+    CURSOR_RULE_RE.test(p)
       ? 2
       : Number(isLate(p));
   return paths
@@ -134,6 +144,7 @@ export function selectSurface(paths: string[]): string[] {
       (p) =>
         isInstructionFile(p, skillDirs, appDirs) ||
         CONFIG_FILE_RE.test(p) ||
+        CURSOR_RULE_RE.test(p) ||
         isPluginFile(p) ||
         isSkillManifest(p, skillDirs) ||
         isHookScript(p) ||
@@ -808,10 +819,22 @@ const isRootRead = (rel: string): boolean =>
   rel === 'package.json' ||
   rel === 'pyproject.toml';
 
+/** A9 part 2: Cursor rules read where each costs a request. They matter only beside a worm
+ *  trigger, so they have their own allowance and never count toward the cap. */
+export const MAX_CURSOR_RULES = 40;
+
 function capNested(reads: PlannedRead[], cap: number | undefined, notes: string[]): PlannedRead[] {
   if (cap === undefined) return reads;
   const isRoot = (r: PlannedRead) => isRootRead(r.rel);
-  const nested = reads.filter((r) => !isRoot(r));
+  const isRule = (r: PlannedRead) => r.route === 'cursor-rule';
+  const rules = reads.filter(isRule);
+  const keptRules = new Set(rules.slice(0, MAX_CURSOR_RULES));
+  if (rules.length > MAX_CURSOR_RULES)
+    notes.push(
+      `${rules.length} Cursor rules; read the first ${MAX_CURSOR_RULES} for a command they tell the agent to run.`
+    );
+  reads = reads.filter((r) => !isRule(r) || keptRules.has(r));
+  const nested = reads.filter((r) => !isRoot(r) && !isRule(r));
   if (nested.length < cap) return reads;
   const keep = new Set(nested.slice(0, cap));
   // AT the cap, not past it: a scan that stops exactly at the limit cannot be told apart
@@ -819,7 +842,7 @@ function capNested(reads: PlannedRead[], cap: number | undefined, notes: string[
   notes.push(
     `repo tree is large: some agent-surface files ${INCOMPLETE} (scanned ${keep.size} of ${nested.length} nested files).`
   );
-  return reads.filter((r) => isRoot(r) || keep.has(r));
+  return reads.filter((r) => isRoot(r) || isRule(r) || keep.has(r));
 }
 
 /** Compare the limit on the text every reader produces (after CRLF → LF), so a checkout written
@@ -849,7 +872,11 @@ function triggerScriptReads(
   notes: string[],
   /** Every path the reader listed, so a SKILL.md is read again only where its folder holds a
    *  script the plan did not take. */
-  listed: Iterable<string> = []
+  listed: Iterable<string> = [],
+  /** A9 part 2: a project trigger script's size from the listing. One over
+   *  LARGE_STARTUP_SCRIPT is recorded in `large` and never read or downloaded. */
+  sizeOf?: (p: string) => number | undefined,
+  large?: Record<string, number>
 ): string[] {
   const have = new Set(files.map((f) => f.path));
   // Project triggers first: under the cap a plugin's scripts never displace the scripts that
@@ -858,7 +885,8 @@ function triggerScriptReads(
   const plugins = new Set<string>();
   for (const f of files) {
     const plugin = f.route === 'plugin-hooks' || f.route === 'plugin-manifest';
-    if (f.route !== 'agent-config' && f.route !== 'vscode-tasks' && !plugin) continue;
+    const gemini = f.route === 'mcp' && GEMINI_SETTINGS_RE.test(f.path);
+    if (f.route !== 'agent-config' && f.route !== 'vscode-tasks' && !gemini && !plugin) continue;
     let text: string;
     try {
       text = f.content;
@@ -870,7 +898,12 @@ function triggerScriptReads(
     for (const p of named)
       if (!have.has(p) && !isUnwalked(p) && isFile(p)) (plugin ? plugins : project).add(p);
   }
-  const own = [...project];
+  const own: string[] = [];
+  for (const p of project) {
+    const bytes = sizeOf?.(p);
+    if (large && bytes !== undefined && bytes > LARGE_STARTUP_SCRIPT) large[p] = bytes;
+    else own.push(p);
+  }
   if (own.length > MAX_TRIGGER_SCRIPTS)
     notes.push(
       `${own.length} scripts are run by start-up hooks or tasks; read the first ${MAX_TRIGGER_SCRIPTS}: results ${INCOMPLETE}.`
@@ -1086,11 +1119,21 @@ export function readLocalTree(dir: string): RepoTree {
       },
     });
   }
+  const largeScripts: Record<string, number> = {};
+  const localSize = (p: string): number | undefined => {
+    try {
+      return fs.lstatSync(path.join(root, p)).size;
+    } catch {
+      return undefined;
+    }
+  };
   for (const rel of triggerScriptReads(
     files,
     (p) => walked.kinds.get(p) === 'file',
     notes,
-    walked.kinds.keys()
+    walked.kinds.keys(),
+    localSize,
+    largeScripts
   )) {
     const abs = path.join(root, rel);
     let size = 0;
@@ -1121,6 +1164,7 @@ export function readLocalTree(dir: string): RepoTree {
     paths: plan.paths,
     pathsComplete: walked.complete && plan.complete,
     unfollowed: plan.unfollowed,
+    ...(Object.keys(largeScripts).length ? { largeScripts } : {}),
   };
 }
 
@@ -1262,11 +1306,14 @@ export function readGitRefTree(dir: string, ref: string): RepoTree | null {
       files.push({ path: rel, content, route });
     }
     // A11: the scripts start-up triggers run, wherever they are committed.
+    const largeScripts: Record<string, number> = {};
     const extra = triggerScriptReads(
       files,
       (p) => entries.get(p)?.kind === 'file',
       notes,
-      entries.keys()
+      entries.keys(),
+      (p) => entries.get(p)?.size,
+      largeScripts
     ).filter((rel) => {
       if (entries.get(rel)!.size <= RAW_LIMIT) return true;
       notes.push(tooLargeNote(rel));
@@ -1298,6 +1345,7 @@ export function readGitRefTree(dir: string, ref: string): RepoTree | null {
       paths: plan.paths,
       pathsComplete: plan.complete,
       unfollowed: plan.unfollowed,
+      ...(Object.keys(largeScripts).length ? { largeScripts } : {}),
     };
   } catch {
     return null; // the base could not be read: did-not-run, never "clean"
@@ -1635,7 +1683,9 @@ function archiveWanted(entries: TreeEntry[], truncated: boolean): Map<string, st
     [],
     truncated
   );
-  if (candidates.filter((p) => !isRootRead(p)).length < API_CAPS.files) return null;
+  // Cursor rules never count toward the cap (capNested), so they never call for the archive.
+  if (candidates.filter((p) => !isRootRead(p) && !CURSOR_RULE_RE.test(p)).length < API_CAPS.files)
+    return null;
   const want = new Set(candidates);
   const wanted = new Map<string, string>();
   for (const e of blobs) if (want.has(e.path) || e.mode === '120000') wanted.set(e.path, e.sha);
@@ -1763,11 +1813,14 @@ export async function fetchGitHubTree(
     const files = fetched.filter((f): f is RepoFile => !!f);
     // A11: the scripts start-up triggers run, wherever they are committed. Same session, same
     // budget, same hash check as every other read.
+    const largeScripts: Record<string, number> = {};
     const extra = triggerScriptReads(
       files,
       (p) => kinds.get(p) === 'file',
       notes,
-      kinds.keys()
+      kinds.keys(),
+      (p) => entries.get(p)?.size,
+      largeScripts
     ).filter((rel) => {
       if ((entries.get(rel)!.size ?? 0) <= RAW_LIMIT) return true;
       notes.push(tooLargeNote(rel));
@@ -1804,6 +1857,7 @@ export async function fetchGitHubTree(
       paths: plan.paths,
       pathsComplete: !listed.truncated && plan.complete,
       unfollowed: plan.unfollowed,
+      ...(Object.keys(largeScripts).length ? { largeScripts } : {}),
     };
   } catch (err) {
     // "may be INCOMPLETE" is load-bearing — index.ts keys `incomplete` off it, so a total

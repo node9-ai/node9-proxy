@@ -64,6 +64,14 @@ const LABEL_ONLY_TOOL_RE = /--(?:add|remove)-label\b|\/labels\b|mcp__\w*label/i;
 // A text flag in the same grant (`... --body * --add-label *`) writes text after all.
 const TEXT_FLAG_RE = /\s(?:--body|--body-file|--title|-[bBtF])(?=[\s=:*)]|$)/;
 const labelOnlyGrant = (t: string) => LABEL_ONLY_TOOL_RE.test(t) && !TEXT_FLAG_RE.test(t);
+// D9 (founder, 2026-12-15): the GitHub MCP server's `update_issue` alone edits existing items: it
+// can rewrite, close or relabel an issue (and, through the issues API, a pull request's title,
+// body or state), and posts no comment, review or new item. Not a write channel for N2: medium,
+// not high. Two hand reads graded it medium. `gh issue edit|close|reopen` are not this: `edit`
+// takes `--body-file`, which publishes a local file (the process environment, `.git/config`)
+// as a public issue body, and `close` / `reopen` take `--comment`.
+const ISSUE_EDIT_ONLY_RE = /^mcp__github__update_issue$/i;
+const issueEditOnlyGrant = (t: string) => ISSUE_EDIT_ONLY_RE.test(t.trim());
 
 // R4-3: a tool that can actually mint+transmit an OIDC token or exfil a secret —
 // arbitrary shell or network egress. `id-token:write` is inert without one of these.
@@ -4024,9 +4032,11 @@ function analyzeWorkflowInner(
   const writerTokens = toolTokens(toolsBlob).filter(
     (t) => GH_WRITE_TOOL_RE.test(t) || MCP_GH_TEXT_WRITE_RE.test(t)
   );
-  const textWriteTool = actionComments || writerTokens.some((t) => !labelOnlyGrant(t));
+  const textWriteTool =
+    actionComments || writerTokens.some((t) => !labelOnlyGrant(t) && !issueEditOnlyGrant(t));
   // fw#481 N2 (founder, 2026-11-21): a stranger who steers an agent that can write text to
-  // GitHub (comment, edit, review) with a credential that can write threads (issues or
+  // GitHub (comment, review, a new item; an edit-only grant is not one since D9, 2026-12-15)
+  // with a credential that can write threads (issues or
   // pull-requests write, or a PAT handed to it) acts with that credential: high, however narrow
   // the tool list. `contents: write` alone cannot comment. A grant that only sets labels is not
   // such a tool and keeps the grade it had.

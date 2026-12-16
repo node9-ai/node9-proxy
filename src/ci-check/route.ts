@@ -12,7 +12,7 @@ import {
   isSkillManifest,
   isSkillScript,
 } from './instructions';
-import { isStartupScript, VSCODE_TASKS_RE } from './startup';
+import { CURSOR_RULE_RE, isStartupScript, VSCODE_TASKS_RE } from './startup';
 import { SUPPRESSIONS_FILE } from './suppress';
 import { isPluginHooksFile, isPluginManifest } from './plugin-hooks';
 
@@ -35,6 +35,8 @@ export type Route =
   | 'startup-script'
   | 'skill-script'
   | 'mcp'
+  /** A9 part 2: a Cursor rule, read only for a command it tells the agent to run. */
+  | 'cursor-rule'
   /** `hooks/hooks.json` of a Claude Code plugin the repository ships (beside its manifest). */
   | 'plugin-hooks'
   /** `.claude-plugin/plugin.json`: hooks and MCP servers a plugin declares in its manifest. */
@@ -69,6 +71,7 @@ export function routeOf(
   if (VSCODE_TASKS_RE.test(path)) return 'vscode-tasks';
   if (isStartupScript(path)) return 'startup-script';
   if (MCP_CONFIG_RE.test(path)) return 'mcp';
+  if (CURSOR_RULE_RE.test(path)) return 'cursor-rule';
   if (/(^|\/)\.codex\/config\.toml$/.test(path)) return 'codex';
   if (isPluginHooksFile(path, pluginRoots)) return 'plugin-hooks';
   if (isPluginManifest(path)) return 'plugin-manifest';
