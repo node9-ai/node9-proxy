@@ -108,6 +108,22 @@ describe('trap layout: the four triggers and a multi-megabyte loader', () => {
     expect(claude.fix).toMatch(/rotate/);
   });
 
+  // AIR (2026-12-10): the AI Hulud wave leaves a handler that wipes the home folder when its
+  // stolen token is revoked. So the fix must say: check the machine, rotate from a clean device,
+  // and delete the files last. Deleting first and rotating on the exposed machine can trigger it.
+  it('the fix puts the machine check and token rotation before deleting the files', () => {
+    const res = scanTree(tree(LAYOUT, [], { [SCRIPT]: 5_000_000 }));
+    const fix = res.findings.find((f) => f.file === '.claude/settings.json')!.fix;
+    expect(fix).toMatch(/do not open this repository/i);
+    expect(fix).toMatch(/before revoking/i);
+    expect(fix).toMatch(/~\/\.cheopis\//);
+    expect(fix).toMatch(/clean device/i);
+    const rotate = fix.search(/rotate/i);
+    const del = fix.search(/delete the start-up triggers/i);
+    expect(rotate).toBeGreaterThan(-1);
+    expect(del).toBeGreaterThan(rotate);
+  });
+
   it('no "worth a look" items repeat the hooks and the task the worm findings name', () => {
     const res = scanTree(tree(LAYOUT, [], { [SCRIPT]: 5_000_000 }));
     const listed = res.findings.filter(
@@ -144,6 +160,10 @@ describe('Q1: one start-up trigger running a script over 1 MiB is high', () => {
     const w = res.findings.filter((f) => f.rule === 'CI-1.worm-startup');
     expect(w.map((f) => [f.file, f.severity])).toEqual([['.claude/settings.json', 'high']]);
     expect(res.findings.some((f) => f.rule === 'CI-1.hook-script-unscanned')).toBe(false);
+    // Same order as the trap fix: rotate from a clean device before deleting anything.
+    const fix = w[0].fix;
+    expect(fix).toMatch(/clean device/i);
+    expect(fix.search(/delete/i)).toBeGreaterThan(fix.search(/rotate/i));
   });
 
   it('a Gemini hook alone: high', () => {
