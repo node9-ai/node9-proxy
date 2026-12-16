@@ -16,6 +16,7 @@ import { getSyntax, lazy } from './mvdan';
 import { toPlainTree, walk } from './plain-tree';
 import { matchesPattern } from '../rules';
 import { isShellShapedTool, type InspectionInput } from './tool-input';
+import { writtenThenRun } from './write-then-run';
 import { foldHomoglyphs } from '../dlp/normalize';
 import {
   SYSTEM_AUTH_DIRS,
@@ -995,6 +996,9 @@ export function detectDangerousShellExec(command: string): 'block' | 'review' | 
       return true;
     });
 
+    // A file the command writes from bytes it does not show and then runs:
+    // the same as piping the writer into the interpreter (write-then-run.ts).
+    if (result === null && writtenThenRun(command) !== null) result = 'review';
     return result;
   } catch {
     return null; // parse error → fail open (don't block on uncertainty)

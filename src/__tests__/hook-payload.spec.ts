@@ -127,6 +127,18 @@ describe('canonicalToolName', () => {
     expect(canonicalToolName('terminal')).toBe('Bash');
   });
 
+  it('maps a Monitor call that runs a command → Bash', () => {
+    expect(canonicalToolName('Monitor', { command: 'tail -f x.log', timeout_ms: 1000 })).toBe(
+      'Bash'
+    );
+  });
+
+  it('keeps Monitor without a string command (its WebSocket form, or no input)', () => {
+    expect(canonicalToolName('Monitor', { url: 'ws://localhost:1/x' })).toBe('Monitor');
+    expect(canonicalToolName('Monitor', { command: ['tail', '-f'] })).toBe('Monitor');
+    expect(canonicalToolName('Monitor')).toBe('Monitor');
+  });
+
   it('maps write_file → Write', () => {
     expect(canonicalToolName('write_file')).toBe('Write');
   });

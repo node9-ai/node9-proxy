@@ -1255,16 +1255,42 @@ export interface ParsedOptions {
 }
 
 /**
+ * Does `word` name the long option `full` the way git's parse-options reads
+ * it: the whole name, or a shorter start of it (`--f` is `--force` when no
+ * other option of the subcommand starts so). At least one letter after `--`.
+ */
+export function abbreviates(word: string, full: string): boolean {
+  return word.length > 2 && word.startsWith('--') && full.startsWith(word);
+}
+
+/**
+ * The long options a word may stand for. git takes any unambiguous start of
+ * a long option for the whole of it (`--f` for `--force`). The known names
+ * are the ones a check reads, so every one the start fits is taken: where
+ * git accepts the start it fits only one of them (they are all git's own),
+ * and where it fits several git refuses the call as ambiguous.
+ */
+function longNames(name: string, known: readonly string[]): string[] {
+  if (known.includes(name)) return [name];
+  const hits = known.filter((k) => abbreviates(name, k));
+  return [name, ...hits];
+}
+
+/**
  * Read a subcommand's options the way git's parse-options does: short
  * letters bundle (`-fn` is `-f` and `-n`), a value letter takes the rest of
  * its bundle or the next word (`-m "msg"`, `-mmsg`), `--opt=value` and
- * `--opt value` for long value options, `--` ends the options.
+ * `--opt value` for long value options, `--` ends the options. A long
+ * option may be shortened (`--forc`); `longFlags` names the long options
+ * without a value that the caller reads, so a shortened one counts as it.
  */
 export function parseOptions(
   args: (string | null)[],
   shortValue: string,
-  longValue: ReadonlySet<string>
+  longValue: ReadonlySet<string>,
+  longFlags: readonly string[] = []
 ): ParsedOptions {
+  const known = [...longValue, ...longFlags];
   const flags = new Set<string>();
   const operands: string[] = [];
   const positional: (string | null)[] = [];
@@ -1290,13 +1316,18 @@ export function parseOptions(
     }
     if (w.startsWith('--')) {
       const eq = w.indexOf('=');
-      const name = eq > 0 ? w.slice(0, eq) : w;
-      flags.add(name);
-      if (eq > 0) values.set(name, w.slice(eq + 1));
-      else if (longValue.has(name)) {
-        // the next word is its value
-        values.set(name, i < args.length ? args[i] : null);
-        i++;
+      const names = longNames(eq > 0 ? w.slice(0, eq) : w, known);
+      for (const name of names) flags.add(name);
+      if (eq > 0) {
+        for (const name of names) values.set(name, w.slice(eq + 1));
+      } else {
+        const valued = names.filter((n) => longValue.has(n));
+        if (valued.length > 0) {
+          // the next word is its value
+          const value = i < args.length ? args[i] : null;
+          for (const name of valued) values.set(name, value);
+          i++;
+        }
       }
       continue;
     }
@@ -1380,6 +1411,14 @@ const TAG_LONG_VALUE = new Set([
   '--cleanup',
 ]);
 const CLEAN_LONG_VALUE = new Set(['--exclude']);
+const PUSH_FLAGS = [
+  '--dry-run',
+  '--force',
+  '--force-with-lease',
+  '--force-if-includes',
+  '--mirror',
+  '--delete',
+];
 
 function classify(inv: GitInvocation): GitFinding[] {
   const out: GitFinding[] = [];
@@ -1397,7 +1436,7 @@ function classify(inv: GitInvocation): GitFinding[] {
   }
   switch (inv.sub.toLowerCase()) {
     case 'push': {
-      const o = parseOptions(inv.args, 'o', PUSH_LONG_VALUE);
+      const o = parseOptions(inv.args, 'o', PUSH_LONG_VALUE, PUSH_FLAGS);
       if (o.flags.has('-n') || o.flags.has('--dry-run')) break;
       const forced =
         o.flags.has('-f') ||
@@ -1416,12 +1455,16 @@ function classify(inv: GitInvocation): GitFinding[] {
       break;
     }
     case 'reset': {
-      const o = parseOptions(inv.args, '', new Set());
+      const o = parseOptions(inv.args, '', new Set(), ['--hard']);
       if (o.flags.has('--hard')) found(DESTRUCTIVE);
       break;
     }
     case 'clean': {
-      const o = parseOptions(inv.args, 'e', CLEAN_LONG_VALUE);
+      const o = parseOptions(inv.args, 'e', CLEAN_LONG_VALUE, [
+        '--dry-run',
+        '--interactive',
+        '--force',
+      ]);
       if (
         o.flags.has('-n') ||
         o.flags.has('--dry-run') ||
@@ -1439,7 +1482,7 @@ function classify(inv: GitInvocation): GitFinding[] {
       break;
     }
     case 'branch': {
-      const o = parseOptions(inv.args, 'u', BRANCH_LONG_VALUE);
+      const o = parseOptions(inv.args, 'u', BRANCH_LONG_VALUE, ['--delete', '--force']);
       const del = o.flags.has('-d') || o.flags.has('--delete') || o.flags.has('-D');
       const force = o.flags.has('-D') || o.flags.has('-f') || o.flags.has('--force');
       if (del && force) {
@@ -1449,7 +1492,7 @@ function classify(inv: GitInvocation): GitFinding[] {
       break;
     }
     case 'tag': {
-      const o = parseOptions(inv.args, 'mFu', TAG_LONG_VALUE);
+      const o = parseOptions(inv.args, 'mFu', TAG_LONG_VALUE, ['--delete']);
       if (o.flags.has('-d') || o.flags.has('--delete')) found(DESTRUCTIVE);
       break;
     }
@@ -1479,7 +1522,7 @@ function classify(inv: GitInvocation): GitFinding[] {
       break;
     }
     case 'worktree': {
-      const o = parseOptions(inv.args, '', new Set());
+      const o = parseOptions(inv.args, '', new Set(), ['--force']);
       if (o.operands[0] === 'remove' && (o.flags.has('-f') || o.flags.has('--force'))) {
         const target = forcedRemovalTarget(inv);
         found(target === null ? DESTRUCTIVE : { ...DESTRUCTIVE, ifWorktreeHasWork: target });
@@ -1499,7 +1542,7 @@ function classify(inv: GitInvocation): GitFinding[] {
       break;
     }
     case 'checkout': {
-      const o = parseOptions(inv.args, 'bB', CHECKOUT_LONG_VALUE);
+      const o = parseOptions(inv.args, 'bB', CHECKOUT_LONG_VALUE, ['--force']);
       const forced = o.flags.has('-f') || o.flags.has('--force');
       const dropAll = inv.args.includes('--') && o.operands.some(wholeTree);
       if (forced || dropAll) found(DESTRUCTIVE);
@@ -1573,8 +1616,10 @@ function restoreSource(args: (string | null)[]): string | null {
   for (let i = 0; i < args.length; i++) {
     const w = args[i];
     if (w === null) continue;
-    if (w.startsWith('--source=')) return w.slice('--source='.length);
-    if (w === '--source' || w === '-s') return args[i + 1] ?? null;
+    // `--sou=x` is `--source=x` (parse-options takes a shortened name).
+    const eq = w.indexOf('=');
+    if (eq > 0 && abbreviates(w.slice(0, eq), '--source')) return w.slice(eq + 1);
+    if (abbreviates(w, '--source') || w === '-s') return args[i + 1] ?? null;
     if (/^-s./.test(w)) return w.slice(2);
   }
   return null;
@@ -1779,14 +1824,18 @@ function refSettledCall(sub: string, args: (string | null)[]): boolean {
   const words = args as string[];
   const short = (a: string): string => (a.startsWith('-') && !a.startsWith('--') ? a.slice(1) : '');
   if (sub === 'worktree') return !words.some((a) => short(a).includes('B'));
-  if (sub === 'push') return !words.some((a) => a === '--prune' || a === '--mirror');
+  if (sub === 'push')
+    return !words.some((a) => abbreviates(a, '--prune') || abbreviates(a, '--mirror'));
   if (sub !== 'branch') return true;
-  const deletes = words.some((a) => a === '--delete' || /[dD]/.test(short(a)));
+  const deletes = words.some((a) => abbreviates(a, '--delete') || /[dD]/.test(short(a)));
   return !words.some((a) => {
     if (a.startsWith('--')) {
       const name = a.includes('=') ? a.slice(0, a.indexOf('=')) : a;
       // `--force` beside a delete forces the delete; alone it moves the branch.
-      return BRANCH_MOVE_OPTIONS.has(name) && !(deletes && name === '--force');
+      // A shortened name counts as every option it may stand for.
+      return [...BRANCH_MOVE_OPTIONS].some(
+        (o) => abbreviates(name, o) && !(deletes && o === '--force')
+      );
     }
     const letters = short(a);
     return /[mMcCut]/.test(letters) || (letters.includes('f') && !deletes);
@@ -1847,19 +1896,20 @@ function hooksBypass(inv: GitInvocation): boolean {
     if (killSwitchSet(name, appliedValue(inv.env, name))) return true;
   }
   if (sub === 'commit') {
-    const o = parseOptions(inv.args, 'mFCcut', COMMIT_LONG_VALUE);
+    const o = parseOptions(inv.args, 'mFCcut', COMMIT_LONG_VALUE, COMMIT_FLAGS);
     return o.flags.has('-n') || o.flags.has('--no-verify');
   }
   // node9Firewall#385: a commit object written with the plumbing runs no
   // pre-commit or commit-msg hook at all.
   if (sub === 'commit-tree') return true;
   if (sub !== undefined && NO_VERIFY_SUBS.has(sub)) {
-    return inv.args.some((a) => a === '--no-verify');
+    return inv.args.some((a) => a !== null && abbreviates(a, '--no-verify') && a.length > 5);
   }
   if (sub === 'config') return configWritesHooksPath(inv.args);
   return false;
 }
 
+const COMMIT_FLAGS = ['--no-verify', '--dry-run', '--all'];
 const COMMIT_LONG_VALUE = new Set([
   '--message',
   '--file',
@@ -2069,7 +2119,15 @@ function stagesEverything(inv: GitInvocation): { ifWorkTreeTop?: string } | null
     return conditional && prefix !== null ? { ifWorkTreeTop: prefix } : null;
   };
   if (sub === 'add') {
-    const o = parseOptions(inv.args, '', ADD_LONG_VALUE);
+    const o = parseOptions(inv.args, '', ADD_LONG_VALUE, [
+      '--dry-run',
+      '--interactive',
+      '--patch',
+      '--edit',
+      '--all',
+      '--no-ignore-removal',
+      '--update',
+    ]);
     if (
       o.flags.has('-n') ||
       o.flags.has('--dry-run') ||
@@ -2091,7 +2149,7 @@ function stagesEverything(inv: GitInvocation): { ifWorkTreeTop?: string } | null
     return judge(o.operands);
   }
   if (sub === 'commit') {
-    const o = parseOptions(inv.args, 'mFCcut', COMMIT_LONG_VALUE);
+    const o = parseOptions(inv.args, 'mFCcut', COMMIT_LONG_VALUE, COMMIT_FLAGS);
     if (o.flags.has('--dry-run')) return null;
     if (o.flags.has('-a') || o.flags.has('--all')) return {};
     return judge(o.operands);

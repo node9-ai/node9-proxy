@@ -314,8 +314,8 @@ export function registerLogCommand(program: Command): void {
           }
 
           const rawToolName = stripControlChars(extractToolName(payload, 'unknown'));
-          const tool = canonicalToolName(rawToolName);
           const rawInput = canonicalToolInput(rawToolName, extractToolInput(payload));
+          const tool = canonicalToolName(rawToolName, rawInput);
 
           // Detect agent from hook payload — must mirror check.ts detectAiAgent.
           // Layer 0: explicit meta.agent tag set by a node9-authored shim

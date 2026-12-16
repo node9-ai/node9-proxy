@@ -18,7 +18,7 @@ import type { PolicyVerdict } from '../policy';
 import { scanInstructionWrite } from '../dlp/instruction-write';
 import type { FileAccess, FileAccessContext } from './paths';
 import { normalizeFilePath } from './paths';
-import { writtenTexts } from './written-texts';
+import { patchEditPairs, writtenTexts, type WrittenTexts } from './written-texts';
 import { shellWriteUnseen } from '../shell/write-source';
 import { hookTextRunsNothing } from './git-hooks';
 
@@ -129,9 +129,12 @@ function hooksDisarmed(text: string): boolean {
   return commands.length === 0 || commands.some(hookTextRunsNothing);
 }
 
-/** The edits a file tool carries, in order. */
-function editPairs(args: unknown): Array<{ from: string; to: string }> | null {
+/** The edits a file tool carries, in order. A patch carries its hunks for
+ *  the file at `path` (the path as the call names it). */
+function editPairs(args: unknown, path: string): Array<{ from: string; to: string }> | null {
   if (!args || typeof args !== 'object') return null;
+  const hunks = patchEditPairs(args, path);
+  if (hunks !== null) return hunks;
   const a = args as Record<string, unknown>;
   const out: Array<{ from: string; to: string }> = [];
   if (Array.isArray(a.edits)) {
@@ -164,9 +167,10 @@ function editPairs(args: unknown): Array<{ from: string; to: string }> | null {
  */
 function hooksChange(
   args: unknown,
-  texts: { whole: string[]; edits: string[] },
+  texts: WrittenTexts,
   absPath: string,
-  hooks: AgentFileHooks
+  hooks: AgentFileHooks,
+  path: string
 ): boolean {
   const current = hooks.readAgentSettings ? hooks.readAgentSettings(absPath) : null;
   const before = stableHooks(current);
@@ -181,13 +185,18 @@ function hooksChange(
     }
     return false;
   }
-  const pairs = editPairs(args);
+  const pairs = editPairs(args, path);
   if (pairs && current !== null) {
     let text = current;
     let applied = true;
     for (const { from, to } of pairs) {
       const i = text.indexOf(from);
-      if (i < 0) {
+      // Not found, or found twice: where the change lands is not known (a
+      // patch places a hunk by its anchor, not by the first match).
+      if (i < 0 || text.indexOf(from, i + 1) >= 0) {
+        // Found twice and some copy sits in the hooks: it may be that one.
+        if (i >= 0 && before !== undefined && before.includes(JSON.stringify(from).slice(1, -1)))
+          return true;
         applied = false;
         break;
       }
@@ -234,12 +243,17 @@ export function evaluateAgentFileWrite(
     if (!kind) continue;
 
     // What is being written, and what it says.
-    const texts = shell ? { whole: [], edits: [] } : writtenTexts(args);
+    const texts: WrittenTexts = shell ? { whole: [], edits: [] } : writtenTexts(args, access.path);
     const written = [...texts.whole, ...texts.edits];
     let signal: 'content' | 'hooks' | 'unseen' | null = null;
     let detail = '';
     if (kind === 'settings') {
-      if (shell || access.operation === 'remove' || hooksChange(args, texts, absPath, hooks)) {
+      if (
+        shell ||
+        access.operation === 'remove' ||
+        texts.unseen ||
+        hooksChange(args, texts, absPath, hooks, access.path)
+      ) {
         signal = 'hooks';
         detail =
           access.operation === 'remove' ? 'the agent settings file is removed' : 'the hooks change';
@@ -247,6 +261,9 @@ export function evaluateAgentFileWrite(
     } else if (access.operation === 'remove') {
       signal = 'unseen';
       detail = 'the file is removed';
+    } else if (texts.unseen) {
+      signal = 'unseen';
+      detail = 'the patch deletes or moves the file';
     } else if (shell) {
       const command =
         args &&

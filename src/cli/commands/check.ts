@@ -1427,11 +1427,11 @@ export function registerCheckCommand(program: Command): void {
             );
           }
           const rawToolName = stripControlChars(extractToolName(payload));
-          const toolName = canonicalToolName(rawToolName);
           // Normalise agent-native arg shapes (agy run_command:
           // CommandLine/Cwd → command/cwd) before shields, DLP and
           // snapshot inspect them.
           const toolInput = canonicalToolInput(rawToolName, extractToolInput(payload));
+          const toolName = canonicalToolName(rawToolName, toolInput);
 
           const agent = agentOverride ?? detectAiAgent(payload);
           const mcpMatch = toolName.match(/^mcp__([^_](?:[^_]|_(?!_))*?)__/i);

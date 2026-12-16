@@ -36,6 +36,7 @@ import {
   type ShellCommandAnalysis,
 } from '../shell';
 import { analyzeGit } from '../shell/git';
+import { writtenThenRun } from '../shell/write-then-run';
 import { detectSystemProcessStop } from '../shell/processes';
 import { analyzeNode9Disarm } from '../shell/node9-disarm';
 import { analyzeOutbound } from '../shell/outbound';
@@ -1237,16 +1238,35 @@ async function evaluatePolicyCore(
       });
     }
 
-    // Eval of DYNAMIC content.
+    // Eval of DYNAMIC content, or a script the command writes and then runs
+    // from bytes it does not show (shell/write-then-run.ts).
+    const fileRun = writtenThenRun(shellCommand);
     if (evalVerdict === 'review') {
       consider('commands.eval-dynamic', {
         decision: 'review',
         blockedByLabel: 'Node9: Eval Dynamic Content',
         reason: 'Runtime-generated commands or shell code require approval',
         ruleDescription:
-          'The AI is running a command that includes a variable or subshell expansion. The actual command executed at runtime may differ from what is shown here.',
+          fileRun !== null
+            ? 'The AI writes a file and runs it as a script in the same command. What the file contains is not shown in the command (it is decoded, downloaded or copied), so what runs may differ from what is shown here.'
+            : 'The AI is running a command that includes a variable or subshell expansion. The actual command executed at runtime may differ from what is shown here.',
         tier: 3,
         checkId: 'commands.eval-dynamic',
+      });
+    }
+
+    // A script downloaded to a file and run by the same command: the remote
+    // script check, as `curl URL | sh` gets it.
+    if (fileRun === 'download') {
+      consider('commands.curl-pipe-shell', {
+        decision: 'block',
+        blockedByLabel: 'Node9: Remote Script Run',
+        ruleName: 'review-curl-pipe-shell',
+        reason: 'A script downloaded from the internet is saved to a file and run',
+        ruleDescription:
+          'The AI is downloading a script from the internet and running it immediately without inspection. This is a common way malware gets installed.',
+        tier: 3,
+        checkId: 'commands.curl-pipe-shell',
       });
     }
 

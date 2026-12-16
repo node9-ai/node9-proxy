@@ -224,8 +224,17 @@ export function extractToolInput(payload: HookPayloadToolFields): unknown {
  * and any future name we haven't mapped yet stay as-is so they remain
  * grep-able and don't silently become `Bash`.
  */
-export function canonicalToolName(name: string): string {
+export function canonicalToolName(name: string, input?: unknown): string {
   switch (name) {
+    // Claude Code's Monitor runs its `command` in the shell and streams the
+    // output, so that command gets every check a Bash call gets. Its other
+    // form watches a WebSocket and carries no command: it keeps its name.
+    case 'Monitor':
+      return typeof input === 'object' &&
+        input !== null &&
+        typeof (input as Record<string, unknown>).command === 'string'
+        ? 'Bash'
+        : name;
     // Hermes Agent
     case 'terminal':
       return 'Bash';
@@ -317,6 +326,15 @@ function withFilePath(input: unknown): unknown {
   return { ...args, file_path: args.filePath };
 }
 
+/** Codex sends its patch as `command`; VS Code's Copilot agent and the
+ *  engine's patch readers use `input`. `command` stays, for the audit log. */
+function withPatchInput(input: unknown): unknown {
+  if (typeof input !== 'object' || input === null || Array.isArray(input)) return input;
+  const args = input as Record<string, unknown>;
+  if (typeof args.command !== 'string' || args.input !== undefined) return input;
+  return { ...args, input: args.command };
+}
+
 /**
  * Translate agent-native tool arguments to the canonical Claude shape.
  *
@@ -336,6 +354,7 @@ function withFilePath(input: unknown): unknown {
  */
 export function canonicalToolInput(rawToolName: string, input: unknown): unknown {
   if (VSCODE_FILE_TOOLS.has(rawToolName)) return withFilePath(input);
+  if (rawToolName === 'apply_patch') return withPatchInput(input);
   if (rawToolName !== 'run_command') return input;
   if (typeof input !== 'object' || input === null || Array.isArray(input)) return input;
 

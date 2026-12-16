@@ -226,3 +226,37 @@ describe('the check value', () => {
     expect(off).toBeNull();
   });
 });
+
+describe('a hook disarmed through a patch', () => {
+  const patch = (...lines: string[]) => ({
+    input: ['*** Begin Patch', ...lines, '*** End Patch'].join('\n'),
+  });
+  it('a hunk that makes the hook exit: held, like the Edit', () => {
+    const v = tool(
+      'apply_patch',
+      patch('*** Update File: .husky/pre-commit', '@@', '-npm test', '+exit 0')
+    );
+    expect(v?.decision).toBe('review');
+  });
+  it('a hook added empty, deleted, or moved away: held', () => {
+    expect(tool('apply_patch', patch('*** Add File: .git/hooks/pre-push', '+'))?.decision).toBe(
+      'review'
+    );
+    expect(tool('apply_patch', patch('*** Delete File: .husky/pre-commit'))?.decision).toBe(
+      'review'
+    );
+    expect(
+      tool(
+        'apply_patch',
+        patch('*** Update File: .husky/pre-commit', '*** Move to: .husky/old', '@@', '-a', '+a')
+      )?.decision
+    ).toBe('review');
+  });
+  it('a hunk that adds a real step to the hook: not held', () => {
+    const v = tool(
+      'apply_patch',
+      patch('*** Update File: .husky/pre-commit', '@@', ' npm test', '+npm run lint')
+    );
+    expect(v).toBeNull();
+  });
+});

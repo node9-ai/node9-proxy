@@ -626,7 +626,10 @@ program
     try {
       // The names and fields an agent's hook would send, translated the way
       // `node9 check` translates them, so explain gives the hook's verdict.
-      result = await explainPolicy(canonicalToolName(tool), canonicalToolInput(tool, args));
+      result = await explainPolicy(
+        canonicalToolName(tool, canonicalToolInput(tool, args)),
+        canonicalToolInput(tool, args)
+      );
     } catch (err) {
       if (opts.json) failJson(`explain failed: ${displaySafe(String(err))}`);
       throw err;

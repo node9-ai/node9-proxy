@@ -1000,3 +1000,49 @@ describe('commands.git-stage-all: -C into a directory is decided by the disk', (
     expect(stageAllFinding('git -C sub add src/x.ts')).toBeUndefined();
   });
 });
+
+describe('a long option shortened the way git accepts it', () => {
+  // git's parse-options takes any unambiguous start of a long option for the
+  // whole of it, so `--f` runs as `--force`.
+  it.each([
+    ['git clean --f', 'review-git-destructive'],
+    ['git clean --fo -d', 'review-git-destructive'],
+    ['git push --forc origin main', 'review-force-push'],
+    ['git push --force-w origin main', 'review-force-push'],
+    ['git push --mirr', 'review-force-push'],
+    ['git push --del origin feature', 'review-git-destructive'],
+    ['git reset --har HEAD~1', 'review-git-destructive'],
+    ['git branch --del --forc topic', 'review-git-destructive'],
+    ['git tag --del v1', 'review-git-destructive'],
+    ['git checkout --forc .', 'review-git-destructive'],
+    ['git worktree remove --forc /tmp/wt', 'review-git-destructive'],
+    ['git restore --sou=main .', 'review-git-destructive'],
+    ['git restore --sour main .', 'review-git-destructive'],
+    ['git commit --no-ver -m x', 'review-git-hooks-bypass'],
+    ['git push --no-veri origin main', 'review-git-hooks-bypass'],
+    ['git add --al', 'review-git-stage-all'],
+    ['git commit --al -m x', 'review-git-stage-all'],
+  ])('%s -> %s', (cmd, rule) => {
+    expect(rules(cmd)).toContain(rule);
+  });
+
+  it.each([
+    'git clean --dry -f',
+    'git clean --interact -f',
+    'git push --dry-r --force origin main',
+    'git add --pat .',
+    'git push --set-upstream origin main',
+    'git push --tags',
+    'git restore --sta file.ts',
+    'git commit --amend --no-edit',
+    'git branch --list',
+  ])('%s stays clean', (cmd) => {
+    expect(rules(cmd)).toEqual([]);
+  });
+
+  it('a shortened value option takes the next word as its value', () => {
+    // `--rep origin` is `--repo origin`: `origin` is not a refspec here.
+    expect(rules('git push --rep origin :feature')).toContain('review-git-destructive');
+    expect(rules('git push --rep origin main')).toEqual([]);
+  });
+});

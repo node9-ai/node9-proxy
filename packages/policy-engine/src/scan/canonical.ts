@@ -881,7 +881,12 @@ export const LONG_OUTPUT_THRESHOLD_BYTES = 100 * 1024;
 // prints (`git show HEAD:.env`, `git log -p -- .env`, `git diff --no-index`,
 // `blame`, `grep -- .env`) and the env files `docker compose config` prints
 // values from, under the same rule names. Histories scanned under v47 re-read.
-export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v48';
+// canonical-v49 (2026-12-16): a file one command writes from bytes it does not
+// show and then runs is read as the pipe into the interpreter (eval-of-remote,
+// review); shortened git long options count as the full option; a patch is
+// read per file for the hook and agent-file checks. Histories scanned under
+// v48 re-read.
+export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v49';
 // 2026-12-04, hash bumped with NO version bump (node9Firewall#536, stage 2):
 // shell/git.ts marks a forced branch delete as waiting on the repository
 // (GitFinding.ifBranchHolds) and follows `cd` and exported GIT_* variables to
@@ -967,7 +972,7 @@ export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v48';
  * files changed, this hash must change too, and you must consciously
  * decide whether to bump CANONICAL_EXTRACTOR_VERSION."
  */
-export const CANONICAL_EXTRACTOR_HASH = '3b28e577085fafa6';
+export const CANONICAL_EXTRACTOR_HASH = '44f773aa2b0daa14';
 
 // Dedupe key length cap — match what scan.ts:502 uses today.
 const DEDUPE_PREVIEW_LEN = 120;
