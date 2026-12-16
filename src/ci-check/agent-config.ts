@@ -382,9 +382,10 @@ export function hookScriptPath(cmd: string): string | null {
 }
 
 // `${CLAUDE_PROJECT_DIR}/x`, `$CLAUDE_PROJECT_DIR/x`, and the form with a default
-// (`${CLAUDE_PROJECT_DIR:-.}/x`, `${CLAUDE_PROJECT_DIR:-$PWD}/x`): the project's folder.
+// (`${CLAUDE_PROJECT_DIR:-.}/x`, `${CLAUDE_PROJECT_DIR:-$PWD}/x`): the project's folder. Gemini
+// CLI hooks name the same folder `GEMINI_PROJECT_DIR`.
 const PROJECT_DIR_PREFIX_RE =
-  /^\$\{CLAUDE_PROJECT_DIR(?::-[^}]{0,80})?\}\/|^\$CLAUDE_PROJECT_DIR\//;
+  /^\$\{(?:CLAUDE|GEMINI)_PROJECT_DIR(?::-[^}]{0,80})?\}\/|^\$(?:CLAUDE|GEMINI)_PROJECT_DIR\//;
 // `$(git rev-parse --show-toplevel)/x`: the repository root, whichever folder the settings file
 // sits in. Replaced by one word before the command is split, since the substitution has spaces.
 const GIT_TOPLEVEL_RE = /\$\(\s*git\s+rev-parse\s+--show-toplevel\s*\)/g;

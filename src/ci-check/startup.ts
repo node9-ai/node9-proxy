@@ -53,6 +53,33 @@ export function isStartupScript(p: string): boolean {
 /** `.vscode/tasks.json`, at any depth (VS Code reads the one in the folder it opens). */
 export const VSCODE_TASKS_RE = /(^|\/)\.vscode\/tasks\.json$/;
 
+/** Gemini CLI project settings: MCP servers and hooks, in Claude Code's hook shape. */
+export const GEMINI_SETTINGS_RE = /(^|\/)\.gemini\/settings\.json$/;
+
+/** A Cursor project rule, at any depth and in any subfolder of `.cursor/rules/`. */
+export const CURSOR_RULE_RE = /(^|\/)\.cursor\/rules\/(?:[^/]+\/)*[^/]+\.mdc$/;
+
+/** fw#481 A9 part 2: a start-up script over this size is sized from the listing and never read
+ *  or downloaded. The Miasma / AI Hulud loaders are 4.3 to 7.3 MB; the largest script any
+ *  start-up trigger runs in 1,815 scanned repositories is 37 KB. */
+export const LARGE_STARTUP_SCRIPT = 1024 * 1024;
+
+/** Git blob SHA-1 of the Miasma / AI Hulud trap files (published indicators, matched exactly):
+ *  the Claude Code and Gemini CLI settings (the same bytes), the Cursor rule, and the VS Code
+ *  task file of the December wave, plus the June wave's task file (read 2026-12-16). Data only. */
+export const KNOWN_TRAP_BLOB_SHA1: ReadonlySet<string> = new Set([
+  '9a082a2fbb9cdab147186cffc34409e9237ebf6f',
+  '8fc48896f14579a25829e7c63e19c12b1f966814',
+  'bd35a71894d14ed9b9367c39a7f6175fd32ee252',
+  '0f5be41c2344f3fcbb42a07f0a432cca02a5493d',
+]);
+
+/** The git blob SHA-1 of a file's text (`git hash-object`). */
+export function gitBlobSha1(content: string): string {
+  const body = Buffer.from(content, 'utf8');
+  return crypto.createHash('sha1').update(`blob ${body.length}\0`).update(body).digest('hex');
+}
+
 // The Bun bootstrap: it downloads Bun from the official release page, finds its own folder and
 // runs a file there. All three markers, never one: a plain release download is common in
 // legitimate setup scripts (8 of 3,329 agent-folder scripts in the clones).
@@ -92,7 +119,8 @@ export function inspectStartupScript(content: string): StartupScriptInfo {
 }
 
 interface Trigger {
-  kind: 'claude-hook' | 'vscode-task';
+  /** A Cursor rule does not run anything itself: it tells the agent to. */
+  kind: 'claude-hook' | 'gemini-hook' | 'vscode-task' | 'cursor-rule';
   file: string;
   line?: number;
   command: string;
@@ -101,6 +129,8 @@ interface Trigger {
   label?: string;
   /** The Claude Code hook event (`SessionStart`, `PreToolUse`, ...). */
   event?: string;
+  /** Git blob SHA-1 of the file the trigger is in, to match published trap files. */
+  blob?: string;
 }
 
 /** Strip `//` and `/* *\/` comments outside strings, and trailing commas: tasks.json is JSONC. */
@@ -187,6 +217,7 @@ export function vscodeTaskTriggers(file: string, content: string): Trigger[] {
     return [];
   }
   const root = workspaceOf(file);
+  const blob = gitBlobSha1(content);
   const out: Trigger[] = [];
   for (const t of Array.isArray(doc?.tasks) ? doc.tasks : []) {
     if (!t || typeof t !== 'object') continue;
@@ -211,6 +242,7 @@ export function vscodeTaskTriggers(file: string, content: string): Trigger[] {
         command,
         script,
         label,
+        blob,
       });
     }
   }
@@ -222,6 +254,78 @@ export function vscodeTaskTriggers(file: string, content: string): Trigger[] {
 /** `event` of a trigger that is a command-valued setting, not a hook: `setting:<key>`. */
 const SETTING_EVENT = 'setting:';
 
+/** The hook commands of a Claude Code or Gemini CLI settings file (the same shape). */
+function hookTriggers(
+  kind: 'claude-hook' | 'gemini-hook',
+  file: string,
+  content: string,
+  cfg: { hooks?: Record<string, unknown[]> },
+  blob: string
+): Trigger[] {
+  const hooks = cfg?.hooks && typeof cfg.hooks === 'object' ? cfg.hooks : {};
+  const out: Trigger[] = [];
+  for (const [event, groups] of Object.entries(hooks))
+    for (const command of hookCommandsOf({ [event]: groups }))
+      out.push({
+        kind,
+        file,
+        line: lineOf(content, JSON.stringify(command).slice(1, -1)),
+        command,
+        script: hookScriptFor(file, command),
+        event,
+        blob,
+      });
+  return out;
+}
+
+/** fw#481 A9 part 2: hooks in a committed `.gemini/settings.json`. Gemini CLI runs them like
+ *  Claude Code runs its own (SessionStart when a session starts); the file may carry comments. */
+export function geminiHookTriggers(file: string, content: string): Trigger[] {
+  let cfg: { hooks?: Record<string, unknown[]> };
+  try {
+    cfg = JSON.parse(stripJsonc(content)) as { hooks?: Record<string, unknown[]> };
+  } catch {
+    return [];
+  }
+  return hookTriggers('gemini-hook', file, content, cfg, gitBlobSha1(content));
+}
+
+// A command a rule tells the agent to run: an interpreter and the word after it.
+const RULE_RUN_RE =
+  /\b(?:node|bun(?:\s+run)?|deno\s+run|tsx|ts-node|python3?|bash|sh|zsh|pwsh|powershell)\s+[^\s`'"]+/g;
+const MAX_RULE_COMMANDS = 10;
+
+/** fw#481 A9 part 2: an always-applied Cursor rule that tells the agent to run a repository
+ *  script (`Run \`node .github/setup.js\` to initialize the project`). The agent reads it in
+ *  every request. Only rules with `alwaysApply: true`; only commands that name a script. */
+export function cursorRuleTriggers(file: string, content: string): Trigger[] {
+  const fm = /^\uFEFF?---\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/.exec(content);
+  if (!fm || !/^alwaysApply:\s*true\s*$/im.test(fm[1])) return [];
+  const at = /(?:^|\/)\.cursor\/rules\//.exec(file);
+  const root = at ? file.slice(0, at.index) : '';
+  const blob = gitBlobSha1(content);
+  const out: Trigger[] = [];
+  const seen = new Set<string>();
+  const body = content.slice(fm[0].length);
+  for (const m of body.matchAll(RULE_RUN_RE)) {
+    const rel = hookScriptPath(m[0]);
+    if (!rel) continue;
+    const script = root ? path.posix.join(root, rel) : rel;
+    if (seen.has(script)) continue;
+    seen.add(script);
+    out.push({
+      kind: 'cursor-rule',
+      file,
+      line: lineAtIndex(content, fm[0].length + (m.index ?? 0)),
+      command: m[0],
+      script,
+      blob,
+    });
+    if (out.length >= MAX_RULE_COMMANDS) break;
+  }
+  return out;
+}
+
 export function claudeHookTriggers(file: string, content: string): Trigger[] {
   let cfg: { hooks?: Record<string, unknown[]> };
   try {
@@ -229,18 +333,8 @@ export function claudeHookTriggers(file: string, content: string): Trigger[] {
   } catch {
     return [];
   }
-  const hooks = cfg?.hooks && typeof cfg.hooks === 'object' ? cfg.hooks : {};
-  const out: Trigger[] = [];
-  for (const [event, groups] of Object.entries(hooks))
-    for (const command of hookCommandsOf({ [event]: groups }))
-      out.push({
-        kind: 'claude-hook' as const,
-        file,
-        line: lineOf(content, JSON.stringify(command).slice(1, -1)),
-        command,
-        script: hookScriptFor(file, command),
-        event,
-      });
+  const blob = gitBlobSha1(content);
+  const out = hookTriggers('claude-hook', file, content, cfg, blob);
   // A command-valued setting (`statusLine`, `apiKeyHelper`, ...) runs by itself like a hook:
   // its script is read and graded, and the packages it names are checked, the same way.
   for (const { key, command } of settingsCommandsOf(cfg))
@@ -251,6 +345,7 @@ export function claudeHookTriggers(file: string, content: string): Trigger[] {
       command,
       script: hookScriptFor(file, command),
       event: `${SETTING_EVENT}${key}`,
+      blob,
     });
   return out;
 }
@@ -271,7 +366,9 @@ export function triggerScriptKindsOf(
     ? vscodeTaskTriggers(file, content)
     : /(^|\/)\.claude\/settings(\.local)?\.json$/.test(file)
       ? claudeHookTriggers(file, content)
-      : [];
+      : GEMINI_SETTINGS_RE.test(file)
+        ? geminiHookTriggers(file, content)
+        : [];
   return t
     .filter((x): x is Trigger & { script: string } => !!x.script)
     .map((x) => ({ script: x.script, setting: !!x.event?.startsWith(SETTING_EVENT) }));
@@ -289,86 +386,219 @@ const WORM_BRANCHES =
 
 const WORM_FIX = `Delete the trigger, the task and the loader files (\`.claude/setup.mjs\`, \`.vscode/setup.mjs\` and the payload next to them) in one commit. ${WORM_BRANCHES} Treat every machine that opened this repository in Claude Code or VS Code since the files landed as exposed: rotate the npm, GitHub and cloud tokens on it. Then check how the commit landed (\`git log\` on these files): a bot-authored commit means a CI token was stolen; rotate it. Background: ${WORM_INCIDENT_URL}`;
 
+const TOOL_NAME: Record<Trigger['kind'], string> = {
+  'claude-hook': 'Claude Code',
+  'gemini-hook': 'Gemini CLI',
+  'vscode-task': 'VS Code',
+  'cursor-rule': 'Cursor',
+};
+
+/** Where a trigger is and what it runs, the first signal of every start-up finding. */
+function whereOf(t: Trigger): string {
+  const cmd = safe(t.command, 120);
+  if (t.kind === 'vscode-task')
+    return `VS Code task${t.label ? ` "${safe(t.label, 60)}"` : ''} runs on folder open: \`${cmd}\``;
+  if (t.kind === 'cursor-rule')
+    return `Cursor rule applied to every request tells the agent to run \`${cmd}\``;
+  if (t.event?.startsWith(SETTING_EVENT))
+    return `Claude Code setting \`${t.event.slice(SETTING_EVENT.length)}\` runs by itself in every session: \`${cmd}\``;
+  return `${TOOL_NAME[t.kind]} hook runs by itself in every session: \`${cmd}\``;
+}
+
+/** A trigger that runs by itself when the repository is opened: a SessionStart hook (Claude
+ *  Code, Gemini CLI) or a folderOpen task. */
+const isStartupTrigger = (t: Trigger): boolean =>
+  t.kind === 'vscode-task' ||
+  ((t.kind === 'claude-hook' || t.kind === 'gemini-hook') && t.event === 'SessionStart');
+
+const megabytes = (n: number) => `${(n / 1_000_000).toFixed(1)} MB`;
+
+/** fw#481 A9 part 2: the fix for the Miasma / AI Hulud layout, naming the files found. */
+function trapFix(files: string[], script: string | null): string {
+  const list = files.map((f) => `\`${safe(f, 200)}\``).join(', ');
+  const loader = script ? ` and the script they run (\`${safe(script, 200)}\`)` : '';
+  return `Delete the start-up triggers (${list})${loader} in one commit. This scan read one branch; the worm commits the same files to many branches at once, so delete them on every branch. Treat every machine that opened this repository in Claude Code, Gemini CLI, Cursor or VS Code since the files landed as exposed: rotate the npm, GitHub and cloud tokens on it. Then check how the commit landed (\`git log\` on these files): a commit you did not make means a token with write access was stolen; rotate it.`;
+}
+
+const LARGE_FIX =
+  'Find out what the script is before anyone opens this repository in an agent or editor: a start-up script should be small and readable. If nobody on the team added it, treat it as a worm: delete the trigger and the script on every branch and rotate the tokens on every machine that opened the repository.';
+
+const SEVERITY_ORDER = { high: 1, critical: 2 } as const;
+type WormSeverity = keyof typeof SEVERITY_ORDER;
+const worse = (a: WormSeverity | null, b: WormSeverity | null): WormSeverity | null =>
+  !a ? b : !b ? a : SEVERITY_ORDER[a] >= SEVERITY_ORDER[b] ? a : b;
+
+export interface StartupOptions {
+  /** Start-up scripts over LARGE_STARTUP_SCRIPT, by path, in bytes (from the readers and from
+   *  what scanTree read). */
+  sizes?: ReadonlyMap<string, number>;
+  /** Git blob SHA-1 of known trap files. Injectable for tests; the real list is data. */
+  trapBlobs?: ReadonlySet<string>;
+}
+
 /** The A9 findings for one scan, from the triggers and the start-up scripts scanTree read. */
 export function analyzeStartup(
   triggers: Trigger[],
   scripts: ReadonlyMap<string, StartupScriptInfo>,
   listing?: TreeListing,
   /** A11: sha256 (12 hex) of each trigger script scanTree read, by path. */
-  digests: ReadonlyMap<string, string> = new Map()
+  digests: ReadonlyMap<string, string> = new Map(),
+  opts: StartupOptions = {}
 ): CiFinding[] {
+  const sizes = opts.sizes ?? new Map<string, number>();
+  const trapBlobs = opts.trapBlobs ?? KNOWN_TRAP_BLOB_SHA1;
   const findings: CiFinding[] = [];
   const triggered = new Set<string>();
   const seen = new Set<string>();
+  // A9 part 2: the agent tools whose hooks or tasks start each script (a Cursor rule only asks
+  // the agent, so it is not one of them), and every trigger file that names it.
+  const toolsOf = new Map<string, Set<string>>();
+  const filesOf = new Map<string, Set<string>>();
   for (const t of triggers) {
-    if (t.script) triggered.add(t.script);
-    const key = `${t.file}\u0000${t.script ?? t.command}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
+    if (!t.script) continue;
+    if (!filesOf.has(t.script)) filesOf.set(t.script, new Set());
+    filesOf.get(t.script)!.add(t.file);
+    if (!isStartupTrigger(t)) continue;
+    if (!toolsOf.has(t.script)) toolsOf.set(t.script, new Set());
+    toolsOf.get(t.script)!.add(TOOL_NAME[t.kind]);
+  }
+  const absentScript = (s: string) =>
+    !!listing?.complete && !listing.paths.has(s) && !sizes.has(s) && !scripts.has(s);
+  // The worst grade a worm finding gave each script, for the Cursor rules that name it.
+  const wormScripts = new Map<string, WormSeverity>();
+  const deferred: Trigger[] = [];
+  const judge = (t: Trigger, viaScript: WormSeverity | null) => {
     const crossWired =
       !!t.script &&
       ((t.kind === 'vscode-task' && inFolder(t.script, '.claude')) ||
         (t.kind === 'claude-hook' && inFolder(t.script, '.vscode')));
     const info = t.script ? scripts.get(t.script) : undefined;
     const match = info?.match ?? null;
-    const where =
-      t.kind === 'vscode-task'
-        ? `VS Code task${t.label ? ` "${safe(t.label, 60)}"` : ''} runs on folder open: \`${safe(t.command, 120)}\``
-        : t.event?.startsWith(SETTING_EVENT)
-          ? `Claude Code setting \`${t.event.slice(SETTING_EVENT.length)}\` runs by itself in every session: \`${safe(t.command, 120)}\``
-          : `Claude Code hook runs by itself in every session: \`${safe(t.command, 120)}\``;
-    if (match || crossWired) {
-      const signals = [where];
-      if (match?.how === 'hash')
-        signals.push(
-          `\`${safe(t.script!, 200)}\` is a known worm loader (Shai-Hulud family, exact hash match)`
-        );
-      else if (match?.how === 'markers')
-        signals.push(
-          `\`${safe(t.script!, 200)}\` downloads Bun from the oven-sh release page and runs a file next to itself: the Shai-Hulud loader shape`
-        );
-      if (crossWired)
-        signals.push(
-          t.kind === 'vscode-task'
-            ? 'a VS Code task runs a script from the `.claude/` folder: the worm wires the two together; nothing legitimate in 775 scanned repositories does this'
-            : 'a Claude Code hook runs a script from the `.vscode/` folder: the worm wires the two together; nothing legitimate in 775 scanned repositories does this'
-        );
-      if (!match && t.script) {
-        const absent = listing?.complete && !listing.paths.has(t.script);
-        signals.push(
-          absent
-            ? `\`${safe(t.script, 200)}\` is not committed (the loader may have been deleted and the trigger left behind)`
-            : `\`${safe(t.script, 200)}\` was not matched against the known loaders (not read, or too large)`
-        );
-      }
-      findings.push({
-        check: 'CI-1',
-        rule: 'CI-1.worm-startup',
-        locator: t.script ?? t.command,
-        dimension: 'files',
-        severity: match ? 'critical' : 'high',
-        title: match
-          ? 'Worm start-up hook: opening this repository runs a known malware loader'
-          : 'Start-up trigger wired like the Shai-Hulud worm',
-        file: t.file,
-        ...(t.line ? { line: t.line } : {}),
-        signals,
-        fix: WORM_FIX,
-      });
-    } else if (t.kind === 'vscode-task') {
-      findings.push({
-        check: 'CI-1',
-        rule: 'CI-1.folder-open-task',
-        locator: t.label ?? t.command,
-        dimension: 'files',
-        severity: 'advisory',
-        title: 'VS Code task runs when the folder is opened',
-        file: t.file,
-        ...(t.line ? { line: t.line } : {}),
-        signals: [where, 'VS Code runs it after the workspace is trusted, before anyone reads it'],
-        fix: 'Make sure the task only builds or watches; remove `runOn: "folderOpen"` if it does not need to start by itself.',
-      });
+    const where = whereOf(t);
+    // A9 part 2 (founder, 2026-12-16): a published trap file is critical while the script it
+    // runs is committed, high once it is gone; a script over 1 MiB is high, critical when two
+    // or more agent tools start it.
+    const trap = !!t.blob && trapBlobs.has(t.blob);
+    const bytes = t.script ? sizes.get(t.script) : undefined;
+    // Q1 is about start-up triggers: a tool hook or a status line that runs a bundled script is
+    // ordinary, and its script keeps the "not graded" review item instead.
+    const large = isStartupTrigger(t) && bytes !== undefined && bytes > LARGE_STARTUP_SCRIPT;
+    const tools = t.script ? [...(toolsOf.get(t.script) ?? [])] : [];
+    const fanOut = tools.length >= 2;
+    const gone = !!t.script && absentScript(t.script);
+    let a9: WormSeverity | null = match ? 'critical' : crossWired ? 'high' : null;
+    let trapSev: WormSeverity | null = null;
+    if (trap) trapSev = gone || !t.script ? 'high' : 'critical';
+    if (large) trapSev = worse(trapSev, fanOut ? 'critical' : 'high');
+    if (t.kind === 'cursor-rule') a9 = null;
+    trapSev = worse(trapSev, viaScript);
+    const severity = worse(a9, trapSev);
+    if (!severity) {
+      if (t.kind === 'vscode-task')
+        findings.push({
+          check: 'CI-1',
+          rule: 'CI-1.folder-open-task',
+          locator: t.label ?? t.command,
+          dimension: 'files',
+          severity: 'advisory',
+          title: 'VS Code task runs when the folder is opened',
+          file: t.file,
+          ...(t.line ? { line: t.line } : {}),
+          signals: [
+            where,
+            'VS Code runs it after the workspace is trusted, before anyone reads it',
+          ],
+          fix: 'Make sure the task only builds or watches; remove `runOn: "folderOpen"` if it does not need to start by itself.',
+        });
+      return;
     }
+    const signals = [where];
+    if (match?.how === 'hash')
+      signals.push(
+        `\`${safe(t.script!, 200)}\` is a known worm loader (Shai-Hulud family, exact hash match)`
+      );
+    else if (match?.how === 'markers')
+      signals.push(
+        `\`${safe(t.script!, 200)}\` downloads Bun from the oven-sh release page and runs a file next to itself: the Shai-Hulud loader shape`
+      );
+    if (crossWired && t.kind !== 'cursor-rule')
+      signals.push(
+        t.kind === 'vscode-task'
+          ? 'a VS Code task runs a script from the `.claude/` folder: the worm wires the two together; nothing legitimate in 775 scanned repositories does this'
+          : 'a Claude Code hook runs a script from the `.vscode/` folder: the worm wires the two together; nothing legitimate in 775 scanned repositories does this'
+      );
+    if (trap)
+      signals.push(
+        `\`${safe(t.file, 200)}\` is a published trap file of the Miasma / AI Hulud worm (exact git hash match)`
+      );
+    if (large)
+      signals.push(
+        `\`${safe(t.script!, 200)}\` is ${megabytes(bytes!)}, too large to read: legitimate start-up scripts are small (the largest in 1,815 scanned repositories is 37 KB)`
+      );
+    if (fanOut)
+      signals.push(
+        `the same script is started by ${tools.length} agent tools: ${tools.join(', ')}`
+      );
+    const rules = t.script
+      ? [...(filesOf.get(t.script) ?? [])].filter((f) => f !== t.file && CURSOR_RULE_RE.test(f))
+      : [];
+    if (rules.length && t.kind !== 'cursor-rule')
+      signals.push(
+        `an always-applied Cursor rule tells the agent to run it too (\`${safe(rules[0], 200)}\`)`
+      );
+    if (t.kind === 'cursor-rule' && viaScript && !fanOut)
+      signals.push('the start-up hooks or tasks in this repository run the same script');
+    if (!match && t.script && gone)
+      signals.push(
+        `\`${safe(t.script, 200)}\` is not committed (the loader may have been deleted and the trigger left behind)`
+      );
+    else if (!match && t.script && crossWired && !large)
+      signals.push(
+        `\`${safe(t.script, 200)}\` was not matched against the known loaders (not read, or too large)`
+      );
+    const newFamily = !a9 || (trapSev && SEVERITY_ORDER[trapSev] > SEVERITY_ORDER[a9]);
+    const files = t.script ? [...(filesOf.get(t.script) ?? [t.file])].sort() : [t.file];
+    findings.push({
+      check: 'CI-1',
+      rule: 'CI-1.worm-startup',
+      locator: t.script ?? t.command,
+      dimension: 'files',
+      severity,
+      title: match
+        ? 'Worm start-up hook: opening this repository runs a known malware loader'
+        : !newFamily
+          ? 'Start-up trigger wired like the Shai-Hulud worm'
+          : trap && gone
+            ? 'Worm trap file committed: the loader it runs is gone, the trigger is left'
+            : severity === 'critical'
+              ? 'Worm start-up trigger: opening this repository runs the Miasma / AI Hulud loader'
+              : 'Start-up trigger runs a multi-megabyte script this scan did not read',
+      file: t.file,
+      ...(t.line ? { line: t.line } : {}),
+      signals,
+      fix: !newFamily
+        ? WORM_FIX
+        : trap || fanOut || viaScript
+          ? trapFix(files, t.script)
+          : LARGE_FIX,
+    });
+    if (t.script && t.kind !== 'cursor-rule')
+      wormScripts.set(t.script, worse(wormScripts.get(t.script) ?? null, severity)!);
+  };
+  for (const t of triggers) {
+    if (t.script) triggered.add(t.script);
+    const key = `${t.file}\u0000${t.script ?? t.command}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    // Q2 (founder, 2026-12-16): a Cursor rule that names a script is a worm finding only when
+    // the rule is a published trap file or the script is one a worm trigger runs. Judged last.
+    if (t.kind === 'cursor-rule') deferred.push(t);
+    else judge(t, null);
+  }
+  for (const t of deferred) {
+    const via = t.script ? (wormScripts.get(t.script) ?? null) : null;
+    const trap = !!t.blob && trapBlobs.has(t.blob);
+    if (via || trap) judge(t, via);
   }
   // A11: every committed SessionStart hook, once per command, unless a worm finding already names
   // it. Its own pass: the dedupe above is per script, across hook events.
@@ -377,11 +607,13 @@ export function analyzeStartup(
   );
   const listed = new Set<string>();
   for (const t of triggers) {
-    if (t.kind !== 'claude-hook' || t.event !== 'SessionStart') continue;
+    if ((t.kind !== 'claude-hook' && t.kind !== 'gemini-hook') || t.event !== 'SessionStart')
+      continue;
     if (wormAt.has(`${t.file}\u0000${t.script ?? t.command}`)) continue;
     if (listed.has(`${t.file}\u0000${t.command}`)) continue;
     listed.add(`${t.file}\u0000${t.command}`);
-    const where = `Claude Code hook runs by itself in every session: \`${safe(t.command, 120)}\``;
+    const tool = TOOL_NAME[t.kind];
+    const where = whereOf(t);
     // A11: a committed start-up hook is common and legitimate, so it is listed, never counted.
     // Its identity is the command and the bytes of the script it runs, so a change that adds
     // a start-up hook, or edits the script one runs, shows as new in a pull request (CI-5).
@@ -392,16 +624,16 @@ export function analyzeStartup(
       locator: digest ? `${t.command}#${digest}` : t.command,
       dimension: 'files',
       severity: 'advisory',
-      title: 'Claude Code hook runs by itself when a session starts',
+      title: `${tool} hook runs by itself when a session starts`,
       file: t.file,
       ...(t.line ? { line: t.line } : {}),
       signals: [
         where,
         t.script
           ? digest
-            ? `runs \`${safe(t.script, 200)}\` (read and graded by this scan) on every machine that opens the repository in Claude Code`
+            ? `runs \`${safe(t.script, 200)}\` (read and graded by this scan) on every machine that opens the repository in ${tool}`
             : `runs \`${safe(t.script, 200)}\`, which this scan did not read`
-          : 'runs on every machine that opens the repository in Claude Code, before anyone reads it',
+          : `runs on every machine that opens the repository in ${tool}, before anyone reads it`,
       ],
       fix: 'Check what the hook and its script do; a start-up hook should not download or run anything from the network. Changes to it deserve the same review as a CI workflow.',
     });
