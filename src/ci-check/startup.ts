@@ -417,11 +417,13 @@ const megabytes = (n: number) => `${(n / 1_000_000).toFixed(1)} MB`;
 function trapFix(files: string[], script: string | null): string {
   const list = files.map((f) => `\`${safe(f, 200)}\``).join(', ');
   const loader = script ? ` and the script they run (\`${safe(script, 200)}\`)` : '';
-  return `Delete the start-up triggers (${list})${loader} in one commit. This scan read one branch; the worm commits the same files to many branches at once, so delete them on every branch. Treat every machine that opened this repository in Claude Code, Gemini CLI, Cursor or VS Code since the files landed as exposed: rotate the npm, GitHub and cloud tokens on it. Then check how the commit landed (\`git log\` on these files): a commit you did not make means a token with write access was stolen; rotate it.`;
+  // Order matters (AIR, 2026-12-10): the AI Hulud wave leaves a handler that wipes the home
+  // folder when its stolen token is revoked, so the machine check and the rotation come first.
+  return `Do not open this repository in Claude Code, Gemini CLI, Cursor or VS Code. Then, in this order: 1) Treat every machine that opened it since the files landed as exposed, and check it before revoking anything: the AI Hulud wave leaves a handler that deletes the home folder when its stolen token stops working (a \`~/.cheopis/\` folder is a sign). 2) From a clean device, rotate the npm, GitHub and cloud tokens, SSH keys and repository secrets those machines could reach. 3) Delete the start-up triggers (${list})${loader} in one commit, on every branch: this scan read one branch, and the worm commits the same files to many branches at once. 4) Check how the commit landed (\`git log\` on these files): a commit you did not make means a token with write access was stolen; rotate it too.`;
 }
 
 const LARGE_FIX =
-  'Find out what the script is before anyone opens this repository in an agent or editor: a start-up script should be small and readable. If nobody on the team added it, treat it as a worm: delete the trigger and the script on every branch and rotate the tokens on every machine that opened the repository.';
+  'Find out what the script is before anyone opens this repository in an agent or editor: a start-up script should be small and readable. If nobody on the team added it, treat it as a worm: check every machine that opened the repository, rotate the tokens those machines could reach from a clean device, then delete the trigger and the script on every branch.';
 
 const SEVERITY_ORDER = { high: 1, critical: 2 } as const;
 type WormSeverity = keyof typeof SEVERITY_ORDER;
