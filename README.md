@@ -333,6 +333,10 @@ The source for every cell: [node9.ai/compare/repo-scanning](https://node9.ai/com
 >
 > Daniel Ávila, maintainer of [claude-code-templates](https://github.com/davila7/claude-code-templates)
 
+> "node9 showed us how text in any issue could reach our @claude agent while it held our App token. We removed the workflow."
+>
+> Alex Hall, maintainer of [Pydantic Logfire](https://github.com/pydantic/logfire)
+
 > "node9 flagged a security gap in our AI agent workflow, with a clear explanation. We've closed it."
 >
 > Michael Geers, maintainer of [evcc](https://github.com/evcc-io/evcc)
