@@ -33,6 +33,8 @@ import {
 } from './glob-match';
 import { collectShellFileAccesses, wordGlobText } from './file-access';
 import { readDotenvCli } from './dotenv-cli';
+import { readComposeConfig } from './compose-config';
+import { gitContentReads } from './git';
 import {
   inlineLanguageOf,
   inlineReadPaths,
@@ -4716,22 +4718,31 @@ function analyzeCommandFs(command: string): FsOpVerdict | null {
   // A dotenv command-line tool names no reader word either (node9Firewall#443).
   const dotenvCli =
     DOTENV_CLI_PRESCREEN_RE.test(command) || DOTENV_CLI_PRESCREEN_RE.test(normalized);
+  // Nor do git's content reads or `docker compose config` (node9Firewall#583).
+  const gitOrCompose =
+    GIT_COMPOSE_PRESCREEN_RE.test(command) || GIT_COMPOSE_PRESCREEN_RE.test(normalized);
   // Fast path — skip the AST parse when no fs-op tool keyword is present.
-  if (
+  const fastPath =
     !FS_OP_PRESCREEN_RE.test(normalized) &&
     !FS_OP_PRESCREEN_RE.test(command) &&
     !SOURCES_FILE_RE.test(command) &&
     !runsInlineInterpreter(command, normalized) &&
     !stdinShell &&
-    !dotenvCli
-  )
-    return null;
+    !dotenvCli;
+  if (fastPath && !gitOrCompose) return null;
   const cacheKey = fsOpKey(command);
   if (fsOpCache.has(cacheKey)) {
     const hit = fsOpCache.get(cacheKey) ?? null;
     fsOpCache.delete(cacheKey);
     fsOpCache.set(cacheKey, hit);
     return hit;
+  }
+  // A git or compose word and nothing else the jail reads: only that reading
+  // runs, so the rest of the walk is not newly run on every git call.
+  if (fastPath) {
+    const own = gitComposeJailRead(command);
+    cacheVerdict(cacheKey, own);
+    return own;
   }
   // The walk above reads each reader's operands as written. A name that reaches
   // the reader indirectly (a loop variable, a glob, $PWD, find -exec) is
@@ -4760,16 +4771,26 @@ function analyzeCommandFs(command: string): FsOpVerdict | null {
       ? direct
       : stricter(direct, inlineCodeJailRead(command, changesDir));
   // The dotenv command-line tools (node9Firewall#443), by strictness as well.
-  const computed =
+  const withDotenv =
     withInline?.verdict === 'block' || !dotenvCli
       ? withInline
       : stricter(withInline, dotenvCliJailRead(command));
+  // git's content reads and `docker compose config` (node9Firewall#583), by
+  // strictness as well.
+  const computed =
+    withDotenv?.verdict === 'block' || !gitOrCompose
+      ? withDotenv
+      : stricter(withDotenv, gitComposeJailRead(command));
+  cacheVerdict(cacheKey, computed);
+  return computed;
+}
+
+function cacheVerdict(cacheKey: string, verdict: FsOpVerdict | null): void {
   if (fsOpCache.size >= FS_OP_CACHE_MAX) {
     const oldest = fsOpCache.keys().next().value;
     if (oldest !== undefined) fsOpCache.delete(oldest);
   }
-  fsOpCache.set(cacheKey, computed);
-  return computed;
+  fsOpCache.set(cacheKey, verdict);
 }
 
 // ── rm same-command create-then-delete waiver ──────────────────────────────
@@ -6733,6 +6754,71 @@ function dotenvCliJailRead(command: string): FsOpVerdict | null {
     for (const p of dotenvCliReads(command).paths) {
       result = stricter(result, matchSensitivePath(p));
       if (result?.verdict === 'block') break;
+    }
+  } catch {
+    /* a walker error keeps what was found */
+  }
+  return result;
+}
+
+// ── git content reads and docker compose config (node9Firewall#583) ────────
+// `git show HEAD:.env`, `git log -p -- .env`, `docker compose config`: the
+// file's values reach the output with no reader word the walks above know.
+// shell/git.ts and shell/compose-config.ts turn each call into the files it
+// prints; the matcher judges them as it judges `cat FILE`. A normalisation, so
+// no new rule name and the exempt names stay readable.
+
+/** `git` (husky hooks are git's too) or a compose word, in either reading. */
+const GIT_COMPOSE_PRESCREEN_RE = /git|husky|compose/i;
+const MAX_COMPOSE_PAYLOAD_DEPTH = 3;
+
+/** The env files a command's `docker compose config` calls print values from. */
+function composeConfigReads(command: string, depth = 0): (string | null)[] {
+  const out: (string | null)[] = [];
+  if (depth > MAX_COMPOSE_PAYLOAD_DEPTH || !/compose/i.test(command)) return out;
+  walkCommandScope(command, (node: unknown) => {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const n = node as any;
+    if (!n || n.kind !== 'CallExpr') return true;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const words = ((n.Args || []) as any[]).map((a) => resolveWordLiteral(a));
+    if (words.length === 0) return true;
+    const files = readComposeConfig(words, unwrapCommandHead(words));
+    if (files) {
+      out.push(...files);
+      return true;
+    }
+    // `sh -c 'docker compose config'`: the payload is a command line of its own.
+    const payload = literalShellPayload(words, baseWord(words[0]));
+    if (payload !== null) out.push(...composeConfigReads(payload, depth + 1));
+    return true;
+  });
+  return out;
+}
+
+/** The jail's verdict for the files a command's git calls and compose config calls print. */
+function gitComposeJailRead(command: string): FsOpVerdict | null {
+  let result: FsOpVerdict | null = null;
+  try {
+    for (const p of gitContentReads(command)) {
+      // A pathspec is an fnmatch pattern whose `*` selects dot names and
+      // crosses `/` (`git log -p -- '*.env'`): read as a find pattern is.
+      result = stricter(
+        result,
+        hasGlobSyntax(p) ? matchSensitiveGlob(p, true, true) : matchSensitivePath(p)
+      );
+      if (result?.verdict === 'block') return result;
+    }
+    for (const p of composeConfigReads(command)) {
+      if (p === null) continue;
+      const hit = matchSensitivePath(p);
+      if (!hit) continue;
+      // Point at the spelling that validates the file without printing it.
+      result = stricter(result, {
+        ...hit,
+        reason: `${hit.reason}: \`docker compose config\` prints the values interpolated from ${p}. \`docker compose config --no-interpolate\` validates the file without them`,
+      });
+      if (result?.verdict === 'block') return result;
     }
   } catch {
     /* a walker error keeps what was found */

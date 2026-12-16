@@ -877,7 +877,11 @@ export const LONG_OUTPUT_THRESHOLD_BYTES = 100 * 1024;
 // v46 re-read. A forced `git worktree remove` is the same finding in a scan;
 // only the live hook asks the disk whether the worktree is clean
 // (GitFinding.ifWorktreeHasWork).
-export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v47';
+// canonical-v48 (2026-12-16, node9Firewall#583): the jail reads the files git
+// prints (`git show HEAD:.env`, `git log -p -- .env`, `git diff --no-index`,
+// `blame`, `grep -- .env`) and the env files `docker compose config` prints
+// values from, under the same rule names. Histories scanned under v47 re-read.
+export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v48';
 // 2026-12-04, hash bumped with NO version bump (node9Firewall#536, stage 2):
 // shell/git.ts marks a forced branch delete as waiting on the repository
 // (GitFinding.ifBranchHolds) and follows `cd` and exported GIT_* variables to
@@ -963,7 +967,7 @@ export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v47';
  * files changed, this hash must change too, and you must consciously
  * decide whether to bump CANONICAL_EXTRACTOR_VERSION."
  */
-export const CANONICAL_EXTRACTOR_HASH = '9f5e7ea665ccecee';
+export const CANONICAL_EXTRACTOR_HASH = '3b28e577085fafa6';
 
 // Dedupe key length cap — match what scan.ts:502 uses today.
 const DEDUPE_PREVIEW_LEN = 120;
