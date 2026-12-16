@@ -39,6 +39,7 @@ import {
   toolMatchesRule,
   normalizeCommandForPolicy,
 } from '../shell';
+import { writtenThenRun } from '../shell/write-then-run';
 import { analyzeGit } from '../shell/git';
 import { analyzeOutbound } from '../shell/outbound';
 import { collectFileAccesses, incompleteFileVerdict } from '../files/protected-access';
@@ -972,7 +973,7 @@ export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v49';
  * files changed, this hash must change too, and you must consciously
  * decide whether to bump CANONICAL_EXTRACTOR_VERSION."
  */
-export const CANONICAL_EXTRACTOR_HASH = '44f773aa2b0daa14';
+export const CANONICAL_EXTRACTOR_HASH = '0317c5c0a5d2a23a';
 
 // Dedupe key length cap — match what scan.ts:502 uses today.
 const DEDUPE_PREVIEW_LEN = 120;
@@ -1281,7 +1282,10 @@ export function extractCanonicalFindings(
   }
 
   // ── Eval-of-remote (curl | bash, bash -c "$(curl …)" etc.) ───────────────
-  const evalVerdict = detectDangerousShellExec(command);
+  // A script downloaded to a file and run by the same command is the live
+  // gate's remote-script block (shell/write-then-run.ts), as `curl | sh` is.
+  const evalVerdict =
+    writtenThenRun(command) === 'download' ? 'block' : detectDangerousShellExec(command);
   if (evalVerdict) {
     out.push(
       makeFinding({

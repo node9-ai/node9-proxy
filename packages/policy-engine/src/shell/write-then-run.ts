@@ -5,10 +5,12 @@
 // `curl URL | sh` runs. The pipe forms are judged (the dynamic-execution
 // review, the remote-script check); this reads the file forms the same way.
 //
-// Only a file whose bytes the command does not show counts: a download, a
-// decoder, a copy, or a value from a variable or a substitution. A file
-// written from literal text (`cat > f <<EOF`, `echo 'ls' > f`) carries its
-// script in the command, as `sh <<EOF` does.
+// Only a file whose bytes the command does not show counts: a download, the
+// output of a decoder, or text built from a variable, a substitution or
+// escapes. A file written from literal text (`cat > f <<EOF`, `echo 'ls' > f`)
+// carries its script in the command, as `sh <<EOF` does. A copy or an edit of
+// a file already on disk (`cp`, `sed`, `cat file`) does not count: running the
+// result is like running that file, which needs no review either.
 //
 // Within one command only: a file written by one call and run by a later one
 // is not followed here.
@@ -31,11 +33,35 @@ export type WrittenSource = 'download' | 'unseen';
  *  use: this module and ./index import each other. */
 const SCRIPT_RUNNERS = lazy(
   () =>
-    new Set([...SHELL_INTERPRETERS, 'python', 'python2', 'python3', 'node', 'perl', 'ruby', 'php'])
+    new Set([
+      ...SHELL_INTERPRETERS,
+      ...['python', 'python2', 'python3', 'pypy', 'pypy3', 'node', 'perl', 'ruby', 'php'],
+      ...['bun', 'deno', 'tsx', 'ts-node'],
+    ])
 );
+/** The runner family of a program name: `python3.12` is `python3`. */
+function runnerOf(verb: string): string | null {
+  if (SCRIPT_RUNNERS().has(verb)) return verb;
+  const m = /^(python[23]?|pypy3?|perl|ruby|php|node)[\d.]+$/.exec(verb);
+  return m ? m[1] : null;
+}
 /** Per interpreter family: the flags after which it runs inline code or a
  *  module (no file), and the flags that take the next word as their value. */
 const SHELL_FLAGS = { inline: ['-c'], value: ['-o', '-O', '+o', '+O', '--rcfile', '--init-file'] };
+/** Does a word name inline code: the flag itself, or a short bundle holding
+ *  its letter (`bash -ec 'x'`). */
+function isInline(w: string, flags: { inline: string[] }): boolean {
+  if (flags.inline.includes(w)) return true;
+  if (!/^-[A-Za-z]{2,}$/.test(w)) return false;
+  return flags.inline.some((f) => /^-[A-Za-z]$/.test(f) && w.includes(f[1]));
+}
+/** Does a word take the next word as its value: the flag itself, or a short
+ *  bundle ending in its letter (`bash -euo pipefail`). */
+function takesValue(w: string, flags: { value: string[] }): boolean {
+  if (flags.value.includes(w)) return true;
+  if (!/^[-+][A-Za-z]{2,}$/.test(w)) return false;
+  return flags.value.includes(w[0] + w[w.length - 1]);
+}
 const RUNNER_FLAGS: Record<string, { inline: string[]; value: string[] }> = {
   python: { inline: ['-c', '-m'], value: ['-W', '-X', '-Q'] },
   python2: { inline: ['-c', '-m'], value: ['-W', '-X', '-Q'] },
@@ -96,12 +122,15 @@ const OPS = lazy(() => {
     const n = redir(src);
     if (n !== null) out.add(n);
   }
+  const input = new Set<number>();
+  const inOp = redir('x <y');
+  if (inOp !== null) input.add(inOp);
   const pipes = new Set<number>();
   for (const src of ['a | b', 'a |& b']) {
     const n = op(src, (f) => f.Stmts[0].Cmd.Op as number);
     if (n !== null) pipes.add(n);
   }
-  return { out, pipes };
+  return { out, input, pipes };
 });
 
 /** The path a word names, compared spelling-insensitively: `./a//b` is `a/b`. */
@@ -124,38 +153,106 @@ function remoteName(url: string): string | null {
   return base ? base : null;
 }
 
+/** Short options of curl and wget that take a value (`-X POST`, `-XPOST`). */
+const CURL_VALUE_LETTERS = 'XHdbcuAeFTwxmrEKoQtUyYzC';
+const WGET_VALUE_LETTERS = 'oaeiBtOTwQPUlADRIXY';
+
 /** Where a download command saves, or [] when it writes to stdout. */
-function downloadTargets(verb: string, args: (string | null)[]): (string | null)[] {
+function downloadTargets(verb: string, args: (string | null)[]): string[] {
   const out: (string | null)[] = [];
   const urls: string[] = [];
   let remote = verb === 'wget';
+  let dir: string | null = null;
+  const letters = verb === 'curl' ? CURL_VALUE_LETTERS : WGET_VALUE_LETTERS;
   for (let i = 0; i < args.length; i++) {
     const w = args[i];
     if (w === null) continue;
-    const valueOf = (rest: string): string | null => (rest !== '' ? rest : (args[++i] ?? null));
-    if (verb === 'curl') {
-      if (w === '--output') out.push(valueOf(''));
-      else if (w.startsWith('--output=')) out.push(w.slice('--output='.length));
-      else if (w === '--remote-name' || w === '--remote-name-all') remote = true;
-      else if (/^-[A-Za-z]/.test(w) && !w.startsWith('--')) {
-        // A bundle (`-sSLo f`, `-sLO`): `o` takes the rest or the next word.
-        const o = w.search(/o/);
-        const big = w.search(/O/);
-        if (big > 0 && (o < 0 || big < o)) remote = true;
-        if (o > 0) out.push(valueOf(w.slice(o + 1)));
-      } else if (!w.startsWith('-')) urls.push(w);
-    } else if (verb === 'wget') {
-      if (w === '--output-document') out.push(valueOf(''));
-      else if (w.startsWith('--output-document=')) out.push(w.slice('--output-document='.length));
-      else if (/^-[A-Za-z]*O/.test(w)) {
-        // `-O f`, `-Of`, `-qO f`, `-qO-` (stdout).
-        out.push(valueOf(w.slice(w.indexOf('O') + 1)));
-      } else if (!w.startsWith('-')) urls.push(w);
+    const next = (): string | null => args[++i] ?? null;
+    if (verb === 'curl' && (w === '--output' || w.startsWith('--output='))) {
+      out.push(w === '--output' ? next() : w.slice('--output='.length));
+    } else if (verb === 'curl' && (w === '--output-dir' || w.startsWith('--output-dir='))) {
+      dir = w === '--output-dir' ? next() : w.slice('--output-dir='.length);
+    } else if (verb === 'curl' && (w === '--remote-name' || w === '--remote-name-all')) {
+      remote = true;
+    } else if (
+      verb === 'wget' &&
+      (w === '--output-document' || w.startsWith('--output-document='))
+    ) {
+      out.push(w === '--output-document' ? next() : w.slice('--output-document='.length));
+    } else if (
+      verb === 'wget' &&
+      (w === '--directory-prefix' || w.startsWith('--directory-prefix='))
+    ) {
+      dir = w === '--directory-prefix' ? next() : w.slice('--directory-prefix='.length);
+    } else if (/^-[A-Za-z]/.test(w) && !w.startsWith('--')) {
+      // A bundle of short options, read letter by letter: a value letter
+      // takes the rest of the word or the next one (`-sSLo f`, `-XPOST`).
+      for (let k = 1; k < w.length; k++) {
+        const ch = w[k];
+        if (ch === 'O' && verb === 'curl') {
+          remote = true;
+          continue;
+        }
+        if (!letters.includes(ch)) continue;
+        const value = k + 1 < w.length ? w.slice(k + 1) : next();
+        if ((verb === 'curl' && ch === 'o') || (verb === 'wget' && ch === 'O')) out.push(value);
+        if (verb === 'wget' && ch === 'P') dir = value;
+        break;
+      }
+    } else if (!w.startsWith('-')) urls.push(w);
+  }
+  const named =
+    out.length > 0
+      ? out.filter((t): t is string => t !== null && t !== '-')
+      : remote
+        ? urls.map(remoteName).filter((n): n is string => n !== null)
+        : [];
+  return named.map((n) => (dir && !n.startsWith('/') ? `${dir}/${n}` : n));
+}
+
+/** Files a decoder writes through its own option or operand, not stdout:
+ *  `xxd -r in out`, `openssl … -out f`, `base64 -o f` (macOS), and the
+ *  file `gunzip f.gz` leaves (`f`). */
+function decoderTargets(verb: string, args: (string | null)[]): string[] {
+  const out: string[] = [];
+  const positional: string[] = [];
+  let toStdout = false;
+  for (let i = 0; i < args.length; i++) {
+    const w = args[i];
+    if (w === null) continue;
+    if (
+      (verb === 'openssl' && w === '-out') ||
+      ((verb === 'base64' || verb === 'base32') && (w === '-o' || w === '--output'))
+    ) {
+      const v = args[++i];
+      if (v) out.push(v);
+    } else if (w === '-c' || w === '--stdout' || w === '--to-stdout') toStdout = true;
+    else if (verb === 'xxd' && /^-[cglsonC]$/.test(w)) i++;
+    else if (!w.startsWith('-') || w === '-') positional.push(w);
+  }
+  // xxd [options] [infile [outfile]]
+  if (verb === 'xxd' && positional.length >= 2 && positional[1] !== '-') out.push(positional[1]);
+  if (
+    !toStdout &&
+    [
+      'gunzip',
+      'gzip',
+      'unxz',
+      'xz',
+      'bunzip2',
+      'bzip2',
+      'unzstd',
+      'zstd',
+      'unlzma',
+      'lzma',
+    ].includes(verb)
+  ) {
+    for (const p of positional) {
+      const m = /^(.+)\.(gz|xz|bz2|zst|lzma|z)$/i.exec(p);
+      if (m) out.push(m[1]);
     }
   }
-  if (out.length > 0) return out.filter((t) => t !== '-' && t !== null);
-  if (!remote) return [];
-  return urls.map(remoteName).filter((n): n is string => n !== null);
+  return out;
 }
 
 /**
@@ -219,7 +316,17 @@ function readWrittenThenRun(command: string, f: any): WrittenSource | null {
         fedBy.set(node.Y, producerOf(node.X));
         return true;
       }
-      if (node.kind !== 'Stmt' || !node.Cmd || node.Cmd.kind !== 'CallExpr') return true;
+      if (node.kind !== 'Stmt' || !node.Cmd) return true;
+      if (node.Cmd.kind !== 'CallExpr') {
+        // `{ …; } > f`, `( … ) > f`: the group's output is what its calls write.
+        const kind = stronger(producerOf(node.Cmd), fedBy.get(node));
+        if (kind !== 'plain') {
+          for (const r of node.Redirs || []) {
+            if (ops.out.has(r.Op) && r.Word) record(keyOf(r.Word), kind);
+          }
+        }
+        return true;
+      }
       const args: any[] = node.Cmd.Args || [];
       const words: (string | null)[] = args.map((a) => resolveWordLiteral(a));
       if (words.length === 0) return true;
@@ -230,26 +337,41 @@ function readWrittenThenRun(command: string, f: any): WrittenSource | null {
       const operandNodes = args.slice(head + 1);
       const redirs: any[] = node.Redirs || [];
       const fed = fedBy.get(node);
+      const runner = runnerOf(verb);
 
       // Runs first: `sh f > f.log` runs f as it was before this statement.
       const runs: any[] = [];
       if (args[head] && (program === null || program.includes('/'))) runs.push(args[head]);
       if (verb === '.' || verb === 'source') {
         if (operandNodes[0]) runs.push(operandNodes[0]);
-      } else if (SCRIPT_RUNNERS().has(verb)) {
+      } else if (runner !== null) {
         // The script is the first operand that is not an option; the rest are
-        // its arguments. `-` (stdin), inline code and `-m` run no file.
-        for (let k = 0; k < operands.length; k++) {
+        // its arguments. Inline code and `-m` run no file; with no script
+        // operand, or `-`/`-s`, the script is read from stdin (`sh < f`).
+        const flags = RUNNER_FLAGS[runner] ?? SHELL_FLAGS;
+        let script = false;
+        let inline = false;
+        let k = 0;
+        // `bun run f`, `deno run f`.
+        if ((runner === 'bun' || runner === 'deno') && operands[0] === 'run') k = 1;
+        for (; k < operands.length; k++) {
           const w = operands[k];
-          const flags = RUNNER_FLAGS[verb] ?? SHELL_FLAGS;
-          if (w === '-' || (w !== null && flags.inline.includes(w))) break;
-          if (w !== null && flags.value.includes(w)) {
+          if (w === '-' || w === '-s') break;
+          if (w !== null && isInline(w, flags)) {
+            inline = true;
+            break;
+          }
+          if (w !== null && takesValue(w, flags)) {
             k++; // its value is not the script
             continue;
           }
           if (w !== null && (w.startsWith('-') || w.startsWith('+'))) continue;
           runs.push(operandNodes[k]);
+          script = true;
           break;
+        }
+        if (!script && !inline) {
+          for (const r of redirs) if (ops.input.has(r.Op) && r.Word && !r.Hdoc) runs.push(r.Word);
         }
       }
       for (const w of runs) {
@@ -274,6 +396,10 @@ function readWrittenThenRun(command: string, f: any): WrittenSource | null {
       if (DOWNLOAD_CMDS.has(verb)) {
         for (const t of downloadTargets(verb, operands))
           if (t !== null) record(norm(t), 'download');
+      }
+      if (DECODERS.has(verb)) {
+        for (const t of decoderTargets(verb, operands))
+          record(norm(t), stronger('unseen', fed) as WrittenSource);
       }
       return true;
     });

