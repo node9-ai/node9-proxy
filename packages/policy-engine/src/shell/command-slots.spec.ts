@@ -49,6 +49,11 @@ describe('commandSlotPayload: an option whose value is a command', () => {
     ["sed '1e git reset --hard' README.md", 'git reset --hard'],
     ["sed -e 's/a/b/' -e '$e date' f.txt", 'date'],
     ["sed --expression='e id' f.txt", 'id'],
+    // The e flag of a substitution runs the replacement as a command.
+    ["sed 's/.*/rm -rf src/e' README.md", 'rm -rf src'],
+    ["sed -n '1s|^.*$|cat .env|ep' README.md", 'cat .env'],
+    // A shell alias defined on the command line and then called.
+    ["git -c alias.z='!rm -rf src' z", 'rm -rf src'],
     ['awk \'BEGIN{system("rm -rf src")}\'', 'rm -rf src'],
     ['awk -F: \'{ system("echo " $1) ; system("date") }\' f', 'date'],
     ['sudo git -c core.pager="rm -rf src" log', 'rm -rf src'],
@@ -69,6 +74,8 @@ describe('commandSlotPayload: an environment variable whose value is a command',
     ["GIT_EXTERNAL_DIFF='sh d.sh' git diff", 'sh d.sh'],
     ["env GIT_SSH_COMMAND='rm -rf src' git fetch", 'rm -rf src'],
     ["env -i PAGER='cat .env' git -p log", 'cat .env'],
+    // Carried by a wrapper: read once.
+    ["env GIT_SSH_COMMAND='tee x' git fetch", 'tee x'],
   ])('%s', (command, payload) => {
     expect(slots(command)).toBe(payload);
   });
@@ -99,6 +106,10 @@ describe('commandSlotPayload: nothing to read', () => {
     ["sed 's/e /E /' f.txt"],
     ["sed -n '/error/p' log.txt"],
     ["sed 's/one; else two/x/' f.txt"],
+    ["sed 's/alpha/beta/g' f.txt"],
+    ["sed 's/name/value/' f.txt"],
+    ["sed -E 's/(a)(b)/\\2\\1/ge' f.txt"],
+    ['git -c alias.st=status st'],
     ["awk '{print $1}' f.txt"],
     ["awk '/system/ {print}' f.txt"],
     ['FOO=bar git status'],
@@ -132,6 +143,8 @@ describe('the readings a rule is tested against hold the slot commands', () => {
     expect(commandReadings("find src lib -name '*.tmp' -delete")).toContain('rm src lib');
     expect(commandReadings('find . -type f -name "*.pyc" -delete')).toContain('rm .');
     expect(commandReadings('find -delete')).toContain('rm .');
+    // An argument of the command -exec runs is not find's action.
+    expect(commandReadings("find . -name '*.bak' -exec tool -delete {} \\;")).not.toContain('rm .');
     // A test named -delete is not the action.
     expect(commandReadings('find . -name -delete')).toEqual(['find . -name -delete']);
     expect(commandReadings('find src -type f')).toEqual(['find src -type f']);

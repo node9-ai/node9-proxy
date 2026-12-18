@@ -512,7 +512,9 @@ function outputOperands(name: string, args: Array<Word | null>): Word[] {
   if (name === 'sort') {
     for (let i = 0; i < args.length; i++) {
       const w = args[i]?.value;
-      if (!w || w === '--') break;
+      // An operand built at run time is an operand; the options go on after it.
+      if (!w || args[i]?.dynamic) continue;
+      if (w === '--') break;
       const long = /^--output(?:=([\s\S]*))?$/.exec(w);
       if (long) {
         const target = long[1] !== undefined ? { value: long[1] } : args[i + 1];
@@ -547,8 +549,13 @@ function outputOperands(name: string, args: Array<Word | null>): Word[] {
       const w = token.value;
       if (!ended && w === '--') ended = true;
       else if (!ended && w.startsWith('-') && w !== '-') {
-        // -f N, -s N, -w N take the next word when nothing is attached.
-        if (/^-[a-zA-Z]*[fsw]$/.test(w)) i++;
+        // -f N, -s N, -w N and their long spellings take the next word when
+        // nothing is attached.
+        if (
+          /^-[a-zA-Z]*[fsw]$/.test(w) ||
+          ['--skip-fields', '--skip-chars', '--check-chars'].includes(w)
+        )
+          i++;
       } else operands.push(token);
     }
     if (operands.length >= 2 && !operands[1].dynamic) out.push(operands[1]);
@@ -563,7 +570,8 @@ function outputOperands(name: string, args: Array<Word | null>): Word[] {
     if (GIT_OUTPUT_SUBCOMMANDS.has(args[i]?.value ?? '')) {
       for (let k = i + 1; k < args.length; k++) {
         const w = args[k]?.value;
-        if (!w || w === '--') break;
+        if (!w || args[k]?.dynamic) continue;
+        if (w === '--') break;
         const m = /^--output(?:=([\s\S]*))?$/.exec(w);
         if (!m) continue;
         const target = m[1] !== undefined ? { value: m[1] } : args[k + 1];

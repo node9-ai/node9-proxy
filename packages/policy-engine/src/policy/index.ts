@@ -1127,7 +1127,11 @@ async function evaluatePolicyCore(
     // command returned allow ahead of the metadata floor, a downloaded script
     // and the inline-code review. A user's own allow rule is an exception they
     // wrote and keeps ending the evaluation below, whatever its name.
-    if (matchedRule?.builtin && matchedRule.name === RM_SAFE_PATH_WAIVER) {
+    if (
+      matchedRule?.builtin &&
+      matchedRule.name === RM_SAFE_PATH_WAIVER &&
+      matchedRule.verdict === 'allow'
+    ) {
       const waiver = matchedRule;
       rmSafePathAllow = { decision: 'allow', ruleName: waiver.name };
       matchedRule = resolvePinned(

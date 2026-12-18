@@ -599,7 +599,9 @@ const SYSTEM_PROGRAM =
 
 // Front-ends whose first operand is their OWN subcommand (`pnpm rm lodash`
 // removes a package). The word after them is a command that runs only behind
-// `run`, `exec` or `dlx`.
+// `exec` or `dlx`, and for the Python front-ends behind `run` (`uv run CMD`).
+// For pnpm and yarn `run NAME` runs a package.json script: `pnpm run rm:cache`
+// is not `rm`.
 const SUBCOMMAND_RUNNERS = new Set([
   'uv',
   'uvx',
@@ -650,7 +652,10 @@ function commandWordEdit(
   for (let k = 0; k < head; k++) {
     const wrapper = (words[k] ?? '').toLowerCase().split('/').pop() ?? '';
     if (!SUBCOMMAND_RUNNERS.has(wrapper)) continue;
-    const runs = words.slice(k + 1, head).some((w) => w === 'run' || w === 'exec' || w === 'dlx');
+    const scriptRunner = wrapper === 'pnpm' || wrapper === 'yarn';
+    const runs = words
+      .slice(k + 1, head)
+      .some((w) => w === 'exec' || w === 'dlx' || (w === 'run' && !scriptRunner));
     if (!runs) return null;
   }
   const folded = words[head];
@@ -1393,6 +1398,9 @@ export function shellConsumesPipe(args: Array<string | null>): boolean {
   return true;
 }
 
+/** A download program's name somewhere in the text (DOWNLOAD_CMDS, any case). */
+const DOWNLOAD_WORD_RE = new RegExp(`(?:${[...DOWNLOAD_CMDS].join('|')})`, 'i');
+
 /* eslint-disable @typescript-eslint/no-explicit-any -- mvdan-sh nodes are untyped */
 /** The last stage of a pipeline side, when it is one simple command. */
 function lastStage(stmt: any): any | null {
@@ -1471,6 +1479,8 @@ function shellReadsStdinProgram(stmt: any, depth = 0): boolean {
  * (`diff <(curl URL) f`, `bash check.sh <(curl URL)`).
  */
 export function downloadRunByShell(command: string): boolean {
+  // Only a command that names a download program can hit; skip the walk otherwise.
+  if (!DOWNLOAD_WORD_RE.test(command)) return false;
   const f = parseShared(command);
   if (f === PARSE_FAIL) return false;
   let hit = false;
@@ -7341,8 +7351,8 @@ function isReaderAt(words: (string | null)[], h: number): boolean {
 // (`-MData::Dumper`, `-0777`, `-F:`, `-Ilib`, `-rjson`), and the ones that take
 // the NEXT word when nothing is attached.
 const LINE_LOOP_VALUE_LETTERS: Record<string, { attached: string; next: string }> = {
-  perl: { attached: '0CDFIMmVx', next: 'I' },
-  ruby: { attached: '0CEFIKTWrx', next: 'CEFIr' },
+  perl: { attached: 'CDFIMmVx', next: 'I' },
+  ruby: { attached: 'CEFIKTWrx', next: 'CEFIr' },
 };
 
 /**
@@ -7371,6 +7381,13 @@ function lineLoopFiles(words: (string | null)[], h: number): string[] | null {
     if (w.startsWith('--')) return null;
     for (let k = 1; k < w.length; k++) {
       const c = w[k];
+      // `-0[digits]` and `-l[digits]` take only digits; the bundle goes on
+      // after them (`-0777ne`, `-0pe`, `-l012e`).
+      if (c === '0' || c === 'l') {
+        const digits = /^(?:[xX][0-9a-fA-F]+|[0-7]*)/.exec(w.slice(k + 1))?.[0] ?? '';
+        k += c === '0' ? digits.length : (/^[0-7]*/.exec(digits)?.[0].length ?? 0);
+        continue;
+      }
       if (c === 'n' || c === 'p') loop = true;
       else if (c === 'i') return null;
       else if (c === 'e' || (c === 'E' && interp === 'perl')) {
@@ -7666,14 +7683,24 @@ function inlineEnvironment(
   assigns: any[] | undefined,
   resolved?: Iterable<[string, string | null]>
 ): Array<[string, string | null]> {
-  const env: Array<[string, string | null]> = [...(resolved ?? [])];
+  const env: Array<[string, string | null]> = [];
+  // A caller that resolved the environment itself may also have read the
+  // wrapper's words: each name and value is listed once.
+  const seen = new Set<string>();
+  const add = (name: string, value: string | null): void => {
+    const key = `${name}=${value === null ? '\u0000' : value}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    env.push([name, value]);
+  };
+  for (const [name, value] of resolved ?? []) add(name, value);
   for (const a of assigns ?? []) {
     const name = a?.Name?.Value;
-    if (typeof name === 'string') env.push([name, a.Value ? resolveWordLiteral(a.Value) : '']);
+    if (typeof name === 'string') add(name, a.Value ? resolveWordLiteral(a.Value) : '');
   }
   for (let i = 0; i < head; i++) {
     const m = /^([A-Za-z_]\w*)=([\s\S]*)$/.exec(words[i] ?? '');
-    if (m) env.push([m[1], m[2]]);
+    if (m) add(m[1], m[2]);
   }
   return env;
 }
@@ -7754,17 +7781,59 @@ const SED_E_COMMAND = new RegExp(
 );
 
 /**
+ * The replacement of each sed substitution that carries the `e` flag: GNU sed
+ * then runs the pattern space as a command, and the replacement is what the
+ * substitution put there. One that copies the match in (`&`, `\1`) is not
+ * text this reader can know, and is left out.
+ */
+function sedExecutedReplacements(line: string): string[] {
+  const out: string[] = [];
+  const start = new RegExp(
+    `(?:^|[;{])\\s*(?:${SED_ADDRESS}(?:\\s*,\\s*${SED_ADDRESS})?\\s*!?)?\\s*s`,
+    'g'
+  );
+  for (let m = start.exec(line); m !== null; m = start.exec(line)) {
+    const delim = line[start.lastIndex];
+    if (delim === undefined || /[\s\w\\]/.test(delim)) continue;
+    // regex, replacement: each runs to the next unescaped delimiter.
+    const parts: string[] = [];
+    let i = start.lastIndex + 1;
+    for (let part = 0; part < 2; part++) {
+      let text = '';
+      for (; i < line.length && line[i] !== delim; i++) {
+        if (line[i] === '\\' && i + 1 < line.length) text += line[i++];
+        text += line[i];
+      }
+      if (i >= line.length) break;
+      parts.push(text);
+      i++;
+    }
+    if (parts.length < 2) continue;
+    const flags = /^[a-zA-Z0-9]*/.exec(line.slice(i))?.[0] ?? '';
+    start.lastIndex = i + flags.length;
+    // `w FILE` ends the flags; an `e` before it is the execute flag.
+    if (!flags.split('w')[0].includes('e')) continue;
+    const replacement = parts[1];
+    if (/(?:^|[^\\])&|\\[0-9]/.test(replacement)) continue;
+    const text = replacement.split(`\\${delim}`).join(delim).trim();
+    if (text) out.push(text);
+  }
+  return out;
+}
+
+/**
  * The commands a simple command hands to another program through an option
  * or an inline environment variable, joined one per line; null when there is
  * none. `words` are the command's resolved words (null for a word built at run
  * time, which is never read as text) and `assigns` its leading assignments.
  *
  *   git -c core.pager=CMD, pager.<cmd>, core.editor, sequence.editor,
- *          core.sshCommand, diff.external, core.fsmonitor
+ *          core.sshCommand, diff.external, core.fsmonitor, alias.<x>='!CMD'
  *   sort --compress-program=CMD
  *   tar  --checkpoint-action=exec=CMD, --to-command=CMD,
  *        --use-compress-program=CMD, -I CMD, --rsh-command=CMD
- *   sed  the GNU `e CMD` command of a literal script
+ *   sed  the GNU `e CMD` command of a literal script, and the replacement
+ *        of a substitution with the `e` flag (`s/.../CMD/e`)
  *   awk  system("CMD") with a literal string
  *   GIT_SSH_COMMAND, GIT_PAGER, PAGER, GIT_EDITOR, GIT_SEQUENCE_EDITOR,
  *   EDITOR, VISUAL, GIT_EXTERNAL_DIFF = CMD
@@ -7806,6 +7875,11 @@ export function commandSlotPayload(
         if (pair && eq > 0 && GIT_COMMAND_KEYS.test(pair.slice(0, eq))) {
           const value = pair.slice(eq + 1);
           if (!NOT_A_COMMAND.test(value.trim())) out.push(value);
+        } else if (pair && eq > 0 && /^alias\./i.test(pair) && pair[eq + 1] === '!') {
+          // A shell alias defined here (`-c alias.x='!CMD'`): git runs CMD
+          // when the alias is called.
+          const value = pair.slice(eq + 2);
+          if (value.trim()) out.push(value);
         }
       } else if (GIT_VALUE_OPTIONS.has(w)) i++;
     }
@@ -7824,6 +7898,7 @@ export function commandSlotPayload(
       for (const line of script.split('\n')) {
         const m = SED_E_COMMAND.exec(line);
         if (m) out.push(m[1].trim());
+        out.push(...sedExecutedReplacements(line));
       }
   } else if (head === 'awk' || head === 'gawk' || head === 'mawk' || head === 'nawk') {
     for (const w of rest) {
@@ -7910,9 +7985,21 @@ const FIND_VALUE_TESTS = new Set([
 function findDeleteReading(words: (string | null)[]): string | null {
   const fi = unwrapCommandHead(words, true);
   if (baseWord(words[fi]) !== 'find') return null;
-  const at = words.findIndex(
-    (w, i) => i > fi && w === '-delete' && !FIND_VALUE_TESTS.has(words[i - 1] ?? '')
-  );
+  // Not the value of a test, and not an argument of the command an -exec runs
+  // (from the flag to its `;` or `+`).
+  let inAction = false;
+  const at = words.findIndex((w, i) => {
+    if (i <= fi || w === null) return false;
+    if (inAction) {
+      if (w === ';' || w === '+') inAction = false;
+      return false;
+    }
+    if (FIND_EXEC_FLAGS.has(w)) {
+      inAction = true;
+      return false;
+    }
+    return w === '-delete' && !FIND_VALUE_TESTS.has(words[i - 1] ?? '');
+  });
   if (at < 0) return null;
   const { starts } = findStartPoints(words, fi);
   const firstTest = words.findIndex((w, i) => i > fi && w !== null && w.startsWith('-'));

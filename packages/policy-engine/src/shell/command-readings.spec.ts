@@ -302,7 +302,8 @@ describe('commandReadings: every command that runs starts at a rule boundary', (
     ['in a function body', 'clean() { rm -rf src; }; clean'],
     ['in a case branch', 'case "$1" in clean) rm -rf src;; esac'],
     ['behind a package runner that runs a command', 'uv run rm -rf src'],
-    ['a look-alike spelling after a newline', 'echo hi\nｒｍ -rf src'],
+    ['behind pnpm exec', 'pnpm exec rm -rf src'],
+    ['a look-alike spelling after a newline', 'echo hi\n\uFF52\uFF4D -rf src'],
     ['inside a shell payload, after a newline', "bash -c 'echo hi\nrm -rf src'"],
   ])('a rule anchored on rm meets rm %s', (_name, command) => {
     expect(rm(command)).toBe(true);
@@ -312,6 +313,8 @@ describe('commandReadings: every command that runs starts at a rule boundary', (
     ['a word of another command', 'docker rm web'],
     ['a subcommand of a package manager', 'pnpm rm lodash'],
     ['a subcommand of a package manager (yarn)', 'yarn rm lodash'],
+    ['a package script whose name starts with rm (pnpm)', 'pnpm run rm:cache'],
+    ['a package script whose name starts with rm (yarn)', 'yarn run rm-dist'],
     ['an argument', 'echo rm -rf src'],
     ['a quoted string', 'echo "done; then rm -rf src"'],
     ['a search pattern', "grep -rn 'rm -rf' scripts/"],

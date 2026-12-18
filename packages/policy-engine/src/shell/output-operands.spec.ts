@@ -35,6 +35,12 @@ describe('output operands are writes', () => {
     ['git -C repo log --output /tmp/log.txt -5', '/tmp/log.txt'],
     ['git format-patch --output=p.patch -1', 'p.patch'],
     ['sudo sort -o /etc/hosts new-hosts', '/etc/hosts'],
+    // An operand built at run time does not end the reading.
+    ['sort "$f" -o ~/.bashrc', '~/.bashrc'],
+    ['git diff "$REV" --output=.claude/settings.json', '.claude/settings.json'],
+    // A long option of uniq with its value as the next word.
+    ['uniq --skip-fields 1 in.txt ~/.bashrc', '~/.bashrc'],
+    ['uniq --check-chars 8 in.txt out.txt', 'out.txt'],
   ])('%s', (command, target) => {
     expect(writes(command)).toContain(target);
   });
@@ -45,6 +51,8 @@ describe('output operands are writes', () => {
     ['sort -t o in.txt'],
     ['uniq README.md'],
     ['uniq -c -f 1 in.txt'],
+    ['uniq --skip-fields 1 ~/.bashrc'],
+    ['uniq --skip-chars=2 in.txt'],
     ['git diff --stat'],
     ['git commit -m "--output=x"'],
     ['git push --output=x'],
