@@ -20,6 +20,7 @@
 import {
   baseWord,
   literalShellPayload,
+  commandSlotPayload,
   resolveWordLiteral,
   unwrapCommandHead,
   walkCommandScope,
@@ -88,6 +89,13 @@ export function detectSystemProcessStop(command: string, depth = 0): SystemProce
     // A string-wrapped command (`sh -c "pkill sshd"`, `sudo bash -c …`): the
     // payload is a command line of its own; read it the same way.
     if (depth < MAX_PAYLOAD_DEPTH) {
+      // A command inside an option or an inline variable, read the same way,
+      // in addition to the command that carries it.
+      const slot = commandSlotPayload(words, n.Assigns);
+      if (slot !== null) {
+        const inner = detectSystemProcessStop(slot, depth + 1);
+        if (inner) direct = inner;
+      }
       const payload = literalShellPayload(words, baseWord(words[0]));
       if (payload !== null) {
         const inner = detectSystemProcessStop(payload, depth + 1);

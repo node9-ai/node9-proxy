@@ -26,6 +26,7 @@
 import {
   baseWord,
   literalShellPayload,
+  commandSlotPayload,
   parseShared,
   resolveWordLiteral,
   resolveWordPrefix,
@@ -606,6 +607,51 @@ class GitWalk {
       if (m) env.set(m[1], m[2]);
     }
     const viaXargs = words.slice(0, head).some((w) => baseWord(w) === 'xargs');
+
+    // A command inside an option or an inline variable (`sed '1e git ...'`,
+    // `GIT_SSH_COMMAND='git ...' git fetch`) is a command line of its own,
+    // whatever the command that carries it.
+    if (depth < MAX_PAYLOAD_DEPTH) {
+      const slot = commandSlotPayload(words, undefined, env);
+      if (slot !== null) {
+        // The slot's findings join this command's. How the command that
+        // carries it is judged stays its own: the nested run must not move
+        // the state this call is in the middle of.
+        const kept = [
+          this.settled,
+          this.refsSettled,
+          this.direct,
+          this.directRefs,
+          this.callSettled,
+          this.callRefsSettled,
+          this.gitCallMaySettle,
+        ] as const;
+        this.runPayload(slot, depth);
+        [
+          this.settled,
+          this.refsSettled,
+          this.direct,
+          this.directRefs,
+          this.callSettled,
+          this.callRefsSettled,
+          this.gitCallMaySettle,
+        ] = kept;
+        // Only a variable known not to change which trees git touches
+        // (SETTLED_GIT_ENV: the transport command) leaves the line settled;
+        // any other slot is a program this walk does not follow.
+        const others = commandSlotPayload(
+          words.slice(head),
+          undefined,
+          [...env].filter(([key]) => !SETTLED_GIT_ENV.has(key))
+        );
+        if (others !== null) {
+          this.settled = false;
+          this.refsSettled = false;
+          this.direct = false;
+          this.directRefs = false;
+        }
+      }
+    }
 
     if (headWord === 'git') {
       this.visitGit(words.slice(head + 1), env, depth, viaXargs, fromAlias, shownOf(words));

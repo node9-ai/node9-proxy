@@ -505,7 +505,11 @@ const MAX_READING_PAYLOADS = 8;
 
 /** Every literal shell payload a command runs, one nesting level per call. */
 function literalPayloadsOf(command: string, depth: number): string[] {
-  if (depth > 0 || !/\b(?:sh|bash|zsh|dash|ksh|eval)\b/.test(command)) return [];
+  if (
+    depth > 0 ||
+    (!/\b(?:sh|bash|zsh|dash|ksh|eval)\b/.test(command) && !COMMAND_SLOT_HINT.test(command))
+  )
+    return [];
   const f = parseShared(command);
   if (f === PARSE_FAIL) return [];
   const out: string[] = [];
@@ -520,6 +524,12 @@ function literalPayloadsOf(command: string, depth: number): string[] {
       if (words.length === 0) return true;
       const payload = literalShellPayload(words, baseWord(words[0]));
       if (payload !== null && payload !== command) out.push(payload);
+      // A command a utility runs from an option or an inline variable, and a
+      // `find -delete`, are commands of their own for a rule as well.
+      const slot = commandSlotPayload(words, n.Assigns);
+      if (slot !== null && slot !== command) out.push(slot);
+      const deleted = findDeleteReading(words);
+      if (deleted !== null) out.push(deleted);
       return true;
     });
   } catch {
@@ -819,7 +829,7 @@ function normalizeCommandForPolicyImpl(command: string, codeBodies: boolean): Co
     // The BOUNDARY reading's edits: one per command word that needs a boundary
     // before it or is a system program path. See commandReadings().
     const headEdits: Array<[number, number, string]> = [];
-    const nonAscii = /[^\x00-\x7f]/.test(command);
+    const nonAscii = toCharIndex !== null; // null for a pure-ASCII command
     const msgSpans = new Set<string>();
     // ── 0. The code body of a stdin code interpreter (fw#407) ──────────
     // Kept for a path rule (codeBodies, node9Firewall#414).
@@ -4979,7 +4989,9 @@ function analyzeCommandFs(command: string): FsOpVerdict | null {
     !SOURCES_FILE_RE.test(command) &&
     !runsInlineInterpreter(command, normalized) &&
     !stdinShell &&
-    !dotenvCli;
+    !dotenvCli &&
+    // A configuration file named by an inline variable names no reader word.
+    !ENV_READ_FILE_HINT.test(command);
   if (fastPath && !gitOrCompose) return null;
   const cacheKey = fsOpKey(command);
   if (fsOpCache.has(cacheKey)) {
@@ -5419,6 +5431,25 @@ function analyzeFsOperationImpl(command: string, depth = 0): FsOpVerdict | null 
           result = stricter(result, v);
           if (result?.verdict === 'block') return false;
         }
+      }
+
+      // A command a utility runs from an option or an inline variable is read
+      // like an `sh -c` payload, in addition to the utility's own operands; a
+      // configuration file an inline variable names is a file the program reads.
+      {
+        const slot = commandSlotPayload(words, n.Assigns);
+        if (slot !== null) {
+          if (depth >= MAX_UNWRAP_DEPTH) result = stricter(result, UNANALYSABLE_NESTING);
+          else {
+            const claim = claimPayload(slot);
+            if (claim === 'exhausted') result = stricter(result, UNANALYSABLE_NESTING);
+            else if (claim === 'ok')
+              result = stricter(result, analyzeFsOperationImpl(slot, depth + 1));
+          }
+        }
+        for (const p of inlineEnvReadFiles(words, n.Assigns))
+          result = stricter(result, matchSensitivePath(p));
+        if (result?.verdict === 'block') return false;
       }
 
       {
@@ -7574,6 +7605,320 @@ export function literalShellPayload(words: (string | null)[], name: string): str
     return payload === null ? null : parseableCommand(payload);
   }
   return null;
+}
+
+// ── A command inside an option or a variable ────────────────────────────────
+// `sh -c 'CMD'` is read as the CMD it runs (literalShellPayload). A few
+// utilities run a command they are handed the same way, in an option value or
+// an environment variable. commandSlotPayload names those commands; every tier
+// that reads an `sh -c` payload reads them too, IN ADDITION to the command
+// itself (the utility still does its own work: `sort --compress-program=gzip
+// .env` still reads `.env`). So a slot is stopped only where the same command
+// written plainly is stopped.
+
+/** A cheap test for "this text may hold a command slot", before any walk. */
+const COMMAND_SLOT_HINT =
+  /\bgit\b[^\n]*\s-c\s|--compress-p|--checkpoint-a|--to-c|--use-c|--rsh-c|\btar\b[^\n]*\s-I\b|\bsed\b|\bsystem\s*\(|\s-delete\b|\b(?:GIT_SSH_COMMAND|GIT_PAGER|PAGER|GIT_EDITOR|GIT_SEQUENCE_EDITOR|EDITOR|VISUAL|GIT_EXTERNAL_DIFF|BASH_ENV)=/;
+
+/** Environment variables whose value a program runs as a command line. */
+const ENV_COMMAND_VARS = new Set([
+  'GIT_SSH_COMMAND',
+  'GIT_PAGER',
+  'PAGER',
+  'GIT_EDITOR',
+  'GIT_SEQUENCE_EDITOR',
+  'EDITOR',
+  'VISUAL',
+  'GIT_EXTERNAL_DIFF',
+]);
+/** Environment variables naming a file a program reads its configuration from. */
+const ENV_READ_FILE_VARS: Record<string, string[]> = {
+  git: ['GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM', 'GIT_CONFIG'],
+  rg: ['RIPGREP_CONFIG_PATH'],
+};
+/** A cheap test for one of those variables in the text. */
+const ENV_READ_FILE_HINT = /\b(?:GIT_CONFIG(?:_GLOBAL|_SYSTEM)?|RIPGREP_CONFIG_PATH)=/;
+/** git configuration keys whose value is a command git runs. */
+const GIT_COMMAND_KEYS =
+  /^(?:core\.pager|pager\.[\w-]+|core\.editor|sequence\.editor|core\.sshcommand|diff\.external|core\.fsmonitor)$/i;
+/** git's own options that take the next word (before the subcommand). */
+const GIT_VALUE_OPTIONS = new Set([
+  '-C',
+  '--git-dir',
+  '--work-tree',
+  '--namespace',
+  '--config-env',
+]);
+const NOT_A_COMMAND = /^(?:true|false|yes|no|on|off|0|1)?$/i;
+
+/** A word as a shell would need it written to stay one word. */
+function shellWord(text: string): string {
+  return /^[\w@%+=:,./-]+$/.test(text) ? text : `'${text.replace(/'/g, `'\\''`)}'`;
+}
+
+/** The inline environment of a simple command: its leading assignments and
+ *  the `NAME=value` words a wrapper carries (`env NAME=value CMD`). A value
+ *  built at run time is null. */
+function inlineEnvironment(
+  words: (string | null)[],
+  head: number,
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  assigns: any[] | undefined,
+  resolved?: Iterable<[string, string | null]>
+): Array<[string, string | null]> {
+  const env: Array<[string, string | null]> = [...(resolved ?? [])];
+  for (const a of assigns ?? []) {
+    const name = a?.Name?.Value;
+    if (typeof name === 'string') env.push([name, a.Value ? resolveWordLiteral(a.Value) : '']);
+  }
+  for (let i = 0; i < head; i++) {
+    const m = /^([A-Za-z_]\w*)=([\s\S]*)$/.exec(words[i] ?? '');
+    if (m) env.push([m[1], m[2]]);
+  }
+  return env;
+}
+
+/** The values of a GNU long option, as `--name=V` or `--name V`, by any
+ *  unambiguous prefix at least as long as `min`. */
+function longOptionValues(rest: (string | null)[], full: string, min: string): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < rest.length; i++) {
+    const w = rest[i];
+    if (w === null || !w.startsWith(min)) continue;
+    const eq = w.indexOf('=');
+    const name = eq < 0 ? w : w.slice(0, eq);
+    if (!full.startsWith(name)) continue;
+    const value = eq < 0 ? rest[i + 1] : w.slice(eq + 1);
+    if (value) out.push(value);
+  }
+  return out;
+}
+
+/** The scripts of a sed command: `-e S`, `--expression=S`, or the first operand. */
+function sedScripts(rest: (string | null)[]): string[] {
+  const scripts: string[] = [];
+  let flagged = false;
+  let first: string | null | undefined;
+  for (let i = 0; i < rest.length; i++) {
+    const w = rest[i];
+    if (w === null) {
+      if (first === undefined) first = null; // the script may be this word
+      continue;
+    }
+    if (w === '--') {
+      if (first === undefined) first = rest[i + 1];
+      break;
+    }
+    if (w.startsWith('--')) {
+      if (w === '--expression' || w === '--file') {
+        flagged = true;
+        if (w === '--expression' && rest[i + 1]) scripts.push(rest[i + 1] as string);
+        i++;
+      } else if (w.startsWith('--expression=')) {
+        flagged = true;
+        scripts.push(w.slice(13));
+      } else if (w.startsWith('--file=')) flagged = true;
+      else if (w === '--line-length') i++;
+      continue;
+    }
+    if (w.startsWith('-') && w !== '-') {
+      for (let k = 1; k < w.length; k++) {
+        const c = w[k];
+        if (c === 'e' || c === 'f') {
+          flagged = true;
+          const attached = w.slice(k + 1);
+          const value = attached || rest[++i];
+          if (c === 'e' && value) scripts.push(value);
+          break;
+        }
+        if (c === 'l') {
+          if (k === w.length - 1) i++;
+          break;
+        }
+        if (c === 'i') break; // the rest is the backup suffix
+      }
+      continue;
+    }
+    if (first === undefined) first = w;
+  }
+  if (!flagged && first) scripts.push(first);
+  return scripts;
+}
+
+// GNU sed's `e COMMAND`: run COMMAND and print its output. An optional address
+// (a line, `$`, `/regex/`, a range), then `e`, then the command to the end of
+// the line.
+const SED_ADDRESS = '(?:\\d+|\\$|/(?:[^/\\\\\\n]|\\\\.)*/)';
+const SED_E_COMMAND = new RegExp(
+  `(?:^|[;{])\\s*(?:${SED_ADDRESS}(?:\\s*,\\s*${SED_ADDRESS})?\\s*!?)?\\s*e[ \\t]+(\\S[^\\n]*)$`
+);
+
+/**
+ * The commands a simple command hands to another program through an option
+ * or an inline environment variable, joined one per line; null when there is
+ * none. `words` are the command's resolved words (null for a word built at run
+ * time, which is never read as text) and `assigns` its leading assignments.
+ *
+ *   git -c core.pager=CMD, pager.<cmd>, core.editor, sequence.editor,
+ *          core.sshCommand, diff.external, core.fsmonitor
+ *   sort --compress-program=CMD
+ *   tar  --checkpoint-action=exec=CMD, --to-command=CMD,
+ *        --use-compress-program=CMD, -I CMD, --rsh-command=CMD
+ *   sed  the GNU `e CMD` command of a literal script
+ *   awk  system("CMD") with a literal string
+ *   GIT_SSH_COMMAND, GIT_PAGER, PAGER, GIT_EDITOR, GIT_SEQUENCE_EDITOR,
+ *   EDITOR, VISUAL, GIT_EXTERNAL_DIFF = CMD
+ *   BASH_ENV = FILE before bash: `. FILE`, then bash's own `-c` code, as one
+ *   script (a non-interactive bash sources the file before the code runs).
+ *   `ENV` is left alone: only an interactive shell reads it, and it is a
+ *   common name for an application's own setting (`ENV=production`).
+ */
+export function commandSlotPayload(
+  words: (string | null)[],
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  assigns?: any[],
+  /** The same assignments already resolved by the caller, in place of `assigns`. */
+  env?: Iterable<[string, string | null]>
+): string | null {
+  if (words.length === 0) return null;
+  const h = unwrapCommandHead(words);
+  if (h >= words.length) return null;
+  const head = baseWord(words[h]);
+  const rest = words.slice(h + 1);
+  const out: string[] = [];
+
+  for (const [name, value] of inlineEnvironment(words, h, assigns, env)) {
+    if (!value || !value.trim()) continue;
+    if (ENV_COMMAND_VARS.has(name)) out.push(value);
+    else if (name === 'BASH_ENV' && head === 'bash') {
+      const code = literalShellPayload(words, baseWord(words[0]));
+      out.push(`. ${shellWord(value)}${code ? `\n${code}` : ''}`);
+    }
+  }
+
+  if (head === 'git') {
+    for (let i = 0; i < rest.length; i++) {
+      const w = rest[i];
+      if (w === null || !w.startsWith('-')) break; // the subcommand: git's own options end
+      if (w === '-c') {
+        const pair = rest[++i];
+        const eq = pair ? pair.indexOf('=') : -1;
+        if (pair && eq > 0 && GIT_COMMAND_KEYS.test(pair.slice(0, eq))) {
+          const value = pair.slice(eq + 1);
+          if (!NOT_A_COMMAND.test(value.trim())) out.push(value);
+        }
+      } else if (GIT_VALUE_OPTIONS.has(w)) i++;
+    }
+  } else if (head === 'sort') {
+    out.push(...longOptionValues(rest, '--compress-program', '--compress-p'));
+  } else if (head === 'tar' || head === 'gtar' || head === 'bsdtar') {
+    for (const action of longOptionValues(rest, '--checkpoint-action', '--checkpoint-a'))
+      if (action.startsWith('exec=') && action.length > 5) out.push(action.slice(5));
+    out.push(...longOptionValues(rest, '--to-command', '--to-c'));
+    out.push(...longOptionValues(rest, '--use-compress-program', '--use-c'));
+    out.push(...longOptionValues(rest, '--rsh-command', '--rsh-c'));
+    const i = rest.indexOf('-I');
+    if (i >= 0 && rest[i + 1]) out.push(rest[i + 1] as string);
+  } else if (head === 'sed' || head === 'gsed') {
+    for (const script of sedScripts(rest))
+      for (const line of script.split('\n')) {
+        const m = SED_E_COMMAND.exec(line);
+        if (m) out.push(m[1].trim());
+      }
+  } else if (head === 'awk' || head === 'gawk' || head === 'mawk' || head === 'nawk') {
+    for (const w of rest) {
+      if (w === null || !w.includes('system')) continue;
+      for (const m of w.matchAll(/\bsystem\s*\(\s*"((?:[^"\\]|\\.)*)"\s*\)/g)) {
+        const text = m[1].replace(/\\(["\\/])/g, '$1');
+        if (text.trim()) out.push(text);
+      }
+    }
+  }
+  return out.length ? out.join('\n') : null;
+}
+
+/**
+ * The files a program reads its configuration from because an inline
+ * environment variable names them (`GIT_CONFIG_GLOBAL=F git ...`,
+ * `RIPGREP_CONFIG_PATH=F rg ...`): a read of F, as `git config -f F -l` is.
+ */
+export function inlineEnvReadFiles(
+  words: (string | null)[],
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  assigns?: any[]
+): string[] {
+  if (words.length === 0) return [];
+  const h = unwrapCommandHead(words);
+  const names = ENV_READ_FILE_VARS[baseWord(words[h])];
+  if (!names) return [];
+  return inlineEnvironment(words, h, assigns)
+    .filter(([name, value]) => names.includes(name) && !!value)
+    .map(([, value]) => value as string);
+}
+
+// Tests of find that take the next word as their value: a `-delete` right
+// after one is that value, not the action.
+const FIND_VALUE_TESTS = new Set([
+  '-name',
+  '-iname',
+  '-path',
+  '-ipath',
+  '-wholename',
+  '-iwholename',
+  '-lname',
+  '-ilname',
+  '-regex',
+  '-iregex',
+  '-regextype',
+  '-newer',
+  '-anewer',
+  '-cnewer',
+  '-samefile',
+  '-user',
+  '-group',
+  '-uid',
+  '-gid',
+  '-type',
+  '-xtype',
+  '-size',
+  '-mtime',
+  '-atime',
+  '-ctime',
+  '-mmin',
+  '-amin',
+  '-cmin',
+  '-perm',
+  '-links',
+  '-inum',
+  '-maxdepth',
+  '-mindepth',
+  '-fstype',
+  '-used',
+  '-printf',
+  '-fprintf',
+  '-fprint',
+  '-fprint0',
+  '-fls',
+]);
+
+/**
+ * `find START... -delete` as the delete it is, for the rules a command is
+ * tested against: `rm START...`. Only a reading: the file-operation checks
+ * keep judging find by its own words (a `-name` filter under the home
+ * directory is not a delete of the home directory).
+ */
+function findDeleteReading(words: (string | null)[]): string | null {
+  const fi = unwrapCommandHead(words, true);
+  if (baseWord(words[fi]) !== 'find') return null;
+  const at = words.findIndex(
+    (w, i) => i > fi && w === '-delete' && !FIND_VALUE_TESTS.has(words[i - 1] ?? '')
+  );
+  if (at < 0) return null;
+  const { starts } = findStartPoints(words, fi);
+  const firstTest = words.findIndex((w, i) => i > fi && w !== null && w.startsWith('-'));
+  const dynamic = words.slice(fi + 1, firstTest < 0 ? words.length : firstTest).includes(null);
+  const targets = [...starts.map(shellWord), ...(dynamic ? ['"$path"'] : [])];
+  return `rm ${targets.length ? targets.join(' ') : '.'}`;
 }
 
 /**

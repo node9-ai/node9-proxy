@@ -11,6 +11,7 @@ import {
   readerPaths,
   copySourcePaths,
   literalShellPayload,
+  commandSlotPayload,
   shellConsumesPipe,
   decodeAnsiC,
   FS_READ_TOOLS,
@@ -487,6 +488,92 @@ export function sedLiteralEdits(script: string): string[] | null {
   return out.length > 0 ? out : null;
 }
 
+// git subcommands that write their output to the file `--output` names.
+const GIT_OUTPUT_SUBCOMMANDS = new Set([
+  'diff',
+  'show',
+  'log',
+  'format-patch',
+  'diff-tree',
+  'whatchanged',
+]);
+
+/**
+ * The files a utility writes through an option or a second operand, where the
+ * same bytes written with `>` would be a write of that file:
+ *
+ *   sort -o F, --output=F          uniq IN OUT (the second operand)
+ *   git diff|show|log|format-patch --output=F
+ */
+function outputOperands(name: string, args: Array<Word | null>): Word[] {
+  const out: Word[] = [];
+  const value = (i: number, attached: string): Word | null =>
+    attached ? { value: attached } : (args[i + 1] ?? null);
+  if (name === 'sort') {
+    for (let i = 0; i < args.length; i++) {
+      const w = args[i]?.value;
+      if (!w || w === '--') break;
+      const long = /^--output(?:=([\s\S]*))?$/.exec(w);
+      if (long) {
+        const target = long[1] !== undefined ? { value: long[1] } : args[i + 1];
+        if (target) out.push(target);
+        continue;
+      }
+      // A short bundle: `-o F`, `-oF`, `-uo F`. A letter that takes a value
+      // (k, t, S, T) ends the bundle before any `o`.
+      const short = w.startsWith('-') && !w.startsWith('--') && w !== '-' ? w.slice(1) : null;
+      if (!short) continue;
+      for (let k = 0; k < short.length; k++) {
+        if ('ktST'.includes(short[k])) {
+          if (k === short.length - 1) i++;
+          break;
+        }
+        if (short[k] === 'o') {
+          const target = value(i, short.slice(k + 1));
+          if (target) out.push(target);
+          break;
+        }
+      }
+    }
+  } else if (name === 'uniq') {
+    const operands: Word[] = [];
+    let ended = false;
+    for (let i = 0; i < args.length; i++) {
+      const token = args[i];
+      if (!token) {
+        operands.push({ value: '', dynamic: true });
+        continue;
+      }
+      const w = token.value;
+      if (!ended && w === '--') ended = true;
+      else if (!ended && w.startsWith('-') && w !== '-') {
+        // -f N, -s N, -w N take the next word when nothing is attached.
+        if (/^-[a-zA-Z]*[fsw]$/.test(w)) i++;
+      } else operands.push(token);
+    }
+    if (operands.length >= 2 && !operands[1].dynamic) out.push(operands[1]);
+  } else if (name === 'git') {
+    // The subcommand: the first word after git's own options.
+    let i = 0;
+    for (; i < args.length; i++) {
+      const w = args[i]?.value;
+      if (!w || !w.startsWith('-')) break;
+      if (['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--config-env'].includes(w)) i++;
+    }
+    if (GIT_OUTPUT_SUBCOMMANDS.has(args[i]?.value ?? '')) {
+      for (let k = i + 1; k < args.length; k++) {
+        const w = args[k]?.value;
+        if (!w || w === '--') break;
+        const m = /^--output(?:=([\s\S]*))?$/.exec(w);
+        if (!m) continue;
+        const target = m[1] !== undefined ? { value: m[1] } : args[k + 1];
+        if (target) out.push(target);
+      }
+    }
+  }
+  return out;
+}
+
 /** What a walk could not finish: set when a nested payload was left unread
  *  because the payload budget or the nesting bound ran out. A caller that
  *  gates on the result must not read that as "nothing found". */
@@ -627,7 +714,15 @@ export function collectShellFileAccesses(
       if (cwd)
         out.push({ operation: 'read', path: pattern, cwd, followFinal: true, glob: pattern });
   }
-  function fromWords(tokens: Array<Word | null>, state: State, nested: State, depth: number): void {
+  function fromWords(
+    tokens: Array<Word | null>,
+    state: State,
+    nested: State,
+    depth: number,
+    /** Names of the command's own leading assignments (`NAME=v CMD`); their
+     *  values are in `nested.vars`. */
+    assigned: string[] = []
+  ): void {
     const words = tokens.map((w) => (w && !w.dynamic ? w.value : null));
     let head = unwrapCommandHead(words, true);
     // `builtin cd DIR` is `cd DIR`: the directory change must be followed, or
@@ -651,6 +746,38 @@ export function collectShellFileAccesses(
     }
     const args = tokens.slice(head + 1);
     const strings = args.map((w) => w?.value ?? '');
+    // The command's inline environment: its own leading assignments, as this
+    // walk resolved them, and the `NAME=value` words of a wrapper (`env`).
+    const inlineEnv: Array<[string, string | null]> = [];
+    for (const key of assigned)
+      for (const value of nested.vars.get(key) ?? [null]) inlineEnv.push([key, value]);
+    for (const token of words.slice(0, head)) {
+      const m = /^([A-Za-z_]\w*)=([\s\S]*)$/.exec(token ?? '');
+      if (m) inlineEnv.push([m[1], m[2]]);
+    }
+    // A command a utility runs from an option or an inline variable
+    // (`git -c core.pager=CMD`, `GIT_SSH_COMMAND=CMD`, `sed '1e CMD'`): a
+    // command of its own, read like an `sh -c` payload, in addition to what
+    // the utility itself reads and writes below.
+    {
+      const slot = commandSlotPayload(words, undefined, inlineEnv);
+      if (slot !== null) nestedPayload(slot, clone(nested), depth);
+    }
+    // A file an inline variable names: git writes its trace to an absolute
+    // path in GIT_TRACE*, and git and ripgrep read their configuration from
+    // the file GIT_CONFIG_GLOBAL / RIPGREP_CONFIG_PATH names.
+    for (const [key, value] of inlineEnv) {
+      if (!value) continue;
+      if (name === 'git' && /^GIT_TRACE(?:2(?:_EVENT|_PERF)?|_\w+)?$/.test(key)) {
+        if (/^(?:\/|~)/.test(value)) add('write', { value }, state);
+      } else if (
+        (name === 'git' && /^GIT_CONFIG(?:_GLOBAL|_SYSTEM)?$/.test(key)) ||
+        (name === 'rg' && key === 'RIPGREP_CONFIG_PATH')
+      )
+        add('read', { value }, state);
+    }
+    // A file a utility writes through an option or a second operand.
+    for (const target of outputOperands(name, args)) add('write', target, state);
     if (name === 'cd' || name === 'pushd') {
       // `cd -` returns to a directory this analysis does not track, and an
       // unresolvable target (`cd $DIR`) could be anywhere. Neither is a bare `cd`.
@@ -1166,9 +1293,12 @@ export function collectShellFileAccesses(
         .flatMap((prefix) => (words.length ? words : [null]).map((w) => [...prefix, w]))
         .slice(0, MAX_ALTERNATIVES);
     }
+    const assigned: string[] = (cmd.Assigns ?? [])
+      .map((a: any) => a?.Name?.Value)
+      .filter((v: unknown): v is string => typeof v === 'string');
     for (const tokens of alternatives) {
       currentFed = fed;
-      fromWords(tokens, state, nested, depth);
+      fromWords(tokens, state, nested, depth, assigned);
       inlineCall(tokens, state, depth);
     }
   }

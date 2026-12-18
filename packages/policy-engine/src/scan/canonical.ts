@@ -896,8 +896,12 @@ export const LONG_OUTPUT_THRESHOLD_BYTES = 100 * 1024;
 // operands of `perl -n` / `-p` (and ruby's), and the applet behind `busybox` /
 // `toybox`. A download a shell runs from a pipe or a process substitution is
 // eval-of-remote at block in the spellings the pipe rule's text does not hold
-// (`| /bin/bash`, `| env bash`, `bash <(curl URL)`). Histories scanned under
-// v49 re-read.
+// (`| /bin/bash`, `| env bash`, `bash <(curl URL)`). A command a utility runs
+// from an option or an inline variable (`git -c core.pager=CMD`,
+// `GIT_SSH_COMMAND=CMD`, `sed '1e CMD'`, `awk system("CMD")`, tar and sort
+// program options) is read like an `sh -c` payload, `find -delete` reads as a
+// delete, and an output operand (`sort -o F`, `uniq IN OUT`,
+// `git diff --output=F`) is a write. Histories scanned under v49 re-read.
 export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v50';
 // 2026-12-04, hash bumped with NO version bump (node9Firewall#536, stage 2):
 // shell/git.ts marks a forced branch delete as waiting on the repository
@@ -984,7 +988,7 @@ export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v50';
  * files changed, this hash must change too, and you must consciously
  * decide whether to bump CANONICAL_EXTRACTOR_VERSION."
  */
-export const CANONICAL_EXTRACTOR_HASH = '05e412c24b0276f2';
+export const CANONICAL_EXTRACTOR_HASH = '1312802de4f48a4b';
 
 // Dedupe key length cap — match what scan.ts:502 uses today.
 const DEDUPE_PREVIEW_LEN = 120;

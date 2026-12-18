@@ -18,6 +18,7 @@
 import {
   baseWord,
   literalShellPayload,
+  commandSlotPayload,
   resolveWordLiteral,
   unwrapCommandHead,
   walkCommandScope,
@@ -169,6 +170,8 @@ function collect(command: string, out: RegistryOverride[], depth: number): void 
       if (depth < MAX_PAYLOAD_DEPTH) {
         const payload = literalShellPayload(words, baseWord(words[0]));
         if (payload !== null) collect(payload, out, depth + 1);
+        const slot = commandSlotPayload(words, n.Assigns);
+        if (slot !== null) collect(slot, out, depth + 1);
       }
       return true;
     });
