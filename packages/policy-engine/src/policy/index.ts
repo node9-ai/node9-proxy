@@ -274,6 +274,9 @@ const VERDICT_RANK: Record<SmartRule['verdict'], number> = {
   block: 2,
 };
 
+/** The host's safe-path waiver for `rm` (ADVISORY_SMART_RULES, src/config). */
+const RM_SAFE_PATH_WAIVER = 'allow-rm-safe-paths';
+
 /**
  * Resolve which of several MATCHING smart rules decides the verdict (the
  * pinned-only conflict engine, Phase 3b). The model:
@@ -611,7 +614,10 @@ async function evaluatePolicyCore(
   const noteLogged = (v: PolicyVerdict | null): void => {
     if (v?.logged && !loggedFinding) loggedFinding = v;
   };
-  const allowed = (): PolicyVerdict => loggedFinding ?? { decision: 'allow' };
+  // The product's safe-path waiver matched (`allow-rm-safe-paths`): it waived
+  // the delete review, and names itself only where nothing else spoke.
+  let rmSafePathAllow: PolicyVerdict | undefined;
+  const allowed = (): PolicyVerdict => loggedFinding ?? rmSafePathAllow ?? { decision: 'allow' };
 
   // Content DLP is collected by evaluatePolicy before this waterfall.
   const shellInput = resolveShellInput(toolName, args, layers);
@@ -1086,6 +1092,7 @@ async function evaluatePolicyCore(
       return { id, value: cv(id) };
     };
     const serverLabel = context.mcpServer ?? mcpServerFromToolName(toolName);
+    let rmReviewLogged: PolicyVerdict | undefined;
     const matches = config.policy.smartRules.filter((rule) => {
       if (!toolMatchesRule(toolName, rule.tool, layers)) return false;
       if (!ruleServerMatches(rule, serverLabel)) return false;
@@ -1096,7 +1103,7 @@ async function evaluatePolicyCore(
       const check = ruleCheck(rule);
       if (check?.value === 'off') return false;
       if (check?.value === 'log') {
-        noteLogged({
+        const logged: PolicyVerdict = {
           decision: 'allow',
           logged: true,
           blockedByLabel: `Smart Rule: ${rule.name ?? rule.tool}`,
@@ -1104,12 +1111,30 @@ async function evaluatePolicyCore(
           tier: 2,
           ruleName: rule.name ?? rule.tool,
           checkId: check.id,
-        });
+        };
+        // The delete review's line waits for the safe-path waiver below.
+        if (rule.builtin && rule.name === 'review-rm') rmReviewLogged = logged;
+        else noteLogged(logged);
         return false;
       }
       return true;
     });
-    const matchedRule = resolvePinned(matches);
+    let matchedRule = resolvePinned(matches);
+    // The product's safe-path waiver waives the product's delete review and
+    // nothing else: the command's other rules and the later checks still
+    // speak. It used to end the evaluation, so `; rm -rf dist` appended to a
+    // command returned allow ahead of the metadata floor, a downloaded script
+    // and the inline-code review. A user's own allow rule is an exception they
+    // wrote and keeps ending the evaluation below, whatever its name.
+    if (matchedRule?.builtin && matchedRule.name === RM_SAFE_PATH_WAIVER) {
+      const waiver = matchedRule;
+      rmSafePathAllow = { decision: 'allow', ruleName: waiver.name };
+      matchedRule = resolvePinned(
+        matches.filter((r) => r !== waiver && !(r.builtin && r.name === 'review-rm'))
+      );
+    } else if (rmReviewLogged) {
+      noteLogged(rmReviewLogged);
+    }
     if (matchedRule) {
       // A permissive user rule cannot silence a built-in review.
       if (matchedRule.verdict === 'allow')

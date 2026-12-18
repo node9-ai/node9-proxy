@@ -887,7 +887,12 @@ export const LONG_OUTPUT_THRESHOLD_BYTES = 100 * 1024;
 // review); shortened git long options count as the full option; a patch is
 // read per file for the hook and agent-file checks. Histories scanned under
 // v48 re-read.
-export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v49';
+// canonical-v50 (2026-12-18): a rule anchored on a command boundary meets the
+// command wherever the shell starts one (after a newline, a pipe, `then`, a
+// leading redirection or assignment, behind a wrapper, in `$(...)`, in
+// `find -exec`, by its system path), so `review-rm` and the other anchored
+// rules report those spellings. Histories scanned under v49 re-read.
+export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v50';
 // 2026-12-04, hash bumped with NO version bump (node9Firewall#536, stage 2):
 // shell/git.ts marks a forced branch delete as waiting on the repository
 // (GitFinding.ifBranchHolds) and follows `cd` and exported GIT_* variables to
@@ -973,7 +978,7 @@ export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v49';
  * files changed, this hash must change too, and you must consciously
  * decide whether to bump CANONICAL_EXTRACTOR_VERSION."
  */
-export const CANONICAL_EXTRACTOR_HASH = '0317c5c0a5d2a23a';
+export const CANONICAL_EXTRACTOR_HASH = '608ea9a65798d696';
 
 // Dedupe key length cap — match what scan.ts:502 uses today.
 const DEDUPE_PREVIEW_LEN = 120;

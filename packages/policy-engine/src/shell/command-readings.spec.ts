@@ -264,3 +264,96 @@ describe('command readings — a path rule still reads the code body (node9Firew
     expect(commandReadings(cmd, { codeBodies: true }).some((r) => r.includes('/etc'))).toBe(true);
   });
 });
+
+describe('commandReadings: every command that runs starts at a rule boundary', () => {
+  // A rule anchored on a command boundary (`(^|&&|\|\||;)\s*rm\b`) is a rule
+  // about a command that runs. The shell starts a command in more places than
+  // the three the anchor spells: after a newline, a pipe, `then`, `do`, `{`,
+  // `(`, a leading redirection or assignment, behind a wrapper, in `$(...)`,
+  // as the action of `find -exec`. One more reading puts `; ` before the
+  // command word wherever the text does not already carry a boundary, and
+  // cuts a program given by its system path to its name.
+  const RM = '(^|&&|\\|\\||;)\\s*rm\\b';
+  const rm = (command: string): boolean => fires(command, RM);
+
+  it.each([
+    ['after a newline', 'echo hi\nrm -rf src'],
+    ['after a newline and a comment', 'true # tidy\nrm -rf src'],
+    ['after a leading redirection', '</dev/null rm -rf src'],
+    ['after a leading assignment', 'X=1 rm -rf src'],
+    ['by its system path', '/bin/rm -rf src'],
+    ['by its system path, chained', 'ls && /usr/bin/rm -rf src'],
+    ['inside a command substitution', 'echo $(rm -rf src)'],
+    ['inside backticks', 'echo `rm -rf src`'],
+    ['behind env with flags', 'env -i rm -rf src'],
+    ['behind nohup', 'nohup rm -rf src'],
+    ['behind timeout', 'timeout 5 rm -rf src'],
+    ['as the action of find -exec', "find . -name '*.log' -exec rm {} \;"],
+    ['behind xargs', 'ls src | xargs rm -rf'],
+    ['behind xargs with flags', "find . -print0 | xargs -0 -I{} rm -rf '{}'"],
+    ['after a pipe', 'echo y | rm -ri src'],
+    ['in the background of another command', 'sleep 1 & rm -rf src'],
+    ['after then', 'if true; then rm -rf src; fi'],
+    ['after do', 'for d in a b; do rm -rf "$d"; done'],
+    ['in a brace group', '{ rm -rf src; }'],
+    ['in a subshell', '(rm -rf src)'],
+    ['negated', '! rm -rf src'],
+    ['timed', 'time rm -rf src'],
+    ['in a function body', 'clean() { rm -rf src; }; clean'],
+    ['in a case branch', 'case "$1" in clean) rm -rf src;; esac'],
+    ['behind a package runner that runs a command', 'uv run rm -rf src'],
+    ['a look-alike spelling after a newline', 'echo hi\nｒｍ -rf src'],
+    ['inside a shell payload, after a newline', "bash -c 'echo hi\nrm -rf src'"],
+  ])('a rule anchored on rm meets rm %s', (_name, command) => {
+    expect(rm(command)).toBe(true);
+  });
+
+  it.each([
+    ['a word of another command', 'docker rm web'],
+    ['a subcommand of a package manager', 'pnpm rm lodash'],
+    ['a subcommand of a package manager (yarn)', 'yarn rm lodash'],
+    ['an argument', 'echo rm -rf src'],
+    ['a quoted string', 'echo "done; then rm -rf src"'],
+    ['a search pattern', "grep -rn 'rm -rf' scripts/"],
+    ['a commit message', 'git commit -m "rm -rf src is gone"'],
+    ['a heredoc written to a file', "cat > notes.txt <<'EOF'\nrm -rf src\nEOF"],
+    ['a file name operand', 'cat rm'],
+    ['a flag value', 'docker run --rm alpine true'],
+    ["the project's own script", './scripts/rm-old-builds.sh'],
+    ['a longer program name', 'rmdir build'],
+    ['a find test, not an action', "find . -name rm -o -name 'rm*'"],
+  ])('and does not meet %s', (_name, command) => {
+    expect(rm(command)).toBe(false);
+  });
+
+  it('text that already carries the boundary keeps one reading', () => {
+    expect(commandReadings('ls && rm -rf /tmp/x; echo done')).toEqual([
+      'ls && rm -rf /tmp/x; echo done',
+    ]);
+    expect(commandReadings('npm test')).toEqual(['npm test']);
+  });
+
+  it('the reading itself', () => {
+    expect(commandReadings('echo hi\nrm -rf src')).toContain('echo hi\n; rm -rf src');
+    expect(commandReadings('/bin/rm -rf src')).toContain('rm -rf src');
+    expect(commandReadings('</dev/null rm -rf src')).toContain('</dev/null ; rm -rf src');
+    expect(commandReadings('echo $(rm -rf src)')).toContain('echo $(; rm -rf src)');
+  });
+
+  it('a negative condition holds only when no reading matches', () => {
+    // The waiver a rule carries as `notMatches` must see the same command the
+    // rule's `matches` saw.
+    const rule = {
+      name: 'r',
+      tool: 'bash',
+      verdict: 'review',
+      conditionMode: 'all',
+      conditions: [
+        { field: 'command', op: 'matches', value: RM },
+        { field: 'command', op: 'notMatches', value: '(^|;)\\s*rm\\s+-rf\\s+dist\\b' },
+      ],
+    } as never;
+    expect(evaluateSmartConditions({ command: 'echo hi\nrm -rf dist' }, rule)).toBe(false);
+    expect(evaluateSmartConditions({ command: 'echo hi\nrm -rf src' }, rule)).toBe(true);
+  });
+});

@@ -170,6 +170,10 @@ interface CommandReadings {
   /** The POSIX reading with its command words NFKC- and homoglyph-folded
    *  (`ｒｍ` -> `rm`, Cyrillic `с` -> `c`); equal to `posix` for ASCII text. */
   folded: string;
+  /** The POSIX reading with every command that runs starting at a boundary a
+   *  rule can anchor on (see `commandReadings`); equal to `posix` when the
+   *  text already carries those boundaries. */
+  boundary: string;
 }
 
 const normalizeCache = new Map<string, CommandReadings>();
@@ -443,6 +447,18 @@ function fileAccessViewImpl(command: string): string {
  * bypass). Guessing from a prefix and assuming POSIX always are the same
  * mistake in opposite directions; evaluating both readings removes the guess.
  *
+ * The BOUNDARY reading. A rule anchored on a command boundary
+ * (`(^|&&|\|\||;)\s*rm\b`) is a rule about a command that runs, and the
+ * shell starts a command in more places than an anchor can spell: after a
+ * newline, a pipe, `then`, `do`, `{`, `(`, a leading redirection or assignment,
+ * behind a wrapper (`env -i`, `nohup`, `xargs`), in `$(...)`, as the action of
+ * `find -exec`. So one reading carries `; ` before the command word of every
+ * command the parser finds, wherever the text does not already put `;`, `&&`
+ * or `||` (or its own start) there, and names a program given by its system
+ * path (`/bin/rm`) by its name. Arguments, quotes and message strips are the
+ * POSIX reading's. It adds a match only where a command really starts, and a
+ * `notMatches` waiver sees the same command its rule's `matches` saw.
+ *
  * `codeBodies`: keep the code body of a stdin code interpreter
  * (`python3 - <<'PY' … PY`) that the readings otherwise strip (fw#407). A path
  * rule passes it (node9Firewall#414): a path in a Python string is not shell
@@ -454,7 +470,7 @@ export function commandReadings(
   depth = 0
 ): string[] {
   const r = commandReadingsImpl(command, opts.codeBodies === true);
-  const out = new Set([r.posix, r.separator, r.folded]);
+  const out = new Set([r.posix, r.separator, r.folded, r.boundary]);
   // What a shell's literal `-c` payload (or `eval "..."`) runs is a command of
   // its own, and a rule written for it must meet it there: since the
   // inline-exec review no longer asks on every `sh -c` (fw#372 X2),
@@ -563,6 +579,83 @@ function foldCommandWords(reading: string): string {
   let out = reading;
   for (const [s, e, rep] of edits) out = out.slice(0, s) + rep + out.slice(e);
   return out;
+}
+
+// A program in a system program directory: run by its path, it is the program
+// of that name. A relative or home path is left as written: `./scripts/rm-old`
+// is the project's own script, not `rm`.
+const SYSTEM_PROGRAM =
+  /^(?:(?:\/usr(?:\/local)?|\/opt\/homebrew|\/home\/linuxbrew\/\.linuxbrew)?\/s?bin|\/snap\/bin)\/([^/]+)$/;
+
+// Front-ends whose first operand is their OWN subcommand (`pnpm rm lodash`
+// removes a package). The word after them is a command that runs only behind
+// `run`, `exec` or `dlx`.
+const SUBCOMMAND_RUNNERS = new Set([
+  'uv',
+  'uvx',
+  'poetry',
+  'pipenv',
+  'pdm',
+  'rye',
+  'hatch',
+  'conda',
+  'mamba',
+  'micromamba',
+  'npx',
+  'pnpm',
+  'yarn',
+  'bunx',
+]);
+
+/** True when the text before index `i` already ends in a boundary a rule can
+ *  anchor on: the start of the text, `;`, `&&` or `||`. */
+function atRuleBoundary(text: string, i: number): boolean {
+  let k = i - 1;
+  while (k >= 0 && (text[k] === ' ' || text[k] === '\t')) k--;
+  if (k < 0) return true;
+  const c = text[k];
+  if (c === ';') return true;
+  return (c === '&' || c === '|') && text[k - 1] === c;
+}
+
+/**
+ * The boundary reading's edit for one simple command: `[start, end, text]` of
+ * its command word (after wrappers, `find -exec`, leading redirections and
+ * assignments), or null when the word already reads as the rules expect or is
+ * not a plain word (dynamic, quoted text with spaces).
+ */
+function commandWordEdit(
+  command: string,
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  args: any[],
+  at: (byteOffset: number) => number,
+  nonAscii: boolean
+): [number, number, string] | null {
+  if (args.length === 0) return null;
+  const resolved = args.map((a) => resolveWordLiteral(a));
+  // Wrappers are found on the folded words, as foldCommandWords finds them.
+  const words = nonAscii ? resolved.map((w) => (w === null ? null : foldHomoglyphs(w))) : resolved;
+  const head = unwrapCommandHead(words);
+  if (head >= args.length) return null;
+  for (let k = 0; k < head; k++) {
+    const wrapper = (words[k] ?? '').toLowerCase().split('/').pop() ?? '';
+    if (!SUBCOMMAND_RUNNERS.has(wrapper)) continue;
+    const runs = words.slice(k + 1, head).some((w) => w === 'run' || w === 'exec' || w === 'dlx');
+    if (!runs) return null;
+  }
+  const folded = words[head];
+  const plain = resolved[head];
+  if (plain === null || folded === null || folded === undefined) return null;
+  // The folded spelling only when it is a plain command word (foldCommandWords' law).
+  const word = folded !== plain && /^[A-Za-z0-9._/-]+$/.test(folded) ? folded : plain;
+  if (word === '' || /\s/.test(word) || /^[;&|()<>]+$/.test(word)) return null;
+  const s = at(args[head].pos);
+  const e = at(args[head].end);
+  if (s < 0 || e < 0) return null;
+  const name = SYSTEM_PROGRAM.exec(word)?.[1] ?? word;
+  const needsBoundary = !atRuleBoundary(command, s);
+  if (!needsBoundary && name === command.slice(s, e)) return null;
+  return [s, e, (needsBoundary ? '; ' : '') + name];
 }
 
 function commandReadingsImpl(command: string, codeBodies = false): CommandReadings {
@@ -705,7 +798,8 @@ function interpreterHeredocSpans(f: any, at: (byte: number) => number): Array<[n
 function normalizeCommandForPolicyImpl(command: string, codeBodies: boolean): CommandReadings {
   const f = parseShared(command);
   // fail open for FPs, not FNs — every reading falls back to the raw text
-  if (f === PARSE_FAIL) return { posix: command, separator: command, folded: command };
+  if (f === PARSE_FAIL)
+    return { posix: command, separator: command, folded: command, boundary: command };
   try {
     // Two kinds of in-place edits, applied together right-to-left so offsets
     // stay valid: (1) message-flag value strips (-m "msg" → -m ""), and
@@ -722,6 +816,10 @@ function normalizeCommandForPolicyImpl(command: string, codeBodies: boolean): Co
     // other character (crucially `\`) left exactly as written. See
     // commandReadings() for why one reading is not enough.
     const quoteOnlyRewrites: Array<[number, number, string]> = [];
+    // The BOUNDARY reading's edits: one per command word that needs a boundary
+    // before it or is a system program path. See commandReadings().
+    const headEdits: Array<[number, number, string]> = [];
+    const nonAscii = /[^\x00-\x7f]/.test(command);
     const msgSpans = new Set<string>();
     // ── 0. The code body of a stdin code interpreter (fw#407) ──────────
     // Kept for a path rule (codeBodies, node9Firewall#414).
@@ -816,6 +914,10 @@ function normalizeCommandForPolicyImpl(command: string, codeBodies: boolean): Co
         const quoteOnly = source.replace(/['"]/g, '');
         if (quoteOnly !== source) quoteOnlyRewrites.push([s, e, quoteOnly]);
       }
+
+      // ── 3. Where this command starts, for the boundary reading ──────────
+      const head = commandWordEdit(command, args, at, nonAscii);
+      if (head && !msgSpans.has(`${head[0]}:${head[1]}`)) headEdits.push(head);
       return true;
     });
 
@@ -842,10 +944,22 @@ function normalizeCommandForPolicyImpl(command: string, codeBodies: boolean): Co
     // Both readings carry the message-flag strips, so the widening reading can
     // never resurrect text the strip exists to hide.
     const posix = apply(rewrites);
-    return { posix, separator: apply(quoteOnlyRewrites), folded: foldCommandWords(posix) };
+    // A command word's boundary edit replaces its de-obfuscation rewrite (it
+    // carries the resolved word itself); every other rewrite is kept.
+    const headSpans = new Set(headEdits.map(([s, e]) => `${s}:${e}`));
+    const boundary =
+      headEdits.length === 0
+        ? posix
+        : apply([...rewrites.filter(([s, e]) => !headSpans.has(`${s}:${e}`)), ...headEdits]);
+    return {
+      posix,
+      separator: apply(quoteOnlyRewrites),
+      folded: foldCommandWords(posix),
+      boundary,
+    };
   } catch {
     // parse error → return unchanged (fail open for FPs, not FNs)
-    return { posix: command, separator: command, folded: command };
+    return { posix: command, separator: command, folded: command, boundary: command };
   }
 }
 
