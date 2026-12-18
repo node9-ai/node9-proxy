@@ -2430,6 +2430,10 @@ export const COMMAND_WRAPPERS = new Set([
   'timeout',
   'command',
   'exec',
+  // A multi-call binary: its first operand is the applet it runs
+  // (`busybox cat X` is `cat X`).
+  'busybox',
+  'toybox',
 ]);
 
 /**
@@ -5320,7 +5324,7 @@ function analyzeFsOperationImpl(command: string, depth = 0): FsOpVerdict | null 
 
       // Read tools — `cat ~/.ssh/id_rsa`, etc. -- reached directly, through a
       // wrapper, or as find's -exec action.
-      const readPaths = FS_READ_TOOLS.has(name)
+      const readPaths = isReaderAt(words, 0)
         ? readerPaths(words, 0)
         : wrappedReadPaths(words, name);
       if (readPaths) {
@@ -6507,6 +6511,32 @@ function matchSensitiveGlob(glob: string, dotGlob: boolean, pattern = false): Fs
     : stricter(asFnmatch, sensitiveGlobReading(glob, true, true, false));
 }
 
+/** A concrete name for each jail rule a glob can be aimed at. */
+const JAIL_RULE_SAMPLE: Record<string, string> = {
+  'shield:project-jail:block-read-env': '.env',
+  'shield:project-jail:block-read-ssh': '.ssh/id_rsa',
+  'shield:project-jail:block-read-aws': '.aws/credentials',
+};
+
+/**
+ * The file a search tool's `glob` argument names (Grep with `glob`, under its
+ * search directory), for the caller's path scan. A literal glob is the path
+ * itself. A pattern aimed at a jailed name (`*.env*`, `.e*`, `.ssh/id_*`)
+ * stands for that file; one that also selects ordinary names (`*`, `*.ts`,
+ * `**` + `/*.json`) is a search and gives null, the law `cat .e*` and `cat *`
+ * already follow. The search tools read hidden files, so `*` selects a dot
+ * name here. An exclusion (`!*.env`) reads nothing.
+ */
+export function jailedGlobTarget(glob: string): string | null {
+  if (!glob || glob.startsWith('!')) return null;
+  // `**/x` is `x` at any depth.
+  const pattern = glob.replace(/^(?:\*\*\/)+/, '');
+  if (!pattern) return null;
+  if (!hasGlobSyntax(pattern) && !mayBeBraceGroup(pattern)) return pattern;
+  const hit = matchSensitiveGlob(pattern, true, true);
+  return hit?.verdict === 'block' ? (JAIL_RULE_SAMPLE[hit.ruleName] ?? null) : null;
+}
+
 /** One reading of a glob operand. `shell`: braces and extglob groups are glob
  *  syntax (false: fnmatch, where they are plain characters). `text`: the
  *  operand is quoted text with white space; a segment holding white space is a
@@ -7122,13 +7152,79 @@ function flagEffect(token: string, shape: PatternShape, known: Set<string>): Fla
  * definition, so a reader learned in one tier is learned in every tier.
  */
 export function readerPaths(words: (string | null)[], h: number): string[] {
+  const loop = lineLoopFiles(words, h);
+  if (loop) return loop;
   const head = baseWord(words[h]);
   const from = h + 1;
   const flags = words.slice(from).filter((w): w is string => w !== null && w.startsWith('-'));
   return [
     ...readTargets(head, positionedArgs(words, from), flags, words, from),
     ...flagOperandFiles(head, words, from),
+    // dd names its input as the value of `if=`. The whole word (`if=.env`) is
+    // judged above as it always was; the value is the file.
+    ...(head === 'dd'
+      ? words
+          .slice(from)
+          .filter((w): w is string => w !== null && w.startsWith('if=') && w.length > 3)
+          .map((w) => w.slice(3))
+      : []),
   ];
+}
+
+/** True when the command at `words[h]` prints file content: a reader verb, or
+ *  perl / ruby run as a line loop over file operands. */
+function isReaderAt(words: (string | null)[], h: number): boolean {
+  return isReaderWord(words[h] ?? null) || lineLoopFiles(words, h) !== null;
+}
+
+// Switch letters of perl and ruby that take the rest of their word as a value
+// (`-MData::Dumper`, `-0777`, `-F:`, `-Ilib`, `-rjson`), and the ones that take
+// the NEXT word when nothing is attached.
+const LINE_LOOP_VALUE_LETTERS: Record<string, { attached: string; next: string }> = {
+  perl: { attached: '0CDFIMmVx', next: 'I' },
+  ruby: { attached: '0CEFIKTWrx', next: 'CEFIr' },
+};
+
+/**
+ * The files a perl or ruby one-liner reads as its line loop: with `-n` or `-p`
+ * the operands after the `-e` code are opened and fed to the code line by line
+ * (`perl -ne print .env` prints the file). Null when the command is not that:
+ * another program, no loop switch, no inline code (a script file takes its own
+ * arguments), an in-place edit (`-i` writes the operand; it does not print it),
+ * or switches this reader does not know.
+ */
+function lineLoopFiles(words: (string | null)[], h: number): string[] | null {
+  const interp = baseWord(words[h]);
+  const letters = LINE_LOOP_VALUE_LETTERS[interp];
+  if (!letters) return null;
+  let loop = false;
+  let code = false;
+  let i = h + 1;
+  for (; i < words.length; i++) {
+    const w = words[i];
+    if (w === null) return null; // a dynamic switch or code position: not readable
+    if (w === '--') {
+      i++;
+      break;
+    }
+    if (!w.startsWith('-') || w === '-') break;
+    if (w.startsWith('--')) return null;
+    for (let k = 1; k < w.length; k++) {
+      const c = w[k];
+      if (c === 'n' || c === 'p') loop = true;
+      else if (c === 'i') return null;
+      else if (c === 'e' || (c === 'E' && interp === 'perl')) {
+        code = true;
+        if (k === w.length - 1) i++; // the code is the next word
+        break;
+      } else if (letters.attached.includes(c)) {
+        if (k === w.length - 1 && letters.next.includes(c)) i++;
+        break;
+      } else if (!/[A-Za-z]/.test(c)) return null;
+    }
+  }
+  if (!loop || !code) return null;
+  return words.slice(i).filter((w): w is string => w !== null && w !== '' && !w.startsWith('-'));
 }
 
 function readTargets(
@@ -7308,7 +7404,7 @@ function wrappedReadPaths(words: (string | null)[], name: string): string[] | nu
     let reads = false;
     for (const action of findActions(words, 0)) {
       const h = unwrapCommandHead(action);
-      if (!isReaderWord(action[h] ?? null)) continue;
+      if (!isReaderAt(action, h)) continue;
       reads = true;
       paths.push(...readerPaths(action, h));
     }
@@ -7316,7 +7412,7 @@ function wrappedReadPaths(words: (string | null)[], name: string): string[] | nu
   }
   if (!COMMAND_WRAPPERS.has(name) && !RUNNER_WRAPPERS.has(name)) return null;
   const h = unwrapCommandHead(words);
-  if (h <= 0 || !isReaderWord(words[h] ?? null)) return null;
+  if (h <= 0 || !isReaderAt(words, h)) return null;
   return readerPaths(words, h);
 }
 

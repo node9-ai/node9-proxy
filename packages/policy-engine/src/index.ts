@@ -76,6 +76,7 @@ export {
   detectDangerousEval,
   analyzeShellCommand,
   analyzeFsOperation,
+  jailedGlobTarget,
   analysisBudgetSpent,
   beginAnalysisBudget,
   endAnalysisBudget,

@@ -12,6 +12,7 @@ import {
   scanArgumentSecrets,
   scanArgs,
   scanFilePath,
+  toolScanPaths,
   detectArgsPii,
   matchCanaryArgs,
   type DlpMatch,
@@ -1888,15 +1889,19 @@ export async function _authorizeHeadlessCore(
     // The file gate was decided above, before the stateful gates.
     // P1-1/P1-2: the file path first (blocks a read before its content comes
     // back, and resolves symlinks), then the arguments.
-    dlp: () =>
-      (filePath
-        ? scanFilePath(filePath, options?.cwd, {
-            systemAccessHandled: !isManual && fileAccess.handledPaths.has(filePath),
-            // A read of public material under .ssh is not a credential read
-            // (node9Firewall#308); a write to the same names still is held.
-            readOnly: fileToolOperation(toolName, args) === 'read',
-          })
-        : null) ?? argumentScan(),
+    dlp: () => {
+      // Every path the call names, a search tool's glob target included.
+      for (const p of toolScanPaths(toolName, args)) {
+        const hit = scanFilePath(p, options?.cwd, {
+          systemAccessHandled: !isManual && fileAccess.handledPaths.has(p),
+          // A read of public material under .ssh is not a credential read
+          // (node9Firewall#308); a write to the same names still is held.
+          readOnly: fileToolOperation(toolName, args) === 'read',
+        });
+        if (hit) return hit;
+      }
+      return argumentScan();
+    },
     pii: () => detectArgsPii(args),
     packageCheck: () =>
       packageCheck?.enabled && !isManual

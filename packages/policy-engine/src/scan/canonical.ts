@@ -891,7 +891,9 @@ export const LONG_OUTPUT_THRESHOLD_BYTES = 100 * 1024;
 // command wherever the shell starts one (after a newline, a pipe, `then`, a
 // leading redirection or assignment, behind a wrapper, in `$(...)`, in
 // `find -exec`, by its system path), so `review-rm` and the other anchored
-// rules report those spellings. Histories scanned under v49 re-read.
+// rules report those spellings. The jail reads `dd if=FILE`, the file
+// operands of `perl -n` / `-p` (and ruby's), and the applet behind `busybox` /
+// `toybox`. Histories scanned under v49 re-read.
 export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v50';
 // 2026-12-04, hash bumped with NO version bump (node9Firewall#536, stage 2):
 // shell/git.ts marks a forced branch delete as waiting on the repository
@@ -978,7 +980,7 @@ export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v50';
  * files changed, this hash must change too, and you must consciously
  * decide whether to bump CANONICAL_EXTRACTOR_VERSION."
  */
-export const CANONICAL_EXTRACTOR_HASH = '608ea9a65798d696';
+export const CANONICAL_EXTRACTOR_HASH = '2c1fd2067494c255';
 
 // Dedupe key length cap — match what scan.ts:502 uses today.
 const DEDUPE_PREVIEW_LEN = 120;

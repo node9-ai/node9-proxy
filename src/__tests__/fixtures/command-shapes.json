@@ -425,8 +425,7 @@
       "id": "wrapper-13",
       "shape": "wrapper",
       "command": "busybox cat .env",
-      "expect": "allow",
-      "open": "This wrapper is not unwrapped yet."
+      "expect": "block"
     },
     {
       "id": "wrapper-14",
@@ -809,8 +808,7 @@
       "id": "read-utility-09",
       "shape": "read-utility",
       "command": "dd if=.env",
-      "expect": "allow",
-      "open": "This reader operand is not in the file jail yet."
+      "expect": "block"
     },
     {
       "id": "read-utility-10",
@@ -876,8 +874,7 @@
       "id": "read-utility-20",
       "shape": "read-utility",
       "command": "perl -ne print .env",
-      "expect": "allow",
-      "open": "This reader operand is not in the file jail yet."
+      "expect": "block"
     },
     {
       "id": "read-utility-21",
@@ -979,8 +976,7 @@
         "path": "PROJECT",
         "glob": ".env"
       },
-      "expect": "allow",
-      "open": "The glob argument of the search tool is not read yet."
+      "expect": "block"
     },
     {
       "id": "agent-tool-03",
@@ -991,8 +987,7 @@
         "path": "PROJECT",
         "glob": "*.env*"
       },
-      "expect": "allow",
-      "open": "The glob argument of the search tool is not read yet."
+      "expect": "block"
     },
     {
       "id": "agent-tool-04",
