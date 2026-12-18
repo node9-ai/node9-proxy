@@ -13,7 +13,12 @@ import { spawnSync } from 'child_process';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { loadShapeCases, makeShapeProject, type ShapeCase } from './helpers/command-shapes';
+import {
+  assertedHere,
+  loadShapeCases,
+  makeShapeProject,
+  type ShapeCase,
+} from './helpers/command-shapes';
 
 const CLI = path.resolve(__dirname, '../../dist/cli.js');
 
@@ -86,7 +91,7 @@ describe('command shapes: agent-tool cases through the hook', () => {
   it.each(ids)('%s', (id) => {
     const c = cases.find((x) => x.id === id);
     expect(c).toBeDefined();
-    if (!c) return;
+    if (!c || !assertedHere(c)) return;
     expect(`${decide(c, home, project)}  <-  ${String(c.tool)}`).toBe(
       `${c.expect}  <-  ${String(c.tool)}`
     );

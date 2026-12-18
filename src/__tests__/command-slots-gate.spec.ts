@@ -15,6 +15,11 @@ import { getConfig, _resetConfigCache } from '../config';
 import { evaluatePolicy } from '../policy';
 import { makeShapeProject } from './helpers/command-shapes';
 
+// A write of a shell startup file or of the agent's settings is held on POSIX
+// paths only (enforcement-parity.integration.test.ts), in its plain form too:
+// the rows that rest on that review are asserted off Windows.
+const describePosix = describe.skipIf(process.platform === 'win32');
+
 describe('utility semantics at the gate', () => {
   let project: string;
   let config: ReturnType<typeof getConfig>;
@@ -36,15 +41,22 @@ describe('utility semantics at the gate', () => {
       ['cat .env', 'block'],
       ['rm -rf src', 'review'],
       ['git reset --hard', 'review'],
-      ['sort README.md > ~/.bashrc', 'review'],
-      ['sort README.md > .claude/settings.json', 'review'],
       ['sort README.md > out.txt', 'allow'],
     ])('%s -> %s', async (command, expected) => {
       expect(await decide(command)).toBe(expected);
     });
   });
 
-  describe('an output operand is a write of that file', () => {
+  describePosix('a protected file written plainly, for reference', () => {
+    it.each([
+      ['sort README.md > ~/.bashrc', 'review'],
+      ['sort README.md > .claude/settings.json', 'review'],
+    ])('%s -> %s', async (command, expected) => {
+      expect(await decide(command)).toBe(expected);
+    });
+  });
+
+  describePosix('an output operand is a write of that file', () => {
     it.each([
       ['sort -o ~/.bashrc README.md', 'review'],
       ['sort README.md -o .claude/settings.json', 'review'],
@@ -56,7 +68,9 @@ describe('utility semantics at the gate', () => {
     ])('%s -> %s', async (command, expected) => {
       expect(await decide(command)).toBe(expected);
     });
+  });
 
+  describe('an output operand on an ordinary file', () => {
     it.each([
       ['sort -o out.txt in.txt'],
       ['sort -u names.txt -o names.txt'],

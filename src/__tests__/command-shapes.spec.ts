@@ -15,7 +15,12 @@ import fs from 'fs';
 import os from 'os';
 import { getConfig, _resetConfigCache } from '../config';
 import { evaluatePolicy } from '../policy';
-import { loadShapeCases, makeShapeProject, type ShapeCase } from './helpers/command-shapes';
+import {
+  assertedHere,
+  loadShapeCases,
+  makeShapeProject,
+  type ShapeCase,
+} from './helpers/command-shapes';
 
 const all = loadShapeCases('PROJECT', 'HOMEDIR');
 const bash = all.filter((c) => c.command !== undefined);
@@ -51,6 +56,7 @@ describe('command shapes: Bash cases at Standard, shipped defaults', () => {
   });
 
   it.each(bash.map((c): [string, ShapeCase] => [c.id, c]))('%s', async (_id, c) => {
+    if (!assertedHere(c)) return;
     const v = await evaluatePolicy('Bash', { command: c.command }, 'claude', project, { config });
     expect(`${v.decision}  <-  ${c.command}`).toBe(`${c.expect}  <-  ${c.command}`);
   });

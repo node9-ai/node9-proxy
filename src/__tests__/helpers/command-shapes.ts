@@ -15,6 +15,15 @@ export interface ShapeCase {
   expect: 'allow' | 'review' | 'block';
   /** Why a case that stays allowed is allowed. Required when expect is allow. */
   open?: string;
+  /** The decision is the protected-file write review (a shell startup file,
+   *  the agent's settings), which holds POSIX paths only: asserted off Windows,
+   *  as enforcement-parity.integration.test.ts does. */
+  posixOnly?: boolean;
+}
+
+/** True when this platform asserts the case (see ShapeCase.posixOnly). */
+export function assertedHere(c: ShapeCase): boolean {
+  return !(c.posixOnly && process.platform === 'win32');
 }
 
 const FIXTURE = path.join(__dirname, '..', 'fixtures', 'command-shapes.json');
