@@ -73,6 +73,7 @@ export {
   normalizeCommandForPolicy,
   fileAccessView,
   detectDangerousShellExec,
+  downloadRunByShell,
   detectDangerousEval,
   analyzeShellCommand,
   analyzeFsOperation,

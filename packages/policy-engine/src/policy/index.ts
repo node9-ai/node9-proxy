@@ -18,6 +18,7 @@ import { ssrfDestinationFloor, extractToolDestinations } from '../egress/destina
 import { scanArgumentSecrets } from '../dlp/arguments';
 import {
   detectDangerousShellExec,
+  downloadRunByShell,
   analyzeShellCommand,
   analyzeFsOperation,
   readingsPastLimit,
@@ -1282,12 +1283,18 @@ async function evaluatePolicyCore(
 
     // A script downloaded to a file and run by the same command: the remote
     // script check, as `curl URL | sh` gets it.
-    if (fileRun === 'download') {
+    // The same for a download a shell runs straight from a pipe or a process
+    // substitution, in the spellings the rule's text cannot hold
+    // (`| /bin/bash`, `| env bash`, `bash <(curl URL)`).
+    const pipedRun = fileRun !== 'download' && downloadRunByShell(shellCommand);
+    if (fileRun === 'download' || pipedRun) {
       consider('commands.curl-pipe-shell', {
         decision: 'block',
         blockedByLabel: 'Node9: Remote Script Run',
         ruleName: 'review-curl-pipe-shell',
-        reason: 'A script downloaded from the internet is saved to a file and run',
+        reason: pipedRun
+          ? 'A script downloaded from the internet is run by a shell'
+          : 'A script downloaded from the internet is saved to a file and run',
         ruleDescription:
           'The AI is downloading a script from the internet and running it immediately without inspection. This is a common way malware gets installed.',
         tier: 3,

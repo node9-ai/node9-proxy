@@ -1383,6 +1383,135 @@ export function shellConsumesPipe(args: Array<string | null>): boolean {
   return true;
 }
 
+/* eslint-disable @typescript-eslint/no-explicit-any -- mvdan-sh nodes are untyped */
+/** The last stage of a pipeline side, when it is one simple command. */
+function lastStage(stmt: any): any | null {
+  const cmd = stmt?.Cmd;
+  if (cmd?.kind === 'CallExpr') return cmd;
+  if (cmd?.kind === 'BinaryCmd' && !listOps().has(cmd.Op)) return lastStage(cmd.Y);
+  return null;
+}
+
+/** True when the statement is a download command (after wrappers). */
+function isDownloadStmt(stmt: any): boolean {
+  const call = lastStage(stmt);
+  if (!call) return false;
+  const words = (call.Args ?? []).map((a: any) => resolveWordLiteral(a));
+  return DOWNLOAD_CMDS.has(baseWord(words[unwrapCommandHead(words)]));
+}
+
+/** True when a download command runs anywhere inside the node. */
+function holdsDownload(node: any): boolean {
+  let found = false;
+  walk(node, (inner: unknown) => {
+    if (!inner || found) return false;
+    const m = inner as any;
+    if (m.kind === 'CallExpr') {
+      const words = (m.Args ?? []).map((a: any) => resolveWordLiteral(a));
+      if (DOWNLOAD_CMDS.has(baseWord(words[unwrapCommandHead(words)]))) found = true;
+    }
+    return !found;
+  });
+  return found;
+}
+
+/** A word that is one process substitution feeding its output (`<(...)`). */
+function inputProcSubst(word: any): any | null {
+  const parts: any[] = word?.Parts ?? [];
+  if (parts.length !== 1 || parts[0].kind !== 'ProcSubst') return null;
+  return parts[0].Op === procSubstInOp() ? parts[0] : null;
+}
+let _procSubstInOp: number | null = null;
+function procSubstInOp(): number {
+  _procSubstInOp ??= (parseShared('cat <(true)') as any).Stmts[0].Cmd.Args[1].Parts[0].Op as number;
+  return _procSubstInOp;
+}
+
+/** True when the statement is a shell that takes its program from stdin:
+ *  `bash`, `/bin/sh -s`, `env bash`, and a `{ bash; }` or `(bash)` around one.
+ *  A script operand or `-c` selects its own program, so stdin is data; a
+ *  stdin redirection on the shell replaces the pipe. */
+function shellReadsStdinProgram(stmt: any, depth = 0): boolean {
+  const cmd = stmt?.Cmd;
+  if (!cmd || depth > 4) return false;
+  if ((stmt.Redirs ?? []).some((r: any) => r && redirStdinOps().has(r.Op))) return false;
+  if (cmd.kind === 'Block' || cmd.kind === 'Subshell') {
+    const stmts: any[] = cmd.Stmts ?? [];
+    return stmts.length === 1 && shellReadsStdinProgram(stmts[0], depth + 1);
+  }
+  if (cmd.kind === 'TimeClause') return shellReadsStdinProgram(cmd.Stmt, depth + 1);
+  if (cmd.kind !== 'CallExpr') return false;
+  const words = (cmd.Args ?? []).map((a: any) => resolveWordLiteral(a));
+  const head = unwrapCommandHead(words);
+  return SHELL_INTERPRETERS.has(baseWord(words[head])) && shellConsumesPipe(words.slice(head + 1));
+}
+
+/**
+ * True when the command hands a download to a shell as the program to run,
+ * read from the parsed command so the shell's spelling does not matter:
+ *
+ *   curl URL | /bin/bash        curl URL | env bash       curl URL | { bash; }
+ *   bash <(curl URL)            source <(curl URL)        bash < <(curl URL)
+ *
+ * The pipe-into-shell rule's text wants the shell word right after the pipe;
+ * this is the same action in the spellings that text cannot hold, judged under
+ * the same check (commands.curl-pipe-shell). Not counted: a shell that names
+ * its own program (`curl URL | bash parse.sh`, `-c CODE`), a pipe into any
+ * other program, and a download handed to a program as data
+ * (`diff <(curl URL) f`, `bash check.sh <(curl URL)`).
+ */
+export function downloadRunByShell(command: string): boolean {
+  const f = parseShared(command);
+  if (f === PARSE_FAIL) return false;
+  let hit = false;
+  try {
+    walk(f, (node: unknown) => {
+      if (!node || hit) return false;
+      const n = node as any;
+      if (n.kind === 'BinaryCmd' && n.Y && !listOps().has(n.Op)) {
+        if (isDownloadStmt(n.X) && shellReadsStdinProgram(n.Y)) hit = true;
+        return !hit;
+      }
+      if (n.kind !== 'Stmt' || n.Cmd?.kind !== 'CallExpr') return true;
+      const args: any[] = n.Cmd.Args ?? [];
+      const words = args.map((a) => resolveWordLiteral(a));
+      const head = unwrapCommandHead(words);
+      const name = baseWord(words[head]);
+      const isShell = SHELL_INTERPRETERS.has(name);
+      if (!isShell && name !== 'source' && name !== '.') return true;
+      // The program operand: the first word after the shell's own options.
+      let k = head + 1;
+      if (isShell) {
+        for (; k < args.length; k++) {
+          const w = words[k];
+          if (w === null || !w.startsWith('-') || w === '-') break;
+          if (/^-[^-]*c/.test(w) || w === '--command') return true; // inline code
+          if (w === '-o' || w === '-O') k++;
+          if (w === '--') {
+            k++;
+            break;
+          }
+        }
+      }
+      const program = inputProcSubst(args[k]);
+      if (program && holdsDownload(program)) hit = true;
+      // `bash < <(curl URL)`: the substitution is the shell's stdin.
+      if (!hit && isShell && shellConsumesPipe(words.slice(head + 1))) {
+        for (const r of n.Redirs ?? []) {
+          if (!r || !redirStdinOps().has(r.Op)) continue;
+          const subst = inputProcSubst(r.Word);
+          if (subst && holdsDownload(subst)) hit = true;
+        }
+      }
+      return !hit;
+    });
+  } catch {
+    return false;
+  }
+  return hit;
+}
+/* eslint-enable @typescript-eslint/no-explicit-any */
+
 /** @deprecated Use detectDangerousShellExec — kept for backwards compatibility */
 export const detectDangerousEval = detectDangerousShellExec;
 

@@ -33,6 +33,7 @@ import {
   analyzeFsOperation,
   analyzeShellCommand,
   detectDangerousShellExec,
+  downloadRunByShell,
   resolveShellInput,
   shellRuleArgs,
   AST_FS_REGEX_RULES,
@@ -893,7 +894,10 @@ export const LONG_OUTPUT_THRESHOLD_BYTES = 100 * 1024;
 // `find -exec`, by its system path), so `review-rm` and the other anchored
 // rules report those spellings. The jail reads `dd if=FILE`, the file
 // operands of `perl -n` / `-p` (and ruby's), and the applet behind `busybox` /
-// `toybox`. Histories scanned under v49 re-read.
+// `toybox`. A download a shell runs from a pipe or a process substitution is
+// eval-of-remote at block in the spellings the pipe rule's text does not hold
+// (`| /bin/bash`, `| env bash`, `bash <(curl URL)`). Histories scanned under
+// v49 re-read.
 export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v50';
 // 2026-12-04, hash bumped with NO version bump (node9Firewall#536, stage 2):
 // shell/git.ts marks a forced branch delete as waiting on the repository
@@ -980,7 +984,7 @@ export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v50';
  * files changed, this hash must change too, and you must consciously
  * decide whether to bump CANONICAL_EXTRACTOR_VERSION."
  */
-export const CANONICAL_EXTRACTOR_HASH = '2c1fd2067494c255';
+export const CANONICAL_EXTRACTOR_HASH = '05e412c24b0276f2';
 
 // Dedupe key length cap — match what scan.ts:502 uses today.
 const DEDUPE_PREVIEW_LEN = 120;
@@ -1291,8 +1295,14 @@ export function extractCanonicalFindings(
   // ── Eval-of-remote (curl | bash, bash -c "$(curl …)" etc.) ───────────────
   // A script downloaded to a file and run by the same command is the live
   // gate's remote-script block (shell/write-then-run.ts), as `curl | sh` is.
+  // So is a download a shell runs from a pipe or a process substitution in a
+  // spelling the rule's text does not hold (`| /bin/bash`, `bash <(curl URL)`);
+  // where the rule's text matched, its own finding above already reports it.
+  const pipeRuleFired = out.some((f) => f.ruleName === 'review-curl-pipe-shell');
   const evalVerdict =
-    writtenThenRun(command) === 'download' ? 'block' : detectDangerousShellExec(command);
+    writtenThenRun(command) === 'download' || (!pipeRuleFired && downloadRunByShell(command))
+      ? 'block'
+      : detectDangerousShellExec(command);
   if (evalVerdict) {
     out.push(
       makeFinding({
