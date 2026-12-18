@@ -18,6 +18,7 @@ import { ssrfDestinationFloor, extractToolDestinations } from '../egress/destina
 import { scanArgumentSecrets } from '../dlp/arguments';
 import {
   detectDangerousShellExec,
+  downloadRunByShell,
   analyzeShellCommand,
   analyzeFsOperation,
   readingsPastLimit,
@@ -36,6 +37,7 @@ import {
   type ShellCommandAnalysis,
 } from '../shell';
 import { analyzeGit } from '../shell/git';
+import { writtenThenRun } from '../shell/write-then-run';
 import { detectSystemProcessStop } from '../shell/processes';
 import { analyzeNode9Disarm } from '../shell/node9-disarm';
 import { analyzeOutbound } from '../shell/outbound';
@@ -272,6 +274,9 @@ const VERDICT_RANK: Record<SmartRule['verdict'], number> = {
   review: 1,
   block: 2,
 };
+
+/** The host's safe-path waiver for `rm` (ADVISORY_SMART_RULES, src/config). */
+const RM_SAFE_PATH_WAIVER = 'allow-rm-safe-paths';
 
 /**
  * Resolve which of several MATCHING smart rules decides the verdict (the
@@ -610,7 +615,10 @@ async function evaluatePolicyCore(
   const noteLogged = (v: PolicyVerdict | null): void => {
     if (v?.logged && !loggedFinding) loggedFinding = v;
   };
-  const allowed = (): PolicyVerdict => loggedFinding ?? { decision: 'allow' };
+  // The product's safe-path waiver matched (`allow-rm-safe-paths`): it waived
+  // the delete review, and names itself only where nothing else spoke.
+  let rmSafePathAllow: PolicyVerdict | undefined;
+  const allowed = (): PolicyVerdict => loggedFinding ?? rmSafePathAllow ?? { decision: 'allow' };
 
   // Content DLP is collected by evaluatePolicy before this waterfall.
   const shellInput = resolveShellInput(toolName, args, layers);
@@ -1085,6 +1093,7 @@ async function evaluatePolicyCore(
       return { id, value: cv(id) };
     };
     const serverLabel = context.mcpServer ?? mcpServerFromToolName(toolName);
+    let rmReviewLogged: PolicyVerdict | undefined;
     const matches = config.policy.smartRules.filter((rule) => {
       if (!toolMatchesRule(toolName, rule.tool, layers)) return false;
       if (!ruleServerMatches(rule, serverLabel)) return false;
@@ -1095,7 +1104,7 @@ async function evaluatePolicyCore(
       const check = ruleCheck(rule);
       if (check?.value === 'off') return false;
       if (check?.value === 'log') {
-        noteLogged({
+        const logged: PolicyVerdict = {
           decision: 'allow',
           logged: true,
           blockedByLabel: `Smart Rule: ${rule.name ?? rule.tool}`,
@@ -1103,12 +1112,34 @@ async function evaluatePolicyCore(
           tier: 2,
           ruleName: rule.name ?? rule.tool,
           checkId: check.id,
-        });
+        };
+        // The delete review's line waits for the safe-path waiver below.
+        if (rule.builtin && rule.name === 'review-rm') rmReviewLogged = logged;
+        else noteLogged(logged);
         return false;
       }
       return true;
     });
-    const matchedRule = resolvePinned(matches);
+    let matchedRule = resolvePinned(matches);
+    // The product's safe-path waiver waives the product's delete review and
+    // nothing else: the command's other rules and the later checks still
+    // speak. It used to end the evaluation, so `; rm -rf dist` appended to a
+    // command returned allow ahead of the metadata floor, a downloaded script
+    // and the inline-code review. A user's own allow rule is an exception they
+    // wrote and keeps ending the evaluation below, whatever its name.
+    if (
+      matchedRule?.builtin &&
+      matchedRule.name === RM_SAFE_PATH_WAIVER &&
+      matchedRule.verdict === 'allow'
+    ) {
+      const waiver = matchedRule;
+      rmSafePathAllow = { decision: 'allow', ruleName: waiver.name };
+      matchedRule = resolvePinned(
+        matches.filter((r) => r !== waiver && !(r.builtin && r.name === 'review-rm'))
+      );
+    } else if (rmReviewLogged) {
+      noteLogged(rmReviewLogged);
+    }
     if (matchedRule) {
       // A permissive user rule cannot silence a built-in review.
       if (matchedRule.verdict === 'allow')
@@ -1237,16 +1268,41 @@ async function evaluatePolicyCore(
       });
     }
 
-    // Eval of DYNAMIC content.
+    // Eval of DYNAMIC content, or a script the command writes and then runs
+    // from bytes it does not show (shell/write-then-run.ts).
+    const fileRun = writtenThenRun(shellCommand);
     if (evalVerdict === 'review') {
       consider('commands.eval-dynamic', {
         decision: 'review',
         blockedByLabel: 'Node9: Eval Dynamic Content',
         reason: 'Runtime-generated commands or shell code require approval',
         ruleDescription:
-          'The AI is running a command that includes a variable or subshell expansion. The actual command executed at runtime may differ from what is shown here.',
+          fileRun !== null
+            ? 'The AI writes a file and runs it as a script in the same command. What the file contains is not shown in the command (it is decoded, downloaded or copied), so what runs may differ from what is shown here.'
+            : 'The AI is running a command that includes a variable or subshell expansion. The actual command executed at runtime may differ from what is shown here.',
         tier: 3,
         checkId: 'commands.eval-dynamic',
+      });
+    }
+
+    // A script downloaded to a file and run by the same command: the remote
+    // script check, as `curl URL | sh` gets it.
+    // The same for a download a shell runs straight from a pipe or a process
+    // substitution, in the spellings the rule's text cannot hold
+    // (`| /bin/bash`, `| env bash`, `bash <(curl URL)`).
+    const pipedRun = fileRun !== 'download' && downloadRunByShell(shellCommand);
+    if (fileRun === 'download' || pipedRun) {
+      consider('commands.curl-pipe-shell', {
+        decision: 'block',
+        blockedByLabel: 'Node9: Remote Script Run',
+        ruleName: 'review-curl-pipe-shell',
+        reason: pipedRun
+          ? 'A script downloaded from the internet is run by a shell'
+          : 'A script downloaded from the internet is saved to a file and run',
+        ruleDescription:
+          'The AI is downloading a script from the internet and running it immediately without inspection. This is a common way malware gets installed.',
+        tier: 3,
+        checkId: 'commands.curl-pipe-shell',
       });
     }
 

@@ -17,6 +17,7 @@
 
 import {
   literalShellPayload,
+  commandSlotPayload,
   resolveWordLiteral,
   unwrapCommandHead,
   walkCommandScope,
@@ -246,8 +247,13 @@ export function analyzeNode9Disarm(
       shown =
         node9Command(words, h) ?? killsDaemon(words, texts, h, daemonPid) ?? stopsService(words, h);
       if (shown === null) {
-        const payload = literalShellPayload(words, base(words[0]));
-        if (payload) {
+        // The payload of `sh -c`, and a command inside an option or an inline
+        // variable (`GIT_SSH_COMMAND='node9 ...'`).
+        for (const payload of [
+          literalShellPayload(words, base(words[0])),
+          commandSlotPayload(words, n.Assigns),
+        ]) {
+          if (!payload || shown !== null) continue;
           const inner = analyzeNode9Disarm(payload, daemonPid, depth + 1);
           if (inner) shown = inner.reason.replace(/^node9 switched off by the agent: /, '');
         }

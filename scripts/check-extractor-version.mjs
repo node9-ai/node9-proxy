@@ -44,6 +44,10 @@ const SOURCES = [
   // The jail's inline-code and dotenv readings (node9Firewall#440, #443).
   'packages/policy-engine/src/shell/inline-code.ts',
   'packages/policy-engine/src/shell/dotenv-cli.ts',
+  // `docker compose config` (node9Firewall#583).
+  'packages/policy-engine/src/shell/compose-config.ts',
+  // A file written and run in one command, read as the pipe it amounts to.
+  'packages/policy-engine/src/shell/write-then-run.ts',
   'packages/policy-engine/src/shell/tool-input.ts',
   // canonical.ts:297 runs scanArgs (dlp/index.ts) over tool args and ships the
   // result as a 'dlp' extractor finding, so DLP_PATTERNS changes alter output
@@ -75,6 +79,7 @@ const SOURCES = [
   'packages/policy-engine/src/files/git-hooks.ts',
   'packages/policy-engine/src/files/agent-files.ts',
   'packages/policy-engine/src/files/written-texts.ts',
+  'packages/policy-engine/src/files/patch.ts',
   'packages/policy-engine/src/dlp/instruction-write.ts',
   'packages/policy-engine/src/dlp/injection.ts',
   'packages/policy-engine/src/dlp/normalize.ts',

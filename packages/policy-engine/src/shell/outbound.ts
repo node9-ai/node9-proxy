@@ -36,6 +36,7 @@ import {
   devNetRedirectHost,
   isListOp,
   literalShellPayload,
+  commandSlotPayload,
   parseDestHost,
   parseShared,
   redirectWords,
@@ -556,6 +557,9 @@ class OutboundWalk {
     if (depth < MAX_PAYLOAD_DEPTH) {
       const payload = literalShellPayload(words, baseWord(words[0]));
       if (payload !== null) this.runPayload(payload, depth);
+      // So is a command inside an option or an inline variable.
+      const slot = commandSlotPayload(words, call.Assigns);
+      if (slot !== null) this.runPayload(slot, depth);
     }
   }
 

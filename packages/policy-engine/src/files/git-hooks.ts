@@ -68,11 +68,11 @@ export function evaluateGitHooksFileAccess(
 ): GitHooksFileVerdict | null {
   const value = checkValue(settings, CHECK_ID);
   if (value === 'off') return null;
-  const texts = shell ? null : writtenTexts(args);
   for (const access of accesses) {
     if (access.operation === 'read' || access.operation === 'create') continue;
     if (access.append) continue;
     if (!hookAccess(access, context)) continue;
+    const texts = shell ? null : writtenTexts(args, access.path);
     let disarms: boolean;
     let how: string;
     if (access.operation === 'remove') {
@@ -89,6 +89,9 @@ export function evaluateGitHooksFileAccess(
         disarms = true;
         how = 'overwritten';
       }
+    } else if (texts.unseen) {
+      disarms = true;
+      how = 'overwritten';
     } else if (texts.whole.length > 0) {
       disarms = texts.whole.some(hookTextRunsNothing);
       how = 'emptied';

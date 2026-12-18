@@ -9,7 +9,12 @@
 
 import fs from 'fs';
 import path from 'path';
-import { matchSensitivePath, sensitivePathMatch, type DlpMatch } from '@node9/policy-engine';
+import {
+  matchSensitivePath,
+  sensitivePathMatch,
+  jailedGlobTarget,
+  type DlpMatch,
+} from '@node9/policy-engine';
 
 // Re-exports so existing import paths (`from '../dlp'`) keep working.
 export type { DlpMatch, PiiPattern } from '@node9/policy-engine';
@@ -29,6 +34,35 @@ export {
 } from '@node9/policy-engine';
 export type { CanaryValue, CanaryHit, CanaryView } from '@node9/policy-engine';
 export type { InjectionMatch, InjectionContext, InjectionConfidence } from '@node9/policy-engine';
+
+/** Search tools whose glob argument selects the files they read. */
+const SEARCH_TOOLS = new Set(['grep', 'grep_search']);
+const SEARCH_GLOB_KEYS = ['glob', 'include'];
+
+/**
+ * The paths of a tool call the sensitive-path scan reads: the file or
+ * directory the call names (`file_path`, `path`, `filename`), and for a search
+ * tool with a glob, the file that glob names under it. `Grep { path: DIR,
+ * glob: ".env" }` reads `DIR/.env` as surely as `Grep { path: "DIR/.env" }`;
+ * a glob that also selects ordinary names (`*.ts`) adds nothing
+ * (jailedGlobTarget). One reader for the hook and for `node9 explain`.
+ */
+export function toolScanPaths(toolName: string, args: unknown): string[] {
+  const argsObj =
+    args && typeof args === 'object' && !Array.isArray(args)
+      ? (args as Record<string, unknown>)
+      : {};
+  const named = String(argsObj.file_path ?? argsObj.path ?? argsObj.filename ?? '');
+  const paths = named ? [named] : [];
+  if (!SEARCH_TOOLS.has(toolName.toLowerCase())) return paths;
+  for (const key of SEARCH_GLOB_KEYS) {
+    const glob = argsObj[key];
+    if (typeof glob !== 'string') continue;
+    const target = jailedGlobTarget(glob);
+    if (target) paths.push(named ? path.join(named, target) : target);
+  }
+  return paths;
+}
 
 /**
  * Checks whether a file path argument targets a sensitive credential file.

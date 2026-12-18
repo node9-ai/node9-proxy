@@ -33,12 +33,14 @@ import {
   analyzeFsOperation,
   analyzeShellCommand,
   detectDangerousShellExec,
+  downloadRunByShell,
   resolveShellInput,
   shellRuleArgs,
   AST_FS_REGEX_RULES,
   toolMatchesRule,
   normalizeCommandForPolicy,
 } from '../shell';
+import { writtenThenRun } from '../shell/write-then-run';
 import { analyzeGit } from '../shell/git';
 import { analyzeOutbound } from '../shell/outbound';
 import { collectFileAccesses, incompleteFileVerdict } from '../files/protected-access';
@@ -877,7 +879,30 @@ export const LONG_OUTPUT_THRESHOLD_BYTES = 100 * 1024;
 // v46 re-read. A forced `git worktree remove` is the same finding in a scan;
 // only the live hook asks the disk whether the worktree is clean
 // (GitFinding.ifWorktreeHasWork).
-export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v47';
+// canonical-v48 (2026-12-16, node9Firewall#583): the jail reads the files git
+// prints (`git show HEAD:.env`, `git log -p -- .env`, `git diff --no-index`,
+// `blame`, `grep -- .env`) and the env files `docker compose config` prints
+// values from, under the same rule names. Histories scanned under v47 re-read.
+// canonical-v49 (2026-12-16): a file one command writes from bytes it does not
+// show and then runs is read as the pipe into the interpreter (eval-of-remote,
+// review); shortened git long options count as the full option; a patch is
+// read per file for the hook and agent-file checks. Histories scanned under
+// v48 re-read.
+// canonical-v50 (2026-12-18): a rule anchored on a command boundary meets the
+// command wherever the shell starts one (after a newline, a pipe, `then`, a
+// leading redirection or assignment, behind a wrapper, in `$(...)`, in
+// `find -exec`, by its system path), so `review-rm` and the other anchored
+// rules report those spellings. The jail reads `dd if=FILE`, the file
+// operands of `perl -n` / `-p` (and ruby's), and the applet behind `busybox` /
+// `toybox`. A download a shell runs from a pipe or a process substitution is
+// eval-of-remote at block in the spellings the pipe rule's text does not hold
+// (`| /bin/bash`, `| env bash`, `bash <(curl URL)`). A command a utility runs
+// from an option or an inline variable (`git -c core.pager=CMD`,
+// `GIT_SSH_COMMAND=CMD`, `sed '1e CMD'`, `awk system("CMD")`, tar and sort
+// program options) is read like an `sh -c` payload, `find -delete` reads as a
+// delete, and an output operand (`sort -o F`, `uniq IN OUT`,
+// `git diff --output=F`) is a write. Histories scanned under v49 re-read.
+export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v50';
 // 2026-12-04, hash bumped with NO version bump (node9Firewall#536, stage 2):
 // shell/git.ts marks a forced branch delete as waiting on the repository
 // (GitFinding.ifBranchHolds) and follows `cd` and exported GIT_* variables to
@@ -963,7 +988,7 @@ export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v47';
  * files changed, this hash must change too, and you must consciously
  * decide whether to bump CANONICAL_EXTRACTOR_VERSION."
  */
-export const CANONICAL_EXTRACTOR_HASH = '9f5e7ea665ccecee';
+export const CANONICAL_EXTRACTOR_HASH = 'd05eb4ddf7ce5ccb';
 
 // Dedupe key length cap — match what scan.ts:502 uses today.
 const DEDUPE_PREVIEW_LEN = 120;
@@ -1272,7 +1297,16 @@ export function extractCanonicalFindings(
   }
 
   // ── Eval-of-remote (curl | bash, bash -c "$(curl …)" etc.) ───────────────
-  const evalVerdict = detectDangerousShellExec(command);
+  // A script downloaded to a file and run by the same command is the live
+  // gate's remote-script block (shell/write-then-run.ts), as `curl | sh` is.
+  // So is a download a shell runs from a pipe or a process substitution in a
+  // spelling the rule's text does not hold (`| /bin/bash`, `bash <(curl URL)`);
+  // where the rule's text matched, its own finding above already reports it.
+  const pipeRuleFired = out.some((f) => f.ruleName === 'review-curl-pipe-shell');
+  const evalVerdict =
+    writtenThenRun(command) === 'download' || (!pipeRuleFired && downloadRunByShell(command))
+      ? 'block'
+      : detectDangerousShellExec(command);
   if (evalVerdict) {
     out.push(
       makeFinding({

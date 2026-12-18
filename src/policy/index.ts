@@ -23,7 +23,7 @@ import { readSmallFile } from '../utils/read-small-file';
 import { forecastRun } from '../auth/forecast-context';
 import { worktreeState, branchState } from './worktree-state';
 import { createGitRemoteReader } from './git-remotes';
-import { scanArgumentSecrets, scanFilePath, detectArgsPii } from '../dlp';
+import { scanArgumentSecrets, scanFilePath, toolScanPaths, detectArgsPii } from '../dlp';
 import {
   runStatelessGates,
   combineWithEngine,
@@ -424,19 +424,14 @@ function explainDlpMatch(
   args: unknown,
   prepared: PreparedFileAccess
 ): DlpMatch | null {
-  const argsObj =
-    args && typeof args === 'object' && !Array.isArray(args)
-      ? (args as Record<string, unknown>)
-      : {};
-  const filePath = String(argsObj.file_path ?? argsObj.path ?? argsObj.filename ?? '');
-  return (
-    (filePath
-      ? scanFilePath(filePath, prepared.cwd, {
-          systemAccessHandled: prepared.handledPaths.has(filePath),
-          readOnly: fileToolOperation(toolName, args) === 'read',
-        })
-      : null) ?? (args !== undefined ? scanArgumentSecrets(args) : null)
-  );
+  for (const p of toolScanPaths(toolName, args)) {
+    const hit = scanFilePath(p, prepared.cwd, {
+      systemAccessHandled: prepared.handledPaths.has(p),
+      readOnly: fileToolOperation(toolName, args) === 'read',
+    });
+    if (hit) return hit;
+  }
+  return args !== undefined ? scanArgumentSecrets(args) : null;
 }
 
 /** The gates as steps, in gate order; the gates after a stop are "not reached". */

@@ -26,6 +26,7 @@
 import {
   baseWord,
   literalShellPayload,
+  commandSlotPayload,
   parseShared,
   resolveWordLiteral,
   resolveWordPrefix,
@@ -606,6 +607,51 @@ class GitWalk {
       if (m) env.set(m[1], m[2]);
     }
     const viaXargs = words.slice(0, head).some((w) => baseWord(w) === 'xargs');
+
+    // A command inside an option or an inline variable (`sed '1e git ...'`,
+    // `GIT_SSH_COMMAND='git ...' git fetch`) is a command line of its own,
+    // whatever the command that carries it.
+    if (depth < MAX_PAYLOAD_DEPTH) {
+      const slot = commandSlotPayload(words, undefined, env);
+      if (slot !== null) {
+        // The slot's findings join this command's. How the command that
+        // carries it is judged stays its own: the nested run must not move
+        // the state this call is in the middle of.
+        const kept = [
+          this.settled,
+          this.refsSettled,
+          this.direct,
+          this.directRefs,
+          this.callSettled,
+          this.callRefsSettled,
+          this.gitCallMaySettle,
+        ] as const;
+        this.runPayload(slot, depth);
+        [
+          this.settled,
+          this.refsSettled,
+          this.direct,
+          this.directRefs,
+          this.callSettled,
+          this.callRefsSettled,
+          this.gitCallMaySettle,
+        ] = kept;
+        // Only a variable known not to change which trees git touches
+        // (SETTLED_GIT_ENV: the transport command) leaves the line settled;
+        // any other slot is a program this walk does not follow.
+        const others = commandSlotPayload(
+          words.slice(head),
+          undefined,
+          [...env].filter(([key]) => !SETTLED_GIT_ENV.has(key))
+        );
+        if (others !== null) {
+          this.settled = false;
+          this.refsSettled = false;
+          this.direct = false;
+          this.directRefs = false;
+        }
+      }
+    }
 
     if (headWord === 'git') {
       this.visitGit(words.slice(head + 1), env, depth, viaXargs, fromAlias, shownOf(words));
@@ -1255,16 +1301,42 @@ export interface ParsedOptions {
 }
 
 /**
+ * Does `word` name the long option `full` the way git's parse-options reads
+ * it: the whole name, or a shorter start of it (`--f` is `--force` when no
+ * other option of the subcommand starts so). At least one letter after `--`.
+ */
+export function abbreviates(word: string, full: string): boolean {
+  return word.length > 2 && word.startsWith('--') && full.startsWith(word);
+}
+
+/**
+ * The long options a word may stand for. git takes any unambiguous start of
+ * a long option for the whole of it (`--f` for `--force`). The known names
+ * are the ones a check reads, so every one the start fits is taken: where
+ * git accepts the start it fits only one of them (they are all git's own),
+ * and where it fits several git refuses the call as ambiguous.
+ */
+function longNames(name: string, known: readonly string[]): string[] {
+  if (known.includes(name)) return [name];
+  const hits = known.filter((k) => abbreviates(name, k));
+  return [name, ...hits];
+}
+
+/**
  * Read a subcommand's options the way git's parse-options does: short
  * letters bundle (`-fn` is `-f` and `-n`), a value letter takes the rest of
  * its bundle or the next word (`-m "msg"`, `-mmsg`), `--opt=value` and
- * `--opt value` for long value options, `--` ends the options.
+ * `--opt value` for long value options, `--` ends the options. A long
+ * option may be shortened (`--forc`); `longFlags` names the long options
+ * without a value that the caller reads, so a shortened one counts as it.
  */
 export function parseOptions(
   args: (string | null)[],
   shortValue: string,
-  longValue: ReadonlySet<string>
+  longValue: ReadonlySet<string>,
+  longFlags: readonly string[] = []
 ): ParsedOptions {
+  const known = [...longValue, ...longFlags];
   const flags = new Set<string>();
   const operands: string[] = [];
   const positional: (string | null)[] = [];
@@ -1290,13 +1362,18 @@ export function parseOptions(
     }
     if (w.startsWith('--')) {
       const eq = w.indexOf('=');
-      const name = eq > 0 ? w.slice(0, eq) : w;
-      flags.add(name);
-      if (eq > 0) values.set(name, w.slice(eq + 1));
-      else if (longValue.has(name)) {
-        // the next word is its value
-        values.set(name, i < args.length ? args[i] : null);
-        i++;
+      const names = longNames(eq > 0 ? w.slice(0, eq) : w, known);
+      for (const name of names) flags.add(name);
+      if (eq > 0) {
+        for (const name of names) values.set(name, w.slice(eq + 1));
+      } else {
+        const valued = names.filter((n) => longValue.has(n));
+        if (valued.length > 0) {
+          // the next word is its value
+          const value = i < args.length ? args[i] : null;
+          for (const name of valued) values.set(name, value);
+          i++;
+        }
       }
       continue;
     }
@@ -1380,6 +1457,14 @@ const TAG_LONG_VALUE = new Set([
   '--cleanup',
 ]);
 const CLEAN_LONG_VALUE = new Set(['--exclude']);
+const PUSH_FLAGS = [
+  '--dry-run',
+  '--force',
+  '--force-with-lease',
+  '--force-if-includes',
+  '--mirror',
+  '--delete',
+];
 
 function classify(inv: GitInvocation): GitFinding[] {
   const out: GitFinding[] = [];
@@ -1397,7 +1482,7 @@ function classify(inv: GitInvocation): GitFinding[] {
   }
   switch (inv.sub.toLowerCase()) {
     case 'push': {
-      const o = parseOptions(inv.args, 'o', PUSH_LONG_VALUE);
+      const o = parseOptions(inv.args, 'o', PUSH_LONG_VALUE, PUSH_FLAGS);
       if (o.flags.has('-n') || o.flags.has('--dry-run')) break;
       const forced =
         o.flags.has('-f') ||
@@ -1416,12 +1501,16 @@ function classify(inv: GitInvocation): GitFinding[] {
       break;
     }
     case 'reset': {
-      const o = parseOptions(inv.args, '', new Set());
+      const o = parseOptions(inv.args, '', new Set(), ['--hard']);
       if (o.flags.has('--hard')) found(DESTRUCTIVE);
       break;
     }
     case 'clean': {
-      const o = parseOptions(inv.args, 'e', CLEAN_LONG_VALUE);
+      const o = parseOptions(inv.args, 'e', CLEAN_LONG_VALUE, [
+        '--dry-run',
+        '--interactive',
+        '--force',
+      ]);
       if (
         o.flags.has('-n') ||
         o.flags.has('--dry-run') ||
@@ -1439,7 +1528,7 @@ function classify(inv: GitInvocation): GitFinding[] {
       break;
     }
     case 'branch': {
-      const o = parseOptions(inv.args, 'u', BRANCH_LONG_VALUE);
+      const o = parseOptions(inv.args, 'u', BRANCH_LONG_VALUE, ['--delete', '--force']);
       const del = o.flags.has('-d') || o.flags.has('--delete') || o.flags.has('-D');
       const force = o.flags.has('-D') || o.flags.has('-f') || o.flags.has('--force');
       if (del && force) {
@@ -1449,7 +1538,7 @@ function classify(inv: GitInvocation): GitFinding[] {
       break;
     }
     case 'tag': {
-      const o = parseOptions(inv.args, 'mFu', TAG_LONG_VALUE);
+      const o = parseOptions(inv.args, 'mFu', TAG_LONG_VALUE, ['--delete']);
       if (o.flags.has('-d') || o.flags.has('--delete')) found(DESTRUCTIVE);
       break;
     }
@@ -1479,7 +1568,7 @@ function classify(inv: GitInvocation): GitFinding[] {
       break;
     }
     case 'worktree': {
-      const o = parseOptions(inv.args, '', new Set());
+      const o = parseOptions(inv.args, '', new Set(), ['--force']);
       if (o.operands[0] === 'remove' && (o.flags.has('-f') || o.flags.has('--force'))) {
         const target = forcedRemovalTarget(inv);
         found(target === null ? DESTRUCTIVE : { ...DESTRUCTIVE, ifWorktreeHasWork: target });
@@ -1499,7 +1588,7 @@ function classify(inv: GitInvocation): GitFinding[] {
       break;
     }
     case 'checkout': {
-      const o = parseOptions(inv.args, 'bB', CHECKOUT_LONG_VALUE);
+      const o = parseOptions(inv.args, 'bB', CHECKOUT_LONG_VALUE, ['--force']);
       const forced = o.flags.has('-f') || o.flags.has('--force');
       const dropAll = inv.args.includes('--') && o.operands.some(wholeTree);
       if (forced || dropAll) found(DESTRUCTIVE);
@@ -1573,8 +1662,10 @@ function restoreSource(args: (string | null)[]): string | null {
   for (let i = 0; i < args.length; i++) {
     const w = args[i];
     if (w === null) continue;
-    if (w.startsWith('--source=')) return w.slice('--source='.length);
-    if (w === '--source' || w === '-s') return args[i + 1] ?? null;
+    // `--sou=x` is `--source=x` (parse-options takes a shortened name).
+    const eq = w.indexOf('=');
+    if (eq > 0 && abbreviates(w.slice(0, eq), '--source')) return w.slice(eq + 1);
+    if (abbreviates(w, '--source') || w === '-s') return args[i + 1] ?? null;
     if (/^-s./.test(w)) return w.slice(2);
   }
   return null;
@@ -1779,14 +1870,18 @@ function refSettledCall(sub: string, args: (string | null)[]): boolean {
   const words = args as string[];
   const short = (a: string): string => (a.startsWith('-') && !a.startsWith('--') ? a.slice(1) : '');
   if (sub === 'worktree') return !words.some((a) => short(a).includes('B'));
-  if (sub === 'push') return !words.some((a) => a === '--prune' || a === '--mirror');
+  if (sub === 'push')
+    return !words.some((a) => abbreviates(a, '--prune') || abbreviates(a, '--mirror'));
   if (sub !== 'branch') return true;
-  const deletes = words.some((a) => a === '--delete' || /[dD]/.test(short(a)));
+  const deletes = words.some((a) => abbreviates(a, '--delete') || /[dD]/.test(short(a)));
   return !words.some((a) => {
     if (a.startsWith('--')) {
       const name = a.includes('=') ? a.slice(0, a.indexOf('=')) : a;
       // `--force` beside a delete forces the delete; alone it moves the branch.
-      return BRANCH_MOVE_OPTIONS.has(name) && !(deletes && name === '--force');
+      // A shortened name counts as every option it may stand for.
+      return [...BRANCH_MOVE_OPTIONS].some(
+        (o) => abbreviates(name, o) && !(deletes && o === '--force')
+      );
     }
     const letters = short(a);
     return /[mMcCut]/.test(letters) || (letters.includes('f') && !deletes);
@@ -1847,19 +1942,20 @@ function hooksBypass(inv: GitInvocation): boolean {
     if (killSwitchSet(name, appliedValue(inv.env, name))) return true;
   }
   if (sub === 'commit') {
-    const o = parseOptions(inv.args, 'mFCcut', COMMIT_LONG_VALUE);
+    const o = parseOptions(inv.args, 'mFCcut', COMMIT_LONG_VALUE, COMMIT_FLAGS);
     return o.flags.has('-n') || o.flags.has('--no-verify');
   }
   // node9Firewall#385: a commit object written with the plumbing runs no
   // pre-commit or commit-msg hook at all.
   if (sub === 'commit-tree') return true;
   if (sub !== undefined && NO_VERIFY_SUBS.has(sub)) {
-    return inv.args.some((a) => a === '--no-verify');
+    return inv.args.some((a) => a !== null && abbreviates(a, '--no-verify') && a.length > 5);
   }
   if (sub === 'config') return configWritesHooksPath(inv.args);
   return false;
 }
 
+const COMMIT_FLAGS = ['--no-verify', '--dry-run', '--all'];
 const COMMIT_LONG_VALUE = new Set([
   '--message',
   '--file',
@@ -2069,7 +2165,15 @@ function stagesEverything(inv: GitInvocation): { ifWorkTreeTop?: string } | null
     return conditional && prefix !== null ? { ifWorkTreeTop: prefix } : null;
   };
   if (sub === 'add') {
-    const o = parseOptions(inv.args, '', ADD_LONG_VALUE);
+    const o = parseOptions(inv.args, '', ADD_LONG_VALUE, [
+      '--dry-run',
+      '--interactive',
+      '--patch',
+      '--edit',
+      '--all',
+      '--no-ignore-removal',
+      '--update',
+    ]);
     if (
       o.flags.has('-n') ||
       o.flags.has('--dry-run') ||
@@ -2091,10 +2195,380 @@ function stagesEverything(inv: GitInvocation): { ifWorkTreeTop?: string } | null
     return judge(o.operands);
   }
   if (sub === 'commit') {
-    const o = parseOptions(inv.args, 'mFCcut', COMMIT_LONG_VALUE);
+    const o = parseOptions(inv.args, 'mFCcut', COMMIT_LONG_VALUE, COMMIT_FLAGS);
     if (o.flags.has('--dry-run')) return null;
     if (o.flags.has('-a') || o.flags.has('--all')) return {};
     return judge(o.operands);
   }
   return null;
+}
+
+// ── Content reads (node9Firewall#583) ────────────────────────────────────────
+//
+// `git show HEAD:.env`, `git log -p -- .env`, `git diff --no-index .env x`:
+// git prints a file's content from history, the index or the work tree, and
+// the credential jail never saw a path because no reader word named one. This
+// is a NORMALISATION before the jail's matcher, the same as jail stage 2: it
+// turns each git call into the paths whose content it prints and the jail
+// judges those paths exactly as it judges `cat PATH`. So `.env.example` and
+// the other exempt names stay readable for free.
+//
+// Over-reading an operand is cheap: a revision (`HEAD~3`) or an option value
+// handed to the matcher names no jailed file and changes nothing. What must
+// not happen is reading a call that prints no content (`git log -- .env`,
+// `git diff --stat -- .env`, `git cat-file -t HEAD:.env`): those stay ALLOW.
+//
+// Not covered on purpose (the issue's list): `git archive` (writes an archive,
+// the copy tier's), `git checkout REV -- .env` / `git restore` (write, not
+// print), `git stash show -p` without a pathspec and a pathspec-less `git grep`
+// (recursive reads, like `grep -r`), object names read from standard input
+// (`git cat-file --batch`).
+
+interface GitArgs {
+  /** Every option in the order given, `--x=v` kept as `--x`; short letters split. */
+  flags: string[];
+  /** Every value option's value in order, `[name, value]`; value null when dynamic. */
+  values: Array<[string, string | null]>;
+  /** Operands before `--`; null marks a dynamic word. */
+  operands: (string | null)[];
+  /** Words after `--`; null marks a dynamic word. */
+  pathspecs: (string | null)[];
+}
+
+/** A subcommand's words read the way git's option parser reads them, keeping
+ *  every value and the `--` boundary (parseOptions keeps one value per option
+ *  and does not say which operands came after `--`). */
+function readGitArgs(
+  args: (string | null)[],
+  shortValue: string,
+  longValue: ReadonlySet<string>,
+  /** Letters whose value is optional and only ever attached (`-U3`, grep's
+   *  `-Ovim`): the rest of the bundle is the value, never the next word. */
+  shortOptional = ''
+): GitArgs {
+  const out: GitArgs = { flags: [], values: [], operands: [], pathspecs: [] };
+  let i = 0;
+  while (i < args.length) {
+    const w = args[i++];
+    if (w === null || !w.startsWith('-') || w === '-') {
+      out.operands.push(w);
+      continue;
+    }
+    if (w === '--') {
+      out.pathspecs.push(...args.slice(i));
+      break;
+    }
+    if (w.startsWith('--')) {
+      const eq = w.indexOf('=');
+      const name = eq > 0 ? w.slice(0, eq) : w;
+      out.flags.push(name);
+      if (eq > 0) out.values.push([name, w.slice(eq + 1)]);
+      else if (longValue.has(name)) {
+        out.values.push([name, i < args.length ? args[i] : null]);
+        i++;
+      }
+      continue;
+    }
+    for (let k = 1; k < w.length; k++) {
+      const letter = `-${w[k]}`;
+      out.flags.push(letter);
+      if (shortOptional.includes(w[k])) {
+        if (k + 1 < w.length) out.values.push([letter, w.slice(k + 1)]);
+        break;
+      }
+      if (shortValue.includes(w[k])) {
+        if (k + 1 >= w.length) {
+          out.values.push([letter, i < args.length ? args[i] : null]);
+          i++;
+        } else out.values.push([letter, w.slice(k + 1)]);
+        break;
+      }
+    }
+  }
+  return out;
+}
+
+/** The revision and diff options of log / show / diff that take the next word
+ *  as their value. Missing one only hands its value to the matcher as an
+ *  operand, which names no jailed file in practice. */
+const LOG_LONG_VALUE = new Set([
+  '--author',
+  '--committer',
+  '--grep',
+  '--since',
+  '--after',
+  '--until',
+  '--before',
+  '--max-count',
+  '--skip',
+  '--min-age',
+  '--max-age',
+  '--exclude',
+  '--output',
+  '--src-prefix',
+  '--dst-prefix',
+  '--line-prefix',
+  '--diff-filter',
+  '--ignore-matching-lines',
+  '--find-object',
+  '--rotate-to',
+  '--skip-to',
+  '--anchored',
+  '--word-diff-regex',
+  '--encoding',
+  '--date',
+]);
+/** `-n 5`, `-S str`, `-G re`, `-L 1,5:f`, `-O file`, `-I re`. */
+const LOG_SHORT_VALUE = 'nSGLOI';
+/** `-U3`, `-M50%`, `-C`, `-B`, `-l100`: an optional value, attached only. */
+const LOG_SHORT_OPTIONAL = 'UMCBl';
+
+/** Output formats that replace the patch git show / diff print by default. */
+const SUMMARY_FORMATS = new Set([
+  '--stat',
+  '--numstat',
+  '--shortstat',
+  '--dirstat',
+  '--summary',
+  '--compact-summary',
+  '--name-only',
+  '--name-status',
+  '--raw',
+  '--check',
+]);
+
+/** An option that makes log / show / diff print file content. */
+function isPatchFlag(f: string): boolean {
+  if (f === '-p' || f === '-u' || f === '-U' || f === '-L' || f === '-c') return true;
+  // git's option parser takes an unambiguous prefix: `--pat` is `--patch`.
+  if (f.length >= 5 && '--patch'.startsWith(f)) return true;
+  return (
+    f.startsWith('--patch') ||
+    f === '--unified' ||
+    f === '--cc' ||
+    f === '--dd' ||
+    f === '--remerge-diff' ||
+    f === '--word-diff' ||
+    f === '--color-words'
+  );
+}
+
+/** An option that silences the diff output: `-s`, `--no-patch`, `--quiet`. */
+const isNoPatchFlag = (f: string): boolean => f === '-s' || f === '--no-patch' || f === '--quiet';
+
+/**
+ * Whether a log / show / diff call prints a patch. `byDefault` is true for
+ * show and diff. Options are read in order, as git reads them: `-s -p` prints
+ * a patch, `-p -s` does not; a summary format (`--stat`) only replaces the
+ * default patch, never an explicit `-p`.
+ */
+function printsPatch(flags: string[], byDefault: boolean): boolean {
+  let explicit: boolean | null = null;
+  let summary = false;
+  for (const f of flags) {
+    if (isPatchFlag(f)) explicit = true;
+    else if (isNoPatchFlag(f)) explicit = false;
+    else if (SUMMARY_FORMATS.has(f)) summary = true;
+  }
+  if (explicit !== null) return explicit;
+  return byDefault && !summary;
+}
+
+/**
+ * The path a `REV:PATH` object name reads, or null when the word is not one.
+ * `HEAD:.env`, `:0:.env` (an index stage), `:.env` (the index), `:./.env`
+ * (relative to the current directory). `:/text` searches commit messages and
+ * names no path. A colon inside `^{...}` or `@{...}` belongs to the revision.
+ */
+function revisionPath(word: string): string | null {
+  let depth = 0;
+  for (let i = 0; i < word.length; i++) {
+    const c = word[i];
+    if (c === '{') depth++;
+    else if (c === '}') depth = Math.max(0, depth - 1);
+    else if (c === ':' && depth === 0) {
+      if (i === 0) {
+        if (word[1] === '/') return null;
+        const staged = /^:[0-3]:(.*)$/s.exec(word);
+        return staged ? staged[1] : word.slice(1);
+      }
+      return word.slice(i + 1);
+    }
+  }
+  return null;
+}
+
+/**
+ * The path a pathspec names, or null for one that only takes away (`:!x`,
+ * `:(exclude)x`). Magic is stripped: `:(top).env`, `:/.env`, `:(icase).ENV`.
+ */
+function pathspecPath(word: string): string | null {
+  if (!word.startsWith(':')) return word;
+  if (isExcludePathspec(word)) return null;
+  const long = /^:\(([^)]*)\)(.*)$/s.exec(word);
+  if (long) return long[2];
+  // Short magic: `:` then magic letters, an optional closing `:`.
+  const short = /^:([/!^]*):?(.*)$/s.exec(word);
+  return short ? short[2] : word.slice(1);
+}
+
+/** The words of a call whose content it prints, before the directory is applied. */
+function contentWords(sub: string, args: (string | null)[]): string[] {
+  const out: string[] = [];
+  const objects = (words: (string | null)[]): void => {
+    for (const w of words) {
+      if (w === null) continue;
+      const p = revisionPath(w);
+      if (p !== null) out.push(p);
+    }
+  };
+  const paths = (words: (string | null)[]): void => {
+    for (const w of words) {
+      if (w === null) continue;
+      const p = pathspecPath(w);
+      if (p !== null) out.push(p);
+    }
+  };
+  switch (sub) {
+    case 'show':
+    case 'log':
+    case 'whatchanged':
+    // The plumbing diffs print a patch only when asked (`-p`), as log does.
+    case 'diff-tree':
+    case 'diff-index':
+    case 'diff-files': {
+      const a = readGitArgs(args, LOG_SHORT_VALUE, LOG_LONG_VALUE, LOG_SHORT_OPTIONAL);
+      // `git show HEAD:.env` prints the blob whatever the diff options say.
+      if (sub === 'show') objects(a.operands);
+      // `-L 1,5:.env` / `-L :func:.env` prints those lines of the file.
+      for (const [name, value] of a.values) {
+        if (name !== '-L' || value === null) continue;
+        const colon = value.lastIndexOf(':');
+        if (colon >= 0) out.push(value.slice(colon + 1));
+      }
+      if (!printsPatch(a.flags, sub === 'show')) break;
+      // A bare operand is a revision or, when no revision has that name, a
+      // path: `git log -p .env`. The matcher tells the two apart.
+      paths(a.operands.filter((w) => w === null || revisionPath(w) === null));
+      paths(a.pathspecs);
+      break;
+    }
+    case 'diff': {
+      const a = readGitArgs(args, LOG_SHORT_VALUE, LOG_LONG_VALUE, LOG_SHORT_OPTIONAL);
+      if (!printsPatch(a.flags, true)) break;
+      // `--no-index` compares two files on disk; without it a bare operand is
+      // a revision or a pathspec, and `REV:PATH` names a blob.
+      objects(a.operands);
+      paths(a.operands.filter((w) => w === null || revisionPath(w) === null));
+      paths(a.pathspecs);
+      break;
+    }
+    case 'cat-file': {
+      // `--textconv` and `--filters` are flags; only `--path` takes a value.
+      const a = readGitArgs(args, '', new Set(['--path']));
+      const typed = ['blob', 'tree', 'commit', 'tag'].includes(a.operands[0] ?? '');
+      const prints =
+        typed ||
+        a.flags.includes('-p') ||
+        a.flags.includes('--textconv') ||
+        a.flags.includes('--filters');
+      if (!prints) break;
+      objects(a.operands);
+      // `--path=.env` names the path a bare blob id is filtered as.
+      for (const [name, value] of a.values) if (name === '--path' && value) out.push(value);
+      break;
+    }
+    case 'blame':
+    case 'annotate': {
+      const a = readGitArgs(
+        args,
+        'LS',
+        new Set(['--contents', '--ignore-rev', '--ignore-revs-file', '--date'])
+      );
+      paths(a.operands);
+      paths(a.pathspecs);
+      // `--contents FILE` prints FILE's lines as the newest version.
+      for (const [name, value] of a.values) if (name === '--contents' && value) out.push(value);
+      break;
+    }
+    case 'grep': {
+      const a = readGitArgs(
+        args,
+        'efABCm',
+        new Set([
+          '--max-depth',
+          '--threads',
+          '--context',
+          '--after-context',
+          '--before-context',
+          '--max-count',
+        ]),
+        'O'
+      );
+      const quiet = a.flags.some((f) =>
+        [
+          '-l',
+          '--files-with-matches',
+          '--name-only',
+          '-L',
+          '--files-without-match',
+          '-c',
+          '--count',
+          '-q',
+          '--quiet',
+        ].includes(f)
+      );
+      if (quiet) break;
+      // Without `-e` / `-f` the first operand is the pattern.
+      const patternGiven = a.flags.some((f) => f === '-e' || f === '-f');
+      const rest = patternGiven ? a.operands : a.operands.slice(1);
+      objects(rest);
+      paths(rest.filter((w) => w === null || revisionPath(w) === null));
+      paths(a.pathspecs);
+      break;
+    }
+  }
+  return out;
+}
+
+/**
+ * The paths whose content a command's git calls print (node9Firewall#583).
+ * Each path is given as written and, when the call runs in another directory
+ * (`git -C be ...`, `cd be && git ...`), also under that directory: a
+ * `REV:PATH` is relative to the repository's top, which is often but not
+ * always the directory the call runs in, and the jail judges both readings.
+ */
+export function gitContentReads(command: string): string[] {
+  if (!GIT_PRESCREEN_RE.test(command.replace(/[\\'"]/g, ''))) return [];
+  const out = new Set<string>();
+  for (const inv of gitInvocations(command)) {
+    if (inv.sub === null) continue;
+    const words = contentWords(inv.sub, inv.args);
+    if (words.length === 0) continue;
+    // A directory change that could not be followed (`within` null) leaves
+    // the directory unknown, unless a later `-C` is rooted (`-C ~/.ssh`).
+    const dirs = [...(inv.within ?? []), ...(inv.chdir ?? [])];
+    let prefix: string | null = null;
+    let known = inv.within !== null;
+    for (const d of dirs) {
+      if (d === null) {
+        prefix = null;
+        known = false;
+        continue;
+      }
+      const clean = d.replace(/\/+$/, '');
+      if (clean === '' || clean === '.') continue;
+      const rooted = clean.startsWith('/') || clean.startsWith('~');
+      if (rooted) known = true;
+      prefix = prefix === null || rooted ? clean : `${prefix}/${clean}`;
+    }
+    if (!known) prefix = null;
+    for (const w of words) {
+      if (w === '') continue;
+      out.add(w);
+      if (prefix !== null && !w.startsWith('/') && !w.startsWith('~'))
+        out.add(`${prefix}/${w.replace(/^\.\//, '')}`);
+    }
+  }
+  return [...out];
 }
