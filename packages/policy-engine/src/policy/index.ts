@@ -620,6 +620,44 @@ async function evaluatePolicyCore(
   let rmSafePathAllow: PolicyVerdict | undefined;
   const allowed = (): PolicyVerdict => loggedFinding ?? rmSafePathAllow ?? { decision: 'allow' };
 
+  // The address floor's verdict for a shell command, read once per command.
+  // It is asked in two places: where the floor itself sits in the waterfall,
+  // and wherever a REVIEW is about to be returned ahead of it, because a
+  // review can be approved and the floor's block has no allow path
+  // (`sudo curl http://169.254.169.254/` got the sudo review).
+  const floorCache = new Map<string, PolicyVerdict | null>();
+  const addressFloor = (command: string): PolicyVerdict | null => {
+    const hit = floorCache.get(command);
+    if (hit !== undefined) return hit;
+    const ssrf = ssrfFloor(extractShellDestTokens(command), {
+      ssrfAllow: config.policy.egress?.ssrfAllow,
+      ssrfStrict: config.policy.egress?.ssrfStrict,
+      // Only an ENABLED egress policy speaks for the operator here: the
+      // shipped default carries allowPrivate without anyone having chosen it.
+      allowPrivate: config.policy.egress?.enabled ? config.policy.egress.allowPrivate : undefined,
+    });
+    const verdict: PolicyVerdict | null = ssrf
+      ? {
+          decision: ssrf.decision,
+          blockedByLabel: '🌐 Node9 Egress (Protected Address)',
+          reason: ssrf.reason,
+          ruleName: `ssrf:${ssrf.tier}:${ssrf.binary}:${ssrf.host}`,
+          ruleDescription: ssrf.reason,
+          tier: 3,
+          overridable: ssrf.overridable,
+          checkId: ssrfCheckId(ssrf.tier),
+        }
+      : null;
+    floorCache.set(command, verdict);
+    return verdict;
+  };
+  /** The floor's block for this command, when it has one. */
+  const floorBlock = (command: string | null): PolicyVerdict | null => {
+    if (command === null) return null;
+    const floor = addressFloor(command);
+    return floor?.decision === 'block' ? floor : null;
+  };
+
   // Content DLP is collected by evaluatePolicy before this waterfall.
   const shellInput = resolveShellInput(toolName, args, layers);
   const wouldBeIgnored = matchesPattern(toolName, config.policy.ignoredTools);
@@ -1153,6 +1191,11 @@ async function evaluatePolicyCore(
         check && (check.value === 'review' || check.value === 'block')
           ? check.value
           : matchedRule.verdict;
+      // A rule's review does not stand in front of the address floor's block.
+      if (decision === 'review') {
+        const floor = floorBlock(shellShapedCommand);
+        if (floor) return floor;
+      }
       return {
         decision,
         blockedByLabel: `Smart Rule: ${matchedRule.name ?? matchedRule.tool}`,
@@ -1328,7 +1371,10 @@ async function evaluatePolicyCore(
     // egress policy speak first, and the review stands only when neither
     // blocks. With egress off nothing here changes.
     const deferBuiltin = builtin?.decision === 'review' && !!config.policy.egress?.enabled;
-    if (builtin && !deferBuiltin) return builtin;
+    // Nor does it stand in front of the address floor's block, whatever the
+    // egress setting: the floor is the one rule with no allow path.
+    const floorBlocks = builtin?.decision === 'review' && floorBlock(shellCommand) !== null;
+    if (builtin && !deferBuiltin && !floorBlocks) return builtin;
 
     // ── SSRF floor ──────────────────────────────────────────────────────────
     // Addresses no agent tool call has a legitimate reason to reach. Runs
@@ -1343,26 +1389,9 @@ async function evaluatePolicyCore(
     // a dot, so `curl 2852039166/latest/meta-data/` produced no destination at
     // all and was allowed even with that exact string in egress.deny.
     {
-      const ssrf = ssrfFloor(extractShellDestTokens(shellCommand), {
-        ssrfAllow: config.policy.egress?.ssrfAllow,
-        ssrfStrict: config.policy.egress?.ssrfStrict,
-        // Only an ENABLED egress policy speaks for the operator here: the
-        // shipped default carries allowPrivate without anyone having chosen it.
-        allowPrivate: config.policy.egress?.enabled ? config.policy.egress.allowPrivate : undefined,
-      });
-      if (ssrf && builtin && ssrf.decision !== 'block') return builtin;
-      if (ssrf) {
-        return {
-          decision: ssrf.decision,
-          blockedByLabel: '🌐 Node9 Egress (Protected Address)',
-          reason: ssrf.reason,
-          ruleName: `ssrf:${ssrf.tier}:${ssrf.binary}:${ssrf.host}`,
-          ruleDescription: ssrf.reason,
-          tier: 3,
-          overridable: ssrf.overridable,
-          checkId: ssrfCheckId(ssrf.tier),
-        };
-      }
+      const floor = addressFloor(shellCommand);
+      if (floor && builtin && floor.decision !== 'block') return builtin;
+      if (floor) return floor;
     }
 
     // ── Egress / destination control (GAP-5) ────────────────────────────────

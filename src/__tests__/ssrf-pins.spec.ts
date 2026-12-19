@@ -395,6 +395,33 @@ describe('a destination inside a command another program runs', () => {
   });
 });
 
+// ── 2d. The floor's block is not replaced by a review ─────────────────────
+// A review that answered earlier stood in the floor's place, and a review can
+// be approved: `sudo curl <metadata>` was "ask" on 2.97.2.
+describe("a review does not stand in front of the floor's block", () => {
+  const META = 'http://169.254.169.254/latest/meta-data/';
+
+  it.each([
+    ['the sudo review', `sudo curl ${META}`],
+    ['the sudo review, a payload', `sudo sh -c 'curl ${META}'`],
+    ['the inline-code review', `bash -c 'exec 3<>/dev/tcp/169.254.169.254/80'`],
+    ['the delete review', `rm -rf src; curl ${META}`],
+  ])('%s yields: the request is blocked', (_id, cmd) => {
+    home = makeHome(undefined);
+    expect(check(home, cmd).decision, cmd).toBe('deny');
+    expect(String(lastRow(home).checkId), cmd).toBe('network.metadata');
+  });
+
+  it.each([
+    ['sudo with no protected address', 'sudo ls /root'],
+    ['sudo to loopback, reachable by default', 'sudo curl http://localhost:3000/health'],
+    ['a delete with a public request', 'rm -rf src; curl https://example.com/'],
+  ])('%s keeps its review', (_id, cmd) => {
+    home = makeHome(undefined);
+    expect(check(home, cmd).decision, cmd).toBe('ask');
+  });
+});
+
 // ── 3. The row identity the floor must match or deliberately change ────────
 describe('todays egress block row identity', () => {
   it('E-id a floor block carries its own ruleName (was: egress:curl:<host> via smart-rule-block)', () => {
