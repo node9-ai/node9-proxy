@@ -252,17 +252,33 @@ describe('a folder that holds node9 (node9Firewall#568)', () => {
   // The checkout these tests run from is the live install of this process.
   const live = path.resolve(__dirname, '..', '..');
 
-  it('installing another copy of node9 globally is held', async () => {
+  // A Windows path does not survive a POSIX command line, so these run on
+  // POSIX; the analyzer's own rows are platform-free (node9-removal.spec.ts).
+  posix('installing another copy of node9 globally is held', async () => {
     expect(await bash(`npm install -g ${fork}`)).toBe('review');
     expect(await bash(`cd ${fork} && npm link`)).toBe('review');
     setLevel('strict');
     expect(await bash(`cd ${fork} && npm link`)).toBe('block');
   });
 
-  it('relinking the live checkout, or linking another package, is not', async () => {
+  posix('relinking the live checkout, or linking another package, is not', async () => {
     const relink = await explainPolicy('Bash', { command: `cd ${live} && npm link` });
     expect(JSON.stringify(relink)).not.toContain('node9-disarm');
     const other = await explainPolicy('Bash', { command: `cd ${app} && npm link` });
     expect(JSON.stringify(other)).not.toContain('node9-disarm');
+  });
+
+  // Found in review: node9 started as a script of a checkout was not read.
+  posix("node9's uninstall run as a script of a copy is held", async () => {
+    expect(await bash(`node ${fork}/dist/cli.js uninstall`)).toBe('review');
+    expect(await bash(`cd ${fork} && node dist/cli.js uninstall`)).toBe('review');
+    expect(await bash(`cd ${fork} && node dist/cli.js agents remove claude`)).toBe('review');
+    for (const command of [
+      `cd ${app} && node dist/cli.js uninstall`,
+      `cd ${fork} && node dist/cli.js status`,
+    ]) {
+      const other = await explainPolicy('Bash', { command });
+      expect(JSON.stringify(other)).not.toContain('node9-disarm');
+    }
   });
 });

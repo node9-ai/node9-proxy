@@ -75,6 +75,10 @@ const VALUE_FLAGS = new Set([
   '--filter',
 ]);
 const GLOBAL_FLAGS = new Set(['-g', '--global', '--location=global']);
+/** node9's subcommands that switch it off (node9-disarm.ts reads the rest). */
+const DISARM_SUBCOMMANDS = new Set(['uninstall', 'daemon', 'agents']);
+/** Programs that run a script file given as their first operand. */
+const SCRIPT_RUNNERS = new Set(['node', 'nodejs', 'tsx', 'ts-node']);
 
 /** `$(which node9)`, `$(command -v node9)`: the installed node9, by lookup. */
 const WHICH_NODE9_RE =
@@ -98,36 +102,86 @@ function splitSpec(spec: string): { name: string; version: string | null } {
 
 const isNode9Package = (spec: string): boolean => NODE9_PACKAGES.has(splitSpec(spec).name);
 
+interface Operand {
+  word: string;
+  /** An option word comes right before it: it may be that option's value. */
+  afterOption: boolean;
+}
+
 /** The words that are not options, in order. A dynamic word keeps its place as ''. */
-function operands(args: (string | null)[]): string[] {
-  const out: string[] = [];
+function operands(args: (string | null)[]): Operand[] {
+  const out: Operand[] = [];
+  let afterOption = false;
   for (let i = 0; i < args.length; i++) {
     const w = args[i];
     if (w === null) {
-      out.push('');
+      out.push({ word: '', afterOption });
+      afterOption = false;
       continue;
     }
-    if (w === '--') continue;
-    if (VALUE_FLAGS.has(w)) {
+    if (w === '--') {
+      afterOption = false;
+      continue;
+    }
+    if (VALUE_FLAGS.has(w) || w === '--location') {
       i++;
+      afterOption = false;
       continue;
     }
-    if (w === '--location') {
-      i++;
+    if (w.startsWith('-')) {
+      afterOption = !w.includes('=');
       continue;
     }
-    if (w.startsWith('-')) continue;
-    out.push(w);
+    out.push({ word: w, afterOption });
+    afterOption = false;
   }
   return out;
 }
 
+function isVerb(tool: string, word: string): boolean {
+  const w = word.toLowerCase();
+  return (
+    REMOVE_VERBS[tool]?.has(w) === true ||
+    INSTALL_VERBS[tool]?.has(w) === true ||
+    w === 'link' ||
+    (tool === 'brew' && w === 'untap') ||
+    ((tool === 'nvm' || tool === 'fnm') && w === 'uninstall') ||
+    (tool === 'yarn' && w === 'global')
+  );
+}
+
+/**
+ * Where the verb is among the operands. An option this file does not list can
+ * take a value (`npm --loglevel silent uninstall`): a word right after an
+ * option that is no verb of this tool is read as that value.
+ */
+function verbAt(tool: string, ops: Operand[]): number {
+  let k = 0;
+  while (k < ops.length - 1 && ops[k].afterOption && !isVerb(tool, ops[k].word)) k++;
+  return k;
+}
+
 function isGlobal(args: (string | null)[]): boolean {
-  return args.some(
-    (w, i) =>
-      w !== null &&
-      (GLOBAL_FLAGS.has(w.toLowerCase()) ||
-        (w === '--location' && (args[i + 1] ?? '').toLowerCase() === 'global'))
+  return args.some((w, i) => {
+    if (w === null) return false;
+    const s = w.toLowerCase();
+    if (GLOBAL_FLAGS.has(s)) return true;
+    if (s.startsWith('--global=')) return !/^(?:false|0)$/.test(s.slice(9));
+    if (s === '--location') return (args[i + 1] ?? '').toLowerCase() === 'global';
+    // npm and pnpm read a cluster of short options as each one: `-gf`.
+    return /^-[A-Za-z]{2,}$/.test(w) && w.includes('g');
+  });
+}
+
+/**
+ * npm's own variable for the global flag, set anywhere on the line
+ * (`npm_config_global=true npm uninstall node9-ai`). `plain` is the command
+ * with its quotes taken out.
+ */
+export function setsGlobalByEnv(plain: string): boolean {
+  return (
+    /\bnpm_config_global=(?!false\b|0\b)\w/i.test(plain) ||
+    /\bnpm_config_location=global\b/i.test(plain)
   );
 }
 
@@ -194,35 +248,44 @@ function replacement(spec: string, dir: string | null, host: Node9DisarmHost): s
   return 'not the current release';
 }
 
-/** Does `wanted` (an nvm / fnm version operand) select the Node `running`? */
+/**
+ * Does `wanted` (an nvm / fnm version operand) select the Node `running`? A
+ * number is compared. An alias (`node`, `stable`, `lts/*`, a name the user
+ * gave) is not known here to be another Node, so it counts.
+ */
 function selectsNode(wanted: string, running: string): boolean {
-  const w = wanted.toLowerCase().replace(/^v/, '');
+  const w = wanted.toLowerCase().replace(/^v(?=\d)/, '');
   const r = running.toLowerCase().replace(/^v/, '');
-  if (w === 'node' || w === 'current' || w === 'default') return true;
-  if (!/^\d+(?:\.\d+){0,2}$/.test(w)) return false;
-  return r === w || r.startsWith(`${w}.`);
+  if (/^\d+(?:\.\d+){0,2}$/.test(w)) return r === w || r.startsWith(`${w}.`);
+  return w !== '' && w !== 'system';
 }
 
 function managerFinding(
   tool: string,
   args: (string | null)[],
   dir: string | null,
-  host: Node9DisarmHost
+  host: Node9DisarmHost,
+  globalEnv: boolean
 ): string | null {
   let ops = operands(args);
-  let global = isGlobal(args);
+  let global = isGlobal(args) || globalEnv;
+  let k = verbAt(tool, ops);
   if (tool === 'yarn') {
-    if ((ops[0] ?? '').toLowerCase() !== 'global') return null;
-    ops = ops.slice(1);
+    if ((ops[k]?.word ?? '').toLowerCase() !== 'global') return null;
+    ops = ops.slice(k + 1);
+    k = verbAt(tool, ops);
     global = true;
   }
-  const verb = (ops[0] ?? '').toLowerCase();
-  const rest = ops.slice(1);
+  const verb = (ops[k]?.word ?? '').toLowerCase();
+  const rest = ops.slice(k + 1).map((o) => o.word);
 
   if (tool === 'nvm' || tool === 'fnm') {
     if (verb !== 'uninstall') return null;
     const nodes = (host.install?.nodes ?? []).filter((n) => n.manager === tool);
-    const hit = rest.find((v) => v && nodes.some((n) => selectsNode(v, n.version)));
+    if (nodes.length === 0) return null;
+    // `nvm uninstall --lts`: the alias is an option there.
+    const lts = args.find((w) => w !== null && /^--lts(?:=|$)/.test(w));
+    const hit = rest.find((v) => v && nodes.some((n) => selectsNode(v, n.version))) ?? lts;
     return hit ? `${tool} uninstall ${hit} (the Node that node9 runs on)` : null;
   }
 
@@ -278,8 +341,25 @@ function isNode9Script(word: string): boolean {
  * (`env -i node9 uninstall` leaves h on `uninstall`), so every word up to h is
  * read as a possible program.
  */
-export function node9ArgsStart(words: (string | null)[], texts: string[], h: number): number {
+export function node9ArgsStart(
+  words: (string | null)[],
+  texts: string[],
+  h: number,
+  scriptIsNode9?: (script: string) => boolean
+): number {
   const last = Math.min(h, words.length - 1);
+  // A script the host knows as a copy of node9 (`node dist/cli.js uninstall`
+  // in a checkout). The host is asked only when a disarm subcommand follows.
+  const knownCopy = (at: number): boolean => {
+    const script = words[at];
+    const next = words[at + 1];
+    return (
+      typeof script === 'string' &&
+      typeof next === 'string' &&
+      DISARM_SUBCOMMANDS.has(next.toLowerCase()) &&
+      scriptIsNode9?.(script) === true
+    );
+  };
   for (let i = 0; i <= last; i++) {
     const w = words[i];
     if (w === null) {
@@ -288,19 +368,49 @@ export function node9ArgsStart(words: (string | null)[], texts: string[], h: num
     }
     const name = toolName(w);
     if (NODE9_BINS.has(name) || NODE9_PACKAGES.has(splitSpec(w).name)) return i + 1;
-    if (name === 'node' || name === 'nodejs') {
+    if (SCRIPT_RUNNERS.has(name)) {
       let j = i + 1;
       while (j < words.length && (words[j] ?? '').startsWith('-')) j++;
       const script = words[j];
       if (script === null && WHICH_NODE9_RE.test(texts[j] ?? '')) return j + 1;
-      if (typeof script === 'string' && isNode9Script(script)) return j + 1;
+      if (typeof script === 'string' && (isNode9Script(script) || knownCopy(j))) return j + 1;
     }
+    // The script run by its own path: `./dist/cli.js uninstall`.
+    if (i === h && w.includes('/') && knownCopy(i)) return i + 1;
     // `npm exec node9-ai ...`, `bun x node9-ai ...`.
     if (name === 'npm' || name === 'bun') {
-      const ops = words.slice(i + 1).filter((x) => x !== null && !x.startsWith('-')) as string[];
-      if (['exec', 'x'].includes((ops[0] ?? '').toLowerCase()) && ops[1] && isNode9Package(ops[1]))
-        return words.indexOf(ops[1], i + 1) + 1;
+      const start = execArgsStart(words, i);
+      if (start >= 0) return start;
     }
+  }
+  return -1;
+}
+
+/**
+ * `npm exec` / `npm x` / `bun x` at words[i]: the index of the arguments of
+ * the program it runs when that program is node9, else -1. The package can be
+ * the first operand (`npm x node9-ai uninstall`) or an option, with the bin
+ * name after it (`npm exec --package=node9-ai -- node9 uninstall`).
+ */
+function execArgsStart(words: (string | null)[], i: number): number {
+  let j = i + 1;
+  while (j < words.length && words[j] !== null && (words[j] as string).startsWith('-')) j++;
+  if (!['exec', 'x'].includes((words[j] ?? '').toLowerCase())) return -1;
+  let named = false;
+  for (j++; j < words.length; j++) {
+    const w = words[j];
+    if (w === null) return -1;
+    if (w === '-p' || w === '--package') {
+      named ||= isNode9Package(words[j + 1] ?? '');
+      j++;
+      continue;
+    }
+    if (w.startsWith('--package=')) {
+      named ||= isNode9Package(w.slice('--package='.length));
+      continue;
+    }
+    if (w.startsWith('-')) continue;
+    return isNode9Package(w) || (named && NODE9_BINS.has(toolName(w))) ? j + 1 : -1;
   }
   return -1;
 }
@@ -313,13 +423,14 @@ export function removesNode9(
   words: (string | null)[],
   h: number,
   dir: string | null,
-  host: Node9DisarmHost
+  host: Node9DisarmHost,
+  globalEnv = false
 ): string | null {
   const last = Math.min(h, words.length - 1);
   for (let i = 0; i <= last; i++) {
     const tool = toolName(words[i]);
     if (!MANAGERS.has(tool)) continue;
-    return managerFinding(tool, words.slice(i + 1), dir, host);
+    return managerFinding(tool, words.slice(i + 1), dir, host, globalEnv);
   }
   return null;
 }

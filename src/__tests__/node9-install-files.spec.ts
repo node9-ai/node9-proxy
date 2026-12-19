@@ -28,6 +28,10 @@ const link = (target: string, at: string): void => {
   fs.symlinkSync(target, at);
 };
 
+// The file gate does not run on Windows (prepareFileAccesses returns no
+// accesses there), so neither do these rows.
+const posix = process.platform !== 'win32';
+
 /** No install known: what the gate held before this change. */
 const NONE: Node9InstallPaths = { dirs: [], files: [] };
 
@@ -51,7 +55,7 @@ afterAll(() => {
   fs.rmSync(tmp, { recursive: true, force: true });
 });
 
-describe('an npm global install', () => {
+describe.runIf(posix)('an npm global install', () => {
   let prefix: string;
   let root: string;
   let install: Node9InstallPaths;
@@ -136,7 +140,7 @@ describe('an npm global install', () => {
   });
 });
 
-describe('the node9-ai wrapper package', () => {
+describe.runIf(posix)('the node9-ai wrapper package', () => {
   // `npm install -g node9-ai`: the wrapper's bin script is what PATH runs, and
   // it starts @node9/proxy as a child, so the hook's own script is cli.js.
   it.each([
@@ -184,7 +188,7 @@ describe('the node9-ai wrapper package', () => {
   });
 });
 
-describe('a linked checkout (npm link)', () => {
+describe.runIf(posix)('a linked checkout (npm link)', () => {
   let prefix: string;
   let checkout: string;
   let install: Node9InstallPaths;
@@ -236,7 +240,7 @@ describe('a linked checkout (npm link)', () => {
   });
 });
 
-describe('the Node node9 runs on, and the installer launcher', () => {
+describe.runIf(posix)('the Node node9 runs on, and the installer launcher', () => {
   it('a managed Node binary is protected, a system one is not', () => {
     const node = path.join(tmp, '.nvm/versions/node/v25.9.0/bin/node');
     write(node);
@@ -268,7 +272,7 @@ describe('the Node node9 runs on, and the installer launcher', () => {
   });
 });
 
-describe("node9's own directory: mode and owner (the gate did not read chmod)", () => {
+describe.runIf(posix)("node9's own directory: mode and owner (the gate did not read chmod)", () => {
   it.each([
     'chmod -x ~/.node9/bin/hook',
     'chmod 000 ~/.node9',

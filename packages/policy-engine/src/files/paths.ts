@@ -123,7 +123,8 @@ export function normalizeFilePath(p: string, cwd = '', home = '~'): string {
 export interface FileAccess {
   /**
    * `meta` is a change to the entry itself and not to its content: its mode
-   * or owner (`chmod`, `chown`, `chgrp`), or an empty directory removed
+   * or owner (`chmod`, `chown`, `chgrp`), its ACL, attributes or flags
+   * (`setfacl`, `chattr`, `chflags`), or an empty directory removed
    * (`rmdir`). Only node9's own files are judged on it (a hook file that is
    * no longer executable is node9 switched off, node9Firewall#568); every
    * other reader of the walk skips it.

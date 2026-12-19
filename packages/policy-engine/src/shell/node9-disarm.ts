@@ -31,6 +31,8 @@ import {
   directoryAfter,
   node9ArgsStart,
   removesNode9,
+  setsGlobalByEnv,
+  toolName,
   type Node9DisarmHost,
 } from './node9-removal';
 
@@ -90,10 +92,14 @@ const NAME_PRESCREEN_RE = /node9|kill|systemctl|launchctl|daemon/i;
 /** Two plain tests, not one pattern with a gap between the words: a gap is
  *  quadratic on a long line that repeats the first word. */
 function namesManagerChange(plain: string): boolean {
-  if (/\b(?:nvm|fnm)\b/i.test(plain)) return /\buninstall\b/i.test(plain);
+  if (/\b(?:nvm|fnm)\b/i.test(plain) && /\buninstall\b/i.test(plain)) return true;
+  // node9 started as a script of a checkout: `node dist/cli.js uninstall`.
+  if (/\.[cm]?[jt]s\b/i.test(plain) && /\buninstall\b|\bagents\b/i.test(plain)) return true;
+  // The global flag alone, in a cluster of short options (`-gf`), or as npm's
+  // variable.
   return (
     /\b(?:npm|pnpm|yarn|bun)\b/i.test(plain) &&
-    /\blink\b|(?:^|\s)-g\b|--global\b|--location\b|\bglobal\b/i.test(plain)
+    /\blink\b|(?:^|\s)-[a-z]*g[a-z]*\b|--global\b|--location\b|\bglobal\b|npm_config_/i.test(plain)
   );
 }
 
@@ -145,8 +151,13 @@ function nextOperand(words: (string | null)[], from: number): number {
   return -1;
 }
 
-function node9Command(words: (string | null)[], texts: string[], h: number): string | null {
-  const start = node9ArgsStart(words, texts, h);
+function node9Command(
+  words: (string | null)[],
+  texts: string[],
+  h: number,
+  scriptIsNode9: (script: string) => boolean
+): string | null {
+  const start = node9ArgsStart(words, texts, h, scriptIsNode9);
   if (start < 0) return null;
   const s = nextOperand(words, start);
   const sub = s < 0 ? '' : (words[s] ?? '').toLowerCase();
@@ -265,6 +276,21 @@ export function analyzeNode9Disarm(
   const home = host.home ?? '~';
   // The directory the next call runs in, followed through literal `cd`s.
   let dir: string | null = host.cwd ? normalizeFilePath(host.cwd, '', home) : null;
+  const globalEnv = setsGlobalByEnv(plain);
+  // Is `script` a file of a copy of node9 the host knows? Its package folder
+  // is at most a few levels above the entry script.
+  const scriptIsNode9 = (script: string): boolean => {
+    if (!host.node9FolderAt) return false;
+    if (dir === null && !/^[/~]/.test(script)) return false;
+    let at = normalizeFilePath(script, dir ?? '', home);
+    for (let i = 0; i < 4; i++) {
+      const parent = at.slice(0, at.lastIndexOf('/'));
+      if (!parent || parent === at) return false;
+      at = parent;
+      if (host.node9FolderAt(at) !== null) return true;
+    }
+    return false;
+  };
   const bytes = new TextEncoder().encode(command);
   try {
     walkCommandScope(command, (node: unknown) => {
@@ -277,12 +303,15 @@ export function analyzeNode9Disarm(
       if (words.length === 0) return true;
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const texts: string[] = (n.Args || []).map((a: any) => sourceText(bytes, a.pos, a.end));
-      const h = unwrapCommandHead(words);
+      let h = unwrapCommandHead(words);
+      // corepack runs the package manager named after it.
+      if (toolName(words[h]) === 'corepack' && h + 1 < words.length)
+        h += 1 + unwrapCommandHead(words.slice(h + 1));
       shown =
-        node9Command(words, texts, h) ??
+        node9Command(words, texts, h, scriptIsNode9) ??
         killsDaemon(words, texts, h, daemonPid) ??
         stopsService(words, h) ??
-        removesNode9(words, h, dir, host);
+        removesNode9(words, h, dir, host, globalEnv);
       dir = directoryAfter(words, h, dir, home);
       if (shown === null) {
         // The payload of `sh -c`, and a command inside an option or an inline

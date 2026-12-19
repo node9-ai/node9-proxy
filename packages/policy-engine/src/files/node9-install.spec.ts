@@ -49,6 +49,14 @@ const HELD = [
   `chmod -R 000 ${PREFIX}`,
   `chown -R nobody ${ROOT}`,
   `sudo chmod 000 ${ROOT}/dist/cli.js`,
+  // Review round: the other tools that change who may run or replace a file.
+  `setfacl -m u::--- ${PREFIX}/bin/node9`,
+  `setfacl -Rm u::--- ${ROOT}`,
+  `setfacl --set u::r,g::r,o::r ${ROOT}/dist/cli.js`,
+  `chattr +i ${ROOT}/dist/cli.js`,
+  `sudo chattr -R +i ${PREFIX}`,
+  `chflags uchg ${PREFIX}/bin/node9`,
+  `chflags -R schg ${ROOT}`,
   "sh -c 'rm -rf ~/.nvm/versions/node/v25.9.0/lib/node_modules/@node9/proxy'",
 ];
 
@@ -69,6 +77,11 @@ const ALLOWED = [
   'rm -rf /work/app/node_modules/@node9',
   'chmod +x run.sh',
   'chmod -R u+w .',
+  'setfacl -m u:www:rx public',
+  `setfacl -m u::--- ${PREFIX}/bin/tsc`,
+  'chattr +i notes.txt',
+  'chflags -R nouchg build',
+  `getfacl ${ROOT}/dist/cli.js`,
   'rm -rf */dist',
 ];
 
@@ -96,6 +109,9 @@ describe("mode and owner of node9's own files", () => {
     'chmod --reference=/etc/hostname ~/.node9/bin/hook',
     'chmod --reference /etc/hostname ~/.node9/bin/hook',
     'chmod -- -x ~/.node9/bin/hook',
+    'setfacl -m u::--- ~/.node9/bin/hook',
+    'chattr +i ~/.node9/config.json',
+    'chflags -R uchg ~/.node9',
     'chown nobody ~/.node9/config.json',
     'chown -R nobody:nogroup ~/.node9',
     'chown -h nobody ~/.node9/bin/hook',

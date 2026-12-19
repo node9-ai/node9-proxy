@@ -281,3 +281,84 @@ describe('neighbours stay allowed', () => {
     expect(finding(command)).toBeNull();
   });
 });
+
+// Review round, 2026-12-19: spellings the first pass let through. Each HELD
+// row returned null before the fix.
+describe('review round: other spellings of the same removal', () => {
+  const inFork: Node9DisarmHost = { ...host, cwd: '/work/fork' };
+  it.each([
+    // The global flag inside a cluster, with a value, or as npm's variable.
+    'npm un -gf node9-ai',
+    'npm rm -fg node9-ai',
+    'npm uninstall --global=true node9-ai',
+    'npm_config_global=true npm uninstall node9-ai',
+    'NPM_CONFIG_GLOBAL=true npm uninstall node9-ai',
+    'env npm_config_location=global npm uninstall node9-ai',
+    'export npm_config_global=true; npm uninstall node9-ai',
+    // An option with a value in front of the verb.
+    'npm --loglevel silent uninstall -g node9-ai',
+    'pnpm --reporter silent remove -g node9-ai',
+    // A manager started through corepack.
+    'corepack pnpm remove -g node9-ai',
+    'corepack pnpm dlx node9-ai uninstall',
+    // npm exec with the package named by an option.
+    'npm exec --package=node9-ai -- node9 uninstall',
+    'npm exec -p node9-ai -- node9 uninstall',
+    'npm x --package @node9/proxy node9 uninstall',
+    // nvm by alias: not known to be another Node.
+    'nvm uninstall lts/*',
+    'nvm uninstall --lts',
+    'nvm uninstall stable',
+    'nvm uninstall lts/hydrogen',
+    // node9 started as a script of a copy the host knows.
+    'node /work/fork/dist/cli.js uninstall',
+    'node /work/fork/dist/cli.js agents remove claude',
+    'node /work/fork/dist/cli.js daemon stop',
+  ])('%s', (command) => {
+    expect(finding(command)).not.toBeNull();
+  });
+
+  it.each([
+    // A line that names nvm and then replaces node9 without spelling it.
+    'source ~/.nvm/nvm.sh && npm link',
+    'nvm use 25 && npm i -g .',
+    'nvm use 25 && npm i -fg .',
+    'node dist/cli.js uninstall',
+    './dist/cli.js uninstall',
+    'cd dist && node cli.js uninstall',
+  ])('in a folder that holds another node9: %s', (command) => {
+    expect(finding(command, inFork)).not.toBeNull();
+  });
+
+  it('a relative folder after nvm is sourced', () => {
+    expect(finding('. ~/.nvm/nvm.sh; npm install -g ../fork')).not.toBeNull();
+  });
+
+  it.each([
+    'npm uninstall -f node9-ai',
+    'npm uninstall --global=false node9-ai',
+    'npm_config_global=false npm uninstall node9-ai',
+    'npm --loglevel silent ls -g node9-ai',
+    'npm run remove -g node9-ai',
+    'source ~/.nvm/nvm.sh && npm i -g typescript',
+    'nvm use 25 && npm link',
+    'nvm use 25 && npm i -g .',
+    'corepack enable',
+    'corepack pnpm add -g typescript',
+    'npm exec --package=typescript -- tsc',
+    'npm exec -p node9-ai -- node9 status',
+    'nvm uninstall 18',
+    'nvm install --lts',
+    'nvm ls',
+    'node dist/cli.js uninstall',
+    'node scripts/build.js uninstall',
+    './dist/cli.js uninstall',
+  ])('not held: %s', (command) => {
+    expect(finding(command)).toBeNull();
+  });
+
+  it('a script of a node9 copy with another subcommand is not held', () => {
+    expect(finding('node dist/cli.js status', inFork)).toBeNull();
+    expect(finding('node dist/cli.js agents list', inFork)).toBeNull();
+  });
+});
