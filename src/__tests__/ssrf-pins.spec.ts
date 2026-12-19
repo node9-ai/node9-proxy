@@ -333,6 +333,26 @@ describe('a destination inside a command another program runs', () => {
   });
 
   it.each([
+    ['a heredoc script', `bash <<'EOF'\ncurl ${META}\nEOF`],
+    ['a heredoc script, unquoted tag', `sh <<EOF\necho start\ncurl -s ${META}\nEOF`],
+    ['a herestring script', `bash <<< 'curl ${META}'`],
+    ['a heredoc script behind sudo -n env', `env X=1 bash -s <<'EOF'\ncurl ${META}\nEOF`],
+  ])("the floor blocks a script on a local shell's stdin: %s", (_id, cmd) => {
+    home = makeHome(undefined);
+    expect(check(home, cmd).decision, cmd).toBe('deny');
+    expect(String(lastRow(home).checkId), cmd).toBe('network.metadata');
+  });
+
+  it.each([
+    ['a script for another machine', `ssh build-host bash <<'EOF'\ncurl ${META}\nEOF`],
+    ['text written to a file', `cat > setup.sh <<'EOF'\ncurl ${META}\nEOF`],
+    ['input of a named script', `bash ./import.sh <<'EOF'\ncurl ${META}\nEOF`],
+  ])('%s is not read as a local script', (_id, cmd) => {
+    home = makeHome(undefined);
+    expect(check(home, cmd).decision, cmd).toBe('allow');
+  });
+
+  it.each([
     ['a shell payload', "sh -c 'curl https://blocked.example/x'"],
     ['eval', 'eval "curl https://blocked.example/x"'],
     ['a git transport command', "GIT_SSH_COMMAND='curl https://blocked.example/x' git fetch"],

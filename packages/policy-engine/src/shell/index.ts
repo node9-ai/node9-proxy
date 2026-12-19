@@ -4730,6 +4730,47 @@ export function destTokensForBinary(binary: string, args: (string | null)[]): st
   }
 }
 
+/**
+ * The script a statement gives a LOCAL shell on its stdin as text in the
+ * command: `bash <<'EOF' ... EOF`, `bash <<< '...'`, also behind `sudo` or
+ * `env`. Null for anything else: a shell that names its own program
+ * (`bash x.sh <<EOF`, `-c CODE`: stdin is that program's data), a program
+ * that is not a shell (`cat <<EOF`), and a shell started by a program that
+ * runs it elsewhere (`ssh HOST bash <<EOF`, `docker exec -i C sh <<EOF`:
+ * their head is `ssh` / `docker`, not a wrapper).
+ *
+ * A heredoc the outer shell expands keeps its literal lines; a part this
+ * reading cannot resolve stands as an unknown variable, so one `$X` does not
+ * hide the rest of the script (the reading shell/file-access.ts gives the
+ * same body for the file jail).
+ */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export function stdinShellScript(stmt: any): string | null {
+  const cmd = stmt?.Cmd;
+  if (!cmd || cmd.kind !== 'CallExpr') return null;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const words: (string | null)[] = (cmd.Args ?? []).map((a: any) => resolveWordLiteral(a));
+  const head = unwrapCommandHead(words);
+  if (!SHELL_INTERPRETERS.has(baseWord(words[head]))) return null;
+  if (!shellConsumesPipe(words.slice(head + 1))) return null;
+  for (const redir of stmt.Redirs ?? []) {
+    if (redir?.Hdoc) {
+      let text = '';
+      for (const part of redir.Hdoc.Parts ?? []) {
+        text +=
+          part?.kind === 'Lit'
+            ? (part.Value ?? '')
+            : (resolveWordLiteral({ Parts: [part] }) ?? '$N9_UNRESOLVED');
+      }
+      return text;
+    }
+    if (redir?.Op === HERESTRING_OP()) return resolveWordLiteral(redir.Word);
+  }
+  return null;
+}
+// Read off the parser on first use, not at import (fw#425).
+const HERESTRING_OP = lazy(() => deriveRedirOp('cat <<< x'));
+
 /** A cheap test for "this text may hand a command to another program". */
 const HANDS_OVER_HINT = /\b(?:sh|bash|zsh|dash|ksh|eval)\b/;
 /** A ceiling on the handed-over commands one reading follows. No command a
@@ -4739,8 +4780,9 @@ const MAX_RUN_COMMANDS = 64;
 /**
  * Calls `visit` with the parsed command, and with every command it hands to
  * another program as literal text: the payload of a shell or `eval`
- * (literalShellPayload) and a command inside an option or an inline variable
- * (commandSlotPayload), to MAX_UNWRAP_DEPTH. A destination inside
+ * (literalShellPayload), a command inside an option or an inline variable
+ * (commandSlotPayload) and a script on a local shell's stdin
+ * (stdinShellScript), to MAX_UNWRAP_DEPTH. A destination inside
  * `sh -c 'curl HOST'` is then read like the `curl HOST` it runs.
  *
  * Each command is visited inside withAssignments, nested in its parent's, so a
@@ -4763,23 +4805,26 @@ function withRunCommands(
     if (depth >= MAX_UNWRAP_DEPTH) return;
     if (!HANDS_OVER_HINT.test(command) && !COMMAND_SLOT_HINT.test(command)) return;
     const texts: string[] = [];
+    const add = (text: string | null): void => {
+      if (text === null || seen.has(text) || seen.size >= MAX_RUN_COMMANDS) return;
+      seen.add(text);
+      texts.push(text);
+    };
     walkWithCalls(f, (node: unknown) => {
       if (!node) return false;
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const n = node as any;
-      if (n.kind === 'Stmt') trackStatement(n);
+      if (n.kind === 'Stmt') {
+        trackStatement(n);
+        // `bash <<'EOF' ... EOF`: the script is in the command, as with `-c`.
+        add(stdinShellScript(n));
+      }
       if (n.kind !== 'CallExpr') return true;
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const words: (string | null)[] = (n.Args || []).map((a: any) => resolveWordLiteral(a));
       if (words.length === 0) return true;
-      for (const text of [
-        literalShellPayload(words, baseWord(words[0])),
-        commandSlotPayload(words, n.Assigns),
-      ]) {
-        if (text === null || seen.has(text) || seen.size >= MAX_RUN_COMMANDS) continue;
-        seen.add(text);
-        texts.push(text);
-      }
+      add(literalShellPayload(words, baseWord(words[0])));
+      add(commandSlotPayload(words, n.Assigns));
       return true;
     });
     for (const text of texts) withRunCommands(text, visit, depth + 1, seen);

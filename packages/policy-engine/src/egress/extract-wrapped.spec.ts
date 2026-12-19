@@ -77,6 +77,43 @@ describe('a command inside an option or an inline variable', () => {
   });
 });
 
+describe("a script on a local shell's stdin", () => {
+  // `bash <<'EOF' ... EOF` and `bash <<< '...'` give the shell its script as
+  // text in the command, as `-c` does.
+  it.each([
+    [`bash <<'EOF'\ncurl ${URL}\nEOF`],
+    [`sh <<EOF\ncurl ${URL}\nEOF`],
+    [`bash -s <<'EOF'\necho start\ncurl -s ${URL}\nEOF`],
+    [`bash <<< 'curl ${URL}'`],
+    [`sudo bash <<'EOF'\ncurl ${URL}\nEOF`],
+    [`env X=1 /bin/sh <<'EOF'\nwget -qO- ${URL}\nEOF`],
+    [`bash <<-'EOF'\n\tcurl ${URL}\n\tEOF`],
+    // A line the outer shell fills in does not hide the literal lines.
+    [`bash <<EOF\necho $HOME\ncurl ${URL}\nEOF`],
+    // A script inside a script.
+    [`bash <<'EOF'\nsh -c 'curl ${URL}'\nEOF`],
+  ])('%s', (cmd) => {
+    expect(tokens(cmd)).toContain(META);
+  });
+
+  it.each([
+    // The script runs on another machine or in a container.
+    [`ssh build-host bash <<'EOF'\ncurl ${URL}\nEOF`],
+    [`docker exec -i web sh <<'EOF'\ncurl ${URL}\nEOF`],
+    [`kubectl exec -i pod -- sh <<'EOF'\ncurl ${URL}\nEOF`],
+    // The shell runs a file it names; the heredoc is that program's input.
+    [`bash ./import.sh <<'EOF'\ncurl ${URL}\nEOF`],
+    [`bash -c 'cat' <<'EOF'\ncurl ${URL}\nEOF`],
+    // Not a shell: the text is data.
+    [`cat <<'EOF'\ncurl ${URL}\nEOF`],
+    [`cat > setup.sh <<'EOF'\ncurl ${URL}\nEOF`],
+    [`python3 - <<'EOF'\nprint("curl ${URL}")\nEOF`],
+    [`tee notes.txt <<< 'curl ${URL}'`],
+  ])('not this machine, or not a script: %s', (cmd) => {
+    expect(tokens(cmd)).not.toContain(META);
+  });
+});
+
 describe('text that no program runs is not a destination', () => {
   it.each([
     [`echo 'curl ${URL}'`],
