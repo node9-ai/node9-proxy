@@ -178,8 +178,16 @@ describe('fullPathCommand', () => {
       `"${hookShimPath(home).replace(/\\/g, '/')}" log`
     );
     // And the space-bearing node path is quoted INSIDE the shim.
-    expect(fs.readFileSync(path.join(home, '.node9', 'bin', 'hook'), 'utf-8')).toContain(
-      'node="/Users/Some User/.nvm/versions/node/v22.0.0/bin/node"\n[ -x "$node" ] || node=node\nexec "$node" "/Users/Some User/.npm-global/lib/node_modules/node9-ai/dist/cli.js" "$@"'
+    const shim = fs.readFileSync(path.join(home, '.node9', 'bin', 'hook'), 'utf-8');
+    expect(shim).toContain(
+      'node="/Users/Some User/.nvm/versions/node/v22.0.0/bin/node"\n[ -x "$node" ] || node=node\n'
+    );
+    expect(shim).toContain(
+      '\nexec "$node" "/Users/Some User/.npm-global/lib/node_modules/node9-ai/dist/cli.js" "$@"'
+    );
+    // The check for a node9 that is gone quotes the path too (node9Firewall#568).
+    expect(shim).toContain(
+      'if [ ! -e "/Users/Some User/.npm-global/lib/node_modules/node9-ai/dist/cli.js" ]'
     );
     fs.rmSync(home, { recursive: true, force: true });
   });
@@ -750,6 +758,16 @@ describe.skipIf(process.platform === 'win32')('the launcher beside the hook shim
       '# upgrade removed it, the first node on PATH does, as a global install would.\n' +
       'node="/opt/node-v25/bin/node"\n' +
       '[ -x "$node" ] || node=node\n' +
+      // node9 or its Node is gone (node9Firewall#568): say so, and stop the
+      // call where the machine stops unchecked calls.
+      'if [ ! -e "/opt/node9/dist/cli.js" ] || ! command -v "$node" >/dev/null 2>&1; then\n' +
+      '  echo "node9 cannot run: it or its Node was removed, but its hooks are still installed, so this call was not checked. Reinstall: npm install -g node9-ai. Or remove the hooks: npx node9-ai uninstall" >&2\n' +
+      '  d="${0%/*}/.."\n' +
+      '  if [ "$NODE9_ON_HOOK_ERROR" = block ] || grep -qs \'"onHookError"[[:space:]]*:[[:space:]]*"block"\' "$d/config.json" "$d/rules-cache.json"; then\n' +
+      '    exit 2\n' +
+      '  fi\n' +
+      '  exit 1\n' +
+      'fi\n' +
       'exec "$node" "/opt/node9/dist/cli.js" "$@"\n';
     expect(shimBody('hook', NODE_PATH, CLI_PATH)).toBe(expected);
     expect(hookShimBody(NODE_PATH, CLI_PATH)).toBe(expected);

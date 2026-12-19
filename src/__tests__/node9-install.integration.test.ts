@@ -94,6 +94,32 @@ describe.runIf(posix)('node9 run from a global install protects that install', (
     expect(r.decision).toBe('allow');
   });
 
+  it('uninstall ends with the command for this install, not always the npm wrapper', () => {
+    // An isolated HOME with no agents and no service: only the ending is read.
+    const r = spawnSync(process.execPath, [bin, 'uninstall'], {
+      encoding: 'utf-8',
+      timeout: 60000,
+      cwd: tmp,
+      env: keySafeEnv({
+        NODE9_NO_AUTO_DAEMON: '1',
+        NODE9_TESTING: '1',
+        NODE9_NO_TELEMETRY: '1',
+        NO_COLOR: '1',
+        HOME: home,
+        USERPROFILE: home,
+        XDG_CONFIG_HOME: undefined,
+        TMPDIR: path.join(tmp, 'tmp'),
+        PATH: path.dirname(process.execPath),
+      }),
+    });
+    expect(r.error).toBeUndefined();
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stdout).toContain('Node9 removed. Run: npm uninstall -g @node9/proxy');
+    expect(r.stdout).not.toContain('node9-ai');
+    // The program itself is untouched: removing it is the person's step.
+    expect(fs.existsSync(path.join(root, 'dist/cli.js'))).toBe(true);
+  });
+
   it('chmod of the hook file under ~/.node9 is held', () => {
     fs.mkdirSync(path.join(home, '.node9/bin'), { recursive: true });
     fs.writeFileSync(path.join(home, '.node9/bin/hook'), '#!/bin/sh\n');

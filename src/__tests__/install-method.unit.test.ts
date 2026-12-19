@@ -16,6 +16,7 @@ import {
   isScriptInstall,
   launcherPaths,
   delayedRmdirArgs,
+  removalCommand,
   removeDirWithRunningNode,
   removeInstallerFiles,
   removeScriptInstall,
@@ -246,5 +247,91 @@ describe('the installer scripts agree with this module', () => {
       .filter((l) => !l.trim().startsWith('#'))
       .join('\n');
     expect(code).not.toMatch(/\bexit\b/i);
+  });
+});
+
+// node9Firewall#568: `node9 uninstall` printed "npm uninstall -g node9-ai" to
+// everyone, also to a Homebrew, pnpm or bun install, where it removes nothing.
+describe('removalCommand: the last step of an uninstall, per install method', () => {
+  it.each([
+    [
+      'npm, the node9-ai wrapper',
+      ['/home/u/.nvm/versions/node/v25.9.0/lib/node_modules/node9-ai/node_modules/@node9/proxy'],
+      'npm uninstall -g node9-ai',
+    ],
+    [
+      'npm, the wrapper read from the script that started node9',
+      [
+        '/usr/local/lib/node_modules/@node9/proxy',
+        '/usr/local/lib/node_modules/node9-ai/bin/node9.js',
+      ],
+      'npm uninstall -g node9-ai',
+    ],
+    [
+      'npm, @node9/proxy itself',
+      ['/usr/local/lib/node_modules/@node9/proxy'],
+      'npm uninstall -g @node9/proxy',
+    ],
+    [
+      'npm on Windows',
+      ['C:\\Users\\u\\AppData\\Roaming\\npm\\node_modules\\node9-ai\\node_modules\\@node9\\proxy'],
+      'npm uninstall -g node9-ai',
+    ],
+    [
+      'Homebrew',
+      [
+        '/opt/homebrew/Cellar/node9/2.97.2/libexec/lib/node_modules/node9-ai/node_modules/@node9/proxy',
+      ],
+      'brew uninstall node9',
+    ],
+    [
+      'bun',
+      [
+        '/home/u/.bun/install/global/node_modules/@node9/proxy',
+        '/home/u/.bun/install/global/node_modules/node9-ai/bin/node9.js',
+      ],
+      'bun remove -g node9-ai',
+    ],
+    [
+      'pnpm',
+      [
+        '/home/u/.local/share/pnpm/global/5/.pnpm/@node9+proxy@2.97.2/node_modules/@node9/proxy',
+        '/home/u/.local/share/pnpm/global/5/.pnpm/node9-ai@2.97.2/node_modules/node9-ai/bin/node9.js',
+      ],
+      'pnpm remove -g node9-ai',
+    ],
+    [
+      'volta',
+      [
+        '/home/u/.volta/tools/image/packages/node9-ai/lib/node_modules/node9-ai/node_modules/@node9/proxy',
+      ],
+      'volta uninstall node9-ai',
+    ],
+    [
+      'yarn',
+      [
+        '/home/u/.config/yarn/global/node_modules/@node9/proxy',
+        '/home/u/.config/yarn/global/node_modules/node9-ai/bin/node9.js',
+      ],
+      'yarn global remove node9-ai',
+    ],
+    [
+      'a linked checkout',
+      ['/home/u/src/node9-proxy', '/home/u/src/node9-proxy/dist/cli.js'],
+      'npm uninstall -g @node9/proxy',
+    ],
+    ['nothing known', [null, undefined], 'npm uninstall -g @node9/proxy'],
+  ])('%s', (_name, paths, expected) => {
+    expect(removalCommand(paths)).toBe(expected);
+  });
+
+  it('started by npx from its cache: there is no program to remove', () => {
+    expect(
+      removalCommand([
+        '/home/u/.npm/_npx/3f2a9c/node_modules/@node9/proxy',
+        '/home/u/.npm/_npx/3f2a9c/node_modules/@node9/proxy/dist/cli.js',
+        '/home/u/.npm/_npx/3f2a9c/node_modules/node9-ai',
+      ])
+    ).toBeNull();
   });
 });

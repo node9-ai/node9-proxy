@@ -78,6 +78,32 @@ export function installCommand(
   return platform === 'win32' ? INSTALL_LINE_WINDOWS : INSTALL_LINE_POSIX;
 }
 
+/**
+ * The command that removes the node9 program, for the way this copy was
+ * installed (node9Firewall#568). `node9 uninstall` takes the hooks out and
+ * prints this as the last step; it used to print the npm line to everyone.
+ *
+ * `paths`: where the running node9 lives (its package directory, and the
+ * resolved path of the script that started it). The manager is read from the
+ * directories each one keeps its global packages in; the name is `node9-ai`
+ * when that wrapper package is what was installed.
+ *
+ * null when there is no program to remove: node9 was started by `npx` from
+ * its cache, which is how the hooks are taken out after the program is gone.
+ */
+export function removalCommand(paths: Array<string | null | undefined>): string | null {
+  const all = paths.filter((p): p is string => !!p).map((p) => p.replace(/\\/g, '/'));
+  const has = (re: RegExp): boolean => all.some((p) => re.test(p));
+  if (has(/\/_npx\//)) return null;
+  const name = has(/\/node_modules\/node9-ai(?:\/|$)/) ? 'node9-ai' : '@node9/proxy';
+  if (has(/\/Cellar\/node9\//)) return 'brew uninstall node9';
+  if (has(/\/\.bun\/install\/global\//)) return `bun remove -g ${name}`;
+  if (has(/\/pnpm\/global\//)) return `pnpm remove -g ${name}`;
+  if (has(/\/\.volta\//)) return `volta uninstall ${name}`;
+  if (has(/\/yarn\/global\//)) return `yarn global remove ${name}`;
+  return `npm uninstall -g ${name}`;
+}
+
 /** The launcher files the installer writes. */
 export function launcherPaths(
   home: string = os.homedir(),

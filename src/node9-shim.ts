@@ -23,12 +23,14 @@
 // meeting `hook mcp-gateway ...` would nudge about it and, with auto-wrap on,
 // wrap the wrap.
 //
-// A leaf module: fs, os, path and the entry parser. setup.ts, the `mcp
-// gateway` command and the daemon's reconciler all need the launcher, and
-// they already import each other.
+// A leaf module: fs, os, path, the entry parser and two constants. setup.ts,
+// the `mcp gateway` command and the daemon's reconciler all need the
+// launcher, and they already import each other.
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import { HOOK_ERROR_ENV } from './hook-error';
+import { INSTALL_LINE_POSIX } from './install-method';
 import { parseNode9Launch } from './mcp-entry';
 
 export type ShimName = 'hook' | 'node9';
@@ -58,12 +60,52 @@ const SHIM_HEADER: Record<ShimName, string> = {
     '# that Node, the first node on PATH runs it, as a global install would.\n',
 };
 
+/** How to get node9 back, for the line the shim prints when node9 is gone. */
+function reinstallLine(cliScript: string): string {
+  return /[/\\]\.node9[/\\]runtime[/\\]/.test(cliScript)
+    ? INSTALL_LINE_POSIX
+    : 'npm install -g node9-ai';
+}
+
+// When node9 or its Node is gone (node9Firewall#568). A package manager does
+// not run node9's own uninstall, so the agents keep calling this file after
+// `npm uninstall -g node9-ai`. It used to end in Node's "Cannot find module",
+// which an agent reads as a hook error and runs the call anyway.
+//
+// Now it says what happened and how to fix it, and follows the machine's
+// onHookError as the hook itself does (hook-error.ts): exit 1 by default (the
+// call runs, the agent shows the line), exit 2 where unchecked calls are
+// stopped. The policy is read here, when it is needed, and not written into
+// this file at setup: a setting changed later, or synced from the workspace,
+// must hold without a rewrite. sh cannot parse JSON, so the two files are
+// searched for the one value that asks for a stop; a match anywhere in them
+// counts, which can only be stricter than the hook's own reading.
+//
+// The `node=` and `exec` lines keep their exact shape: readShimTargets, in
+// this version and in a daemon that outlived an upgrade, parses them.
+function missingGuard(cliScript: string): string {
+  return (
+    `if [ ! -e "${cliScript}" ] || ! command -v "$node" >/dev/null 2>&1; then\n` +
+    '  echo "node9 cannot run: it or its Node was removed, but its hooks are still installed, ' +
+    `so this call was not checked. Reinstall: ${reinstallLine(cliScript)}. ` +
+    'Or remove the hooks: npx node9-ai uninstall" >&2\n' +
+    '  d="${0%/*}/.."\n' +
+    `  if [ "$${HOOK_ERROR_ENV}" = block ] || ` +
+    `grep -qs '"onHookError"[[:space:]]*:[[:space:]]*"block"' "$d/config.json" "$d/rules-cache.json"; then\n` +
+    '    exit 2\n' +
+    '  fi\n' +
+    '  exit 1\n' +
+    'fi\n'
+  );
+}
+
 export function shimBody(name: ShimName, nodeExec: string, cliScript: string): string {
   return (
     '#!/bin/sh\n' +
     SHIM_HEADER[name] +
     `node="${nodeExec}"\n` +
     '[ -x "$node" ] || node=node\n' +
+    missingGuard(cliScript) +
     `exec "$node" "${cliScript}" "$@"\n`
   );
 }

@@ -109,6 +109,8 @@ node9 login      # optional: adds this machine to a shared dashboard
 
 Local protection needs no account and works offline.
 
+To remove node9, run `node9 uninstall` first. It takes node9's hooks out of your agents and prints the command that removes the program for the way you installed it. A package manager alone (`npm uninstall -g node9-ai`, `brew uninstall node9`) leaves the hooks in place: every agent call then shows a hook error that says node9 is gone, until you reinstall it or run `npx node9-ai uninstall`.
+
 <details>
 <summary>Windows, setup options, the usage count, signed releases</summary>
 
