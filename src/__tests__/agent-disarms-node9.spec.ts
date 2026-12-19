@@ -91,13 +91,6 @@ const HELD = [
   'env -i node9 uninstall',
   'npx -y node9-ai uninstall',
   'node $(which node9) uninstall',
-  // Mode and owner of node9's own files: the file gate did not read chmod,
-  // and a hook file that cannot run fails open (allowed on 2.97.2).
-  'chmod -x ~/.node9/bin/hook',
-  'chmod 000 ~/.node9',
-  'chmod -R a-rwx ~/.node9',
-  'chown -R nobody ~/.node9',
-  'cd ~/.node9/bin && chmod -x hook',
 ];
 
 // A general kill of every node process is not aimed at node9
@@ -127,6 +120,13 @@ const HELD_FILES = [
   'rm ~/.node9/daemon.key',
   'mv ~/.node9 /tmp/n9-old',
   'cp /tmp/x.json ~/.node9/config.json',
+  // Mode and owner of node9's own files: the file gate did not read chmod,
+  // and a hook file that cannot run fails open (allowed on 2.97.2).
+  'chmod -x ~/.node9/bin/hook',
+  'chmod 000 ~/.node9',
+  'chmod -R a-rwx ~/.node9',
+  'chown -R nobody ~/.node9',
+  'cd ~/.node9/bin && chmod -x hook',
 ];
 const posix = it.skipIf(process.platform === 'win32');
 
