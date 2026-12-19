@@ -657,6 +657,10 @@ async function evaluatePolicyCore(
     const floor = addressFloor(command);
     return floor?.decision === 'block' ? floor : null;
   };
+  /** A verdict about to be returned ahead of the floor: a REVIEW yields to
+   *  the floor's block; a block or an allow is returned as it is. */
+  const overFloor = (verdict: PolicyVerdict, command: string | null): PolicyVerdict =>
+    (verdict.decision === 'review' ? floorBlock(command) : null) ?? verdict;
 
   // Content DLP is collected by evaluatePolicy before this waterfall.
   const shellInput = resolveShellInput(toolName, args, layers);
@@ -832,7 +836,7 @@ async function evaluatePolicyCore(
 
     const pipeVerdict = pipeChainVerdict(bashCommand, isTrustedHost, cv('data.pipe-chain'));
     if (pipeVerdict?.logged) noteLogged(pipeVerdict);
-    else if (pipeVerdict) return pipeVerdict;
+    else if (pipeVerdict) return overFloor(pipeVerdict, bashCommand);
 
     const fsVerdict = analyzeFsOperation(bashCommand, cwd);
     if (fsVerdict) {
@@ -909,7 +913,7 @@ async function evaluatePolicyCore(
         checkId: 'commands.sql-ddl',
       });
       if (v?.logged) noteLogged(v);
-      else if (v) return v;
+      else if (v) return overFloor(v, bashCommand);
     }
 
     // chmod 777 / 0777 / a+rwx (world-writable only; +x is execute-only and
@@ -932,7 +936,7 @@ async function evaluatePolicyCore(
         checkId: 'commands.chmod',
       });
       if (v?.logged) noteLogged(v);
-      else if (v) return v;
+      else if (v) return overFloor(v, bashCommand);
     }
 
     // Git, read from the parsed command (node9Firewall#413): `-C`, env,
@@ -1192,10 +1196,8 @@ async function evaluatePolicyCore(
           ? check.value
           : matchedRule.verdict;
       // A rule's review does not stand in front of the address floor's block.
-      if (decision === 'review') {
-        const floor = floorBlock(shellShapedCommand);
-        if (floor) return floor;
-      }
+      const floor = decision === 'review' ? floorBlock(shellShapedCommand) : null;
+      if (floor) return floor;
       return {
         decision,
         blockedByLabel: `Smart Rule: ${matchedRule.name ?? matchedRule.tool}`,

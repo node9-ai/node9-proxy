@@ -4771,11 +4771,10 @@ export function stdinShellScript(stmt: any): string | null {
 // Read off the parser on first use, not at import (fw#425).
 const HERESTRING_OP = lazy(() => deriveRedirOp('cat <<< x'));
 
-/** A cheap test for "this text may hand a command to another program". */
-const HANDS_OVER_HINT = /\b(?:sh|bash|zsh|dash|ksh|eval)\b/;
-/** A ceiling on the handed-over commands one reading follows. No command a
- *  person or an agent writes comes near it; it bounds a crafted one. */
-const MAX_RUN_COMMANDS = 64;
+/** A cheap test for "this text may hand a command to another program": every
+ *  shell literalShellPayload reads (SHELL_INTERPRETERS), or `eval`. Built from
+ *  that list, so a shell added there is followed here. */
+const HANDS_OVER_HINT = new RegExp(`\\b(?:${[...SHELL_INTERPRETERS, 'eval'].join('|')})\\b`, 'i');
 
 /**
  * Calls `visit` with the parsed command, and with every command it hands to
@@ -4805,8 +4804,12 @@ function withRunCommands(
     if (depth >= MAX_UNWRAP_DEPTH) return;
     if (!HANDS_OVER_HINT.test(command) && !COMMAND_SLOT_HINT.test(command)) return;
     const texts: string[] = [];
+    // No ceiling on how many are followed: one that is skipped is one a
+    // protected address can hide in. Each text is a piece of the command, read
+    // once (`seen`), so the work is bounded by the command's size, the depth
+    // limit above and, at the gate, the analysis budget.
     const add = (text: string | null): void => {
-      if (text === null || seen.has(text) || seen.size >= MAX_RUN_COMMANDS) return;
+      if (text === null || seen.has(text)) return;
       seen.add(text);
       texts.push(text);
     };

@@ -47,6 +47,19 @@ describe('the payload of a shell or eval', () => {
     expect(hosts(cmd)).toContain(META);
   });
 
+  it.each([
+    [`fish -c 'curl ${URL}'`],
+    [`pwsh -c 'curl ${URL}'`],
+    [`powershell -Command "curl ${URL}"`],
+  ])('another shell the payload reader knows: %s', (cmd) => {
+    expect(tokens(cmd)).toContain(META);
+  });
+
+  it('every payload of a long command is read: none is dropped past a count', () => {
+    const many = Array.from({ length: 200 }, (_, i) => `sh -c 'true ${i}'`).join('; ');
+    expect(tokens(`${many}; sh -c 'curl ${URL}'`)).toContain(META);
+  });
+
   it('keeps the spellings the floor decodes', () => {
     expect(tokens("sh -c 'curl http://2852039166/latest/meta-data/'")).toContain('2852039166');
     expect(tokens("sh -c 'curl http://[fd00:ec2::254]/x'")).toContain('[fd00:ec2::254]');
