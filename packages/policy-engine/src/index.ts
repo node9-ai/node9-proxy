@@ -13,6 +13,7 @@ export const ENGINE_VERSION = '1.4.0';
 
 export type { SmartCondition, SmartRule, DlpMatch, RiskMetadata } from './types';
 export { derivedWrites, pipelineTexts, type DerivedWrite } from './shell/derived-writes';
+export type { Node9Install, Node9DisarmHost } from './shell/node9-removal';
 export { shellFileOps, type ShellFileOp, type ShellFileOps } from './shell/text-writes';
 export {
   collectFileAccesses,

@@ -21,6 +21,7 @@ import path from 'path';
 import os from 'os';
 import { readSmallFile } from '../utils/read-small-file';
 import { forecastRun } from '../auth/forecast-context';
+import { liveNode9Install, node9FolderAt } from '../node9-install';
 import { worktreeState, branchState } from './worktree-state';
 import { createGitRemoteReader } from './git-remotes';
 import { scanArgumentSecrets, scanFilePath, toolScanPaths, detectArgsPii } from '../dlp';
@@ -128,6 +129,11 @@ export async function evaluatePolicy(
       // One reader per evaluation: each config file read once, never kept.
       gitRemoteUrls: createGitRemoteReader(),
       daemonPid: daemonPidFromFile,
+      // A forecast replays a session: what is installed on the scanning machine
+      // says nothing about the session's, and nothing under HOME is touched.
+      node9Install: () => (forecastRun() ? null : liveInstall()),
+      node9FolderAt: (dir: string) =>
+        forecastRun() ? null : node9FolderAt(dir, liveInstall().packageRoot),
     }
   );
   // The check ran out of time before it read the whole command (see
@@ -138,6 +144,12 @@ export async function evaluatePolicy(
   // that needs more than the budget is split into parts. node9Firewall#383.
   if (analysisBudgetSpent()) return ANALYSIS_BUDGET_BLOCK;
   return verdict;
+}
+
+/** The running node9, read once: it does not move while this process runs. */
+let liveInstallMemo: ReturnType<typeof liveNode9Install> | undefined;
+function liveInstall(): ReturnType<typeof liveNode9Install> {
+  return (liveInstallMemo ??= liveNode9Install());
 }
 
 /** The verdict for a call whose command node9 did not finish reading. */

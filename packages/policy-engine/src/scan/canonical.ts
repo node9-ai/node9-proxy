@@ -908,6 +908,10 @@ export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v50';
 // handed to another program as text (`sh -c 'curl HOST'`). Only the live
 // address floor and egress policy read them; the extractor does not, so
 // history findings are the same.
+// 2026-12-19, hash bumped with NO version bump (node9Firewall#568, phase 1):
+// catalog.ts only changed the text of what commands.node9-disarm catches (a
+// removal of node9 through a package manager). The check is read by the live
+// gate; a history scan does not run it, so detector output is identical.
 // 2026-12-04, hash bumped with NO version bump (node9Firewall#536, stage 2):
 // shell/git.ts marks a forced branch delete as waiting on the repository
 // (GitFinding.ifBranchHolds) and follows `cd` and exported GIT_* variables to
@@ -993,7 +997,7 @@ export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v50';
  * files changed, this hash must change too, and you must consciously
  * decide whether to bump CANONICAL_EXTRACTOR_VERSION."
  */
-export const CANONICAL_EXTRACTOR_HASH = '8882898e4de728fa';
+export const CANONICAL_EXTRACTOR_HASH = '915320e272dc2024';
 
 // Dedupe key length cap — match what scan.ts:502 uses today.
 const DEDUPE_PREVIEW_LEN = 120;

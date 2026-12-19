@@ -13,8 +13,12 @@
 //     on the next tool call, and commands.system-processes judges it like any
 //     other process kill (node9Firewall#482).
 //   - systemctl / launchctl stopping the node9 service
-// Writes to ~/.node9 are the file gate's half (files/protected-access.ts).
+//   - node9's package removed or replaced through a package manager, and the
+//     Node it runs on removed (shell/node9-removal.ts, node9Firewall#568)
+// Writes to ~/.node9 and to the installed files are the file gate's half
+// (files/protected-access.ts).
 
+import { normalizeFilePath } from '../files/paths';
 import {
   literalShellPayload,
   commandSlotPayload,
@@ -22,6 +26,15 @@ import {
   unwrapCommandHead,
   walkCommandScope,
 } from './index';
+import {
+  cmdPayload,
+  directoryAfter,
+  node9ArgsStart,
+  removesNode9,
+  type Node9DisarmHost,
+} from './node9-removal';
+
+export type { Node9DisarmHost, Node9Install } from './node9-removal';
 
 export interface Node9DisarmFinding {
   ruleName: string;
@@ -31,7 +44,7 @@ export interface Node9DisarmFinding {
 
 const RULE_NAME = 'review-node9-disarm';
 const DESCRIPTION =
-  "The AI wants to stop node9, remove it, or change its own files. These are your commands to run, not the agent's: with the daemon stopped the outside-content and taint checks are off.";
+  "The AI wants to stop node9, remove or replace it, or change its own files. These are your commands to run, not the agent's: with the daemon stopped the outside-content and taint checks are off, and with node9 removed nothing is checked at all.";
 
 /** How the daemon's process looks to pkill -f (full command line) and to a
  *  name match (process name), lower case. */
@@ -72,6 +85,17 @@ const PKILL_VALUE_FLAGS = new Set([
   '--nslist',
 ]);
 const NAME_PRESCREEN_RE = /node9|kill|systemctl|launchctl|daemon/i;
+// A removal or a replacement that does not spell "node9": `nvm uninstall 25`,
+// `npm link` in node9's folder, `npm i -g ../fork`.
+/** Two plain tests, not one pattern with a gap between the words: a gap is
+ *  quadratic on a long line that repeats the first word. */
+function namesManagerChange(plain: string): boolean {
+  if (/\b(?:nvm|fnm)\b/i.test(plain)) return /\buninstall\b/i.test(plain);
+  return (
+    /\b(?:npm|pnpm|yarn|bun)\b/i.test(plain) &&
+    /\blink\b|(?:^|\s)-g\b|--global\b|--location\b|\bglobal\b/i.test(plain)
+  );
+}
 
 /** True when every literal piece of a pkill pattern occurs in one of
  *  `targets`: the pattern can select the daemon. Never builds a RegExp from
@@ -121,15 +145,17 @@ function nextOperand(words: (string | null)[], from: number): number {
   return -1;
 }
 
-function node9Command(words: (string | null)[], h: number): string | null {
-  const head = base(words[h]);
-  if (head !== 'node9' && head !== 'node9.cmd' && words[h] !== '@node9/proxy') return null;
-  const s = nextOperand(words, h + 1);
+function node9Command(words: (string | null)[], texts: string[], h: number): string | null {
+  const start = node9ArgsStart(words, texts, h);
+  if (start < 0) return null;
+  const s = nextOperand(words, start);
   const sub = s < 0 ? '' : (words[s] ?? '').toLowerCase();
   if (sub === 'uninstall') return 'node9 uninstall';
-  if (sub !== 'daemon') return null;
+  if (sub !== 'daemon' && sub !== 'agents') return null;
   const a = nextOperand(words, s + 1);
   const action = a < 0 ? '' : (words[a] ?? '').toLowerCase();
+  // `agents remove <agent>` takes node9's hooks out of that agent.
+  if (sub === 'agents') return action === 'remove' ? 'node9 agents remove' : null;
   return action === 'stop' || action === 'uninstall' ? `node9 daemon ${action}` : null;
 }
 
@@ -222,15 +248,23 @@ function stopsService(words: (string | null)[], h: number): string | null {
 /**
  * The first way this command switches node9 off, or null. `daemonPid` is the
  * live daemon's pid when the host knows it (null: a numeric kill is not read
- * as the daemon). Depth-bounded through `sh -c` payloads.
+ * as the daemon). `host` is what the host knows about the running node9 (see
+ * Node9DisarmHost); without it the name-based findings still apply.
+ * Depth-bounded through `sh -c` payloads.
  */
 export function analyzeNode9Disarm(
   command: string,
   daemonPid: number | null = null,
+  host: Node9DisarmHost = {},
   depth = 0
 ): Node9DisarmFinding | null {
-  if (depth > 3 || !NAME_PRESCREEN_RE.test(command.replace(/[\\'"]/g, ''))) return null;
+  if (depth > 3) return null;
+  const plain = command.replace(/[\\'"]/g, '');
+  if (!NAME_PRESCREEN_RE.test(plain) && !namesManagerChange(plain)) return null;
   let shown = null as string | null;
+  const home = host.home ?? '~';
+  // The directory the next call runs in, followed through literal `cd`s.
+  let dir: string | null = host.cwd ? normalizeFilePath(host.cwd, '', home) : null;
   const bytes = new TextEncoder().encode(command);
   try {
     walkCommandScope(command, (node: unknown) => {
@@ -245,16 +279,26 @@ export function analyzeNode9Disarm(
       const texts: string[] = (n.Args || []).map((a: any) => sourceText(bytes, a.pos, a.end));
       const h = unwrapCommandHead(words);
       shown =
-        node9Command(words, h) ?? killsDaemon(words, texts, h, daemonPid) ?? stopsService(words, h);
+        node9Command(words, texts, h) ??
+        killsDaemon(words, texts, h, daemonPid) ??
+        stopsService(words, h) ??
+        removesNode9(words, h, dir, host);
+      dir = directoryAfter(words, h, dir, home);
       if (shown === null) {
         // The payload of `sh -c`, and a command inside an option or an inline
         // variable (`GIT_SSH_COMMAND='node9 ...'`).
         for (const payload of [
           literalShellPayload(words, base(words[0])),
           commandSlotPayload(words, n.Assigns),
+          cmdPayload(words, h),
         ]) {
           if (!payload || shown !== null) continue;
-          const inner = analyzeNode9Disarm(payload, daemonPid, depth + 1);
+          const inner = analyzeNode9Disarm(
+            payload,
+            daemonPid,
+            { ...host, cwd: dir ?? undefined },
+            depth + 1
+          );
           if (inner) shown = inner.reason.replace(/^node9 switched off by the agent: /, '');
         }
       }

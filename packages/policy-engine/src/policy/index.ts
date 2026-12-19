@@ -39,7 +39,7 @@ import {
 import { analyzeGit } from '../shell/git';
 import { writtenThenRun } from '../shell/write-then-run';
 import { detectSystemProcessStop } from '../shell/processes';
-import { analyzeNode9Disarm } from '../shell/node9-disarm';
+import { analyzeNode9Disarm, type Node9Install } from '../shell/node9-disarm';
 import { analyzeOutbound } from '../shell/outbound';
 import { extractRegistryOverrides, isPublicRegistryHost } from '../shell/package-registry';
 import {
@@ -222,6 +222,15 @@ export interface PolicyHostHooks {
    *  that number switches node9 off (commands.node9-disarm). Absent: a numeric
    *  kill is never read as the daemon. */
   daemonPid?: () => number | null;
+  /** The running node9 (version, the Node versions it depends on, its package
+   *  directory), for the same check: a package-manager call that removes or
+   *  replaces it (node9Firewall#568). Absent: versions are not compared, the
+   *  findings that go by node9's package names still apply. */
+  node9Install?: () => Node9Install | null;
+  /** Whether an absolute folder holds node9's package: 'live' for the running
+   *  install, 'other' for another copy. Asked only for a folder that a global
+   *  install or link names. Absent: a folder is never read as node9. */
+  node9FolderAt?: (dir: string) => 'live' | 'other' | null;
 }
 
 export interface PolicyVerdict {
@@ -603,6 +612,8 @@ async function evaluatePolicyCore(
     worktreeState,
     branchState,
     daemonPid,
+    node9Install,
+    node9FolderAt,
     gitRemoteUrls,
   } = hooks;
   const settingsView = catalogSettings(config);
@@ -1034,7 +1045,12 @@ async function evaluatePolicyCore(
     // daemon stopped or killed, its service stopped, node9 uninstalled. The
     // regex twin `review-node9-disarm` keeps the weakening subcommands.
     if (cv('commands.node9-disarm') !== 'off') {
-      const finding = analyzeNode9Disarm(bashCommand, daemonPid?.() ?? null);
+      const finding = analyzeNode9Disarm(bashCommand, daemonPid?.() ?? null, {
+        install: node9Install?.() ?? null,
+        node9FolderAt,
+        cwd: cwd || undefined,
+        home: context.homeDirs?.[0],
+      });
       if (finding) {
         const v = applyCheckValue(cv('commands.node9-disarm'), {
           decision: 'review',
