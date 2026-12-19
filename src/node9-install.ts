@@ -6,8 +6,11 @@
 // guessed from a path shape, so a test prefix or another checkout is not
 // mistaken for the live install.
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
-import type { Node9Install } from '@node9/policy-engine';
+import type { Node9Install, Node9InstallPaths } from '@node9/policy-engine';
+import { LAUNCHER_MARK } from './install-method';
+import { readShimTargets, shimPath } from './node9-shim';
 import { PROXY_VERSION } from './version';
 
 const NODE9_PACKAGE_NAMES = new Set(['@node9/proxy', 'node9-ai']);
@@ -97,4 +100,168 @@ export function node9FolderAt(
   const name = packageNameIn(dir);
   if (name === null || !NODE9_PACKAGE_NAMES.has(name)) return null;
   return liveRoot !== null && real(dir) === real(liveRoot) ? 'live' : 'other';
+}
+
+/**
+ * The `node9-ai` package that brought this @node9/proxy in, if one did. Its
+ * bin script is what `node9` on PATH runs, and it starts @node9/proxy as a
+ * child, so the running script never names it. npm puts the dependency
+ * inside the wrapper for a global install and beside it otherwise.
+ */
+export function wrapperOf(packageRoot: string): string | null {
+  const nested = path.resolve(packageRoot, '..', '..', '..');
+  const beside = path.resolve(packageRoot, '..', '..', 'node9-ai');
+  for (const candidate of [nested, beside]) {
+    if (packageNameIn(candidate) === 'node9-ai') return candidate;
+  }
+  return null;
+}
+
+/** True for a path inside a package manager's tree, not a working checkout. */
+function installedPath(p: string): boolean {
+  return /(?:^|\/)node_modules(?:\/|$)/.test(p.replace(/\\/g, '/'));
+}
+
+function isLink(p: string): boolean {
+  try {
+    return fs.lstatSync(p).isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
+function isInstallerLauncher(p: string): boolean {
+  try {
+    const stat = fs.statSync(p);
+    if (!stat.isFile() || stat.size > 4096) return false;
+    return fs.readFileSync(p, 'utf-8').includes(LAUNCHER_MARK);
+  } catch {
+    return false;
+  }
+}
+
+/** The first `node9` a command would find on PATH. */
+export function node9OnPath(
+  envPath: string | undefined = process.env.PATH,
+  platform: NodeJS.Platform = process.platform
+): string | undefined {
+  const names = platform === 'win32' ? ['node9.cmd', 'node9.ps1', 'node9'] : ['node9'];
+  for (const dir of (envPath ?? '').split(path.delimiter)) {
+    if (!dir || !path.isAbsolute(dir)) continue;
+    for (const name of names) {
+      const candidate = path.join(dir, name);
+      try {
+        fs.statSync(candidate);
+        return candidate;
+      } catch {
+        /* not in this directory */
+      }
+    }
+  }
+  return undefined;
+}
+
+/** `p` with its directory resolved and its last name kept: how the file gate
+ *  spells the target of an `rm` of a link. */
+function parentResolved(p: string): string {
+  return path.join(real(path.dirname(p)), path.basename(p));
+}
+
+/** Each path a symlink chain passes through, the first included. */
+function linkChain(entry: string): string[] {
+  const chain = [entry];
+  let p = entry;
+  for (let i = 0; i < 8 && isLink(p); i++) {
+    try {
+      p = path.resolve(path.dirname(p), fs.readlinkSync(p));
+    } catch {
+      break;
+    }
+    chain.push(p);
+  }
+  return chain;
+}
+
+/**
+ * The files and directories of the running node9. `entries` are the scripts
+ * the hook command runs (process.argv[1], and the script the hook shim
+ * names); `nodes` the Node binaries it runs on.
+ *
+ * A directory is protected only when it sits inside a `node_modules` tree
+ * (npm, pnpm, bun, Homebrew). A linked development checkout is not: there the
+ * links that lead to it are protected, and `rm -rf dist` stays an ordinary
+ * command.
+ */
+export function liveNode9Paths(
+  moduleDir: string = __dirname,
+  entries: Array<string | undefined> = [process.argv[1]],
+  nodes: Array<string | undefined> = [process.execPath]
+): Node9InstallPaths {
+  const dirs = new Set<string>();
+  const files = new Set<string>();
+  const addFile = (p: string): void => {
+    files.add(p);
+    files.add(parentResolved(p));
+  };
+  const addRoot = (root: string | null): void => {
+    if (root === null || !installedPath(root)) return;
+    dirs.add(root);
+    const wrapper = wrapperOf(root);
+    if (wrapper !== null && installedPath(wrapper)) dirs.add(wrapper);
+    // Homebrew keeps every version under one directory of the formula.
+    const cellar = /^(.*\/Cellar\/node9)\//.exec(root.replace(/\\/g, '/'));
+    if (cellar) dirs.add(cellar[1]);
+  };
+  addRoot(node9PackageRoot(real(moduleDir)));
+
+  for (const entry of entries) {
+    if (!entry || !path.isAbsolute(entry)) continue;
+    // Not node9's own entry (a test runner, a script that imports the SDK).
+    const owner = node9PackageRoot(path.dirname(real(entry)));
+    if (owner === null) continue;
+    addRoot(owner);
+    for (const hop of linkChain(entry)) {
+      if (isLink(hop)) {
+        addFile(hop);
+        // npm writes both names of the wrapper package next to each other.
+        const sibling = path.join(path.dirname(hop), 'node9-ai');
+        if (path.basename(hop) === 'node9' && isLink(sibling)) addFile(sibling);
+      }
+      // `npm link`: <prefix>/lib/node_modules/@node9/proxy is itself a link.
+      let dir = path.dirname(hop);
+      for (let i = 0; i < 6; i++) {
+        if (installedPath(dir) && isLink(dir)) addFile(dir);
+        const parent = path.dirname(dir);
+        if (parent === dir) break;
+        dir = parent;
+      }
+    }
+  }
+
+  // The launcher of the one-line installer is a script, not a link.
+  for (const entry of entries) {
+    if (entry && path.isAbsolute(entry) && isInstallerLauncher(entry)) addFile(entry);
+  }
+
+  for (const node of nodes) {
+    if (!node || !path.isAbsolute(node) || managedNodeOf(node) === null) continue;
+    files.add(node);
+    files.add(real(node));
+  }
+  return { dirs: [...dirs], files: [...files] };
+}
+
+/**
+ * The install paths of this process, with every way node9 is started here:
+ * the script that is running, the script and the Node the hook shim names,
+ * and the `node9` on PATH (what Codex's hook command and a typed `node9`
+ * resolve to).
+ */
+export function liveNode9PathsOfProcess(home: string = os.homedir()): Node9InstallPaths {
+  const shim = readShimTargets(shimPath('hook', home));
+  return liveNode9Paths(
+    __dirname,
+    [process.argv[1], shim?.cli, node9OnPath()],
+    [process.execPath, shim?.node]
+  );
 }

@@ -11,7 +11,10 @@ import {
   STARTUP_NAMES,
   type FileAccessContext,
   type FileAccess,
+  type Node9InstallPaths,
 } from '@node9/policy-engine';
+import { forecastRun } from '../auth/forecast-context';
+import { liveNode9PathsOfProcess } from '../node9-install';
 
 export interface PreparedFileAccess extends FileAccessContext {
   accesses: FileAccess[];
@@ -57,18 +60,36 @@ function physical(p: string, followFinal: boolean, links = 0): { path: string; m
   }
 }
 
+/** The running install, read once: it does not move while this process runs. */
+let liveInstallMemo: Node9InstallPaths | undefined;
+
+/**
+ * `install`: the files of the running node9 outside ~/.node9
+ * (node9Firewall#568). Read from this process unless given; a forecast
+ * replays another machine's session, so nothing of this machine applies.
+ */
 export function prepareFileAccesses(
   tool: string,
   args: unknown,
   cwd = process.cwd(),
   inspection: InspectionInput = {},
-  home = os.homedir()
+  home = os.homedir(),
+  install?: Node9InstallPaths
 ): PreparedFileAccess {
-  const context = { cwd, homeDirs: [home, '/root'] };
-  const accesses = collectFileAccesses(tool, args, context, inspection);
+  const base = { cwd, homeDirs: [home, '/root'] };
+  const accesses = collectFileAccesses(tool, args, base, inspection);
   const handledPaths = new Set<string>();
   if (!accesses.length || process.platform === 'win32')
-    return { ...context, accesses: [], handledPaths };
+    return { ...base, accesses: [], handledPaths };
+  // Looked up only for a call that touches files at all.
+  const node9Install =
+    install ?? (forecastRun() ? undefined : (liveInstallMemo ??= liveNode9PathsOfProcess()));
+  const context = {
+    ...base,
+    ...(node9Install && node9Install.dirs.length + node9Install.files.length > 0
+      ? { node9Install }
+      : {}),
+  };
   // Resolve the protected names too: /etc can itself be a symlink (macOS),
   // and a configured startup file can point at a dotfiles checkout.
   const aliases: Array<[string, string, boolean]> = [];
@@ -144,7 +165,9 @@ export function prepareFileAccesses(
             candidates.add(logical + normalized.slice(physicalRoot.length));
         }
         resolution = real.missing ? 'missing' : 'resolved';
-        handledPaths.add(access.path);
+        // A mode or owner change is not judged by the file policy, so the
+        // older path match still owns it.
+        if (access.operation !== 'meta') handledPaths.add(access.path);
       }
     } catch {
       resolution = 'failed';

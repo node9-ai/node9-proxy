@@ -70,6 +70,7 @@ export function evaluateGitHooksFileAccess(
   if (value === 'off') return null;
   for (const access of accesses) {
     if (access.operation === 'read' || access.operation === 'create') continue;
+    if (access.operation === 'meta') continue;
     if (access.append) continue;
     if (!hookAccess(access, context)) continue;
     const texts = shell ? null : writtenTexts(args, access.path);

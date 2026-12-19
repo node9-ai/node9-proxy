@@ -37,7 +37,7 @@ export {
   isPublicSshMaterial,
   PUBLIC_SSH_NAME_SOURCE,
 } from './files/paths';
-export type { FileAccess, FileAccessContext } from './files/paths';
+export type { FileAccess, FileAccessContext, Node9InstallPaths } from './files/paths';
 
 // DLP — pure scanners. Path-resolving I/O wraps matchSensitivePath in the proxy.
 export {

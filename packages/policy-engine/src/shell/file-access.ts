@@ -1048,6 +1048,49 @@ export function collectShellFileAccesses(
       });
       return;
     }
+    if (['chmod', 'chown', 'chgrp', 'rmdir'].includes(name)) {
+      // The entry itself changes, not its content (`meta` on FileAccess).
+      // chmod and chown take one operand before the files (the mode, the
+      // owner) unless --reference names a file to copy it from. A mode can
+      // start with a dash (`chmod -x f`); no mode letter is an option letter.
+      const OPTIONS = /^-[RvcfhHLPp]+$/;
+      const options = strings.filter((s) => OPTIONS.test(s));
+      const recursive =
+        name !== 'rmdir' &&
+        (strings.includes('--recursive') || options.some((s) => s.includes('R')));
+      const ownLink =
+        name === 'rmdir' ||
+        (name !== 'chmod' &&
+          (strings.includes('--no-dereference') || options.some((s) => s.includes('h'))));
+      let lead = name === 'rmdir' || strings.some((s) => s.startsWith('--reference')) ? 0 : 1;
+      let endFlags = false;
+      for (let i = 0; i < args.length; i++) {
+        const token = args[i];
+        if (!token) {
+          // An operand the walk cannot read still fills the mode's place.
+          if (lead > 0) lead--;
+          continue;
+        }
+        if (!endFlags && token.value === '--') {
+          endFlags = true;
+          continue;
+        }
+        if (!endFlags && token.value.startsWith('--')) {
+          if (token.value === '--reference' || token.value === '--from') i++;
+          continue;
+        }
+        if (!endFlags && OPTIONS.test(token.value)) continue;
+        if (lead > 0) {
+          lead--;
+          continue;
+        }
+        add('meta', token, state, {
+          followFinal: !ownLink,
+          ...(recursive ? { recursive: true } : {}),
+        });
+      }
+      return;
+    }
     if (['rm', 'unlink', 'shred', 'truncate', 'tee', 'touch'].includes(name)) {
       const valueFlags: Record<string, string[]> = {
         shred: ['-n', '--iterations', '-s', '--size', '--random-source'],
