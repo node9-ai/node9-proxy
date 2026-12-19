@@ -903,6 +903,11 @@ export const LONG_OUTPUT_THRESHOLD_BYTES = 100 * 1024;
 // delete, and an output operand (`sort -o F`, `uniq IN OUT`,
 // `git diff --output=F`) is a write. Histories scanned under v49 re-read.
 export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v50';
+// 2026-12-19, hash bumped with NO version bump: shell/index.ts's destination
+// readers (extractShellDestinations, extractShellDestTokens) follow a command
+// handed to another program as text (`sh -c 'curl HOST'`). Only the live
+// address floor and egress policy read them; the extractor does not, so
+// history findings are the same.
 // 2026-12-04, hash bumped with NO version bump (node9Firewall#536, stage 2):
 // shell/git.ts marks a forced branch delete as waiting on the repository
 // (GitFinding.ifBranchHolds) and follows `cd` and exported GIT_* variables to
@@ -988,7 +993,7 @@ export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v50';
  * files changed, this hash must change too, and you must consciously
  * decide whether to bump CANONICAL_EXTRACTOR_VERSION."
  */
-export const CANONICAL_EXTRACTOR_HASH = 'd05eb4ddf7ce5ccb';
+export const CANONICAL_EXTRACTOR_HASH = '58b49499d2b63543';
 
 // Dedupe key length cap — match what scan.ts:502 uses today.
 const DEDUPE_PREVIEW_LEN = 120;

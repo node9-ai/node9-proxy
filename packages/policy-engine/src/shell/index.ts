@@ -4730,21 +4730,77 @@ export function destTokensForBinary(binary: string, args: (string | null)[]): st
   }
 }
 
+/** A cheap test for "this text may hand a command to another program". */
+const HANDS_OVER_HINT = /\b(?:sh|bash|zsh|dash|ksh|eval)\b/;
+/** A ceiling on the handed-over commands one reading follows. No command a
+ *  person or an agent writes comes near it; it bounds a crafted one. */
+const MAX_RUN_COMMANDS = 64;
+
+/**
+ * Calls `visit` with the parsed command, and with every command it hands to
+ * another program as literal text: the payload of a shell or `eval`
+ * (literalShellPayload) and a command inside an option or an inline variable
+ * (commandSlotPayload), to MAX_UNWRAP_DEPTH. A destination inside
+ * `sh -c 'curl HOST'` is then read like the `curl HOST` it runs.
+ *
+ * Each command is visited inside withAssignments, nested in its parent's, so a
+ * literal variable set before the shell resolves inside its payload
+ * (`U=https://x; sh -c "curl $U"`). A payload built at run time is not text
+ * and is not followed. An unparsable command is not visited (fail open, as
+ * the destination readers always did).
+ */
+function withRunCommands(
+  command: string,
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  visit: (f: any) => void,
+  depth = 0,
+  seen: Set<string> = new Set([command])
+): void {
+  const f = parseShared(command);
+  if (f === PARSE_FAIL) return;
+  withAssignments(f, () => {
+    visit(f);
+    if (depth >= MAX_UNWRAP_DEPTH) return;
+    if (!HANDS_OVER_HINT.test(command) && !COMMAND_SLOT_HINT.test(command)) return;
+    const texts: string[] = [];
+    walkWithCalls(f, (node: unknown) => {
+      if (!node) return false;
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const n = node as any;
+      if (n.kind === 'Stmt') trackStatement(n);
+      if (n.kind !== 'CallExpr') return true;
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const words: (string | null)[] = (n.Args || []).map((a: any) => resolveWordLiteral(a));
+      if (words.length === 0) return true;
+      for (const text of [
+        literalShellPayload(words, baseWord(words[0])),
+        commandSlotPayload(words, n.Assigns),
+      ]) {
+        if (text === null || seen.has(text) || seen.size >= MAX_RUN_COMMANDS) continue;
+        seen.add(text);
+        texts.push(text);
+      }
+      return true;
+    });
+    for (const text of texts) withRunCommands(text, visit, depth + 1, seen);
+  });
+}
+
 /**
  * AST-extract every network destination host in a shell command. Walks each
  * CallExpr; for curl/wget/scp/ssh/nc it resolves the destination argument(s)
  * and parses the host. Deduplicated by host. Pure — no I/O, no DNS.
  */
 export function extractShellDestinations(command: string): ShellDestination[] {
-  const f = parseShared(command);
-  if (f === PARSE_FAIL) return []; // fail open for FPs, not FNs
   const out: ShellDestination[] = [];
   const seen = new Set<string>();
   try {
     // Literal assignments and function arguments resolve (node9Firewall#361):
     // `u=https://x; curl "$u"` and `fetch https://x` with `fetch() { curl "$1"; }`
-    // name the host.
-    withAssignments(f, () =>
+    // name the host. A command handed to another program as text
+    // (`sh -c 'curl HOST'`) is read the same way (withRunCommands).
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    withRunCommands(command, (f: any) =>
       walkWithCalls(f, (node: unknown) => {
         if (!node) return false;
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -4810,15 +4866,15 @@ export interface ShellDestToken {
  * ADDRESS has no false-positive surface, because that comparison is exact.
  */
 export function extractShellDestTokens(command: string): ShellDestToken[] {
-  const f = parseShared(command);
-  if (f === PARSE_FAIL) return []; // fail open for FPs, not FNs
   const out: ShellDestToken[] = [];
   const seen = new Set<string>();
   try {
-    // The same resolution and the same head unwrapping as
-    // extractShellDestinations, so the two agree on `sudo curl` and on a URL
-    // held in a variable or passed to a function.
-    withAssignments(f, () =>
+    // The same resolution, the same head unwrapping and the same handed-over
+    // commands as extractShellDestinations, so the two agree on `sudo curl`,
+    // on a URL held in a variable or passed to a function, and on
+    // `sh -c 'curl HOST'`.
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    withRunCommands(command, (f: any) =>
       walkWithCalls(f, (node: unknown) => {
         if (!node) return false;
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
