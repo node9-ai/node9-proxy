@@ -41,9 +41,11 @@ import {
   parseShared,
   redirectWords,
   resolveWordLiteral,
+  shellReadsStdin,
   unwrapCommandHead,
 } from './index';
 import { walk } from './plain-tree';
+import { stdinShellScripts } from './stdin-script';
 
 export type OutboundCheckId = 'commands.reverse-shell' | 'data.env-exfil';
 
@@ -237,24 +239,6 @@ function headOf(words: (string | null)[]): { head: string; at: number } {
   // `busybox nc -e /bin/sh h p`: the applet is the command.
   if (MULTICALL.has(baseWord(words[at])) && at + 1 < words.length) at += 1;
   return { head: baseWord(words[at]), at };
-}
-
-/** Shell options whose next word is their value (`--rcfile FILE`, `-o OPT`). */
-const SHELL_VALUE_OPTIONS = new Set(['--rcfile', '--init-file', '-o', '+o', '-O', '+O']);
-
-/** A shell call with no script operand and no `-c`: it runs its stdin. */
-function shellReadsStdin(words: (string | null)[], at: number): boolean {
-  const rest = words.slice(at + 1);
-  for (let i = 0; i < rest.length; i++) {
-    const w = rest[i];
-    if (w === null) return false;
-    if (SHELL_VALUE_OPTIONS.has(w)) {
-      i++; // its value
-      continue;
-    }
-    if (!/^[-+]/.test(w) || /^-[a-z]*c/i.test(w)) return false;
-  }
-  return true;
 }
 
 /** The first word of a program operand, unquoted (`'bash -i'` -> `bash`). */
@@ -463,6 +447,9 @@ class OutboundWalk {
     const redirs = redirectWords(stmt);
     const toSocket = redirs.some((w) => w !== null && DEV_NET_RE.test(w));
     if (!cmd) return;
+    // A heredoc or a herestring a shell reads its program from.
+    if (depth < MAX_PAYLOAD_DEPTH)
+      for (const script of stdinShellScripts(stmt)) this.runPayload(script.code, depth);
     const type = cmd.kind;
     if (type !== 'CallExpr' || wordsOf(cmd).length > 0) {
       // Anything that reads a socket fd `exec` opened: `sh <&5 >&5`,
@@ -510,14 +497,6 @@ class OutboundWalk {
         (dumpsEnv(words, stmt) || ((cmd.Args || []) as Node[]).some((a) => this.carriesEnv(a)))
       ) {
         this.envOut('the environment is written to a network socket', socketHosts(stmt));
-      }
-      // A heredoc on a shell's stdin is the script it runs.
-      if (depth < MAX_PAYLOAD_DEPTH && SHELLS.has(head) && shellReadsStdin(words, at)) {
-        const hdoc = ((stmt.Redirs || []) as Node[]).find(
-          (r) => r?.Hdoc && (r.N == null || r.N.Value === '0')
-        );
-        const text = hdoc ? resolveWordLiteral(hdoc.Hdoc) : null;
-        if (text !== null) this.runPayload(text, depth);
       }
       return;
     }

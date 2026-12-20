@@ -10,7 +10,12 @@ import {
   findStartPoints,
   readerPaths,
   copySourcePaths,
-  literalShellPayload,
+  grewTooLong,
+  handedValues,
+  POSITIONAL_NAMES,
+  setExpansionLimit,
+  shellPayloads,
+  type ShellPayload,
   commandSlotPayload,
   shellReadsStdin,
   decodeAnsiC,
@@ -319,6 +324,8 @@ function wordValues(word: any, state: State): Word[] {
       out = next.slice(0, MAX_ALTERNATIVES);
     };
     for (const node of nodes) {
+      // Grown past the limit by its variables: the rest is not read.
+      if (out.some((piece) => grewTooLong(piece.value.length))) return { out, dynamic: true };
       const kind = node.kind;
       let pieces: Word[] | null;
       if (kind === 'ParamExp') pieces = paramValues(node, quoted);
@@ -344,7 +351,7 @@ function wordValues(word: any, state: State): Word[] {
       if (pieces === null) return { out, dynamic: true };
       combine(pieces);
     }
-    return { out, dynamic: false };
+    return { out, dynamic: out.some((piece) => grewTooLong(piece.value.length)) };
   };
   const { out, dynamic } = expand(word?.Parts ?? [], false);
   if (!dynamic) return out.map(asWord);
@@ -595,6 +602,7 @@ export function collectShellFileAccesses(
 ): FileAccess[] {
   // An empty extglob group, which the parser rejects, respelt (shell/index.ts).
   const command = parseableCommand(written);
+  setExpansionLimit(command);
   // `shopt -s dotglob`, `nocaseglob`: every pattern of the command is read so.
   const globMode = shellGlobMode(command);
   const out: FileAccess[] = [];
@@ -644,8 +652,23 @@ export function collectShellFileAccesses(
       if (report) report.exhausted = true;
       return;
     }
+    if (grewTooLong(payload.length)) return;
     const f = parseShared(parseableCommand(payload));
     if (typeof f !== 'symbol') statements(f.Stmts ?? [], state, depth + 1);
+  }
+  /** A word's one literal value in this walk's variables, or null. */
+  function literalOf(word: any, state: State): string | null {
+    const values = wordValues(word, state);
+    const [only] = values;
+    return values.length === 1 && !only.dynamic && !only.pattern ? only.value : null;
+  }
+  /** A payload read with the values it is handed ($1, the inline environment). */
+  function handedPayload(payload: ShellPayload, state: State, depth: number): void {
+    const inner = clone(state);
+    if (payload.ownPositionals) for (const key of POSITIONAL_NAMES) inner.vars.delete(key);
+    for (const [key, value] of handedValues(payload))
+      inner.vars.set(key, value === null ? null : [value]);
+    nestedPayload(payload.code, inner, depth);
   }
   function assignments(items: any[], state: State): void {
     for (const item of items ?? []) {
@@ -806,15 +829,11 @@ export function collectShellFileAccesses(
       if (script && !script.dynamic) nestedPayload(script.value, clone(nested), depth);
       return;
     }
-    const payload = literalShellPayload(words.slice(head), name);
-    if (payload !== null) {
-      // env assignments are inherited by the nested shell.
-      for (const token of words.slice(0, head)) {
-        const assignment = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(token ?? '');
-        if (assignment) nested.vars.set(assignment[1], [assignment[2]]);
-      }
-      nestedPayload(payload, clone(nested), depth);
-    }
+    // A word that stands for names found at run time (find's `{}`, a pattern) is
+    // not a value the payload can be read with.
+    const given = words.map((w, i) => (tokens[i]?.pattern ? null : w));
+    for (const payload of shellPayloads(given, base(given[0]), words))
+      handedPayload(payload, nested, depth);
     const locate = (p: string): Word => tokens.find((w) => w?.value === p) ?? { value: p };
     if (name === 'sed') {
       let inplace = false,
@@ -1680,7 +1699,8 @@ export function collectShellFileAccesses(
   }
   /** `bash <<EOF`, `bash <<< '...'`: the shell runs its stdin text. */
   function stdinScript(stmt: any, state: State, depth: number): void {
-    for (const script of stdinShellScripts(stmt)) nestedPayload(script, clone(state), depth);
+    for (const script of stdinShellScripts(stmt, (w) => literalOf(w, state)))
+      handedPayload(script, state, depth);
   }
   function statement(stmt: any, state: State, depth: number): void {
     if (!stmt || depth > MAX_DEPTH) return;

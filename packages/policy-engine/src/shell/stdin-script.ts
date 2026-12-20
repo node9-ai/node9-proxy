@@ -9,7 +9,15 @@
 // read scripts through this file.
 
 /* eslint-disable @typescript-eslint/no-explicit-any -- mvdan-sh nodes are untyped */
-import { parseShared, programDescriptor, resolveWordLiteral, unwrapCommandHead } from './index';
+import {
+  grewTooLong,
+  parseShared,
+  programDescriptor,
+  resolveWordLiteral,
+  scriptPayload,
+  unwrapCommandHead,
+  type ShellPayload,
+} from './index';
 import { lazy } from './mvdan';
 import { walk } from './plain-tree';
 
@@ -38,6 +46,33 @@ export function descriptorOfPath(path: string | null | undefined): string | null
   return /^(?:\/dev|\/proc\/self)\/fd\/(\d+)$/.exec(path ?? '')?.[1] ?? null;
 }
 
+/** The variable a word is, when it is only one (`$fd`, `"$fd"`). */
+function plainParam(word: any): string | null {
+  const parts = word?.Parts ?? [];
+  const only = parts[0]?.kind === 'DblQuoted' ? parts[0].Parts : parts;
+  return parts.length === 1 && only?.length === 1 && only[0].kind === 'ParamExp'
+    ? (only[0].Param?.Value ?? null)
+    : null;
+}
+
+/** The literal text of a word, or null. The file walk has its own variables and
+ *  passes its own; the other readers share the assignment table. */
+export type ReadWord = (word: any) => string | null;
+
+const variable = (name: string): any => ({
+  Parts: [{ kind: 'ParamExp', Param: { Value: name } }],
+});
+
+/** The words an argument becomes: `"$@"` is one for each the caller was given,
+ *  where they are known (nine at most, the names a call binds). */
+function readWords(word: any, read: ReadWord): (string | null)[] {
+  const name = plainParam(word);
+  if (name !== '@' && name !== '*') return [read(word)];
+  const count = Number(read(variable('#')) ?? NaN);
+  if (!(count > 1)) return [read(word)];
+  return Array.from({ length: Math.min(count, 9) }, (_, i) => read(variable(String(i + 1))));
+}
+
 /** The descriptors after a statement's redirects, applied left to right. */
 function descriptorsAfter(stmt: any, inherited: Descriptors): Descriptors {
   const redirs: any[] = stmt?.Redirs ?? [];
@@ -47,7 +82,10 @@ function descriptorsAfter(stmt: any, inherited: Descriptors): Descriptors {
   for (const redir of redirs) {
     if (!redir) continue;
     const named: string | undefined = redir.N?.Value;
+    // `{fd}<<A` opens a descriptor the shell picks and `$fd` names it.
+    const viaName = out.get(`{${plainParam(redir.Word) ?? ''}}`);
     if (redir.Hdoc || redir.Op === ops.herestring) out.set(named ?? '0', redir);
+    else if (viaName !== undefined) out.set(named ?? '0', viaName);
     else if (ops.read.has(redir.Op)) {
       const from = descriptorOfPath(resolveWordLiteral(redir.Word));
       out.set(named ?? '0', from === null ? null : (out.get(from) ?? null));
@@ -68,31 +106,44 @@ export function stdinRedirect(stmt: any): any | null {
 
 /**
  * The script a heredoc or herestring holds, as the shell that reads it sees
- * it. The outer shell expands an unquoted body first; a part this reading
- * cannot resolve stands as an unknown variable, so one `$X` does not hide the
- * rest of the script.
+ * it. The outer shell expands an unquoted body first and takes the backslash
+ * off `\$`, `` \` `` and `\\`; a part this reading cannot resolve stands as an
+ * unknown variable, so one `$X` does not hide the rest of the script.
  */
-export function redirectedScript(redir: any): string {
-  if (!redir.Hdoc) return textWithUnknowns(redir.Word);
+export function redirectedScript(redir: any, read: ReadWord = resolveWordLiteral): string {
+  if (!redir.Hdoc) return textWithUnknowns(redir.Word, read);
+  // A quoted tag (`<<'A'`, `<<"A"`, `<<\A`) keeps the body as it is written.
+  const quoted = (redir.Word?.Parts ?? []).some(
+    (p: any) => p?.kind !== 'Lit' || (p.Value ?? '').includes('\\')
+  );
   let text = '';
-  for (const part of redir.Hdoc.Parts ?? [])
-    text +=
-      part?.kind === 'Lit'
+  for (const part of redir.Hdoc.Parts ?? []) {
+    if (part?.kind === 'Lit')
+      text += quoted
         ? (part.Value ?? '')
-        : (resolveWordLiteral({ Parts: [part] }) ?? '$N9_UNRESOLVED');
+        : (part.Value ?? '').replace(/\\([$`\\\n])/g, (_: string, c: string) =>
+            c === '\n' ? '' : c
+          );
+    else text += read({ Parts: [part] }) ?? '$N9_UNRESOLVED';
+    if (grewTooLong(text.length)) break;
+  }
   return text;
 }
 
-/** A word's text, with `$N9_UNRESOLVED` where a part is known only at run time. */
-export function textWithUnknowns(word: any): string {
+/** A word's text, with `$N9_UNRESOLVED` where a part is known only at run time.
+ *  It stops where variables grow it past the limit (grewTooLong). */
+export function textWithUnknowns(word: any, read: ReadWord = resolveWordLiteral): string {
   let text = '';
   for (const part of word?.Parts ?? []) {
-    const literal = resolveWordLiteral({ Parts: [part] });
+    if (grewTooLong(text.length)) break;
+    const literal = read({ Parts: [part] });
     if (literal !== null) text += literal;
     else if (part?.kind === 'DblQuoted' && (part.Parts ?? []).length > 1)
       // Each part on its own, still inside the quotes (they decide its escapes).
-      for (const inner of part.Parts)
-        text += textWithUnknowns({ Parts: [{ ...part, Parts: [inner] }] });
+      for (const inner of part.Parts) {
+        text += textWithUnknowns({ Parts: [{ ...part, Parts: [inner] }] }, read);
+        if (grewTooLong(text.length)) break;
+      }
     else text += '$N9_UNRESOLVED';
   }
   return text;
@@ -106,38 +157,61 @@ export function textWithUnknowns(word: any): string {
  * program that is not a shell (`cat <<EOF`), and a shell another program
  * starts elsewhere (`ssh HOST bash <<EOF`, `docker exec -i C sh <<EOF`).
  */
-export function stdinShellScripts(stmt: any): string[] {
+export function stdinShellScripts(stmt: any, read: ReadWord = resolveWordLiteral): ShellPayload[] {
   // Nothing on this statement: an enclosing one that has a heredoc finds it.
   if (!(stmt?.Redirs ?? []).some((r: any) => r && (r.Hdoc || r.Op === OPS().herestring))) return [];
-  const out: string[] = [];
-  collect(stmt, NONE, out, 0);
-  return out;
+  const found: Found = { scripts: new Map(), texts: new Map(), read };
+  collect(stmt, NONE, found, 0);
+  return [...found.scripts.values()];
 }
 
 const MAX_COMPOUND_DEPTH = 16;
 
-function collect(stmt: any, inherited: Descriptors, out: string[], depth: number): void {
+/** What one walk gathers. A redirect's text is built once however many shells
+ *  read it, and shells that read it with the same values are one script. */
+interface Found {
+  scripts: Map<string, ShellPayload>;
+  texts: Map<any, string>;
+  read: ReadWord;
+}
+
+function collect(stmt: any, inherited: Descriptors, found: Found, depth: number): void {
   const cmd = stmt?.Cmd;
   if (!cmd || depth > MAX_COMPOUND_DEPTH) return;
   const descriptors = descriptorsAfter(stmt, inherited);
   if (cmd.kind === 'CallExpr') {
-    const words: (string | null)[] = (cmd.Args ?? []).map((a: any) => resolveWordLiteral(a));
-    const from = programDescriptor(words, unwrapCommandHead(words));
+    const { read, texts, scripts } = found;
+    const words: (string | null)[] = (cmd.Args ?? []).flatMap((a: any) => readWords(a, read));
+    const head = unwrapCommandHead(words);
+    const from = programDescriptor(words, head);
     const redir = from === null ? null : descriptors.get(from);
-    if (redir) out.push(redirectedScript(redir));
+    if (!redir) return;
+    const text = texts.get(redir) ?? redirectedScript(redir, read);
+    texts.set(redir, text);
+    // `U=x bash`, and `U+=x bash`, which adds to the value the shell holds.
+    const env = (cmd.Assigns ?? [])
+      .filter((a: any) => typeof a?.Name?.Value === 'string')
+      .map((a: any): [string, string | null] => {
+        const value = a.Value ? read(a.Value) : '';
+        const before = a.Append ? read(variable(a.Name.Value)) : '';
+        return [a.Name.Value, value === null || before === null ? null : before + value];
+      });
+    const script = scriptPayload(text, words, head, env);
+    const key = `${[...texts.keys()].indexOf(redir)}${JSON.stringify([...script.values])}`;
+    if (!scripts.has(key)) scripts.set(key, script);
     return;
   }
   // A pipeline's later stages read the pipe, not what the statement was given.
   if (cmd.kind === 'BinaryCmd' && OPS().pipes.has(cmd.Op)) {
-    collect(cmd.X, descriptors, out, depth + 1);
+    collect(cmd.X, descriptors, found, depth + 1);
     const piped = new Map(descriptors).set('0', null);
-    collect(cmd.Y, piped, out, depth + 1);
+    collect(cmd.Y, piped, found, depth + 1);
     return;
   }
   walk(cmd, (node: any) => {
     if (!node) return false;
     if (node.kind === 'Stmt') {
-      collect(node, descriptors, out, depth + 1);
+      collect(node, descriptors, found, depth + 1);
       return false;
     }
     // A function body runs where it is called; a substitution is its own scope.

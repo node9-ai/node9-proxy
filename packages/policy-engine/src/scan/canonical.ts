@@ -914,6 +914,9 @@ export const LONG_OUTPUT_THRESHOLD_BYTES = 100 * 1024;
 // The script a redirect gives a shell is the one bash runs: the last redirect on
 // the descriptor (`bash <<A <<B`), also for a shell in a block or subshell and
 // for `source /dev/stdin`.
+// A shell in any of find's actions is followed for git and process findings.
+// A payload is read with what it is handed (`sh -c 'cat "$1"' _ FILE`,
+// `U=FILE sh -c 'cat $U'`).
 // Histories scanned under v51 re-read.
 export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v52';
 // 2026-12-19, hash bumped with NO version bump: shell/index.ts's destination
@@ -1010,7 +1013,7 @@ export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v52';
  * files changed, this hash must change too, and you must consciously
  * decide whether to bump CANONICAL_EXTRACTOR_VERSION."
  */
-export const CANONICAL_EXTRACTOR_HASH = '3b5574daef587af4';
+export const CANONICAL_EXTRACTOR_HASH = '1917b5e76f0ac2ae';
 
 // Dedupe key length cap — match what scan.ts:502 uses today.
 const DEDUPE_PREVIEW_LEN = 120;

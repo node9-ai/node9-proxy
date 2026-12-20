@@ -157,9 +157,9 @@ const ANALYSIS_BUDGET_BLOCK: PolicyVerdict = {
   decision: 'block',
   blockedByLabel: 'Node9 (AST): block-analysis-budget',
   reason:
-    'This command took longer to analyse than a check is allowed, so node9 could not read all of what it runs and stopped it. Split it into smaller commands.',
+    'This command is too large or took too long to analyse, so node9 could not read all of what it runs and stopped it. Split it into smaller commands.',
   ruleDescription:
-    'The command took longer to analyse than a check is allowed, so node9 could not read all of it.',
+    'The command was too large or took too long to analyse, so node9 could not read all of it.',
   tier: 2,
   overridable: false,
   ruleName: 'block-analysis-budget',

@@ -612,6 +612,17 @@ describe('a check node9 cannot finish in time is a review, never a run', () => {
     expect(rows.some((x) => x.ruleName === 'block-analysis-budget')).toBe(true);
   });
 
+  it('a command that grows through variables is stopped in seconds', () => {
+    // 12 levels of "$a$a$a$a" are 1.7 GB of text: the check used to run out of
+    // memory and return no verdict.
+    let command = `a0='true ${'x'.repeat(100)};'`;
+    for (let i = 1; i <= 12; i++) command += `; a${i}="$a${i - 1}$a${i - 1}$a${i - 1}$a${i - 1}"`;
+    const r = check(claude({ command: `${command}; sh -c "$a12"` }));
+    expect(r.status).toBe(2);
+    expect(r.stdout).toContain('"decision":"block"');
+    expect(jsonLines('audit.log').some((x) => x.ruleName === 'block-analysis-budget')).toBe(true);
+  });
+
   it('the same command within the budget is not touched by it', () => {
     const r = check(claude({ command: 'ls -la && git status' }));
     expect(r.status).toBe(0);

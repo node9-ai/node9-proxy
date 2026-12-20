@@ -3,7 +3,7 @@ import { shellCodeAt, shellProgram } from './shell-program';
 
 const read = (line: string): string => {
   const args = line === '' ? [] : line.split(' ').map((w) => (w === '$X' ? null : w));
-  const p = shellProgram(args);
+  const p = shellProgram(args, 'bash');
   return p.kind === 'stdin' ? 'stdin' : `${p.kind} ${args[p.at] === null ? '$X' : args[p.at]}`;
 };
 
@@ -56,9 +56,9 @@ describe('shellProgram: what a shell runs', () => {
   ])('bash %s -> %s', (args, want) => expect(read(args)).toBe(want));
 
   it('reads the code past a word it cannot read, and not a script own -c', () => {
-    expect(shellCodeAt([null, '-c', 'CODE'])).toBe(2);
-    expect(shellCodeAt([null, null, '-lc', 'CODE'])).toBe(3);
-    expect(shellCodeAt(['x.sh', '-c', 'CODE'])).toBe(-1);
-    expect(shellCodeAt([null, 'x.sh', '-c', 'CODE'])).toBe(-1);
+    expect(shellCodeAt([null, '-c', 'CODE'], 'bash')).toBe(2);
+    expect(shellCodeAt([null, null, '-lc', 'CODE'], 'bash')).toBe(3);
+    expect(shellCodeAt(['x.sh', '-c', 'CODE'], 'bash')).toBe(-1);
+    expect(shellCodeAt([null, 'x.sh', '-c', 'CODE'], 'bash')).toBe(-1);
   });
 });

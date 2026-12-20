@@ -18,7 +18,7 @@ import { matchesPattern } from '../rules';
 import { isShellShapedTool, type InspectionInput } from './tool-input';
 import { writtenThenRun } from './write-then-run';
 import { POSIX_SHELLS, shellCodeAt, shellProgram } from './shell-program';
-import { descriptorOfPath, stdinShellScripts } from './stdin-script';
+import { descriptorOfPath, stdinShellScripts, textWithUnknowns } from './stdin-script';
 import { foldHomoglyphs } from '../dlp/normalize';
 import {
   SYSTEM_AUTH_DIRS,
@@ -221,9 +221,39 @@ export function endAnalysisBudget(): void {
   analysisDeadline = null;
 }
 
-/** True when a parse was skipped because the budget ran out. */
+/** True when part of the call was not read: the budget ran out, or a text grew
+ *  past the limit below. */
 export function analysisBudgetSpent(): boolean {
   return analysisSpent;
+}
+
+// A variable doubled a few times turns a short command into megabytes, and the
+// deadline above is only checked between parses: one parse of such a text can
+// take minutes and then run out of memory, and a check that dies returns no
+// verdict. So a text that GREW past this size is not built and not parsed, and
+// the call counts as not fully read. A command that is itself longer raises the
+// limit to twice its own length: what is written out in it is always read, and
+// so is a long value written once and used twice in a word. (The
+// longest expanded word in 110,000 real commands is 4,174 characters.)
+const MAX_EXPANDED_TEXT = 256 * 1024;
+let expansionLimit = MAX_EXPANDED_TEXT;
+
+/** Part of the call was not read. */
+export function markNotRead(): void {
+  if (analysisDeadline !== null) analysisSpent = true;
+}
+
+/** True, and the call is marked as not fully read, when a text built from
+ *  variables is past the limit. The caller gives it up as unknown. */
+export function grewTooLong(length: number): boolean {
+  if (length <= expansionLimit) return false;
+  markNotRead();
+  return true;
+}
+
+/** Start reading a command: its own length is never too long. */
+export function setExpansionLimit(command: string): void {
+  expansionLimit = Math.max(MAX_EXPANDED_TEXT, 2 * command.length);
 }
 
 // Exported for the sibling detectors (package-install.ts) so they share the
@@ -237,6 +267,8 @@ export function parseShared(command: string): any | typeof PARSE_FAIL {
     analysisSpent = true;
     return PARSE_FAIL;
   }
+  // Inside a walk this is a text the command built, not the command.
+  if (assignmentTable !== null && grewTooLong(command.length)) return PARSE_FAIL;
   const cached = astCache.get(command);
   if (cached !== undefined) {
     astCache.delete(command);
@@ -1376,6 +1408,9 @@ function opaqueExecutable(
 
 /* eslint-enable @typescript-eslint/no-explicit-any */
 
+/** Every shell that runs the program on its stdin. */
+const STDIN_SHELLS = new Set([...SHELL_INTERPRETERS, ...POSIX_SHELLS, 'csh', 'tcsh']);
+
 /**
  * The descriptor a shell at `words[head]` reads its program from: `0` for a
  * shell with no script operand and no `-c`, the named one for
@@ -1390,11 +1425,11 @@ export function programDescriptor(
   const args = words.slice(head + 1);
   if (shell === 'source' || shell === '.') return descriptorOfPath(args[args[0] === '--' ? 1 : 0]);
   if (POSIX_SHELLS.has(shell)) {
-    const program = shellProgram(args);
-    if (program.kind === 'stdin') return '0';
+    const program = shellProgram(args, shell);
+    if (program.kind === 'stdin' || program.alsoStdin) return '0';
     return program.kind === 'script' ? descriptorOfPath(args[program.at]) : null;
   }
-  return SHELL_INTERPRETERS.has(shell) && otherShellReadsStdin(args) ? '0' : null;
+  return STDIN_SHELLS.has(shell) && otherShellReadsStdin(args) ? '0' : null;
 }
 
 /** Does the command at `words[head]` run the program it finds on its stdin? */
@@ -1424,11 +1459,11 @@ function otherShellReadsStdin(args: ReadonlyArray<string | null>): boolean {
  *  `-c` (`bash -lc CODE`, `pwsh -Command CODE`), or -1. */
 function inlineShellCodeAt(words: ReadonlyArray<string | null>, head: number): number {
   const shell = baseWord(words[head]);
-  if (!SHELL_INTERPRETERS.has(shell)) return -1;
   if (POSIX_SHELLS.has(shell)) {
-    const at = shellCodeAt(words.slice(head + 1));
+    const at = shellCodeAt(words.slice(head + 1), shell);
     return at < 0 ? -1 : head + 1 + at;
   }
+  if (!SHELL_INTERPRETERS.has(shell)) return -1;
   const flag = words.findIndex((w, i) => i > head && w !== null && isInlineCodeFlag(shell, w));
   return flag < 0 ? -1 : flag + 1;
 }
@@ -1536,8 +1571,13 @@ export function downloadRunByShell(command: string): boolean {
       if (!isShell && name !== 'source' && name !== '.') return true;
       // The program operand: the first word after the shell's own options. A
       // substitution resolves to no text, so it is the word the reading stops at.
-      const program = isShell ? shellProgram(words.slice(head + 1)) : null;
-      if (program?.kind === 'code') return true; // inline code
+      const program = isShell ? shellProgram(words.slice(head + 1), name) : null;
+      // `bash --rcfile <(curl URL)`: an interactive shell runs it first.
+      for (const at of program?.startup ?? []) {
+        const file = inputProcSubst(args[head + 1 + at]);
+        if (file && holdsDownload(file)) hit = true;
+      }
+      if (program?.kind === 'code') return !hit; // inline code
       const operand =
         program?.kind === 'stdin' ? null : inputProcSubst(args[head + 1 + (program?.at ?? 0)]);
       if (operand && holdsDownload(operand)) hit = true;
@@ -3080,13 +3120,13 @@ function inlineExecCall(stmt: any, pipeFed: boolean): InlineCall | null {
   // positional or evals, and for one that itself runs inline code that needs a
   // review.
   if (POSIX_SHELLS.has(interp)) {
-    const at = shellCodeAt(args);
+    const at = shellCodeAt(args, interp);
     if (at >= 0) {
       const payload = args[at] ?? null;
       if (payload === null) return { interp, code: [null], source: 'variable' };
       return shellPayloadNeedsReview(payload) ? { interp, code: [null], source: 'payload' } : null;
     }
-    if (shellProgram(args).kind !== 'stdin') return null;
+    if (shellProgram(args, interp).kind !== 'stdin') return null;
     // Shells are excluded from the IMPLICIT stdin forms: `curl … | bash`
     // belongs to the eval-remote / pipe-to-shell family (Class A tiers that own
     // it, and flagging it here would DOWNGRADE their block to a review), and
@@ -3653,7 +3693,7 @@ export function shellScriptOperands(command: string): string[] {
       if (SCRIPT_RUNNERS.has(name)) {
         // `source` and `.` take no options; `--` ends them.
         const rest = words.slice(h + 1);
-        const program = POSIX_SHELLS.has(name) ? shellProgram(rest) : null;
+        const program = POSIX_SHELLS.has(name) ? shellProgram(rest, name) : null;
         if (program) {
           if (program.kind === 'script') add(rest[program.at]);
         } else add(rest[rest[0] === '--' ? 1 : 0] ?? null);
@@ -3835,6 +3875,7 @@ export const VALUE_FLAGS: Record<string, Set<string>> = {
     '-c',
     '--cookie-jar',
     '--connect-to',
+    '--noproxy',
     '--resolve',
     '--cacert',
     '--cert',
@@ -4330,6 +4371,19 @@ export function functionBodies(f: any): Map<string, any[]> {
   return out;
 }
 
+/** `set -- a b` and `set a b` replace the words; `set -euo pipefail` and
+ *  `set -o noglob` only set options (`pipefail` is the value of `o`). */
+function setRebinds(words: (string | null)[]): boolean {
+  for (let i = 1; i < words.length; i++) {
+    const w = words[i];
+    // A lone `set -` keeps the words; `set --` takes them away.
+    if (w === '-') return i + 1 < words.length;
+    if (w === null || w === '--' || !/^[-+]/.test(w)) return true;
+    i += w.split('o').length - 1;
+  }
+  return false;
+}
+
 /**
  * Does a function body give $1.. a new meaning? `shift` moves them; `set --`
  * and `set` with operands replace them. Such a body gets no bindings: its $1
@@ -4345,12 +4399,7 @@ export function rebindsPositionals(body: any): boolean {
     if (n.kind === 'CallExpr') {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const words = ((n.Args as any[]) || []).map((a) => resolveWordLiteral(a));
-      if (words[0] === 'shift') found = true;
-      else if (
-        words[0] === 'set' &&
-        words.slice(1).some((w) => w === null || w === '--' || !/^[-+]/.test(w))
-      )
-        found = true;
+      if (words[0] === 'shift' || (words[0] === 'set' && setRebinds(words))) found = true;
     }
     return !found;
   });
@@ -4442,8 +4491,9 @@ function walkWithCalls(f: any, visit: (node: unknown) => boolean): void {
  * and a URL passed to a function name their host.
  */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-function withAssignments<T>(f: any, body: () => T): T {
+function withAssignments<T>(command: string, f: any, body: () => T): T {
   const outerTable = assignmentTable;
+  if (outerTable === null) setExpansionLimit(command);
   const outerOffset = currentStmtOffset;
   const outerWalks = callWalks;
   callWalks = 0;
@@ -4477,7 +4527,7 @@ export function walkCommandScope(
 ): 'ok' | 'parse-fail' {
   const f = parseShared(command);
   if (f === PARSE_FAIL) return 'parse-fail';
-  withAssignments(f, () => {
+  withAssignments(command, f, () => {
     walkWithCalls(f, (node: unknown) => {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       if (node && (node as any).kind === 'Stmt') trackStatement(node);
@@ -4506,6 +4556,7 @@ export function resolveWordLiteral(w: any): string | null {
     const piece = resolvePart(p, false);
     if (piece === undefined || piece === null) return null; // dynamic, or unknowable
     s += piece;
+    if (grewTooLong(s.length)) return null;
   }
   return s;
 }
@@ -4533,6 +4584,7 @@ export function resolveWordPrefix(w: any): { prefix: string; dynamic: boolean } 
       const piece = resolvePart(p, false);
       if (piece === undefined || piece === null) return { prefix: s, dynamic: true };
       s += piece;
+      if (grewTooLong(s.length)) return { prefix: s, dynamic: true };
     }
     return { prefix: s, dynamic: false };
   };
@@ -4612,6 +4664,7 @@ function resolvePart(p: any, inQuotes: boolean): string | null | undefined {
       const piece = resolvePart(ip, true);
       if (piece === undefined || piece === null) return piece;
       out += piece;
+      if (grewTooLong(out.length)) return null;
     }
     return out;
   }
@@ -4749,6 +4802,11 @@ export function destTokensForBinary(binary: string, args: (string | null)[]): st
   }
 }
 
+/** How much payload text a walk follows before it counts as not fully read, and
+ *  what each payload costs on top of its length. */
+const MAX_FOLLOWED_TEXT = 1024 * 1024;
+const FOLLOWED_TEXT_COST = 128;
+
 /**
  * Calls `visit` with the parsed command, and with every command it hands to
  * another program as literal text: the payload of a shell or `eval`
@@ -4768,25 +4826,36 @@ function withRunCommands(
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   visit: (f: any) => void,
   depth = 0,
-  seen: Set<string> = new Set([command])
+  seen: Set<string> = new Set([command]),
+  /** The values handed down to this command, part of what it means. */
+  scope = '',
+  /** How much more text may be followed, shared by the whole walk. */
+  work = { left: Math.max(MAX_FOLLOWED_TEXT, command.length * 2 * MAX_UNWRAP_DEPTH) }
 ): void {
   const f = parseShared(command);
   if (f === PARSE_FAIL) return;
-  withAssignments(f, () => {
+  withAssignments(command, f, () => {
     visit(f);
     if (depth >= MAX_UNWRAP_DEPTH) return;
     // No test of the raw text in front of this walk: a name can be written in
     // ways no such test sees (`s\h -c`, `$a$b -c`). Over 68,000 real commands
     // the walk costs 0.09 ms at the median.
-    const texts: string[] = [];
-    // No ceiling on how many are followed: one that is skipped is one a
-    // protected address can hide in. Each text is a piece of the command, read
-    // once (`seen`), so the work is bounded by the command's size, the depth
-    // limit above and, at the gate, the analysis budget.
-    const add = (text: string | null): void => {
-      if (text === null || seen.has(text)) return;
-      seen.add(text);
-      texts.push(text);
+    const follow: Array<{ text: string; payload?: ShellPayload; scope: string }> = [];
+    // No ceiling on how many of the command's own texts are followed: one that
+    // is skipped is one a protected address can hide in. Each is read once per
+    // distinct set of values it is handed (`seen`). A text that hands itself on
+    // (`sh -c "$0" "$0"`) makes new ones without end; past far more text than
+    // the command holds, the rest is not read and the call says so.
+    const add = (text: string | null, payload?: ShellPayload): void => {
+      if (text === null) return;
+      const values = payload ? handedValues(payload) : [];
+      const inner = values.length > 0 ? `${scope}\u0000${JSON.stringify(values)}` : scope;
+      const key = `${text}${inner}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      if (work.left <= 0) return markNotRead();
+      work.left -= text.length + FOLLOWED_TEXT_COST;
+      follow.push({ text, payload, scope: inner });
     };
     walkWithCalls(f, (node: unknown) => {
       if (!node) return false;
@@ -4795,17 +4864,32 @@ function withRunCommands(
       if (n.kind === 'Stmt') {
         trackStatement(n);
         // `bash <<'EOF' ... EOF`: the script is in the command, as with `-c`.
-        for (const script of stdinShellScripts(n)) add(script);
+        for (const p of stdinShellScripts(n)) add(p.code, p);
       }
       if (n.kind !== 'CallExpr') return true;
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const words: (string | null)[] = (n.Args || []).map((a: any) => resolveWordLiteral(a));
       if (words.length === 0) return true;
-      add(literalShellPayload(words, baseWord(words[0])));
+      const name = baseWord(words[0]);
+      for (const p of shellPayloads(words, name, undefined, n.Assigns)) add(p.code, p);
       add(commandSlotPayload(words, n.Assigns));
+      // One part known only at run time (`sh -c "curl HOST; echo $X"`) does not
+      // hide the destinations written out around it.
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const texts = words.map((w, i) => w ?? textWithUnknowns((n.Args as any[])[i]));
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const env = ((n.Assigns || []) as any[])
+        .filter((a) => typeof a?.Name?.Value === 'string' && a.Value)
+        .map((a): [string, string] => [a.Name.Value, textWithUnknowns(a.Value)]);
+      for (const p of shellPayloads(words, name, texts, n.Assigns)) add(p.code, p);
+      add(commandSlotPayload(texts, undefined, env));
       return true;
     });
-    for (const text of texts) withRunCommands(text, visit, depth + 1, seen);
+    for (const { text, payload, scope: inner } of follow) {
+      const read = (): void => withRunCommands(text, visit, depth + 1, seen, inner, work);
+      if (payload) withHandedValues(payload, read);
+      else read();
+    }
   });
 }
 
@@ -5361,6 +5445,7 @@ function analyzeFsOperationImpl(command: string, depth = 0): FsOpVerdict | null 
   const outerOffset = currentStmtOffset;
   const outerSeen = seenPayloads;
   const outerBudget = payloadBudget;
+  if (outerTable === null) setExpansionLimit(command);
   const outerCwd = rmCwd;
   if (depth === 0) {
     seenPayloads = new Set();
@@ -5500,24 +5585,22 @@ function analyzeFsOperationImpl(command: string, depth = 0): FsOpVerdict | null 
       // "cat KEY" \;` was ALLOW while the same `sh -c` alone blocked
       // (/code-review, stage 6). Each action's payload is re-parsed the same way
       // the command's own payload is, just below.
+      // Each payload is read with the values it is handed (`sh -c 'cat "$1"' _
+      // KEY`, `U=KEY sh -c 'cat $U'`), once per distinct set of them.
+      const payloads = shellPayloads(words, name, undefined, n.Assigns);
+      const readPayload = (payload: ShellPayload): 'seen' | 'exhausted' | FsOpVerdict | null =>
+        // Past the limit a payload is not read: say so, as for the budget.
+        depth >= MAX_UNWRAP_DEPTH
+          ? 'exhausted'
+          : withHandedValues(payload, () => {
+              const claim = claimPayload(payload.code);
+              return claim === 'ok' ? analyzeFsOperationImpl(payload.code, depth + 1) : claim;
+            });
       if (name === 'find') {
-        for (const action of findActions(words, 0)) {
-          const h = unwrapCommandHead(action);
-          const inner = literalShellPayload(action.slice(h), baseWord(action[h]));
-          if (inner === null) continue;
-          // Past the limit the action is not read: say so, as for the budget.
-          if (depth >= MAX_UNWRAP_DEPTH) {
-            result = stricter(result, UNANALYSABLE_NESTING);
-            continue;
-          }
-          const claim = claimPayload(inner);
-          if (claim === 'exhausted') {
-            result = stricter(result, UNANALYSABLE_NESTING);
-            continue;
-          }
-          if (claim === 'seen') continue;
-          const v = analyzeFsOperationImpl(inner, depth + 1);
-          result = stricter(result, v);
+        for (const payload of payloads) {
+          const inner = readPayload(payload);
+          if (inner === 'seen') continue;
+          result = stricter(result, inner === 'exhausted' ? UNANALYSABLE_NESTING : inner);
           if (result?.verdict === 'block') return false;
         }
       }
@@ -5548,27 +5631,24 @@ function analyzeFsOperationImpl(command: string, depth = 0): FsOpVerdict | null 
         // is the bound; the parse cache keys on the command string. A payload
         // past the bound is not read, and that is a verdict, not silence:
         // `eval` x25 + `cat ~/.ssh/id_rsa` was ALLOW (node9Firewall#383).
-        const payload = literalShellPayload(words, name);
-        const claim =
-          payload === null
-            ? 'seen'
-            : depth >= MAX_UNWRAP_DEPTH
-              ? 'exhausted'
-              : claimPayload(payload);
-        if (claim === 'exhausted') {
-          // Keep walking: a block found elsewhere in the same command must still
-          // win over this review.
-          result = stricter(result, UNANALYSABLE_NESTING);
-          return true;
-        }
-        if (payload !== null && claim === 'ok') {
-          const inner = analyzeFsOperationImpl(payload, depth + 1);
-          if (inner) {
-            result = inner;
-            return false;
+        // find's actions were read one by one above.
+        let read = false;
+        let spent = false;
+        let found: FsOpVerdict | null = null;
+        for (const payload of name === 'find' ? [] : payloads) {
+          const inner = readPayload(payload);
+          if (inner === 'exhausted') spent = true;
+          else if (inner !== 'seen') {
+            read = true;
+            found = stricter(found, inner);
           }
-          return true;
         }
+        // Keep walking when the budget is spent: a block found elsewhere in the
+        // same command must still win over this review.
+        if (spent) found = stricter(found, UNANALYSABLE_NESTING);
+        if (found) result = stricter(found, result);
+        if (spent) return true;
+        if (read) return found === null;
       }
 
       // Read tools — `cat ~/.ssh/id_rsa`, etc. -- reached directly, through a
@@ -5742,12 +5822,12 @@ const FIND_OPTIONS = new Set(['-H', '-L', '-P']);
  * tier (wrappedReadPaths) and the copy tier, so the find grammar lives once.
  */
 /**
- * The words of find's -exec ACTION: everything after the flag at `k`, up to the
+ * Where find's -exec ACTION sits: everything after the flag at `k`, up to the
  * terminating `;` (the user types `\;`, which resolves to `;`) or `+`, with the
  * `{}` placeholder removed because it is not a path. A predicate after the
  * terminator (`\; -print`) is find's again and is not part of the action.
  */
-function findAction(words: (string | null)[], k: number): (string | null)[] {
+function findActionRange(words: (string | null)[], k: number): [number, number] {
   const end = words.findIndex((w, i) => i > k && (w === ';' || w === '+'));
   // `{}` is KEPT, not dropped. Removing it changed the action's ARITY before the
   // positional shape rules ran, so `find /tmp/d -exec cp KEY {} \;` became
@@ -5755,18 +5835,21 @@ function findAction(words: (string | null)[], k: number): (string | null)[] {
   // dropped while real find copies it onto every match (/code-review, stage 6).
   // It is never a jailed path, so keeping it costs nothing and preserves the
   // destination slot the copy tier reasons about.
-  return words.slice(k + 1, end < 0 ? words.length : end);
+  return [k + 1, end < 0 ? words.length : end];
 }
 
 /** Every `-exec` action in the command, not just the first: `find . -exec true
  *  {} \; -exec cat KEY \;` hid its second action behind its first. */
-function findActions(words: (string | null)[], h: number): (string | null)[][] {
-  const out: (string | null)[][] = [];
+function findActionRanges(words: (string | null)[], h: number): Array<[number, number]> {
+  const out: Array<[number, number]> = [];
   for (let i = h + 1; i < words.length; i++) {
     const w = words[i];
-    if (w !== null && FIND_EXEC_FLAGS.has(w)) out.push(findAction(words, i));
+    if (w !== null && FIND_EXEC_FLAGS.has(w)) out.push(findActionRange(words, i));
   }
   return out;
+}
+function findActions(words: (string | null)[], h: number): (string | null)[][] {
+  return findActionRanges(words, h).map(([from, to]) => words.slice(from, to));
 }
 
 export function findStartPoints(
@@ -6159,10 +6242,10 @@ function namesCredentialDirLate(command: string): boolean {
  * A shell interpreter word together with a pipe or a `<<`: the command can
  * feed a shell a script on standard input (`echo '...' | sh`, `bash <<EOF`,
  * `sh <<< '...'`). A cheap over-approximation; the structural walk decides.
- * Derived from SHELL_INTERPRETERS so the two cannot drift.
+ * Derived from STDIN_SHELLS so the two cannot drift.
  */
 const STDIN_SHELL_WORD_RE = new RegExp(
-  `(?:^|[\\s;&|(/\\\\])(?:${[...SHELL_INTERPRETERS]
+  `(?:^|[\\s;&|(/\\\\])(?:${[...STDIN_SHELLS]
     .map((name) => name.replace(/[.*+?^\${}()|[\]\\]/g, '\\$&'))
     .join('|')})(?=$|[\\s;&|)<])`,
   'i'
@@ -7678,26 +7761,201 @@ function wrappedReadPaths(words: (string | null)[], name: string): string[] | nu
  * `eval cat X` and `eval "cat X"` both yield `cat X`. Which word is the code is
  * shellProgram's answer (`-lc`, `-euo pipefail -c`, `-c -- CODE`).
  */
-export function literalShellPayload(words: (string | null)[], name: string): string | null {
+export function literalShellPayload(
+  words: (string | null)[],
+  name: string,
+  texts: (string | null)[] = words
+): string | null {
+  const codes = shellPayloads(words, name, texts).map((p) => p.code);
+  return codes.length > 0 ? codes.join('\n') : null;
+}
+
+/** The names a script's own words go by. A payload never sees its caller's. */
+export const POSITIONAL_NAMES = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '@', '*', '#'];
+
+/** One command line handed to a shell as text, and what it is handed with. */
+export interface ShellPayload {
+  code: string;
+  /** The inline environment (`U=x sh -c`, `env U=x sh -c`) and the words after
+   *  the code (`$0`, `$1`, ...). A null value is built at run time. */
+  values: Map<string, string | null>;
+  /** The code has words of its own, so the caller's `$1` is not its `$1`.
+   *  `eval` runs in the caller's shell and keeps them. */
+  ownPositionals: boolean;
+}
+
+/**
+ * The command lines a command hands to a shell as text: the code of `sh -c` and
+ * `eval`, and of each of find's actions that runs one.
+ */
+export function shellPayloads(
+  words: (string | null)[],
+  name: string,
+  /** The words' text when the caller accepts an unknown part inside it
+   *  (textWithUnknowns); which word is the code is still read from `words`. */
+  texts: (string | null)[] = words,
+  /** The command's leading assignments, or their values already resolved. */
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  assigns?: any[],
+  env?: Iterable<[string, string | null]>
+): ShellPayload[] {
   // `sudo sh -c "cat KEY"` is the commonest privileged idiom there is, and the
   // wrapper hid it: this ran on argv[0] only. Unwrap first, then read the
   // interpreter from the head. (Measured 2026-09-11: `sudo sh -c`, `env sh -c`
   // and `timeout 5 bash -c` on a jailed key were all ALLOW.)
-  const h = COMMAND_WRAPPERS.has(name) || RUNNER_WRAPPERS.has(name) ? unwrapCommandHead(words) : 0;
-  const head = (words[h] ?? '').split('/').pop()?.toLowerCase() ?? '';
-  if (head === 'eval') {
-    const rest = words.slice(h + 1);
-    if (rest.length === 0 || rest.some((w) => w === null)) return null;
-    return parseableCommand((rest as string[]).join(' '));
+  const wrapped = COMMAND_WRAPPERS.has(name) || RUNNER_WRAPPERS.has(name);
+  const h = wrapped ? unwrapCommandHead(words, true) : 0;
+  const head = baseWord(words[h]);
+  if (head === 'find') {
+    // `find . -exec sh -c CODE \;`: each action is a command of its own, in
+    // find's environment. `{}` is a name find fills in: not known here.
+    const outer = inlineEnvironment(words, h, assigns, env);
+    return findActionRanges(words, h).flatMap(([from, to]) => {
+      const action = words.slice(from, to);
+      return shellPayloads(
+        action.map((w) => (w === '{}' ? null : w)),
+        baseWord(action[0]),
+        texts.slice(from, to),
+        undefined,
+        outer
+      );
+    });
   }
-  if (SHELL_INTERPRETERS.has(head)) {
-    const at = inlineShellCodeAt(words, h);
-    if (at < 0) return null;
-    // An empty extglob group in the payload, respelt (parseableCommand).
-    const payload = words[at] ?? null;
-    return payload === null ? null : parseableCommand(payload);
+  const at = head === 'eval' ? -1 : inlineShellCodeAt(words, h);
+  let code: string | null = null;
+  if (head === 'eval') {
+    const rest = texts.slice(h + 1);
+    if (rest.length > 0 && rest.every((w) => w !== null)) code = rest.join(' ');
+  } else if (at >= 0) code = texts[at] ?? null;
+  if (code === null) return [];
+  const values = knownEnvironment(words, h, assigns, env);
+  // An empty extglob group in the payload, respelt (parseableCommand).
+  code = parseableCommand(code);
+  if (head === 'eval') return [{ code, values, ownPositionals: false }];
+  handedWords(words, h, at + 1, 0).forEach((value, name) => {
+    values.set(name, value);
+  });
+  return [{ code, values, ownPositionals: true }];
+}
+
+/**
+ * The script a shell at `words[head]` reads from a descriptor, with what it is
+ * handed: `U=x bash <<EOF`, `bash -s a b <<EOF`, `bash /dev/fd/3 a 3<<EOF`.
+ */
+export function scriptPayload(
+  code: string,
+  words: (string | null)[],
+  head: number,
+  /** The command's leading assignments, resolved. */
+  env: Iterable<[string, string | null]>
+): ShellPayload {
+  const values = knownEnvironment(words, head, undefined, env);
+  const shell = baseWord(words[head]);
+  const sourced = shell === 'source' || shell === '.';
+  let from = words.length;
+  let first: 0 | 1 = 1;
+  if (sourced) from = head + (words[head + 1] === '--' ? 3 : 2);
+  else if (POSIX_SHELLS.has(shell)) {
+    const program = shellProgram(words.slice(head + 1), shell);
+    from = head + 1 + program.at + (program.kind === 'stdin' ? 0 : 1);
+    if (program.kind === 'code') first = 0; // `sh -s -c CODE NAME WORD...`
+  }
+  handedWords(words, head, from, first).forEach((value, name) => {
+    values.set(name, value);
+  });
+  // A sourced script with no words of its own keeps the caller's.
+  return { code, values, ownPositionals: !sourced || from < words.length };
+}
+
+/** The inline environment's known values. One built at run time is left out:
+ *  often it is the caller's own value again (`U="${U%/}" sh -c ...`), and the
+ *  caller's is then the stricter reading. */
+function knownEnvironment(
+  words: (string | null)[],
+  head: number,
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  assigns?: any[],
+  env?: Iterable<[string, string | null]>
+): Map<string, string | null> {
+  const values = new Map<string, string | null>();
+  for (const [name, value] of inlineEnvironment(words, head, assigns, env))
+    if (value !== null) values.set(name, value);
+    else values.delete(name);
+  return values;
+}
+
+/** The words a payload is given, from `words[from]` on; the first is `$first`.
+ *  One that is not there stays unknown (`xargs` adds words of its own). `$@` is
+ *  one word to the resolver, so it is exact for a single argument only. */
+function handedWords(
+  words: (string | null)[],
+  head: number,
+  from: number,
+  first: 0 | 1
+): Map<string, string | null> {
+  const out = new Map<string, string | null>();
+  const viaXargs = words.slice(0, head).some((w) => w !== null && baseWord(w) === 'xargs');
+  // `xargs -I % sh -c CODE _ %`: the word is replaced by each input line.
+  const mark = viaXargs ? xargsMark(words.slice(0, head)) : null;
+  const args = words
+    .slice(from)
+    .map((w) => (w !== null && mark !== null && w.includes(mark) ? null : w));
+  args.slice(0, 10 - first).forEach((value, i) => out.set(String(i + first), value));
+  if (viaXargs || args.length === 0) return out;
+  const own = args.slice(1 - first);
+  if (own.length === 1) {
+    out.set('@', own[0]);
+    out.set('*', own[0]);
+  }
+  out.set('#', String(own.length));
+  return out;
+}
+
+/** The word xargs replaces: `-I %`, `-I%`, `-i`, `--replace[=%]`. */
+function xargsMark(words: (string | null)[]): string | null {
+  for (
+    let i = words.findIndex((w) => w !== null && baseWord(w) === 'xargs') + 1;
+    i < words.length;
+    i++
+  ) {
+    const w = words[i];
+    if (w === null) continue;
+    if (w === '-I') return words[i + 1] ?? null;
+    if (/^-I./.test(w)) return w.slice(2);
+    if (/^-i/.test(w)) return w.slice(2) || '{}';
+    if (w === '--replace') return '{}';
+    if (w.startsWith('--replace=')) return w.slice(10);
   }
   return null;
+}
+
+/**
+ * Run `body` with the values handed to a payload in the assignment table, on
+ * top of the caller's. A payload that moves its words (`shift`, `set --`) gets
+ * none of them, as a function body does.
+ */
+function withHandedValues<T>(payload: ShellPayload, body: () => T): T {
+  const outer = assignmentTable;
+  const table = new Map(outer ?? []);
+  if (payload.ownPositionals) {
+    for (const name of POSITIONAL_NAMES) table.delete(name);
+  }
+  for (const [name, value] of handedValues(payload)) table.set(name, { value, at: -1 });
+  assignmentTable = table;
+  try {
+    return body();
+  } finally {
+    assignmentTable = outer;
+  }
+}
+
+/** The values a payload is read with. */
+export function handedValues(payload: ShellPayload): Array<[string, string | null]> {
+  const all = [...payload.values];
+  if (!all.some(([name]) => /^[1-9@*#]$/.test(name))) return all;
+  const f = parseShared(payload.code);
+  if (f === PARSE_FAIL || !rebindsPositionals(f)) return all;
+  return all.filter(([name]) => !/^[1-9@*#]$/.test(name));
 }
 
 // ── A command inside an option or a variable ────────────────────────────────
@@ -7765,14 +8023,23 @@ function inlineEnvironment(
   const seen = new Set<string>();
   const add = (name: string, value: string | null): void => {
     const key = `${name}=${value === null ? '\u0000' : value}`;
-    if (seen.has(key)) return;
+    // Set again (`U=a U=b U=a`): the last one is the value.
+    if (seen.has(key))
+      env.splice(
+        env.findIndex(([n, v]) => n === name && v === value),
+        1
+      );
     seen.add(key);
     env.push([name, value]);
   };
   for (const [name, value] of resolved ?? []) add(name, value);
   for (const a of assigns ?? []) {
     const name = a?.Name?.Value;
-    if (typeof name === 'string') add(name, a.Value ? resolveWordLiteral(a.Value) : '');
+    if (typeof name !== 'string') continue;
+    const value = a.Value ? resolveWordLiteral(a.Value) : '';
+    // `U+=x CMD` adds to the value the shell holds.
+    const before = a.Append ? recordedExpansion(name) : null;
+    add(name, value !== null && before && !arrayElements(before) ? before + value : value);
   }
   for (let i = 0; i < head; i++) {
     const m = /^([A-Za-z_]\w*)=([\s\S]*)$/.exec(words[i] ?? '');

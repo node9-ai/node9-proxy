@@ -12,10 +12,24 @@
 export interface ShellProgram {
   kind: 'stdin' | 'code' | 'script' | 'unknown';
   at: number;
+  /** The files named by `--rcfile` / `--init-file`: an interactive shell runs
+   *  them before anything else. */
+  startup: number[];
+  /** `sh -s -c CODE`: dash runs the code and then its stdin, bash the code
+   *  only. `sh` may be either. */
+  alsoStdin: boolean;
 }
 
 /** The shells whose options this reads. fish and PowerShell have their own. */
-export const POSIX_SHELLS: ReadonlySet<string> = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh']);
+export const POSIX_SHELLS: ReadonlySet<string> = new Set([
+  'bash',
+  'sh',
+  'zsh',
+  'dash',
+  'ksh',
+  'mksh',
+  'ash',
+]);
 
 // bash takes its long options with one dash or two, before any short option.
 // One that is a name here must not be read as a cluster of letters: `-norc`
@@ -32,10 +46,18 @@ const LONG_VALUE_OPTION = /^(?:--?(?:rcfile|init-file)|--emulate)$/;
  *   `-c -e CODE`, `-c -- CODE` and `-oc pipefail CODE` are read.
  * - The first word that is not an option is the script; what follows is the
  *   script's own. `-s` keeps the program on stdin whatever follows.
+ * - zsh and ksh also take the option's name attached: `-oextendedglob`.
+ * - `+c` is code and `+s` is stdin, as with a dash.
  * - A word built at run time (null) may be an option or the script. Before
  *   `-c` or `-s` was seen that is `unknown`; the caller decides.
  */
-export function shellProgram(args: ReadonlyArray<string | null>, from = 0): ShellProgram {
+export function shellProgram(
+  args: ReadonlyArray<string | null>,
+  shell: string,
+  from = 0
+): ShellProgram {
+  const attachedName = shell === 'zsh' || shell === 'ksh' || shell === 'mksh';
+  const startup: number[] = [];
   let code = false;
   let stdin = false;
   let short = false;
@@ -44,7 +66,7 @@ export function shellProgram(args: ReadonlyArray<string | null>, from = 0): Shel
     const arg = args[i];
     if (arg === null) {
       if (code || stdin) break;
-      return { kind: 'unknown', at: i };
+      return { kind: 'unknown', at: i, startup, alsoStdin: false };
     }
     if (arg === '-' || arg === '--') {
       i++;
@@ -56,20 +78,27 @@ export function shellProgram(args: ReadonlyArray<string | null>, from = 0): Shel
     }
     if (!short && LONG_VALUE_OPTION.test(arg)) {
       i++;
+      if (arg !== '--emulate' && i < args.length) startup.push(i);
       continue;
     }
     if (arg.startsWith('--') || (!short && LONG_OPTION.test(arg))) continue;
     if (!/^[-+]./.test(arg)) break;
     short = true;
-    for (const letter of arg.slice(1)) {
-      if (letter === 'o' || letter === 'O') i++;
-      else if (arg[0] === '-' && letter === 'c') code = true;
-      else if (arg[0] === '-' && letter === 's') stdin = true;
+    for (let k = 1; k < arg.length; k++) {
+      const letter = arg[k];
+      if (letter === 'o' || letter === 'O') {
+        if (attachedName && letter === 'o' && k + 1 < arg.length) break;
+        i++;
+      } else if (letter === 'c') code = true;
+      else if (letter === 's') stdin = true;
     }
   }
-  if (code) return { kind: 'code', at: i };
-  if (stdin || i >= args.length) return { kind: 'stdin', at: i };
-  return { kind: 'script', at: i };
+  if (code) {
+    const alsoStdin = stdin && (shell === 'sh' || shell === 'dash' || shell === 'ash');
+    return { kind: 'code', at: i, startup, alsoStdin };
+  }
+  const kind = stdin || i >= args.length ? 'stdin' : 'script';
+  return { kind, at: i, startup, alsoStdin: false };
 }
 
 /**
@@ -77,8 +106,8 @@ export function shellProgram(args: ReadonlyArray<string | null>, from = 0): Shel
  * before it (`bash $FLAGS -c CODE`) is taken for an option: the code is read
  * rather than missed.
  */
-export function shellCodeAt(args: ReadonlyArray<string | null>): number {
-  let program = shellProgram(args);
-  while (program.kind === 'unknown') program = shellProgram(args, program.at + 1);
+export function shellCodeAt(args: ReadonlyArray<string | null>, shell: string): number {
+  let program = shellProgram(args, shell);
+  while (program.kind === 'unknown') program = shellProgram(args, shell, program.at + 1);
   return program.kind === 'code' ? program.at : -1;
 }

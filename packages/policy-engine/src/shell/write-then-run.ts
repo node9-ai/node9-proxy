@@ -354,7 +354,7 @@ function readWrittenThenRun(command: string, f: any): WrittenSource | null {
         let inline = false;
         let k = 0;
         if (POSIX_SHELLS.has(runner)) {
-          const program = shellProgram(operands);
+          const program = shellProgram(operands, runner);
           inline = program.kind === 'code';
           script = program.kind === 'script' || program.kind === 'unknown';
           if (script) runs.push(operandNodes[program.at]);

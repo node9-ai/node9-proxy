@@ -100,7 +100,6 @@ export function detectSystemProcessStop(command: string, depth = 0): SystemProce
       if (payload !== null) {
         const inner = detectSystemProcessStop(payload, depth + 1);
         if (inner) direct = inner;
-        return true;
       }
     }
     const head = unwrapCommandHead(words);
