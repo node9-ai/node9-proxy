@@ -42,6 +42,7 @@ const SOURCE_FILES = [
   'packages/policy-engine/src/shell/dotenv-cli.ts',
   'packages/policy-engine/src/shell/compose-config.ts',
   'packages/policy-engine/src/shell/write-then-run.ts',
+  'packages/policy-engine/src/shell/shell-program.ts',
   'packages/policy-engine/src/shell/tool-input.ts',
   'packages/policy-engine/src/policy/pipe-chain.ts',
   'packages/policy-engine/src/files/paths.ts',

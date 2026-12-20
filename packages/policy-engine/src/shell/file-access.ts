@@ -12,10 +12,9 @@ import {
   copySourcePaths,
   literalShellPayload,
   commandSlotPayload,
-  shellConsumesPipe,
+  shellReadsStdin,
   decodeAnsiC,
   FS_READ_TOOLS,
-  SHELL_INTERPRETERS,
   functionBodies,
   rebindsPositionals,
 } from './index';
@@ -807,9 +806,7 @@ export function collectShellFileAccesses(
       if (script && !script.dynamic) nestedPayload(script.value, clone(nested), depth);
       return;
     }
-    let payload = literalShellPayload(words.slice(head), name);
-    // `sh -c -- 'script'`: the option terminator is not the script.
-    if (payload === '--') payload = words[words.indexOf('--', head) + 1] ?? null;
+    const payload = literalShellPayload(words.slice(head), name);
     if (payload !== null) {
       // env assignments are inherited by the nested shell.
       for (const token of words.slice(0, head)) {
@@ -1543,7 +1540,7 @@ export function collectShellFileAccesses(
     if (!cmd || cmd.kind !== 'CallExpr') return false;
     const words = (cmd.Args ?? []).map((a: any) => resolveWordLiteral(a));
     const head = unwrapCommandHead(words);
-    return SHELL_INTERPRETERS.has(base(words[head])) && shellConsumesPipe(words.slice(head + 1));
+    return shellReadsStdin(words, head);
   }
   /** The literal text a statement feeds to stdin: a heredoc or a herestring. */
   function stdinText(stmt: any): string | null {

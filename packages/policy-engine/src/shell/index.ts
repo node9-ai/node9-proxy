@@ -17,6 +17,7 @@ import { toPlainTree, walk } from './plain-tree';
 import { matchesPattern } from '../rules';
 import { isShellShapedTool, type InspectionInput } from './tool-input';
 import { writtenThenRun } from './write-then-run';
+import { POSIX_SHELLS, shellCodeAt, shellProgram } from './shell-program';
 import { foldHomoglyphs } from '../dlp/normalize';
 import {
   SYSTEM_AUTH_DIRS,
@@ -1054,7 +1055,6 @@ export function detectDangerousShellExec(command: string): 'block' | 'review' | 
           // eslint-disable-next-line @typescript-eslint/no-explicit-any
           const words = (call.Args || []).map((a: any) => resolveWordLiteral(a));
           const head = unwrapCommandHead(words);
-          const name = (words[head] ?? '').split('/').pop() ?? '';
           // A shell with no script operand consumes executable code from the
           // pipe. A script operand or -c selects its own code, so stdin is data.
           // Direct downloader pipelines retain their own configurable check.
@@ -1065,12 +1065,7 @@ export function detectDangerousShellExec(command: string): 'block' | 'review' | 
           const directDownload = DOWNLOAD_CMDS.has(
             (producerWords[unwrapCommandHead(producerWords)] ?? '').split('/').pop()
           );
-          if (
-            !directDownload &&
-            SHELL_INTERPRETERS.has(name) &&
-            shellConsumesPipe(words.slice(head + 1))
-          )
-            result = 'review';
+          if (!directDownload && shellReadsStdin(words, head)) result = 'review';
         }
       }
       if (n.kind !== 'CallExpr') return true;
@@ -1110,15 +1105,15 @@ export function detectDangerousShellExec(command: string): 'block' | 'review' | 
         const v = scanArgsForDynamicExec(args, 1);
         if (v === 'block' || (v === 'review' && result === null)) result = v;
       } else if (SHELL_INTERPRETERS.has(cmdName)) {
-        // bash/sh/zsh -c "<cmd>" — find the -c flag and inspect its value arg
-        for (let i = 1; i < args.length - 1; i++) {
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
-          const flagParts: any[] = (args[i] as any).Parts || [];
-          if (flagParts.length !== 1 || flagParts[0].kind !== 'Lit' || flagParts[0].Value !== '-c')
-            continue;
-          const v = scanArgsForDynamicExec(args, i + 1);
+        // bash/sh/zsh -c "<cmd>": inspect the code word (and what follows it).
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        const at = inlineShellCodeAt(
+          [cmdName, ...args.slice(1).map((a: any) => resolveWordLiteral(a))],
+          0
+        );
+        if (at > 0) {
+          const v = scanArgsForDynamicExec(args, at);
           if (v === 'block' || (v === 'review' && result === null)) result = v;
-          break;
         }
       }
 
@@ -1380,8 +1375,17 @@ function opaqueExecutable(
 
 /* eslint-enable @typescript-eslint/no-explicit-any */
 
-/** A shell with no script operand reads its program from stdin. `-` ends options and still does. */
-export function shellConsumesPipe(args: Array<string | null>): boolean {
+/**
+ * Does the command at `words[head]` start a shell that takes its program from
+ * stdin? A shell with a script operand or `-c` selects its own program, and
+ * its stdin is data.
+ */
+export function shellReadsStdin(words: ReadonlyArray<string | null>, head: number): boolean {
+  const shell = baseWord(words[head]);
+  if (!SHELL_INTERPRETERS.has(shell)) return false;
+  const args = words.slice(head + 1);
+  if (POSIX_SHELLS.has(shell)) return shellProgram(args).kind === 'stdin';
+  // fish, PowerShell, iex: no operand and no code flag. `-` still means stdin.
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
     if (arg === null) return false;
@@ -1396,6 +1400,19 @@ export function shellConsumesPipe(args: Array<string | null>): boolean {
     if (!arg.startsWith('-')) return false;
   }
   return true;
+}
+
+/** The index in `words` of the code a shell at `words[head]` is handed with
+ *  `-c` (`bash -lc CODE`, `pwsh -Command CODE`), or -1. */
+function inlineShellCodeAt(words: ReadonlyArray<string | null>, head: number): number {
+  const shell = baseWord(words[head]);
+  if (!SHELL_INTERPRETERS.has(shell)) return -1;
+  if (POSIX_SHELLS.has(shell)) {
+    const at = shellCodeAt(words.slice(head + 1));
+    return at < 0 ? -1 : head + 1 + at;
+  }
+  const flag = words.findIndex((w, i) => i > head && w !== null && isInlineCodeFlag(shell, w));
+  return flag < 0 ? -1 : flag + 1;
 }
 
 /** A download program's name somewhere in the text (DOWNLOAD_CMDS, any case). */
@@ -1461,7 +1478,7 @@ function shellReadsStdinProgram(stmt: any, depth = 0): boolean {
   if (cmd.kind !== 'CallExpr') return false;
   const words = (cmd.Args ?? []).map((a: any) => resolveWordLiteral(a));
   const head = unwrapCommandHead(words);
-  return SHELL_INTERPRETERS.has(baseWord(words[head])) && shellConsumesPipe(words.slice(head + 1));
+  return shellReadsStdin(words, head);
 }
 
 /**
@@ -1499,24 +1516,15 @@ export function downloadRunByShell(command: string): boolean {
       const name = baseWord(words[head]);
       const isShell = SHELL_INTERPRETERS.has(name);
       if (!isShell && name !== 'source' && name !== '.') return true;
-      // The program operand: the first word after the shell's own options.
-      let k = head + 1;
-      if (isShell) {
-        for (; k < args.length; k++) {
-          const w = words[k];
-          if (w === null || !w.startsWith('-') || w === '-') break;
-          if (/^-[^-]*c/.test(w) || w === '--command') return true; // inline code
-          if (w === '-o' || w === '-O') k++;
-          if (w === '--') {
-            k++;
-            break;
-          }
-        }
-      }
-      const program = inputProcSubst(args[k]);
-      if (program && holdsDownload(program)) hit = true;
+      // The program operand: the first word after the shell's own options. A
+      // substitution resolves to no text, so it is the word the reading stops at.
+      const program = isShell ? shellProgram(words.slice(head + 1)) : null;
+      if (program?.kind === 'code') return true; // inline code
+      const operand =
+        program?.kind === 'stdin' ? null : inputProcSubst(args[head + 1 + (program?.at ?? 0)]);
+      if (operand && holdsDownload(operand)) hit = true;
       // `bash < <(curl URL)`: the substitution is the shell's stdin.
-      if (!hit && isShell && shellConsumesPipe(words.slice(head + 1))) {
+      if (!hit && shellReadsStdin(words, head)) {
         for (const r of n.Redirs ?? []) {
           if (!r || !redirStdinOps().has(r.Op)) continue;
           const subst = inputProcSubst(r.Word);
@@ -3047,6 +3055,27 @@ function inlineExecCall(stmt: any, pipeFed: boolean): InlineCall | null {
     return { interp, code: [null], source: 'pipe' };
   };
 
+  // A shell's LITERAL payload is a command this detector can read, and every
+  // other tier already reads it (literalShellPayload): `sh -c 'ls'` and find's
+  // `-exec sh -c 'gzip "$1"' _ {} \;` are everyday shapes, not a blind tunnel
+  // (fw#372 X2). The review stays for a dynamic payload, for one that runs a
+  // positional or evals, and for one that itself runs inline code that needs a
+  // review.
+  if (POSIX_SHELLS.has(interp)) {
+    const at = shellCodeAt(args);
+    if (at >= 0) {
+      const payload = args[at] ?? null;
+      if (payload === null) return { interp, code: [null], source: 'variable' };
+      return shellPayloadNeedsReview(payload) ? { interp, code: [null], source: 'payload' } : null;
+    }
+    if (shellProgram(args).kind !== 'stdin') return null;
+    // Shells are excluded from the IMPLICIT stdin forms: `curl … | bash`
+    // belongs to the eval-remote / pipe-to-shell family (Class A tiers that own
+    // it, and flagging it here would DOWNGRADE their block to a review), and
+    // `bash <<'EOF'` is the everyday multi-command idiom.
+    return args.includes('-') ? fromStdin() : null;
+  }
+
   let positionals = 0;
   let selectedProgram = false; // a script operand or `-m module` was chosen
   const codes: Array<string | null> = [];
@@ -3096,19 +3125,6 @@ function inlineExecCall(stmt: any, pipeFed: boolean): InlineCall | null {
     // used to keep matching code flags past the script and flagged every
     // `node scripts/build.js -p production`).
     if (!selectedProgram && isInlineCodeFlag(interp, a)) {
-      // A shell's LITERAL payload is a command this detector can read, and
-      // every other tier already reads it (literalShellPayload): `sh -c 'ls'`
-      // and find's `-exec sh -c 'gzip "$1"' _ {} \;` are everyday shapes, not
-      // a blind tunnel (fw#372 X2). The review stays for a dynamic payload,
-      // for one that runs a positional or evals, and for one that itself
-      // runs inline code that needs a review.
-      if (/^(bash|sh|zsh|dash|ksh)$/.test(interp)) {
-        const payload = args[i + 1];
-        if (payload == null) return { interp, code: [null], source: 'variable' };
-        return shellPayloadNeedsReview(payload)
-          ? { interp, code: [null], source: 'payload' }
-          : null;
-      }
       const attached = attachedCode(interp, a);
       if (attached !== null) {
         codes.push(attached);
@@ -3148,11 +3164,7 @@ function inlineExecCall(stmt: any, pipeFed: boolean): InlineCall | null {
   // No script operand + code arriving over stdin (heredoc, herestring,
   // `< file`) or a pipe → the interpreter executes whatever it is fed.
   if (positionals === 0 && (stdinFed || pipeFed)) {
-    // Shells are excluded from the IMPLICIT forms: `curl … | bash` belongs to
-    // the eval-remote / pipe-to-shell family (Class A tiers that own it, and
-    // flagging it here would DOWNGRADE their block to a review), and
-    // `bash <<'EOF'` is the everyday multi-command idiom.
-    if (!/^(bash|sh|zsh)$/i.test(interp)) return fromStdin();
+    return fromStdin();
   }
   return null;
 }
@@ -3583,8 +3595,6 @@ function extractLiteralArgs(callExpr: any): {
 
 /** Shells whose first operand is a script file to run (`bash x.sh`). */
 const SCRIPT_RUNNERS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh', 'source', '.']);
-/** Short options of those shells that take a value, so `bash -o pipefail x.sh` keeps x.sh. */
-const SCRIPT_RUNNER_VALUE_FLAGS = new Set(['-o', '+o', '-O', '+O', '--rcfile', '--init-file']);
 export const MAX_SCRIPT_OPERANDS = 8;
 
 /**
@@ -3623,21 +3633,12 @@ export function shellScriptOperands(command: string): string[] {
       if (headWord === null || headWord === undefined) return true;
       const name = baseWord(headWord);
       if (SCRIPT_RUNNERS.has(name)) {
-        for (let i = h + 1; i < words.length; i++) {
-          const w = words[i];
-          if (w === null) return true; // a dynamic word: the operand is unknowable
-          if (w === '-c' || w === '-lc' || w === '-ec') return true; // inline code
-          if (w === '--') {
-            add(words[i + 1] ?? null);
-            return true;
-          }
-          if (w.startsWith('-') || w.startsWith('+')) {
-            if (SCRIPT_RUNNER_VALUE_FLAGS.has(w)) i++;
-            continue;
-          }
-          add(w);
-          return true;
-        }
+        // `source` and `.` take no options; `--` ends them.
+        const rest = words.slice(h + 1);
+        const program = POSIX_SHELLS.has(name) ? shellProgram(rest) : null;
+        if (program) {
+          if (program.kind === 'script') add(rest[program.at]);
+        } else add(rest[rest[0] === '--' ? 1 : 0] ?? null);
         return true;
       }
       // A path run directly: it has a separator and is not a bare name on PATH.
@@ -4751,8 +4752,7 @@ export function stdinShellScript(stmt: any): string | null {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const words: (string | null)[] = (cmd.Args ?? []).map((a: any) => resolveWordLiteral(a));
   const head = unwrapCommandHead(words);
-  if (!SHELL_INTERPRETERS.has(baseWord(words[head]))) return null;
-  if (!shellConsumesPipe(words.slice(head + 1))) return null;
+  if (!shellReadsStdin(words, head)) return null;
   for (const redir of stmt.Redirs ?? []) {
     if (redir?.Hdoc) {
       let text = '';
@@ -7700,8 +7700,8 @@ function wrappedReadPaths(words: (string | null)[], name: string): string[] | nu
 /**
  * The literal command string carried by `eval …` or `<interp> -c "…"`, or null
  * when there is none or it is dynamic. eval concatenates its arguments, so
- * `eval cat X` and `eval "cat X"` both yield `cat X`. Only an exact `-c` is
- * honoured; a combined `-lc` is a pinned non-goal.
+ * `eval cat X` and `eval "cat X"` both yield `cat X`. Which word is the code is
+ * shellProgram's answer (`-lc`, `-euo pipefail -c`, `-c -- CODE`).
  */
 export function literalShellPayload(words: (string | null)[], name: string): string | null {
   // `sudo sh -c "cat KEY"` is the commonest privileged idiom there is, and the
@@ -7716,13 +7716,10 @@ export function literalShellPayload(words: (string | null)[], name: string): str
     return parseableCommand((rest as string[]).join(' '));
   }
   if (SHELL_INTERPRETERS.has(head)) {
-    // isInlineCodeFlag, not `w === '-c'`: the engine already decodes bundles
-    // (`bash -lc`, `sh -xc`) and `--command` for the inline-exec tier, and two
-    // answers to "which flag carries the code" would drift.
-    const c = words.findIndex((w, i) => i > h && w !== null && isInlineCodeFlag(head, w));
-    if (c < 0) return null;
+    const at = inlineShellCodeAt(words, h);
+    if (at < 0) return null;
     // An empty extglob group in the payload, respelt (parseableCommand).
-    const payload = words[c + 1] ?? null;
+    const payload = words[at] ?? null;
     return payload === null ? null : parseableCommand(payload);
   }
   return null;

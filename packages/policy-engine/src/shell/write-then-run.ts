@@ -25,6 +25,7 @@ import {
   unwrapCommandHead,
 } from './index';
 import { lazy } from './mvdan';
+import { POSIX_SHELLS, shellProgram } from './shell-program';
 import { walk } from './plain-tree';
 
 export type WrittenSource = 'download' | 'unseen';
@@ -352,6 +353,13 @@ function readWrittenThenRun(command: string, f: any): WrittenSource | null {
         let script = false;
         let inline = false;
         let k = 0;
+        if (POSIX_SHELLS.has(runner)) {
+          const program = shellProgram(operands);
+          inline = program.kind === 'code';
+          script = program.kind === 'script' || program.kind === 'unknown';
+          if (script) runs.push(operandNodes[program.at]);
+          k = operands.length;
+        }
         // `bun run f`, `deno run f`.
         if ((runner === 'bun' || runner === 'deno') && operands[0] === 'run') k = 1;
         for (; k < operands.length; k++) {
