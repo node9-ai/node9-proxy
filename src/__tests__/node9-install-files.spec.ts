@@ -11,6 +11,7 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import { spawnSync } from 'child_process';
 import { evaluateProtectedFileAccess, type Node9InstallPaths } from '@node9/policy-engine';
 import { prepareFileAccesses } from '../policy/file-access';
 import { liveNode9Paths, node9OnPath, wrapperOf } from '../node9-install';
@@ -251,6 +252,15 @@ describe.runIf(posix)('the Node node9 runs on, and the installer launcher', () =
     expect(rule(`rm -rf ${tmp}/.nvm/versions/node/v25.9.0`, install)).toBe('review-node9-disarm');
     expect(rule(`rm -rf ${tmp}/.nvm`, install)).toBe('review-node9-disarm');
     expect(rule(`rm -rf ${tmp}/.nvm/versions/node/v20.0.0`, install)).toBeNull();
+  });
+
+  it('a named pipe called node9 is not read as a launcher, and does not hold the check', () => {
+    const pipe = path.join(tmp, 'pipe/bin/node9');
+    fs.mkdirSync(path.dirname(pipe), { recursive: true });
+    const made = spawnSync('mkfifo', [pipe]);
+    expect(made.error).toBeUndefined();
+    expect(made.status).toBe(0);
+    expect(liveNode9Paths(path.join(tmp, 'nowhere'), [pipe], []).files).not.toContain(pipe);
   });
 
   it('the launcher the installer wrote is found on PATH and protected', () => {

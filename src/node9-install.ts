@@ -131,12 +131,18 @@ function isLink(p: string): boolean {
 }
 
 function isInstallerLauncher(p: string): boolean {
+  // One open file for the checks and the read, so the file that is checked is
+  // the file that is read. O_NONBLOCK: a named pipe must not hold the open.
+  let fd: number | null = null;
   try {
-    const stat = fs.statSync(p);
+    fd = fs.openSync(p, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0));
+    const stat = fs.fstatSync(fd);
     if (!stat.isFile() || stat.size > 4096) return false;
-    return fs.readFileSync(p, 'utf-8').includes(LAUNCHER_MARK);
+    return fs.readFileSync(fd, 'utf-8').includes(LAUNCHER_MARK);
   } catch {
     return false;
+  } finally {
+    if (fd !== null) fs.closeSync(fd);
   }
 }
 
