@@ -50,6 +50,7 @@ const SOURCES = [
   'packages/policy-engine/src/shell/write-then-run.ts',
   // Which word a shell runs: the jail and the regex readings both ask it.
   'packages/policy-engine/src/shell/shell-program.ts',
+  'packages/policy-engine/src/shell/stdin-script.ts',
   'packages/policy-engine/src/shell/tool-input.ts',
   // canonical.ts:297 runs scanArgs (dlp/index.ts) over tool args and ships the
   // result as a 'dlp' extractor finding, so DLP_PATTERNS changes alter output

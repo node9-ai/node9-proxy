@@ -20,6 +20,7 @@ import {
 } from './index';
 import { type FileAccess, type FileAccessContext } from '../files/paths';
 import { hasGlobSyntax, shellGlobMode } from './glob-match';
+import { redirectedScript, stdinRedirect, stdinShellScripts } from './stdin-script';
 
 interface Word {
   value: string;
@@ -208,7 +209,6 @@ const ops = lazy(() => ({
   READS: new Set(['<x', '<>x'].map(opOf)),
   /** `>&word` with a non-numeric word is `&>word` in bash. */
   DUP_OUT: opOf('>&x'),
-  HERE_STRING: opOf('<<<x'),
   AND: parseShared('a && b').Stmts[0].Cmd.Op as number,
   OR: parseShared('a || b').Stmts[0].Cmd.Op as number,
   /** `${x:-d}` `${x-d}` `${x:=d}` `${x=d}`: the default is the value when x is unset. */
@@ -1544,11 +1544,8 @@ export function collectShellFileAccesses(
   }
   /** The literal text a statement feeds to stdin: a heredoc or a herestring. */
   function stdinText(stmt: any): string | null {
-    for (const redir of stmt?.Redirs ?? []) {
-      if (redir.Hdoc) return resolveWordLiteral(redir.Hdoc);
-      if (redir.Op === ops().HERE_STRING) return resolveWordLiteral(redir.Word);
-    }
-    return null;
+    const redir = stdinRedirect(stmt);
+    return redir && resolveWordLiteral(redir.Hdoc ?? redir.Word);
   }
   /** The literal text a pipeline stage writes: `cat <<EOF`, `echo ...`, `printf '...'`. */
   function producedText(stmt: any): string | null {
@@ -1574,32 +1571,6 @@ export function collectShellFileAccesses(
         .slice(1)
         .map((a) => a + sep)
         .join('');
-    }
-    return null;
-  }
-  /**
-   * A heredoc body as the script a shell receives (node9Firewall#300). The
-   * outer shell expands an unquoted body before the inner one parses it, so a
-   * part this walk can resolve is put in as text, and one it cannot is left as
-   * an unknown variable: the literal lines stay readable instead of the whole
-   * body being skipped for one `$X` in it.
-   */
-  function heredocScript(word: any): string {
-    let text = '';
-    for (const part of word?.Parts ?? []) {
-      if (part?.kind === 'Lit') {
-        text += part.Value ?? '';
-        continue;
-      }
-      text += resolveWordLiteral({ Parts: [part] }) ?? '$N9_UNRESOLVED';
-    }
-    return text;
-  }
-  /** The script a statement feeds a shell on stdin: a heredoc or a herestring. */
-  function stdinScriptText(stmt: any): string | null {
-    for (const redir of stmt?.Redirs ?? []) {
-      if (redir.Hdoc) return heredocScript(redir.Hdoc);
-      if (redir.Op === ops().HERE_STRING) return resolveWordLiteral(redir.Word);
     }
     return null;
   }
@@ -1692,8 +1663,8 @@ export function collectShellFileAccesses(
     if (cmd.kind !== 'CallExpr') return [];
     const words: (string | null)[] = (cmd.Args ?? []).map((w: any) => resolveWordLiteral(w));
     if (words.length === 1 && base(words[0]) === 'cat') {
-      const text = stdinScriptText(stmt);
-      return text === null ? [] : [text];
+      const redir = stdinRedirect(stmt);
+      return redir ? [redirectedScript(redir)] : [];
     }
     const formatted = printfText(stmt);
     if (formatted !== null) return [decodeAnsiC(formatted)];
@@ -1709,7 +1680,7 @@ export function collectShellFileAccesses(
   }
   /** `bash <<EOF`, `bash <<< '...'`: the shell runs its stdin text. */
   function stdinScript(stmt: any, state: State, depth: number): void {
-    if (readsScriptFromStdin(stmt)) nestedPayload(stdinScriptText(stmt), clone(state), depth);
+    for (const script of stdinShellScripts(stmt)) nestedPayload(script, clone(state), depth);
   }
   function statement(stmt: any, state: State, depth: number): void {
     if (!stmt || depth > MAX_DEPTH) return;

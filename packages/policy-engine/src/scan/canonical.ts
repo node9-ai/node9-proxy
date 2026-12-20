@@ -911,6 +911,9 @@ export const LONG_OUTPUT_THRESHOLD_BYTES = 100 * 1024;
 // read as bash reads them (`bash -euo pipefail <<EOF` and `| bash -eo pipefail`
 // take the program from stdin, `bash -c -- CODE` and `-oc pipefail CODE` name
 // the code), and a `-c` after a script file is the script's own argument.
+// The script a redirect gives a shell is the one bash runs: the last redirect on
+// the descriptor (`bash <<A <<B`), also for a shell in a block or subshell and
+// for `source /dev/stdin`.
 // Histories scanned under v51 re-read.
 export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v52';
 // 2026-12-19, hash bumped with NO version bump: shell/index.ts's destination
@@ -1007,7 +1010,7 @@ export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v52';
  * files changed, this hash must change too, and you must consciously
  * decide whether to bump CANONICAL_EXTRACTOR_VERSION."
  */
-export const CANONICAL_EXTRACTOR_HASH = 'c7765778db239ce5';
+export const CANONICAL_EXTRACTOR_HASH = '3b5574daef587af4';
 
 // Dedupe key length cap — match what scan.ts:502 uses today.
 const DEDUPE_PREVIEW_LEN = 120;

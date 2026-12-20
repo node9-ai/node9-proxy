@@ -18,6 +18,7 @@ import { matchesPattern } from '../rules';
 import { isShellShapedTool, type InspectionInput } from './tool-input';
 import { writtenThenRun } from './write-then-run';
 import { POSIX_SHELLS, shellCodeAt, shellProgram } from './shell-program';
+import { descriptorOfPath, stdinShellScripts } from './stdin-script';
 import { foldHomoglyphs } from '../dlp/normalize';
 import {
   SYSTEM_AUTH_DIRS,
@@ -1376,16 +1377,33 @@ function opaqueExecutable(
 /* eslint-enable @typescript-eslint/no-explicit-any */
 
 /**
- * Does the command at `words[head]` start a shell that takes its program from
- * stdin? A shell with a script operand or `-c` selects its own program, and
- * its stdin is data.
+ * The descriptor a shell at `words[head]` reads its program from: `0` for a
+ * shell with no script operand and no `-c`, the named one for
+ * `bash /dev/fd/3` and `source /dev/stdin`. Null when the shell selects another
+ * program (its stdin is then data) or the command is not a shell.
  */
-export function shellReadsStdin(words: ReadonlyArray<string | null>, head: number): boolean {
+export function programDescriptor(
+  words: ReadonlyArray<string | null>,
+  head: number
+): string | null {
   const shell = baseWord(words[head]);
-  if (!SHELL_INTERPRETERS.has(shell)) return false;
   const args = words.slice(head + 1);
-  if (POSIX_SHELLS.has(shell)) return shellProgram(args).kind === 'stdin';
-  // fish, PowerShell, iex: no operand and no code flag. `-` still means stdin.
+  if (shell === 'source' || shell === '.') return descriptorOfPath(args[args[0] === '--' ? 1 : 0]);
+  if (POSIX_SHELLS.has(shell)) {
+    const program = shellProgram(args);
+    if (program.kind === 'stdin') return '0';
+    return program.kind === 'script' ? descriptorOfPath(args[program.at]) : null;
+  }
+  return SHELL_INTERPRETERS.has(shell) && otherShellReadsStdin(args) ? '0' : null;
+}
+
+/** Does the command at `words[head]` run the program it finds on its stdin? */
+export function shellReadsStdin(words: ReadonlyArray<string | null>, head: number): boolean {
+  return programDescriptor(words, head) === '0';
+}
+
+/** fish, PowerShell, iex: no operand and no code flag. `-` still means stdin. */
+function otherShellReadsStdin(args: ReadonlyArray<string | null>): boolean {
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
     if (arg === null) return false;
@@ -4732,56 +4750,11 @@ export function destTokensForBinary(binary: string, args: (string | null)[]): st
 }
 
 /**
- * The script a statement gives a LOCAL shell on its stdin as text in the
- * command: `bash <<'EOF' ... EOF`, `bash <<< '...'`, also behind `sudo` or
- * `env`. Null for anything else: a shell that names its own program
- * (`bash x.sh <<EOF`, `-c CODE`: stdin is that program's data), a program
- * that is not a shell (`cat <<EOF`), and a shell started by a program that
- * runs it elsewhere (`ssh HOST bash <<EOF`, `docker exec -i C sh <<EOF`:
- * their head is `ssh` / `docker`, not a wrapper).
- *
- * A heredoc the outer shell expands keeps its literal lines; a part this
- * reading cannot resolve stands as an unknown variable, so one `$X` does not
- * hide the rest of the script (the reading shell/file-access.ts gives the
- * same body for the file jail).
- */
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-export function stdinShellScript(stmt: any): string | null {
-  const cmd = stmt?.Cmd;
-  if (!cmd || cmd.kind !== 'CallExpr') return null;
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const words: (string | null)[] = (cmd.Args ?? []).map((a: any) => resolveWordLiteral(a));
-  const head = unwrapCommandHead(words);
-  if (!shellReadsStdin(words, head)) return null;
-  for (const redir of stmt.Redirs ?? []) {
-    if (redir?.Hdoc) {
-      let text = '';
-      for (const part of redir.Hdoc.Parts ?? []) {
-        text +=
-          part?.kind === 'Lit'
-            ? (part.Value ?? '')
-            : (resolveWordLiteral({ Parts: [part] }) ?? '$N9_UNRESOLVED');
-      }
-      return text;
-    }
-    if (redir?.Op === HERESTRING_OP()) return resolveWordLiteral(redir.Word);
-  }
-  return null;
-}
-// Read off the parser on first use, not at import (fw#425).
-const HERESTRING_OP = lazy(() => deriveRedirOp('cat <<< x'));
-
-/** A cheap test for "this text may hand a command to another program": every
- *  shell literalShellPayload reads (SHELL_INTERPRETERS), or `eval`. Built from
- *  that list, so a shell added there is followed here. */
-const HANDS_OVER_HINT = new RegExp(`\\b(?:${[...SHELL_INTERPRETERS, 'eval'].join('|')})\\b`, 'i');
-
-/**
  * Calls `visit` with the parsed command, and with every command it hands to
  * another program as literal text: the payload of a shell or `eval`
  * (literalShellPayload), a command inside an option or an inline variable
  * (commandSlotPayload) and a script on a local shell's stdin
- * (stdinShellScript), to MAX_UNWRAP_DEPTH. A destination inside
+ * (stdinShellScripts), to MAX_UNWRAP_DEPTH. A destination inside
  * `sh -c 'curl HOST'` is then read like the `curl HOST` it runs.
  *
  * Each command is visited inside withAssignments, nested in its parent's, so a
@@ -4802,7 +4775,9 @@ function withRunCommands(
   withAssignments(f, () => {
     visit(f);
     if (depth >= MAX_UNWRAP_DEPTH) return;
-    if (!HANDS_OVER_HINT.test(command) && !COMMAND_SLOT_HINT.test(command)) return;
+    // No test of the raw text in front of this walk: a name can be written in
+    // ways no such test sees (`s\h -c`, `$a$b -c`). Over 68,000 real commands
+    // the walk costs 0.09 ms at the median.
     const texts: string[] = [];
     // No ceiling on how many are followed: one that is skipped is one a
     // protected address can hide in. Each text is a piece of the command, read
@@ -4820,7 +4795,7 @@ function withRunCommands(
       if (n.kind === 'Stmt') {
         trackStatement(n);
         // `bash <<'EOF' ... EOF`: the script is in the command, as with `-c`.
-        add(stdinShellScript(n));
+        for (const script of stdinShellScripts(n)) add(script);
       }
       if (n.kind !== 'CallExpr') return true;
       // eslint-disable-next-line @typescript-eslint/no-explicit-any

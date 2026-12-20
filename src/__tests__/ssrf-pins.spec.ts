@@ -457,6 +457,26 @@ describe("a shell's options do not change what is checked", () => {
   });
 });
 
+// ── 2f. The script a redirect gives a shell is the one bash runs ──────────
+describe('the last redirect on the descriptor is the script', () => {
+  const META = 'http://169.254.169.254/latest/meta-data/';
+
+  it.each([
+    ['the second of two heredocs', `bash <<'A' <<'B'\necho hi\nA\ncurl ${META}\nB`],
+    ['a shell in a block', `{ bash; } <<'EOF'\ncat ~/.ssh/id_rsa\nEOF`],
+    ['source from stdin', `source /dev/stdin <<'EOF'\ncurl ${META}\nEOF`],
+  ])('%s is blocked', (_id, cmd) => {
+    home = makeHome(undefined);
+    expect(check(home, cmd).decision, cmd).toBe('deny');
+  });
+
+  it('a heredoc on another descriptor is data', () => {
+    home = makeHome(undefined);
+    const cmd = `bash ./run.sh 3<<'A'\ncurl ${META}\nA`;
+    expect(check(home, cmd).decision).toBe('allow');
+  });
+});
+
 // ── 3. The row identity the floor must match or deliberately change ────────
 describe('todays egress block row identity', () => {
   it('E-id a floor block carries its own ruleName (was: egress:curl:<host> via smart-rule-block)', () => {
