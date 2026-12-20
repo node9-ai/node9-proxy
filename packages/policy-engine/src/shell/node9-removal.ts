@@ -377,27 +377,41 @@ export function node9ArgsStart(
     }
     // The script run by its own path: `./dist/cli.js uninstall`.
     if (i === h && w.includes('/') && knownCopy(i)) return i + 1;
-    // `npm exec node9-ai ...`, `bun x node9-ai ...`.
-    if (name === 'npm' || name === 'bun') {
-      const start = execArgsStart(words, i);
-      if (start >= 0) return start;
-    }
+    // `npm exec node9-ai ...`, `bun x node9-ai ...`, `npx -p node9-ai node9 ...`.
+    const start = execArgsStart(words, i, name);
+    if (start >= 0) return start;
   }
   return -1;
 }
 
+/** Programs whose whole job is to run a package's bin. */
+const PACKAGE_RUNNERS = new Set(['npx', 'pnpx', 'bunx']);
+/** The subcommands of a package manager that do the same. */
+const RUN_VERBS: Record<string, string[]> = {
+  npm: ['exec', 'x'],
+  bun: ['x'],
+  pnpm: ['dlx'],
+  yarn: ['dlx'],
+};
+
 /**
- * `npm exec` / `npm x` / `bun x` at words[i]: the index of the arguments of
- * the program it runs when that program is node9, else -1. The package can be
- * the first operand (`npm x node9-ai uninstall`) or an option, with the bin
- * name after it (`npm exec --package=node9-ai -- node9 uninstall`).
+ * A package runner named `tool` at words[i] (`npx`, `npm exec`, `bun x`,
+ * `yarn dlx`): the index of the arguments of the program it runs when that
+ * program is node9, else -1. The package can be the first operand
+ * (`npm x node9-ai uninstall`) or an option, with the bin name after it
+ * (`npx -p node9-ai node9 uninstall`).
  */
-function execArgsStart(words: (string | null)[], i: number): number {
+function execArgsStart(words: (string | null)[], i: number, tool: string): number {
   let j = i + 1;
-  while (j < words.length && words[j] !== null && (words[j] as string).startsWith('-')) j++;
-  if (!['exec', 'x'].includes((words[j] ?? '').toLowerCase())) return -1;
+  if (!PACKAGE_RUNNERS.has(tool)) {
+    const verbs = RUN_VERBS[tool];
+    if (!verbs) return -1;
+    while (j < words.length && words[j] !== null && (words[j] as string).startsWith('-')) j++;
+    if (!verbs.includes((words[j] ?? '').toLowerCase())) return -1;
+    j++;
+  }
   let named = false;
-  for (j++; j < words.length; j++) {
+  for (; j < words.length; j++) {
     const w = words[j];
     if (w === null) return -1;
     if (w === '-p' || w === '--package') {

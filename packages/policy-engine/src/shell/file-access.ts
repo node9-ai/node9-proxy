@@ -1105,7 +1105,8 @@ export function collectShellFileAccesses(
         '--restore',
       ]);
       const recursive =
-        strings.includes('--recursive') || strings.some((s) => /^-[A-Za-z]*R[A-Za-z]*$/.test(s));
+        strings.includes('--recursive') ||
+        strings.some((s) => s.includes('R') && /^-[A-Za-z]+$/.test(s));
       // chflags takes the flags before the files.
       let lead = name === 'chflags' ? 1 : 0;
       let endFlags = false;

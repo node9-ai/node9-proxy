@@ -96,10 +96,13 @@ function namesManagerChange(plain: string): boolean {
   // node9 started as a script of a checkout: `node dist/cli.js uninstall`.
   if (/\.[cm]?[jt]s\b/i.test(plain) && /\buninstall\b|\bagents\b/i.test(plain)) return true;
   // The global flag alone, in a cluster of short options (`-gf`), or as npm's
-  // variable.
+  // variable. The cluster is a lookahead and one run of letters: two runs
+  // around the `g` are quadratic on a long word.
   return (
     /\b(?:npm|pnpm|yarn|bun)\b/i.test(plain) &&
-    /\blink\b|(?:^|\s)-[a-z]*g[a-z]*\b|--global\b|--location\b|\bglobal\b|npm_config_/i.test(plain)
+    /\blink\b|(?:^|\s)-(?=[a-z]*g)[a-z]+\b|--global\b|--location\b|\bglobal\b|npm_config_/i.test(
+      plain
+    )
   );
 }
 

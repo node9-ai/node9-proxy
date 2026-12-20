@@ -4,6 +4,7 @@
 // failing open. Each HELD row returned null before the change.
 // Design: docs/roadmap/active/agent-uninstalls-node9-code-design.md.
 import { describe, it, expect } from 'vitest';
+import { collectShellFileAccesses } from './file-access';
 import { analyzeNode9Disarm, type Node9DisarmHost } from './node9-disarm';
 
 const LIVE_ROOT = '/opt/prefix/lib/node_modules/@node9/proxy';
@@ -360,5 +361,46 @@ describe('review round: other spellings of the same removal', () => {
   it('a script of a node9 copy with another subcommand is not held', () => {
     expect(finding('node dist/cli.js status', inFork)).toBeNull();
     expect(finding('node dist/cli.js agents list', inFork)).toBeNull();
+  });
+});
+
+// Review of the review round, 2026-12-20: `npx -p` is `npm exec --package` by
+// another name and was not held, and a long word made two patterns quadratic.
+describe('a package runner that names node9 by an option', () => {
+  it.each([
+    'npx -p node9-ai node9 uninstall',
+    'npx -y -p node9-ai -- node9 uninstall',
+    'npx --package=node9-ai node9 uninstall',
+    'npx --package @node9/proxy@2.97.2 node9 daemon stop',
+    'sudo npx -p node9-ai node9 uninstall',
+    'bunx -p node9-ai node9 uninstall',
+    'pnpm --package=node9-ai dlx node9 uninstall',
+    'pnpm dlx --package=node9-ai node9 uninstall',
+    'yarn dlx -p node9-ai node9 uninstall',
+  ])('%s', (command) => {
+    expect(finding(command)).not.toBeNull();
+  });
+
+  it.each([
+    'npx -p node9-ai node9 status',
+    'npx -p typescript tsc uninstall',
+    'npx -p node9-ai tsc uninstall',
+    'pnpm dlx --package=typescript tsc',
+    'yarn dlx -p typescript tsc',
+  ])('not held: %s', (command) => {
+    expect(finding(command)).toBeNull();
+  });
+});
+
+describe('a long word is read in linear time', () => {
+  // 100,000 letters took 4.8 s here and 2.6 s in the setfacl branch.
+  it.each([
+    ['a cluster of short options', `npm x -${'g'.repeat(100_000)}1`],
+    ['setfacl options', `setfacl -${'R'.repeat(100_000)}1 node9`],
+  ])('%s', (_name, command) => {
+    const start = performance.now();
+    finding(command);
+    collectShellFileAccesses(command);
+    expect(performance.now() - start).toBeLessThan(1_000);
   });
 });
