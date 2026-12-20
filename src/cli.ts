@@ -29,7 +29,13 @@ import { getAgentWiring } from './agent-wiring';
 import { writeCredentialsAndConfig } from './credentials';
 import { stopDaemon } from './daemon/index';
 import chalk from 'chalk';
-import { isScriptInstall, removeDirWithRunningNode, removeScriptInstall } from './install-method';
+import {
+  isScriptInstall,
+  removalCommand,
+  removeDirWithRunningNode,
+  removeScriptInstall,
+} from './install-method';
+import { liveNode9Install, wrapperOf } from './node9-install';
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
@@ -576,7 +582,23 @@ program
       }
       console.log(chalk.green.bold('\n🛡️  Node9 removed.'));
     } else {
-      console.log(chalk.green.bold('\n🛡️  Node9 removed. Run: npm uninstall -g node9-ai'));
+      // The hooks are out; the program is removed by whatever installed it.
+      const started = process.argv[1];
+      let startedReal = started;
+      try {
+        if (started) startedReal = fs.realpathSync(started);
+      } catch {
+        /* a path that is gone is read as written */
+      }
+      const packageRoot = liveNode9Install().packageRoot;
+      const removal = removalCommand([
+        packageRoot,
+        startedReal,
+        packageRoot ? wrapperOf(packageRoot) : null,
+      ]);
+      console.log(
+        chalk.green.bold(removal ? `\n🛡️  Node9 removed. Run: ${removal}` : '\n🛡️  Node9 removed.')
+      );
     }
     console.log(chalk.gray('   Restart any open AI agent sessions for changes to take effect.\n'));
   });

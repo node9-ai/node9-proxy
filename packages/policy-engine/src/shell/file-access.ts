@@ -1048,6 +1048,97 @@ export function collectShellFileAccesses(
       });
       return;
     }
+    if (['chmod', 'chown', 'chgrp', 'rmdir'].includes(name)) {
+      // The entry itself changes, not its content (`meta` on FileAccess).
+      // chmod and chown take one operand before the files (the mode, the
+      // owner) unless --reference names a file to copy it from. A mode can
+      // start with a dash (`chmod -x f`); no mode letter is an option letter.
+      const OPTIONS = /^-[RvcfhHLPp]+$/;
+      const options = strings.filter((s) => OPTIONS.test(s));
+      const recursive =
+        name !== 'rmdir' &&
+        (strings.includes('--recursive') || options.some((s) => s.includes('R')));
+      const ownLink =
+        name === 'rmdir' ||
+        (name !== 'chmod' &&
+          (strings.includes('--no-dereference') || options.some((s) => s.includes('h'))));
+      let lead = name === 'rmdir' || strings.some((s) => s.startsWith('--reference')) ? 0 : 1;
+      let endFlags = false;
+      for (let i = 0; i < args.length; i++) {
+        const token = args[i];
+        if (!token) {
+          // An operand the walk cannot read still fills the mode's place.
+          if (lead > 0) lead--;
+          continue;
+        }
+        if (!endFlags && token.value === '--') {
+          endFlags = true;
+          continue;
+        }
+        if (!endFlags && token.value.startsWith('--')) {
+          if (token.value === '--reference' || token.value === '--from') i++;
+          continue;
+        }
+        if (!endFlags && OPTIONS.test(token.value)) continue;
+        if (lead > 0) {
+          lead--;
+          continue;
+        }
+        add('meta', token, state, {
+          followFinal: !ownLink,
+          ...(recursive ? { recursive: true } : {}),
+        });
+      }
+      return;
+    }
+    if (['setfacl', 'chattr', 'chflags'].includes(name)) {
+      // The same kind of change by other tools: an ACL entry (`setfacl -m
+      // u::--- hook`), a file attribute (`chattr +i`), a BSD flag (`chflags
+      // uchg`). `meta`, as chmod: judged for node9's own files only.
+      const SETFACL_VALUE = new Set([
+        '--modify',
+        '--remove',
+        '--modify-file',
+        '--remove-file',
+        '--set',
+        '--set-file',
+        '--restore',
+      ]);
+      const recursive =
+        strings.includes('--recursive') ||
+        strings.some((s) => s.includes('R') && /^-[A-Za-z]+$/.test(s));
+      // chflags takes the flags before the files.
+      let lead = name === 'chflags' ? 1 : 0;
+      let endFlags = false;
+      for (let i = 0; i < args.length; i++) {
+        const token = args[i];
+        if (!token) {
+          if (lead > 0) lead--;
+          continue;
+        }
+        const value = token.value;
+        if (!endFlags && value === '--') {
+          endFlags = true;
+          continue;
+        }
+        if (!endFlags && name === 'setfacl' && value.startsWith('-')) {
+          // `-m`, `-x`, `-M`, `-X` take the entry, also at the end of a cluster.
+          if (SETFACL_VALUE.has(value) || (!value.startsWith('--') && /[mxMX]$/.test(value))) i++;
+          continue;
+        }
+        if (!endFlags && name === 'chattr' && /^[-+=]/.test(value)) {
+          if (value === '-v' || value === '-p') i++;
+          continue;
+        }
+        if (!endFlags && name === 'chflags' && /^-[RHLPfhvx]+$/.test(value)) continue;
+        if (lead > 0) {
+          lead--;
+          continue;
+        }
+        add('meta', token, state, recursive ? { recursive: true } : {});
+      }
+      return;
+    }
     if (['rm', 'unlink', 'shred', 'truncate', 'tee', 'touch'].includes(name)) {
       const valueFlags: Record<string, string[]> = {
         shred: ['-n', '--iterations', '-s', '--size', '--random-source'],

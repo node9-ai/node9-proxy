@@ -227,7 +227,7 @@ export function evaluateAgentFileWrite(
   if (value === 'off') return null;
   const home = context.homeDirs?.[0] ?? '~';
   for (const access of accesses) {
-    if (access.operation === 'read') continue;
+    if (access.operation === 'read' || access.operation === 'meta') continue;
     const candidates = access.candidates ?? [
       normalizeFilePath(access.path, access.cwd ?? context.cwd, home),
     ];

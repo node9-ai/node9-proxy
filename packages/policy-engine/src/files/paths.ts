@@ -121,7 +121,15 @@ export function normalizeFilePath(p: string, cwd = '', home = '~'): string {
 }
 
 export interface FileAccess {
-  operation: 'read' | 'write' | 'remove' | 'create';
+  /**
+   * `meta` is a change to the entry itself and not to its content: its mode
+   * or owner (`chmod`, `chown`, `chgrp`), its ACL, attributes or flags
+   * (`setfacl`, `chattr`, `chflags`), or an empty directory removed
+   * (`rmdir`). Only node9's own files are judged on it (a hook file that is
+   * no longer executable is node9 switched off, node9Firewall#568); every
+   * other reader of the walk skips it.
+   */
+  operation: 'read' | 'write' | 'remove' | 'create' | 'meta';
   path: string;
   cwd?: string;
   /** A read whose content leaves the machine as a request body or an upload. */
@@ -163,9 +171,23 @@ export interface FileAccess {
   resolution?: 'resolved' | 'missing' | 'failed' | 'lexical';
 }
 
+/**
+ * The files of the running node9 outside ~/.node9, as the host found them
+ * (node9Firewall#568). `dirs`: a change of anything inside is a change of
+ * node9 (the installed package). `files`: single entries (the bin link the
+ * hook command runs, the link of a linked checkout, a managed Node binary).
+ * Absolute, in every spelling a resolved access can carry.
+ */
+export interface Node9InstallPaths {
+  dirs: string[];
+  files: string[];
+}
+
 export interface FileAccessContext {
   cwd?: string;
   homeDirs?: string[];
+  /** Absent: only ~/.node9 is protected. */
+  node9Install?: Node9InstallPaths;
   accesses?: FileAccess[];
   /**
    * Readings only the credential jail asks for: a reader operand whose name is

@@ -39,7 +39,7 @@ import {
 import { analyzeGit } from '../shell/git';
 import { writtenThenRun } from '../shell/write-then-run';
 import { detectSystemProcessStop } from '../shell/processes';
-import { analyzeNode9Disarm } from '../shell/node9-disarm';
+import { analyzeNode9Disarm, type Node9Install } from '../shell/node9-disarm';
 import { analyzeOutbound } from '../shell/outbound';
 import { extractRegistryOverrides, isPublicRegistryHost } from '../shell/package-registry';
 import {
@@ -222,6 +222,15 @@ export interface PolicyHostHooks {
    *  that number switches node9 off (commands.node9-disarm). Absent: a numeric
    *  kill is never read as the daemon. */
   daemonPid?: () => number | null;
+  /** The running node9 (version, the Node versions it depends on, its package
+   *  directory), for the same check: a package-manager call that removes or
+   *  replaces it (node9Firewall#568). Absent: versions are not compared, the
+   *  findings that go by node9's package names still apply. */
+  node9Install?: () => Node9Install | null;
+  /** Whether an absolute folder holds node9's package: 'live' for the running
+   *  install, 'other' for another copy. Asked only for a folder that a global
+   *  install or link names. Absent: a folder is never read as node9. */
+  node9FolderAt?: (dir: string) => 'live' | 'other' | null;
 }
 
 export interface PolicyVerdict {
@@ -603,6 +612,8 @@ async function evaluatePolicyCore(
     worktreeState,
     branchState,
     daemonPid,
+    node9Install,
+    node9FolderAt,
     gitRemoteUrls,
   } = hooks;
   const settingsView = catalogSettings(config);
@@ -619,6 +630,48 @@ async function evaluatePolicyCore(
   // the delete review, and names itself only where nothing else spoke.
   let rmSafePathAllow: PolicyVerdict | undefined;
   const allowed = (): PolicyVerdict => loggedFinding ?? rmSafePathAllow ?? { decision: 'allow' };
+
+  // The address floor's verdict for a shell command, read once per command.
+  // It is asked in two places: where the floor itself sits in the waterfall,
+  // and wherever a REVIEW is about to be returned ahead of it, because a
+  // review can be approved and the floor's block has no allow path
+  // (`sudo curl http://169.254.169.254/` got the sudo review).
+  const floorCache = new Map<string, PolicyVerdict | null>();
+  const addressFloor = (command: string): PolicyVerdict | null => {
+    const hit = floorCache.get(command);
+    if (hit !== undefined) return hit;
+    const ssrf = ssrfFloor(extractShellDestTokens(command), {
+      ssrfAllow: config.policy.egress?.ssrfAllow,
+      ssrfStrict: config.policy.egress?.ssrfStrict,
+      // Only an ENABLED egress policy speaks for the operator here: the
+      // shipped default carries allowPrivate without anyone having chosen it.
+      allowPrivate: config.policy.egress?.enabled ? config.policy.egress.allowPrivate : undefined,
+    });
+    const verdict: PolicyVerdict | null = ssrf
+      ? {
+          decision: ssrf.decision,
+          blockedByLabel: '🌐 Node9 Egress (Protected Address)',
+          reason: ssrf.reason,
+          ruleName: `ssrf:${ssrf.tier}:${ssrf.binary}:${ssrf.host}`,
+          ruleDescription: ssrf.reason,
+          tier: 3,
+          overridable: ssrf.overridable,
+          checkId: ssrfCheckId(ssrf.tier),
+        }
+      : null;
+    floorCache.set(command, verdict);
+    return verdict;
+  };
+  /** The floor's block for this command, when it has one. */
+  const floorBlock = (command: string | null): PolicyVerdict | null => {
+    if (command === null) return null;
+    const floor = addressFloor(command);
+    return floor?.decision === 'block' ? floor : null;
+  };
+  /** A verdict about to be returned ahead of the floor: a REVIEW yields to
+   *  the floor's block; a block or an allow is returned as it is. */
+  const overFloor = (verdict: PolicyVerdict, command: string | null): PolicyVerdict =>
+    (verdict.decision === 'review' ? floorBlock(command) : null) ?? verdict;
 
   // Content DLP is collected by evaluatePolicy before this waterfall.
   const shellInput = resolveShellInput(toolName, args, layers);
@@ -794,7 +847,7 @@ async function evaluatePolicyCore(
 
     const pipeVerdict = pipeChainVerdict(bashCommand, isTrustedHost, cv('data.pipe-chain'));
     if (pipeVerdict?.logged) noteLogged(pipeVerdict);
-    else if (pipeVerdict) return pipeVerdict;
+    else if (pipeVerdict) return overFloor(pipeVerdict, bashCommand);
 
     const fsVerdict = analyzeFsOperation(bashCommand, cwd);
     if (fsVerdict) {
@@ -871,7 +924,7 @@ async function evaluatePolicyCore(
         checkId: 'commands.sql-ddl',
       });
       if (v?.logged) noteLogged(v);
-      else if (v) return v;
+      else if (v) return overFloor(v, bashCommand);
     }
 
     // chmod 777 / 0777 / a+rwx (world-writable only; +x is execute-only and
@@ -894,7 +947,7 @@ async function evaluatePolicyCore(
         checkId: 'commands.chmod',
       });
       if (v?.logged) noteLogged(v);
-      else if (v) return v;
+      else if (v) return overFloor(v, bashCommand);
     }
 
     // Git, read from the parsed command (node9Firewall#413): `-C`, env,
@@ -992,7 +1045,12 @@ async function evaluatePolicyCore(
     // daemon stopped or killed, its service stopped, node9 uninstalled. The
     // regex twin `review-node9-disarm` keeps the weakening subcommands.
     if (cv('commands.node9-disarm') !== 'off') {
-      const finding = analyzeNode9Disarm(bashCommand, daemonPid?.() ?? null);
+      const finding = analyzeNode9Disarm(bashCommand, daemonPid?.() ?? null, {
+        install: node9Install?.() ?? null,
+        node9FolderAt,
+        cwd: cwd || undefined,
+        home: context.homeDirs?.[0],
+      });
       if (finding) {
         const v = applyCheckValue(cv('commands.node9-disarm'), {
           decision: 'review',
@@ -1153,6 +1211,9 @@ async function evaluatePolicyCore(
         check && (check.value === 'review' || check.value === 'block')
           ? check.value
           : matchedRule.verdict;
+      // A rule's review does not stand in front of the address floor's block.
+      const floor = decision === 'review' ? floorBlock(shellShapedCommand) : null;
+      if (floor) return floor;
       return {
         decision,
         blockedByLabel: `Smart Rule: ${matchedRule.name ?? matchedRule.tool}`,
@@ -1328,7 +1389,10 @@ async function evaluatePolicyCore(
     // egress policy speak first, and the review stands only when neither
     // blocks. With egress off nothing here changes.
     const deferBuiltin = builtin?.decision === 'review' && !!config.policy.egress?.enabled;
-    if (builtin && !deferBuiltin) return builtin;
+    // Nor does it stand in front of the address floor's block, whatever the
+    // egress setting: the floor is the one rule with no allow path.
+    const floorBlocks = builtin?.decision === 'review' && floorBlock(shellCommand) !== null;
+    if (builtin && !deferBuiltin && !floorBlocks) return builtin;
 
     // ── SSRF floor ──────────────────────────────────────────────────────────
     // Addresses no agent tool call has a legitimate reason to reach. Runs
@@ -1343,26 +1407,9 @@ async function evaluatePolicyCore(
     // a dot, so `curl 2852039166/latest/meta-data/` produced no destination at
     // all and was allowed even with that exact string in egress.deny.
     {
-      const ssrf = ssrfFloor(extractShellDestTokens(shellCommand), {
-        ssrfAllow: config.policy.egress?.ssrfAllow,
-        ssrfStrict: config.policy.egress?.ssrfStrict,
-        // Only an ENABLED egress policy speaks for the operator here: the
-        // shipped default carries allowPrivate without anyone having chosen it.
-        allowPrivate: config.policy.egress?.enabled ? config.policy.egress.allowPrivate : undefined,
-      });
-      if (ssrf && builtin && ssrf.decision !== 'block') return builtin;
-      if (ssrf) {
-        return {
-          decision: ssrf.decision,
-          blockedByLabel: '🌐 Node9 Egress (Protected Address)',
-          reason: ssrf.reason,
-          ruleName: `ssrf:${ssrf.tier}:${ssrf.binary}:${ssrf.host}`,
-          ruleDescription: ssrf.reason,
-          tier: 3,
-          overridable: ssrf.overridable,
-          checkId: ssrfCheckId(ssrf.tier),
-        };
-      }
+      const floor = addressFloor(shellCommand);
+      if (floor && builtin && floor.decision !== 'block') return builtin;
+      if (floor) return floor;
     }
 
     // ── Egress / destination control (GAP-5) ────────────────────────────────

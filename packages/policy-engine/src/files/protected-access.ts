@@ -15,6 +15,7 @@ import {
   UPLOAD_SYSTEM_DIRS,
   type FileAccess,
   type FileAccessContext,
+  type Node9InstallPaths,
 } from './paths';
 
 export type ProtectedFileVerdict = PolicyVerdict & {
@@ -249,6 +250,57 @@ function patternEnters(pattern: string, dir: string, access: FileAccess): boolea
   });
 }
 
+/**
+ * True when `pattern` can select `target` itself (`bin/node9*` and
+ * `bin/node9`), or with a recursive operation a directory above it. Unlike
+ * patternEnters a component that matches every name counts: `rm -rf
+ * node_modules/*` in the global prefix removes node9 with everything else.
+ */
+function patternSelects(pattern: string, target: string, access: FileAccess): boolean {
+  const options = { dot: access.dotGlob === true, nocase: access.nocaseGlob === true };
+  const words = braceExpand(pattern);
+  if (words === null) throw new UnreadableGlob();
+  const names = target.split('/');
+  return words.some((word) => {
+    const components = word.split('/');
+    if (components.length > names.length) return false;
+    if (components.length < names.length && access.recursive !== true) return false;
+    return components.every((component, i) => {
+      if (component === names[i]) return true;
+      if (component === '**' || !hasGlobSyntax(component)) return false;
+      const m = compileGlob(component, options);
+      if (m === null) throw new UnreadableGlob();
+      return m.mayMatch(names[i]);
+    });
+  });
+}
+
+/** A change of the running node9's installed files (node9Firewall#568). */
+function hitsNode9Install(
+  access: FileAccess,
+  install: Node9InstallPaths,
+  context: FileAccessContext
+): boolean {
+  const home = context.homeDirs?.[0] ?? '~';
+  const all = [...install.dirs, ...install.files];
+  if (access.glob) {
+    const pattern = normalizeFilePath(access.glob, access.cwd ?? context.cwd, home);
+    return (
+      install.dirs.some((d) => patternEnters(pattern, d, access)) ||
+      all.some((t) => patternSelects(pattern, t, access))
+    );
+  }
+  const candidates = access.candidates ?? [
+    normalizeFilePath(access.path, access.cwd ?? context.cwd, home),
+  ];
+  return candidates.some(
+    (p) =>
+      install.dirs.some((d) => within(p, d)) ||
+      install.files.includes(p) ||
+      (access.recursive === true && all.some((t) => within(t, p)))
+  );
+}
+
 function hitsNode9Dir(
   access: FileAccess,
   dirs: readonly string[],
@@ -350,8 +402,11 @@ export function evaluateProtectedFileAccess(
   // node9's own state (node9Firewall#445 follow-up): its config, the daemon's
   // pid file and key. A write there from the agent switches node9 off.
   const node9Dirs = homes.map((home) => `${home.replace(/\/$/, '')}/.node9`);
+  const node9Install = context.node9Install;
   for (const access of accesses) {
-    const mutation = access.operation !== 'read';
+    // A mode or owner change is judged for node9's own files only.
+    const meta = access.operation === 'meta';
+    const mutation = access.operation !== 'read' && !meta;
     let kind: [string, string, string] | null;
     try {
       kind =
@@ -373,31 +428,45 @@ export function evaluateProtectedFileAccess(
                   'review-system-dir-mutation',
                   'Changing files in a system directory requires approval',
                 ]
-              : !mutation && access.upload && hitsSystemDir(access, context, uploadDirs(context))
+              : !mutation &&
+                  !meta &&
+                  access.upload &&
+                  hitsSystemDir(access, context, uploadDirs(context))
                 ? [
                     'files.system-dirs',
                     'review-system-file-upload',
                     'Uploading a system file requires approval',
                   ]
-                : !mutation && !access.listing && hits(access, PASSWORD_HASH_FILES, [], context)
+                : !mutation &&
+                    !meta &&
+                    !access.listing &&
+                    hits(access, PASSWORD_HASH_FILES, [], context)
                   ? [
                       'files.password-hashes',
                       'review-password-hash-read',
                       'Reading system password hashes requires approval',
                     ]
-                  : !mutation && !access.upload && hitsRootHome(access, context)
+                  : !mutation && !meta && !access.upload && hitsRootHome(access, context)
                     ? [
                         'files.system-dirs',
                         'review-root-home-read',
                         "Reading the root account's home requires approval",
                       ]
-                    : mutation && hitsNode9Dir(access, node9Dirs, context)
+                    : (mutation || meta) && hitsNode9Dir(access, node9Dirs, context)
                       ? [
                           'commands.node9-disarm',
                           'review-node9-disarm',
                           "Changing node9's own files requires approval",
                         ]
-                      : null;
+                      : (mutation || meta) &&
+                          node9Install !== undefined &&
+                          hitsNode9Install(access, node9Install, context)
+                        ? [
+                            'commands.node9-disarm',
+                            'review-node9-disarm',
+                            'Changing the files node9 is installed in requires approval',
+                          ]
+                        : null;
     } catch {
       // A pattern past the matcher's limits (UnreadableGlob). An operand the
       // matcher cannot evaluate is not evidence that the target is harmless.

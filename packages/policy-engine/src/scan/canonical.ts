@@ -902,7 +902,21 @@ export const LONG_OUTPUT_THRESHOLD_BYTES = 100 * 1024;
 // program options) is read like an `sh -c` payload, `find -delete` reads as a
 // delete, and an output operand (`sort -o F`, `uniq IN OUT`,
 // `git diff --output=F`) is a write. Histories scanned under v49 re-read.
-export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v50';
+// canonical-v51 (2026-12-19, node9Firewall#568): the file walk reads `chmod`,
+// `chown`, `chgrp`, `setfacl`, `chattr`, `chflags` and `rmdir` as a change of
+// the entry itself, judged for node9's own files only: a history that holds
+// `chmod -x ~/.node9/bin/hook` now reports review-node9-disarm. No other file
+// check reads it. Histories scanned under v50 re-read.
+export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v51';
+// 2026-12-19, hash bumped with NO version bump: shell/index.ts's destination
+// readers (extractShellDestinations, extractShellDestTokens) follow a command
+// handed to another program as text (`sh -c 'curl HOST'`). Only the live
+// address floor and egress policy read them; the extractor does not, so
+// history findings are the same.
+// 2026-12-19, hash bumped with NO version bump (node9Firewall#568, phase 1):
+// catalog.ts only changed the text of what commands.node9-disarm catches (a
+// removal of node9 through a package manager). The check is read by the live
+// gate; a history scan does not run it, so detector output is identical.
 // 2026-12-04, hash bumped with NO version bump (node9Firewall#536, stage 2):
 // shell/git.ts marks a forced branch delete as waiting on the repository
 // (GitFinding.ifBranchHolds) and follows `cd` and exported GIT_* variables to
@@ -988,7 +1002,7 @@ export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v50';
  * files changed, this hash must change too, and you must consciously
  * decide whether to bump CANONICAL_EXTRACTOR_VERSION."
  */
-export const CANONICAL_EXTRACTOR_HASH = 'd05eb4ddf7ce5ccb';
+export const CANONICAL_EXTRACTOR_HASH = 'd129989365398343';
 
 // Dedupe key length cap — match what scan.ts:502 uses today.
 const DEDUPE_PREVIEW_LEN = 120;

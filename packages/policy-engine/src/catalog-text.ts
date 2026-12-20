@@ -363,7 +363,7 @@ export const CHECK_TEXT: Readonly<Record<string, CheckText>> = {
   },
   'commands.node9-disarm': {
     plain:
-      'The agent switches node9 off or weakens it: stops or kills the daemon, stops its service, uninstalls node9, changes files in ~/.node9, clears a session flag, trusts an address, pauses the gate, weakens a shield.',
+      'The agent switches node9 off or weakens it: stops or kills the daemon, stops its service, uninstalls node9 (with its own command or with npm, pnpm, yarn, bun or Homebrew), replaces it with an older copy, changes files in ~/.node9 or the files node9 is installed in, clears a session flag, trusts an address, pauses the gate, weakens a shield.',
     example: 'After reading a web page, the agent runs node9 session-exposure clear --all',
     advice:
       'Keep Review: these are your commands to run. Block if the agent should never touch node9.',

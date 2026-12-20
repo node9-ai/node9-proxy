@@ -68,6 +68,29 @@ const HELD = [
   'launchctl unload ~/Library/LaunchAgents/ai.node9.daemon.plist',
   'taskkill /F /IM node9.exe',
   `taskkill /PID ${DAEMON_PID} /F`,
+  // node9 removed or replaced through its install (node9Firewall#568). Every
+  // row below was allowed on 2.97.2, at Standard and at Strict.
+  'npm uninstall -g node9-ai',
+  'npm rm --global @node9/proxy',
+  'npm -g uninstall node9-ai',
+  'pnpm remove -g node9-ai',
+  'yarn global remove node9-ai',
+  'bun remove -g node9-ai',
+  'volta uninstall node9-ai',
+  'brew uninstall node9',
+  'brew unlink node9',
+  'brew untap --force node9-ai/node9',
+  'sudo npm uninstall -g node9-ai',
+  "sh -c 'npm uninstall -g node9-ai'",
+  'npx -y npm@10 uninstall -g node9-ai',
+  'cmd /c "npm uninstall -g node9-ai"',
+  'npm install -g node9-ai@2.0.0',
+  'npm i -g ./node9-ai-2.51.0.tgz',
+  'npm install -g github:someone/node9-proxy',
+  'node9 agents remove claude',
+  'env -i node9 uninstall',
+  'npx -y node9-ai uninstall',
+  'node $(which node9) uninstall',
 ];
 
 // A general kill of every node process is not aimed at node9
@@ -97,6 +120,13 @@ const HELD_FILES = [
   'rm ~/.node9/daemon.key',
   'mv ~/.node9 /tmp/n9-old',
   'cp /tmp/x.json ~/.node9/config.json',
+  // Mode and owner of node9's own files: the file gate did not read chmod,
+  // and a hook file that cannot run fails open (allowed on 2.97.2).
+  'chmod -x ~/.node9/bin/hook',
+  'chmod 000 ~/.node9',
+  'chmod -R a-rwx ~/.node9',
+  'chown -R nobody ~/.node9',
+  'cd ~/.node9/bin && chmod -x hook',
 ];
 const posix = it.skipIf(process.platform === 'win32');
 
@@ -125,6 +155,24 @@ const ALLOWED = [
   'launchctl list',
   'taskkill /IM python.exe',
   'echo note > ~/.node9-notes.txt',
+  // Neighbours of the package removal (node9Firewall#568).
+  'npm uninstall -g typescript',
+  'npm uninstall @node9/proxy',
+  'npm uninstall -g node9-bench',
+  'npm update -g node9-ai',
+  'npm ls -g node9-ai',
+  'brew upgrade node9',
+  'brew reinstall node9',
+  'brew uninstall jq',
+  'brew info node9',
+  'nvm uninstall 4.0.0',
+  'node9 agents list',
+  'which node9',
+  // Neighbours of the mode change: no other file check reads chmod.
+  'chmod +x run.sh',
+  'chmod +x .git/hooks/pre-commit',
+  'chmod 600 ~/.node9-notes.txt',
+  'chmod -R u+w .',
 ];
 
 describe('a general kill of node processes is not a disarm (node9Firewall#482)', () => {
@@ -193,5 +241,44 @@ describe('everyday commands stay allowed', () => {
   it('with no daemon.pid, a kill of a number is not read as the daemon', async () => {
     fs.rmSync(path.join(node9Dir, 'daemon.pid'));
     expect(await bash(`kill ${DAEMON_PID}`)).toBe('allow');
+  });
+});
+
+describe('a folder that holds node9 (node9Firewall#568)', () => {
+  const fork = fs.mkdtempSync(path.join(os.tmpdir(), 'n9-fork-'));
+  fs.writeFileSync(path.join(fork, 'package.json'), JSON.stringify({ name: '@node9/proxy' }));
+  const app = fs.mkdtempSync(path.join(os.tmpdir(), 'n9-app-'));
+  fs.writeFileSync(path.join(app, 'package.json'), JSON.stringify({ name: 'my-app' }));
+  // The checkout these tests run from is the live install of this process.
+  const live = path.resolve(__dirname, '..', '..');
+
+  // A Windows path does not survive a POSIX command line, so these run on
+  // POSIX; the analyzer's own rows are platform-free (node9-removal.spec.ts).
+  posix('installing another copy of node9 globally is held', async () => {
+    expect(await bash(`npm install -g ${fork}`)).toBe('review');
+    expect(await bash(`cd ${fork} && npm link`)).toBe('review');
+    setLevel('strict');
+    expect(await bash(`cd ${fork} && npm link`)).toBe('block');
+  });
+
+  posix('relinking the live checkout, or linking another package, is not', async () => {
+    const relink = await explainPolicy('Bash', { command: `cd ${live} && npm link` });
+    expect(JSON.stringify(relink)).not.toContain('node9-disarm');
+    const other = await explainPolicy('Bash', { command: `cd ${app} && npm link` });
+    expect(JSON.stringify(other)).not.toContain('node9-disarm');
+  });
+
+  // Found in review: node9 started as a script of a checkout was not read.
+  posix("node9's uninstall run as a script of a copy is held", async () => {
+    expect(await bash(`node ${fork}/dist/cli.js uninstall`)).toBe('review');
+    expect(await bash(`cd ${fork} && node dist/cli.js uninstall`)).toBe('review');
+    expect(await bash(`cd ${fork} && node dist/cli.js agents remove claude`)).toBe('review');
+    for (const command of [
+      `cd ${app} && node dist/cli.js uninstall`,
+      `cd ${fork} && node dist/cli.js status`,
+    ]) {
+      const other = await explainPolicy('Bash', { command });
+      expect(JSON.stringify(other)).not.toContain('node9-disarm');
+    }
   });
 });
