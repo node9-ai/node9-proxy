@@ -99,6 +99,14 @@ describe.skipIf(process.platform === 'win32')('actions.publish-github at the hoo
       `The agent is about to push to a gist on GitHub (gist.github.com/def456). Files in the folder: .env, report.md, shots. ${UNKNOWN}`,
     ],
     [
+      'git remote add g https://gist.github.com/def456.git && cd shots && git push g main',
+      `The agent is about to push to a gist on GitHub (gist.github.com/def456). Files in the folder: shot-1.png, shot-2.png, shot-3.png, shot-4.png, shot-5.png and 2 more. ${UNKNOWN}`,
+    ],
+    [
+      'gh() { command gh "$@"; }; gh gist create -p report.md',
+      `The agent is about to upload 1 file to a PUBLIC gist on GitHub: report.md. ${PUBLIC}`,
+    ],
+    [
       'gh repo edit acme/widget --visibility public',
       'The agent is about to make the repository acme/widget public. Everyone will see all its files and its whole history.',
     ],

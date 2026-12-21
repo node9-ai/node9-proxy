@@ -262,6 +262,65 @@ describe('shellPublishCreates: a command the parser rejects', () => {
   });
 });
 
+describe('shellPublishCreates: a function that hands its words on', () => {
+  const THEM = 'github.com/them/lib';
+  it.each([
+    'gh() { command gh "$@"; }; gh pr create -R them/lib',
+    'gh() { GH_TOKEN=x command gh "$@"; }; gh pr create -R them/lib',
+    'retry() { for i in 1 2 3; do "$@" && return; done; }; retry gh pr create -R them/lib',
+    'open_in() { gh pr create -R "$1" --fill; }; open_in them/lib',
+    'mk() { gh pr create "${@:2}"; }; mk x -R them/lib',
+    'a() { "$@"; }; b() { a gh "$@"; }; b pr create -R them/lib',
+    // More words than $1..$9 name, with the repository last.
+    'run() { "$@"; }; run gh pr create -t a -b b -B main -H x -l y -R them/lib',
+    'if test -x /opt/gh; then gh() { /opt/gh "$@"; }; fi; gh pr create -R them/lib',
+  ])('%s', (command) => {
+    expect(shellPublishCreates(command).map((c) => c.repo)).toContain(THEM);
+  });
+
+  it('the folder a function named cd goes to', () => {
+    for (const cd of ['cd() { builtin cd "$@"; }; cd', 'cd() { command cd "$1" && ls; }; cd'])
+      expect(one(`${cd} /srv/them && gh pr create`).dirs).toEqual(['/srv/them']);
+    expect(one('builtin cd /srv/them; gh pr create').dirs).toEqual(['/srv/them']);
+  });
+
+  it('the words belong to one call, and a body that moves them is not guessed', () => {
+    const f = 'f() { gh pr create -R "$1"; };';
+    const repos = (c: string) => shellPublishCreates(c).map((x) => x.repo);
+    expect(repos(`${f} f a/b; f c/d`)).toEqual(['github.com/a/b', 'github.com/c/d']);
+    expect(one(`${f} g() { f c/d; }; g a/b`).repo).toBe('github.com/c/d');
+    expect(one('f() { shift; gh pr create -R "$1"; }; f a/b c/d').repo).toBeNull();
+    expect(one('f() { :; }; f a/b; gh pr create -R "$1"').repo).toBeNull();
+  });
+
+  it('a function that runs something else opens nothing', () => {
+    expect(shellPublishCreates('gh() { echo "$@"; }; gh pr create')).toEqual([]);
+  });
+});
+
+describe('shellPublishCreates: a call that clears GH_REPO', () => {
+  it.each([
+    'env -i gh pr create',
+    'env - gh pr create',
+    'env -i PATH=/bin gh pr create',
+    'env -u GH_REPO gh pr create',
+    'env -uGH_REPO gh pr create',
+    'env --unset=GH_REPO gh pr create',
+    'env --unset GH_REPO gh pr create',
+    'timeout 60 env -u GH_REPO gh pr create',
+    'command env -i gh pr create',
+  ])('%s', (command) => expect(one(command).noEnvRepo).toBe(true));
+
+  it.each(['env -u GH_TOKEN gh pr create', 'env A=1 gh pr create', 'sudo -u GH_REPO gh pr create'])(
+    'and one that does not: %s',
+    (command) => expect(one(command).noEnvRepo).toBeUndefined()
+  );
+
+  it('a value set after it was cleared counts', () => {
+    expect(one('env -u GH_REPO GH_REPO=them/lib gh pr create').repo).toBe('github.com/them/lib');
+  });
+});
+
 describe('mcpPublishCreate', () => {
   const args = { owner: 'Acme', repo: 'widget', title: 'x' };
   it('reads the GitHub server tools', () => {

@@ -13,7 +13,6 @@ import {
   copyIsPublished,
   grewTooLong,
   handedValues,
-  POSITIONAL_NAMES,
   setExpansionLimit,
   shellPayloads,
   type ShellPayload,
@@ -27,6 +26,8 @@ import {
 import { type FileAccess, type FileAccessContext } from '../files/paths';
 import { hasGlobSyntax, shellGlobMode } from './glob-match';
 import {
+  isHandedName,
+  MAX_HANDED_WORDS,
   redirectedScript,
   stdinRedirect,
   holdStdinScripts,
@@ -79,7 +80,6 @@ const MAX_CALL_WALKS = 256;
 /** Longest script `echo NAMES | xargs CMD` is expanded into. */
 const MAX_XARGS_PAYLOAD = 16_384;
 
-const POSITIONAL = ['1', '2', '3', '4', '5', '6', '7', '8', '9', '@', '*', '#'];
 const MAX_DEPTH = 64;
 const MAX_PAYLOAD_DEPTH = 24;
 const unique = (a: string[]): string[] => [...new Set(a)].slice(0, MAX_ALTERNATIVES);
@@ -672,6 +672,10 @@ export function collectShellFileAccesses(
     const [only] = values;
     return values.length === 1 && !only.dynamic && !only.pattern ? only.value : null;
   }
+  /** `$1`, `$@` and the rest belong to one call. */
+  function dropHandedNames(state: State): void {
+    for (const name of state.vars.keys()) if (isHandedName(name)) state.vars.delete(name);
+  }
   /** A payload read with the values it is handed ($1, the inline environment).
    *  `patterns` are the values that stand for the names a pattern selects. */
   function handedPayload(
@@ -681,7 +685,10 @@ export function collectShellFileAccesses(
     patterns?: ReadonlyMap<string, string>
   ): void {
     const inner = clone(state);
-    if (payload.ownPositionals) for (const key of POSITIONAL_NAMES) inner.vars.delete(key);
+    if (payload.ownPositionals) {
+      inner.vars.delete('0');
+      dropHandedNames(inner);
+    }
     const values = new Map(handedValues(payload));
     for (const [key, value] of values) inner.vars.set(key, value === null ? null : [value]);
     // `"$@"` holds every word as an alternative, as in a function call.
@@ -690,13 +697,15 @@ export function collectShellFileAccesses(
       inner.vars.set('@', unique(args as string[]));
       inner.vars.set('*', unique(args as string[]));
     }
-    for (const key of patterns?.size ? POSITIONAL_NAMES : [])
-      for (const value of inner.vars.get(key) ?? []) {
+    for (const [key, held] of patterns?.size ? inner.vars : []) {
+      if (key !== '0' && !isHandedName(key)) continue;
+      for (const value of held ?? []) {
         const pattern = patterns?.get(value);
         if (pattern === undefined) continue;
         inner.globItems = state.globItems ??= new Map();
         inner.globItems.set(`${key}\0${value}`, pattern);
       }
+    }
     nestedPayload(payload.code, inner, depth);
   }
   function assignments(items: any[], state: State): void {
@@ -1469,8 +1478,10 @@ export function collectShellFileAccesses(
     if (end >= 0) args = words.slice(end + 1);
     else if (words.length && words[0] !== null && !/^[-+]/.test(words[0])) args = words;
     else return;
-    for (const name of POSITIONAL) state.vars.delete(name);
-    args.slice(0, 9).forEach((v, i) => state.vars.set(String(i + 1), v === null ? null : [v]));
+    dropHandedNames(state);
+    args
+      .slice(0, MAX_HANDED_WORDS)
+      .forEach((v, i) => state.vars.set(String(i + 1), v === null ? null : [v]));
     const all = args.every((v) => v !== null) && args.length ? unique(args as string[]) : null;
     state.vars.set('@', all);
     state.vars.set('*', all);
@@ -1598,9 +1609,11 @@ export function collectShellFileAccesses(
       if (callWalks-- <= 0) return;
       const local = clone(state);
       local.callDepth = (state.callDepth ?? 0) + 1;
-      for (const name of POSITIONAL) local.vars.delete(name);
+      dropHandedNames(local);
       if (!rebindsPositionals(body)) {
-        args.slice(0, 9).forEach((v, i) => local.vars.set(String(i + 1), v === null ? null : [v]));
+        args
+          .slice(0, MAX_HANDED_WORDS)
+          .forEach((v, i) => local.vars.set(String(i + 1), v === null ? null : [v]));
         const all = args.every((v) => v !== null) && args.length ? unique(args as string[]) : null;
         local.vars.set('@', all);
         local.vars.set('*', all);

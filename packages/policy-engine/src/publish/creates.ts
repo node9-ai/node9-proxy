@@ -25,14 +25,22 @@ import {
   commandSlotPayload,
   findActionRanges,
   isPipeOp,
+  isPlainParam,
   literalShellPayload,
   parseShared,
+  rebindsPositionals,
   recordedExpansion,
   resolveWordLiteral,
   unwrapCommandHead,
   withCommandScope,
 } from '../shell';
-import { stdinShellScripts } from '../shell/stdin-script';
+import { lazy } from '../shell/mvdan';
+import {
+  argumentWords,
+  isHandedName,
+  MAX_HANDED_WORDS,
+  stdinShellScripts,
+} from '../shell/stdin-script';
 import { walk } from '../shell/plain-tree';
 import { POSIX_SHELLS, shellProgram } from '../shell/shell-program';
 import { shellFileOps } from '../shell/text-writes';
@@ -91,6 +99,8 @@ const mayPublish = (text: string): boolean =>
   /gh|api\.github\.com/.test(text) || (text.includes('git') && text.includes('push'));
 /** The most function bodies read for one command. */
 const MAX_BODIES = 200;
+/** The commands of the shell itself that this walk follows. */
+const OWN_COMMANDS = new Set(['cd', 'pushd', 'popd', 'read', 'mapfile', 'readarray', 'unset']);
 const CREATE_VERBS = new Set(['create', 'new']);
 
 /** Short flags of `gh pr|issue create` that take a value. */
@@ -197,6 +207,15 @@ class CreateWalk {
   /** The values `local` hides, for the function being read. */
   private locals: Map<string, string | null | undefined> | null = null;
 
+  /** What the function being read was handed, with UNREAD for what is not known. */
+  private handed: string[] = [];
+
+  /** The words a call's arguments become: `"$@"` is every word of the call the
+   *  function was run by. */
+  private argWords(args: Node[], read: (w: Node) => string | null): (string | null)[] {
+    return (args || []).flatMap((a) => argumentWords(a, read));
+  }
+
   /** A word with UNREAD for each part that cannot be read. */
   private loose(w: Node): string {
     const whole = this.word(w);
@@ -205,7 +224,11 @@ class CreateWalk {
     const add = (parts: Node[], wrap: (p: Node) => Node): void => {
       for (const p of parts || []) {
         if (p.kind === 'DblQuoted') add(p.Parts, (q) => wrap({ ...p, Parts: [q] }));
-        else text += this.word({ ...w, Parts: [wrap(p)] }) ?? UNREAD;
+        else
+          text +=
+            this.word({ ...w, Parts: [wrap(p)] }) ??
+            (isPlainParam(p) ? this.handed[Number(p.Param?.Value) - 1] : undefined) ??
+            UNREAD;
       }
     };
     add(w?.Parts, (p) => p);
@@ -225,15 +248,17 @@ class CreateWalk {
   }
 
   /** Read a function's body where it is called: in this shell, from the
-   *  folder and with the values of that moment. The folder it leaves behind. */
+   *  folder and with the values of that moment, `$1` and `"$@"` being the
+   *  words it is called with. The folder it leaves behind. */
   private callFunction(
-    body: Node | null,
+    body: Node,
     call: Node,
+    args: { words: (string | null)[]; loose: string[] },
     dirs: Dirs,
     depth: number,
     enter: (s: Node) => void
   ): Dirs {
-    if (body === null || depth >= MAX_DEPTH || ++this.bodyReads > MAX_BODIES) return null;
+    if (depth >= MAX_DEPTH || ++this.bodyReads > MAX_BODIES) return null;
     this.bodiesRead.add(body);
     const outer = this.locals;
     const locals = (this.locals = new Map<string, string | null | undefined>());
@@ -248,7 +273,24 @@ class CreateWalk {
       this.vars.set(name, value);
       this.before.env.set(name, value);
     }
+    const outerHanded = this.handed;
+    const moved = rebindsPositionals(body);
+    this.handed = moved ? [] : args.loose;
+    const own = args.words.slice(0, MAX_HANDED_WORDS);
+    const one = own.length === 1 ? own[0] : own.length === 0 ? '' : null;
+    const handed = new Map<string, string | null>([
+      ...own.map((w, i): [string, string | null] => [String(i + 1), w]),
+      ['@', one],
+      ['*', one],
+      ['#', String(args.words.length)],
+    ]);
+    for (const name of new Set([...this.vars.keys(), ...handed.keys()])) {
+      if (!isHandedName(name)) continue;
+      if (!locals.has(name)) locals.set(name, this.vars.get(name));
+      this.vars.set(name, moved ? null : (handed.get(name) ?? null));
+    }
     const after = this.stmt(body, dirs, depth + 1, enter);
+    this.handed = outerHanded;
     for (const [now, was] of [
       [this.vars, locals],
       [this.before.env, env],
@@ -450,7 +492,7 @@ class CreateWalk {
     enter: (s: Node) => void,
     redirs?: Node[]
   ): Dirs {
-    const words: (string | null)[] = (call.Args || []).map((a: Node) => this.word(a));
+    let words = this.argWords(call.Args, (w) => this.word(w));
     if (words.length === 0) {
       for (const a of call.Assigns || []) {
         const name: string | undefined = a?.Name?.Value;
@@ -464,9 +506,18 @@ class CreateWalk {
       }
       return dirs;
     }
+    const loose = lazy(() => this.argWords(call.Args, (w) => this.loose(w)) as string[]);
+    const body = words[0] === null ? undefined : this.funcs.get(words[0]);
+    if (body) {
+      const args = { words: words.slice(1), loose: loose().slice(1) };
+      return this.callFunction(body, call, args, dirs, depth, enter);
+    }
+    // Defined in a branch: it may have run, and is read as the program or the
+    // command it is named after, which such a function hands its words to.
+    if (body === null && !/^(?:gh|git|curl|cd|pushd)$/.test(words[0] as string)) return null;
+    if (/^(?:builtin|command)$/.test(words[0] ?? '') && OWN_COMMANDS.has(words[1] ?? ''))
+      words = words.slice(1);
     const first = words[0];
-    if (first !== null && this.funcs.has(first))
-      return this.callFunction(this.funcs.get(first) as Node | null, call, dirs, depth, enter);
     if (first === 'cd' || first === 'pushd') {
       const operands = words.slice(1).filter((w) => w !== '--' && w !== '-P' && w !== '-L');
       if (operands.length === 0) return first === 'cd' ? ['~'] : null;
@@ -494,7 +545,7 @@ class CreateWalk {
       this.program(
         call,
         from.map((i) => words[i]),
-        () => from.map((i) => this.loose(call.Args[i])),
+        () => from.map((i) => loose()[i]),
         dirs,
         depth,
         redirs
@@ -534,13 +585,22 @@ class CreateWalk {
     let from = dirs;
     for (const a of call.Assigns || [])
       if (a?.Name?.Value) env.set(a.Name.Value, a.Value ? this.word(a.Value) : '');
+    let inEnv = false; // among the words of `env`, itself behind a wrapper or not
     for (let i = 0; i < at; i++) {
       const w = words[i];
       const m = w === null ? null : /^([A-Za-z_]\w*)=(.*)$/s.exec(w);
       if (m) env.set(m[1], m[2]);
-      if (w === '-u' && baseWord(words[0]) === 'env') env.set(words[i + 1] ?? '', '');
-      if ((w === '-i' || w === '--ignore-environment') && baseWord(words[0]) === 'env')
-        env.set('GH_REPO', '');
+      else if (
+        w !== null &&
+        !w.startsWith('-') &&
+        !/^(?:-[uCS]|--(?:unset|chdir))$/.test(words[i - 1] ?? '')
+      )
+        inEnv = baseWord(w) === 'env';
+      else if (inEnv && w !== null) {
+        const gone = /^(?:-u|--unset(?:=|$))(.*)$/s.exec(w);
+        if (gone) env.set(gone[1] || (words[i + 1] ?? ''), '');
+        else if (/^(?:-|-[0v]*i[0v]*|--ignore-environment)$/.test(w)) env.set('GH_REPO', '');
+      }
       // `env -C dir gh ...`
       if ((w === '-C' || w === '--chdir') && baseWord(words[0]) === 'env')
         from = afterCd(from, words[i + 1]);

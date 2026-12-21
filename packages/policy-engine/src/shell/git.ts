@@ -31,13 +31,14 @@ import {
   resolveWordLiteral,
   resolveWordPrefix,
   isPipeOp,
+  markNotRead,
   arrayElements,
   recordedExpansion,
   unwrapCommandHead,
   walkCommandScope,
 } from './index';
 import { shellProgram } from './shell-program';
-import { stdinScriptAt } from './stdin-script';
+import { MAX_HANDED_WORDS, stdinScriptAt, variable } from './stdin-script';
 
 export type GitCheckId =
   'commands.git-destructive' | 'commands.git-hooks-bypass' | 'commands.git-stage-all';
@@ -1083,17 +1084,16 @@ function isPositionalParam(word: any): boolean {
 /**
  * `"$@"` at a call with several arguments: the jail binds `$@` only for a
  * single argument (one word), so the list is rebuilt here from `$#` and
- * `$1`…`$9`, which the call did bind. Resolved through the same table the
+ * `$1`, `$2` and on, which the call did bind. Resolved through the same table the
  * walk is in; outside a call `$#` is unknown and the word stays positional.
  */
 function boundPositionals(): (string | null)[] | null {
-  const f = parseShared('x $# $1 $2 $3 $4 $5 $6 $7 $8 $9');
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const args: any[] = f?.Stmts?.[0]?.Cmd?.Args ?? [];
-  if (args.length < 11) return null;
-  const count = Number(resolveWordLiteral(args[1]));
+  const count = Number(resolveWordLiteral(variable('#')) ?? NaN);
   if (!Number.isInteger(count) || count < 0) return null;
-  return args.slice(2, 2 + Math.min(count, 9)).map((a) => resolveWordLiteral(a));
+  if (count > MAX_HANDED_WORDS) markNotRead();
+  return Array.from({ length: Math.min(count, MAX_HANDED_WORDS) }, (_, i) =>
+    resolveWordLiteral(variable(String(i + 1)))
+  );
 }
 
 /** The name of a word that is exactly one plain `$name` / `"$name"`, or null. */

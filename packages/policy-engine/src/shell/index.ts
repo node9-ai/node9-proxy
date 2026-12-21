@@ -28,6 +28,8 @@ import {
   argumentWords,
   descriptorOfPath,
   holdsUnresolved,
+  isHandedName,
+  MAX_HANDED_WORDS,
   stdinScriptAt,
   stdinShellScripts,
   textWithUnknowns,
@@ -4656,7 +4658,7 @@ function walkWithCalls(f: any, visit: (node: unknown) => boolean): void {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const inline = (call: any): void => {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const words = ((call.Args as any[]) || []).map((a) => resolveWordLiteral(a));
+    const words = ((call.Args as any[]) || []).flatMap((a) => argumentWords(a));
     const list = words[0] ? bodies.get(words[0]) : undefined;
     if (!list || callDepth >= MAX_CALL_DEPTH) return;
     const args = words.slice(1);
@@ -4675,10 +4677,11 @@ function walkWithCalls(f: any, visit: (node: unknown) => boolean): void {
       const table = new Map<string, { value: string | null; at: number }>();
       for (const [name, rec] of outerTable ?? [])
         if (rec.at < outerOffset) table.set(name, { value: rec.value, at: -1 });
-      for (const name of ['1', '2', '3', '4', '5', '6', '7', '8', '9', '@', '*', '#'])
-        table.delete(name);
+      for (const name of table.keys()) if (isHandedName(name)) table.delete(name);
       if (!rebindsPositionals(body)) {
-        args.slice(0, 9).forEach((value, i) => table.set(String(i + 1), { value, at: -1 }));
+        args
+          .slice(0, MAX_HANDED_WORDS)
+          .forEach((value, i) => table.set(String(i + 1), { value, at: -1 }));
         // "$@" is one word here; it is exact only for a single argument.
         if (args.length === 1) {
           table.set('@', { value: args[0], at: -1 });
@@ -8066,9 +8069,6 @@ export function literalShellPayload(
   return codes.length > 0 ? codes.join('\n') : null;
 }
 
-/** The names a script's own words go by. A payload never sees its caller's. */
-export const POSITIONAL_NAMES = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '@', '*', '#'];
-
 /** One command line handed to a shell as text, and what it is handed with. */
 export interface ShellPayload {
   code: string;
@@ -8208,7 +8208,9 @@ function handedWords(
   const args = words
     .slice(from)
     .map((w) => (w !== null && mark !== null && w.includes(mark) ? null : w));
-  args.slice(0, 10 - first).forEach((value, i) => out.set(String(i + first), value));
+  args
+    .slice(0, MAX_HANDED_WORDS + 1 - first)
+    .forEach((value, i) => out.set(String(i + first), value));
   if (viaXargs || args.length === 0) return { values: out };
   const own = args.slice(1 - first);
   if (own.length === 1) {
@@ -8270,7 +8272,7 @@ function withHandedValues<T>(payload: ShellPayload, body: () => T): T {
   const outer = assignmentTable;
   const table = new Map(outer ?? []);
   if (payload.ownPositionals) {
-    for (const name of POSITIONAL_NAMES) table.delete(name);
+    for (const name of table.keys()) if (name === '0' || isHandedName(name)) table.delete(name);
   }
   for (const [name, value] of handedValues(payload)) table.set(name, { value, at: -1 });
   assignmentTable = table;
@@ -8284,10 +8286,10 @@ function withHandedValues<T>(payload: ShellPayload, body: () => T): T {
 /** The values a payload is read with. */
 export function handedValues(payload: ShellPayload): Array<[string, string | null]> {
   const all = [...payload.values];
-  if (!all.some(([name]) => /^[1-9@*#]$/.test(name))) return all;
+  if (!all.some(([name]) => isHandedName(name))) return all;
   const f = parseShared(payload.code);
   if (f === PARSE_FAIL || !rebindsPositionals(f)) return all;
-  return all.filter(([name]) => !/^[1-9@*#]$/.test(name));
+  return all.filter(([name]) => !isHandedName(name));
 }
 
 // ── A command inside an option or a variable ────────────────────────────────

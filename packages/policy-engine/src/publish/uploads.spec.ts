@@ -491,3 +491,43 @@ describe('found in the review before the release', () => {
     expect(shellPublicUploads(stdin)[0]).toMatchObject({ what: 'repository', via: 'gh api' });
   });
 });
+
+describe('a gist set up in one folder and pushed from below it', () => {
+  const gists = (c: string) => shellPublicUploads(c).map((u) => u.gist ?? null);
+  const ADD = 'git remote add g https://gist.github.com/abc.git';
+
+  it.each([
+    `${ADD} && cd docs && git push g main`,
+    `${ADD}; git -C docs/img push g`,
+    'git clone https://gist.github.com/abc.git . && cd img && git push',
+    `cd app && ${ADD} && cd docs && git push g`,
+  ])('%s', (c) => expect(gists(c)).toEqual(['abc']));
+
+  it.each([
+    `${ADD}; cd ../other && git push g main`,
+    `${ADD}; cd /srv/other && git push g main`,
+    `cd .. && ${ADD}; cd .. && git push g main`,
+  ])('another folder is read from the disk: %s', (c) => {
+    const [u, ...more] = shellPublicUploads(c);
+    expect(more).toEqual([]);
+    expect(u.gist).toBeUndefined();
+    expect(u.remote?.names).toEqual(['g']);
+  });
+
+  it('a remote that is no gist does not speak for a repository below it', () => {
+    const c = 'git remote add origin https://github.com/acme/app.git; cd shots && git push origin';
+    expect(shellPublicUploads(c)[0]?.remote?.dirs).toEqual(['./shots']);
+  });
+
+  it('git and gh behind a function of their own name', () => {
+    expect(gists('git() { command git "$@"; }; git push https://gist.github.com/abc.git')).toEqual([
+      'abc',
+    ]);
+    expect(
+      gists('git() { command git "$@"; }; git push "https://x:$T@gist.github.com/abc.git" main')
+    ).toEqual(['abc']);
+    expect(shellPublicUploads('gh() { command gh "$@"; }; gh gist create a.md')[0]).toMatchObject({
+      files: ['a.md'],
+    });
+  });
+});

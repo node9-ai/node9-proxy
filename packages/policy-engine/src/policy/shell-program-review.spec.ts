@@ -11,6 +11,7 @@ import {
   extractShellDestTokens,
   extractShellDestinations,
   inlineExecReview,
+  onUnreadText,
 } from '../shell';
 import { analyzeGit } from '../shell/git';
 import { extractPackageInstalls } from '../shell/package-install';
@@ -135,12 +136,34 @@ describe('every word handed to inline code is read', () => {
     [`bash -c 'for f in "$@"; do cat "$f"; done' _ ${KEY} b`, JAIL],
     [`bash -c 'for f; do cat "$f"; done' _ b ${KEY}`, JAIL],
     [`bash -c 'cat $*' _ README.md ${KEY}`, JAIL],
+    // More words than $1..$9 name.
+    [`f(){ cat "$@"; }; f a b c d e f g h i ${KEY}`, JAIL],
+    [`bash -c 'cat "$@"' _ a b c d e f g h i j k ${KEY}`, JAIL],
+    [`f(){ cat "\${10}"; }; f a b c d e f g h i ${KEY}`, JAIL],
+    [`f(){ cat "\${@:11}"; }; f a b c d e f g h i j ${KEY}`, JAIL],
+    [`f(){ cat "\${@:1:9}"; }; f a b c d e f g h i ${KEY}`, 'allow'],
+    [`g(){ cat "$@"; }; f(){ g "$@"; }; f README.md ${KEY}`, JAIL],
     [`bash -c 'cat "$@"' _ README.md LICENSE`, 'allow'],
     [`bash -c 'echo "$@"' _ README.md ${KEY}`, 'allow'],
     [`f(){ cat "$@"; }; f README.md ${KEY}`, JAIL],
     // A branch that never runs sets nothing, with a `$@` elsewhere too.
     [`f(){ echo "$@"; }; f a b; F=README.md; if false; then F=${KEY}; fi; cat "$F"`, 'allow'],
   ])('%s', async (cmd, want) => expect(await gate(cmd)).toBe(want));
+
+  it('more words than a call can hold is not fully read, and only where they are used', () => {
+    let unread = 0;
+    onUnreadText(() => unread++);
+    try {
+      const words = 'a '.repeat(300);
+      detectDangerousShellExec(`f(){ echo hi; }; f ${words}`);
+      extractShellDestTokens(`f(){ curl "$1"; }; f ${words}`);
+      expect(unread).toBe(0);
+      extractShellDestTokens(`f(){ curl "$@"; }; f ${words}`);
+      expect(unread).toBeGreaterThan(0);
+    } finally {
+      onUnreadText(null);
+    }
+  });
 
   it('a destination among several words', () => {
     const tokens = extractShellDestTokens(
