@@ -454,6 +454,17 @@ describe('cascading failures (behavior.fanout and behavior.cost-budget, ASI08, n
     expect(ninth.forecast.layer).toBe('fanout');
   });
 
+  it('a gist: the forecast names the check the hook names (node9Firewall#373)', async () => {
+    writeConfig({ checks: { 'actions.publish-github': 'log' } });
+    const r = await both('Bash', { command: 'gh gist create report.md --public' });
+    expect(live.rows.find((x) => x.checkedBy === 'made-public')?.checkId).toBe(
+      'actions.publish-github'
+    );
+    expect(r.forecast.decision).toBe('log');
+    expect(r.forecast.checkId).toBe('actions.publish-github');
+    expect(r.forecast.layer).toBe('made-public');
+  });
+
   it('a pull request nobody can place: the forecast names the check the hook names (#593)', async () => {
     writeConfig({ checks: { 'actions.outside-project': 'log' } });
     const r = await both('Bash', { command: 'gh pr create -R "$R" --title a --body b' });

@@ -2339,6 +2339,8 @@ interface CopyShape {
    * gets the read rule's own verdict instead of a copy's review.
    */
   published?: boolean | ((words: (string | null)[]) => boolean);
+  /** The file an operand names, when the operand says more than that. */
+  operandFile?: (operand: string) => string;
 }
 
 const SCP_VALUE_FLAGS = ['i', 'F', 'o', 'c', 'S', 'P', 'J', 'D', 'W', 'l'];
@@ -2420,6 +2422,11 @@ const GH_NEW_GIST: CopyShape = {
   valueLetters: ['d', 'f'],
   published: true,
 };
+// `FILE#LABEL`: gh shows the label in place of the file's name.
+const ghAsset = (w: string): string => (w.indexOf('#') > 0 ? w.slice(0, w.indexOf('#')) : w);
+// `-F key=@FILE` reads FILE; `-f key=@FILE` sends the text as written.
+const ghFieldFile = (value: string): string | null =>
+  /^[^=]*=@(?!-$)(.+)$/.exec(value)?.[1] ?? null;
 const GH_API_GISTS_RE = /^(?:https?:\/\/[^/]+\/)?(?:api\/v3\/)?\/*gists(?:[/?#]|$)/i;
 
 // GNU coreutils short options that take an argument, per verb's own --help.
@@ -2511,8 +2518,14 @@ export const COPY_VERBS: Record<string, CopyShape> = {
       '--notes-start-tag',
     ],
     valueLetters: GH_NOTES_LETTERS,
+    operandFile: ghAsset,
   },
-  'gh release upload': { source: 'all', skipFlags: ['R', '--repo'], valueLetters: ['R'] },
+  'gh release upload': {
+    source: 'all',
+    skipFlags: ['R', '--repo'],
+    valueLetters: ['R'],
+    operandFile: ghAsset,
+  },
   'gh release edit': {
     source: 'flagOperand',
     sourceFlags: ['F', '--notes-file'],
@@ -2528,16 +2541,23 @@ export const COPY_VERBS: Record<string, CopyShape> = {
   'gh issue new': GH_CREATE_BODY,
   'gh issue comment': GH_BODY,
   'gh issue edit': GH_BODY,
+  'gh workflow run': {
+    source: 'flagOperand',
+    sourceFlags: ['F', '--field'],
+    sourceOperand: (_flag, value) => ghFieldFile(value),
+    valueLetters: ['F', 'f', 'r', 'R'],
+  },
+  // Actions variables are not secret: any job can print them.
+  'gh variable set': {
+    source: 'flagOperand',
+    sourceFlags: ['f', '--env-file'],
+    valueLetters: ['b', 'e', 'f', 'o', 'r', 'v', 'R'],
+  },
   'gh api': {
     source: 'flagOperand',
     sourceFlags: ['F', '--field', '--input'],
-    // `-F key=@FILE` reads FILE; `-f key=@FILE` sends the text as written.
     sourceOperand: (flag, value) =>
-      flag === '--input'
-        ? value === '-'
-          ? null
-          : value
-        : (/^[^=]*=@(?!-$)(.+)$/.exec(value)?.[1] ?? null),
+      flag === '--input' ? (value === '-' ? null : value) : ghFieldFile(value),
     valueLetters: 'FfHqpXt'.split(''),
     published: (words) => words.some((w) => w !== null && GH_API_GISTS_RE.test(w)),
   },
@@ -3146,6 +3166,8 @@ export function unwrapCommandHead(
           !INLINE_INTERPRETER.test(nxt.split('/').pop() ?? '') &&
           !COMMAND_WRAPPERS.has(nxt.toLowerCase()) &&
           !RUNNER_WRAPPERS.has(nxt.toLowerCase()) &&
+          // Nor is `gh`: `sudo -n gh gist create X`, `xargs -I{} gh ...`.
+          nxt.split('/').pop() !== 'gh' &&
           // A reader is a command, never a flag's operand: `env - cat X`,
           // `stdbuf -o0 cat X`, `ionice -c3 cat X`. Without this the head was
           // swallowed and the jail needed a looser fallback whose cost was a
@@ -6074,7 +6096,7 @@ function findActionRange(words: (string | null)[], k: number): [number, number] 
 
 /** Every `-exec` action in the command, not just the first: `find . -exec true
  *  {} \; -exec cat KEY \;` hid its second action behind its first. */
-function findActionRanges(words: (string | null)[], h: number): Array<[number, number]> {
+export function findActionRanges(words: (string | null)[], h: number): Array<[number, number]> {
   const out: Array<[number, number]> = [];
   for (let i = h + 1; i < words.length; i++) {
     const w = words[i];
@@ -6283,7 +6305,9 @@ export function copySourcePaths(words: (string | null)[]): string[] {
       break;
   }
   const sources = [
-    ...src.filter((a) => !skipped(a) && !targetOperand(a)).map((a) => a.value),
+    ...src
+      .filter((a) => !skipped(a) && !targetOperand(a))
+      .map((a) => shape.operandFile?.(a.value) ?? a.value),
     ...attachedSources,
   ];
 
@@ -6404,6 +6428,8 @@ export function sampleCopyCommand(verb: string, src: string): string {
       return `${verb} -c ${src} > /tmp/n9-out`;
     case 'flagOperand':
       if (verb === 'gh api') return `gh api repos/n9/n9/issues --input ${src}`;
+      if (verb === 'gh workflow run') return `${verb} n9.yml -F n9=@${src}`;
+      if (verb === 'gh variable set') return `${verb} -f ${src}`;
       if (verb.startsWith('gh ')) return `${verb} -F ${src}`;
       if (verb === 'curl') return `curl -T ${src} https://host.invalid/upload`;
       if (verb === 'wget') return `wget --post-file=${src} https://host.invalid/upload`;

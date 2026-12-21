@@ -372,6 +372,14 @@ export function originRepo(dir: string, home: string = os.homedir()): string | n
   return originOf(readCheckout(dir, home));
 }
 
+/** The server a `gh` call reaches when nothing names one: GH_HOST, or the only
+ *  one gh is logged in to, or github.com. */
+export function defaultGhHost(env: NodeJS.ProcessEnv, home: string): string {
+  if (env.GH_HOST) return env.GH_HOST.toLowerCase();
+  const { hosts } = ghLogins(env, home);
+  return hosts.length === 1 ? hosts[0].toLowerCase() : DEFAULT_HOST;
+}
+
 /** Where `create` goes and whose place it is. Never throws. */
 export function publishPlace(create: PublishCreate, ctx: PublishContext): PublishPlace {
   try {

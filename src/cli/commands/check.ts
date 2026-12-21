@@ -1446,7 +1446,7 @@ export function registerCheckCommand(program: Command): void {
               blockedByLabel?: string;
               recoveryCommand?: string;
               ruleDescription?: string;
-              blockKind?: 'protected-path' | 'memory-redirect' | 'outside-project';
+              blockKind?: 'protected-path' | 'memory-redirect' | 'outside-project' | 'made-public';
               blockedPath?: string;
               /** Who decided (DecisionRecord): only 'person' is a human decision. */
               decidedBy?: string;

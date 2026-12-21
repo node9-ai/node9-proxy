@@ -83,6 +83,12 @@ import {
   OUTSIDE_PROJECT_LABEL,
   type OutsideProject,
 } from './outside-project';
+import {
+  judgeMadePublic,
+  MADE_PUBLIC_CHECK,
+  MADE_PUBLIC_LABEL,
+  type MadePublic,
+} from './made-public';
 import { approveAddonForSession } from '../addons/session-approvals';
 import { isTrustedHost, matchesTrustedHost } from './trusted-hosts';
 import { getConfig, getCredentials } from '../config';
@@ -234,7 +240,7 @@ export interface AuthResult {
    *  agent, to be redone with a tool node9 can read. At the hook it comes
    *  without `review` and is delivered as a stop; in a forecast it rides on
    *  the review the call would otherwise have been. */
-  blockKind?: 'protected-path' | 'memory-redirect' | 'outside-project';
+  blockKind?: 'protected-path' | 'memory-redirect' | 'outside-project' | 'made-public';
   /** The path as the agent wrote it (the project, for `outside-project`),
    *  for that message. Not a secret. */
   blockedPath?: string;
@@ -750,6 +756,7 @@ export async function _authorizeHeadlessCore(
   let fanoutReview: string | null = null; // subagents spawned past the limit
   // A pull request or issue in someone else's project, held for review.
   let outsideReview: OutsideProject | null = null;
+  let publicReview: MadePublic | null = null;
   let policyMatchedField: string | undefined;
   let policyMatchedWord: string | undefined;
   // The engine verdict behind a review, for the inline-ask result and the
@@ -1336,6 +1343,53 @@ export async function _authorizeHeadlessCore(
         outsideReview = outside;
         policyReviewRule = outside.ruleName;
         policyReviewCheckId = OUTSIDE_PROJECT_CHECK;
+      }
+    }
+
+    // ── FILES OR A REPOSITORY MADE PUBLIC ON GITHUB (node9Firewall#373) ─────
+    // Who can read it, where the check above asks whose place it is: a gist is
+    // always the user's own, and open to anyone who has its link.
+    const madePublic = judgeMadePublic({
+      toolName,
+      args,
+      shellCommand: shellInput.kind === 'shell' ? shellInput.command : null,
+      ...(sessionScript && {
+        script: { path: sessionScript.path, command: sessionScript.args.command },
+      }),
+      mcpServer: meta?.mcpServer,
+      value: checkValue(settingsNow, MADE_PUBLIC_CHECK),
+      ctx: { cwd: options?.cwd, sessionRoot: options?.sessionRoot ?? options?.startDir },
+    });
+    if (madePublic) {
+      const rowMeta = { ...meta, ruleName: madePublic.ruleName, checkId: MADE_PUBLIC_CHECK };
+      const stops = madePublic.decision === 'block' && !isObserveMode;
+      appendLocalAudit(
+        toolName,
+        args,
+        stops ? 'deny' : 'allow',
+        madePublic.decision === 'log'
+          ? 'made-public'
+          : isObserveMode
+            ? 'observe-mode-made-public-would-block'
+            : `made-public-${madePublic.decision}`,
+        madePublic.decision === 'log' ? { ...rowMeta, logged: true } : rowMeta,
+        hashAuditArgs
+      );
+      if (stops)
+        return {
+          approved: false,
+          reason: `🛑 node9: not run. ${madePublic.text}`,
+          blockedBy: 'local-config',
+          blockedByLabel: MADE_PUBLIC_LABEL,
+          blockKind: 'made-public',
+          ruleDescription: madePublic.text,
+          ruleHit: madePublic.ruleName,
+          checkId: MADE_PUBLIC_CHECK,
+        };
+      if (madePublic.decision === 'review' && !isObserveMode) {
+        publicReview = madePublic;
+        policyReviewRule = madePublic.ruleName;
+        policyReviewCheckId = MADE_PUBLIC_CHECK;
       }
     }
   }
@@ -2246,6 +2300,7 @@ export async function _authorizeHeadlessCore(
     !!handoffReview ||
     !!fanoutReview ||
     !!outsideReview ||
+    !!publicReview ||
     !!packageReview;
   /** A trust session may answer this call. ONE definition for the two places
    *  that must agree: the trust guard that honours a session, and the native
@@ -2949,7 +3004,9 @@ export async function _authorizeHeadlessCore(
     riskMetadata = computeRiskMetadata(args, 5, explainableLabel, undefined, undefined, 'fanout');
     riskMetadata.ruleDescription = fanoutReview.slice(0, 1024);
   }
-  if (outsideReview) {
+  // Asked last, so it is the rule the review names when both ask.
+  const placeReview = publicReview ?? outsideReview;
+  if (placeReview) {
     // Where it goes is what the person has to know, so it is said first, also
     // when another check asked about the same call (that check's label and
     // sentence stay).
@@ -2965,21 +3022,21 @@ export async function _authorizeHeadlessCore(
       !fileReview &&
       !shellReview;
     if (alone) {
-      explainableLabel = OUTSIDE_PROJECT_LABEL;
+      explainableLabel = publicReview ? MADE_PUBLIC_LABEL : OUTSIDE_PROJECT_LABEL;
       riskMetadata = computeRiskMetadata(
         args,
         5,
         explainableLabel,
         undefined,
         undefined,
-        outsideReview.ruleName
+        placeReview.ruleName
       );
     }
     const also =
-      alone && policyReviewRule === outsideReview.ruleName
+      alone && policyReviewRule === placeReview.ruleName
         ? undefined
         : (riskMetadata?.ruleDescription ?? policyRuleDescription);
-    policyRuleDescription = [outsideReview.text, also]
+    policyRuleDescription = [publicReview?.text, outsideReview?.text, also]
       .filter((c): c is string => !!c)
       .join('\n')
       .slice(0, 1024);
@@ -2987,18 +3044,21 @@ export async function _authorizeHeadlessCore(
     riskMetadata.ruleDescription = policyRuleDescription;
     // One button says one thing: with another reason on the card, `trust`
     // there is about that one.
-    if (alone && outsideReview.trust) riskMetadata.trustProject = outsideReview.trust;
+    if (alone && !publicReview && outsideReview?.trust)
+      riskMetadata.trustProject = outsideReview.trust;
   }
 
   /** What a stop by this review carries, so the agent is told where to open it. */
   const outsideStop = (): Pick<AuthResult, 'blockKind' | 'blockedPath' | 'ruleDescription'> =>
-    outsideReview && explainableLabel === OUTSIDE_PROJECT_LABEL
-      ? {
-          blockKind: 'outside-project',
-          blockedPath: outsideReview.project,
-          ruleDescription: policyRuleDescription,
-        }
-      : {};
+    publicReview && explainableLabel === MADE_PUBLIC_LABEL
+      ? { blockKind: 'made-public', ruleDescription: policyRuleDescription }
+      : outsideReview && explainableLabel === OUTSIDE_PROJECT_LABEL
+        ? {
+            blockKind: 'outside-project',
+            blockedPath: outsideReview.project,
+            ruleDescription: policyRuleDescription,
+          }
+        : {};
 
   // ── INLINE-ASK DEFER (review → caller renders the prompt) ────────────────
   // When the caller opts in (check.ts, for an ask-capable agent), a `review`
@@ -3058,6 +3118,7 @@ export async function _authorizeHeadlessCore(
     !handoffReview &&
     !fanoutReview &&
     !outsideReview &&
+    !publicReview &&
     !packageReview &&
     !policyReviewRule &&
     !policyReviewCheckId
@@ -3098,6 +3159,7 @@ export async function _authorizeHeadlessCore(
         handoffReview ||
         fanoutReview ||
         exposureReview ||
+        publicReview?.text ||
         outsideReview?.text ||
         explainableLabel ||
         'Node9 flagged this action for review.',

@@ -249,7 +249,7 @@ const CONFIG_VALUE_FLAGS = new Set(['-f', '--file', '--blob', '-t', '--type']);
  * `git --help` lists them. Each is skipped so the subcommand is read where
  * git reads it; `-c` is kept because it may define an alias or a hook path.
  */
-const GLOBAL_VALUE_OPTIONS = new Set([
+export const GLOBAL_VALUE_OPTIONS = new Set([
   '-C',
   '-c',
   '--git-dir',

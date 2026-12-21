@@ -8,7 +8,7 @@ import { stripTerminalEscapes } from '@node9/policy-engine';
 /** What the block was about, from the verdict itself (AuthResult.blockKind /
  *  blockedPath), so the message does not have to guess from the label. */
 export interface BlockContext {
-  kind?: 'protected-path' | 'memory-redirect' | 'outside-project';
+  kind?: 'protected-path' | 'memory-redirect' | 'outside-project' | 'made-public';
   /** The file, or for `outside-project` the project (absent when unknown). */
   path?: string;
   /** A person stopped the call and gave the agent an instruction instead
@@ -276,6 +276,17 @@ INSTRUCTIONS:
 - Do NOT open it there another way (another tool, the API, a script).`
     );
   }
+
+  // node9Firewall#373: files that would become readable by strangers.
+  if (context?.kind === 'made-public')
+    return withUserLine(
+      'Node9 blocked: this would let anyone with the link, or everyone, read your files',
+      `NODE9: Not run. Nothing was made public.
+REASON: ${oneLine(context.ruleDescription || humanReason || '')}
+INSTRUCTIONS:
+- Tell the user what you wanted to publish and where. If they want it online, they can do it themselves.
+- Do NOT publish it another way (another tool, the API, git push, a script, another file host).`
+    );
 
   const label = blockedByLabel.toLowerCase();
 

@@ -107,6 +107,12 @@ describe('the level table', () => {
       expect(resolveCheck({ mode: level }, 'actions.outside-project')!.value, level).toBe('review');
   });
 
+  it('files made public on GitHub: a question at every level that asks', () => {
+    // Founder decision 2026-12-21: asks from its first release.
+    for (const level of LEVELS)
+      expect(resolveCheck({ mode: level }, 'actions.publish-github')!.value, level).toBe('review');
+  });
+
   it('what Soft blocks is the same at every level: Soft lowers no block', () => {
     for (const id of Object.keys(levelChecks('soft'))) {
       expect(CHECK_BY_ID.get(id)!.defaultValue, id).not.toBe('block');

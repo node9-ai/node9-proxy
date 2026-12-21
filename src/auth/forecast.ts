@@ -31,6 +31,7 @@ export type ForecastLayer =
   | 'handoff'
   | 'fanout'
   | 'outside-project'
+  | 'made-public'
   | 'cost-budget'
   | 'canary'
   | 'ssrf'
@@ -114,6 +115,7 @@ const LAYER_BY_TAG: ReadonlyArray<readonly [string, ForecastLayer]> = [
   ['agent-handoff', 'handoff'],
   ['fanout', 'fanout'],
   ['outside-project', 'outside-project'],
+  ['made-public', 'made-public'],
   ['cost-budget', 'cost-budget'],
   ['smart-rule', 'policy'],
   ['local-policy', 'policy'],
@@ -152,6 +154,7 @@ function layerOfReview(result: AuthResult, rows: ForecastRow[]): ForecastLayer {
   if (/Agent Handoff|handed to the subagent/i.test(label)) return 'handoff';
   if (/Fan-out|subagents spawned/i.test(label)) return 'fanout';
   if (/Outside Project/i.test(label)) return 'outside-project';
+  if (/Made Public/i.test(label)) return 'made-public';
   if (/Cost Budget|its \$[\d.]+ (session|day) budget/i.test(label)) return 'cost-budget';
   if (/DLP/i.test(label)) return 'dlp';
   if (/file|path/i.test(label) && rows.some((r) => r.checkedBy.startsWith('file-protection')))

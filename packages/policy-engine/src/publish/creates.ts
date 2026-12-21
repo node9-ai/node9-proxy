@@ -23,6 +23,7 @@
 import {
   baseWord,
   commandSlotPayload,
+  findActionRanges,
   isPipeOp,
   literalShellPayload,
   parseShared,
@@ -33,7 +34,20 @@ import {
 } from '../shell';
 import { stdinShellScripts } from '../shell/stdin-script';
 import { walk } from '../shell/plain-tree';
+import { POSIX_SHELLS, shellProgram } from '../shell/shell-program';
+import { shellFileOps } from '../shell/text-writes';
 import { ghRepoArg } from '../exposure/shell';
+import { API_VALUE_FLAGS, API_VALUE_LETTERS, readFlags } from './flags';
+import {
+  curlUpload,
+  ghApiUpload,
+  ghUpload,
+  GitState,
+  UNREAD,
+  uploadsFromText,
+  type PublicUpload,
+  type UploadCall,
+} from './uploads';
 
 export interface PublishCreate {
   kind: 'pull request' | 'issue';
@@ -66,13 +80,15 @@ const MAX_CREATES = 50;
 /** Longer commands are not read by the text fallback. */
 const MAX_FALLBACK_CHARS = 200_000;
 
+/** Runs of scripts the command itself wrote, read in one command. */
+const MAX_SCRIPT_RUNS = 8;
+
 /** Unreadable substitutions kept as unknown values in one command. */
 const MAX_MASKED = 50;
 
-/** `gh` in any quoting, or nothing here to read. */
-const PRESCREEN_RE = /gh/;
-/** Stands for the part of a word that cannot be read; never in a real word. */
-const UNREAD = '\0';
+/** `gh` in any quoting, a push, or a call of the API: else nothing to read. */
+const mayPublish = (text: string): boolean =>
+  /gh|api\.github\.com/.test(text) || (text.includes('git') && text.includes('push'));
 /** The most function bodies read for one command. */
 const MAX_BODIES = 200;
 const CREATE_VERBS = new Set(['create', 'new']);
@@ -92,66 +108,6 @@ const CREATE_BOOL_FLAGS = new Set([
   '--dry-run',
   '--help',
 ]);
-const API_VALUE_LETTERS = new Set([...'XfFHqtp']);
-const API_VALUE_FLAGS = new Set([
-  '--method',
-  '--raw-field',
-  '--field',
-  '--header',
-  '--input',
-  '--jq',
-  '--template',
-  '--cache',
-  '--preview',
-  '--hostname',
-]);
-
-interface Flag {
-  name: string;
-  /** Null: not readable. Undefined: a flag with no value. */
-  value?: string | null;
-}
-
-/** Flags and operands as gh's option parser (pflag) splits them. */
-function readFlags(
-  args: (string | null)[],
-  valueLetters: ReadonlySet<string>,
-  longTakesValue: (name: string) => boolean
-): { flags: Flag[]; operands: (string | null)[] } {
-  const flags: Flag[] = [];
-  const operands: (string | null)[] = [];
-  for (let i = 0; i < args.length; i++) {
-    const w = args[i];
-    if (w === null || !w.startsWith('-') || w === '-') {
-      operands.push(w);
-      continue;
-    }
-    if (w === '--') {
-      operands.push(...args.slice(i + 1));
-      break;
-    }
-    if (w.startsWith('--')) {
-      const eq = w.indexOf('=');
-      if (eq > 0) flags.push({ name: w.slice(0, eq), value: w.slice(eq + 1) });
-      else if (longTakesValue(w)) flags.push({ name: w, value: args[++i] ?? null });
-      else flags.push({ name: w });
-      continue;
-    }
-    // A cluster of short flags: `-dw`, `-Ro/n`, `-R=o/n`, `-dR o/n`.
-    for (let k = 1; k < w.length; k++) {
-      const name = `-${w[k]}`;
-      if (!valueLetters.has(w[k])) {
-        flags.push({ name });
-        continue;
-      }
-      const rest = w.slice(k + 1).replace(/^=/, '');
-      flags.push({ name, value: k + 1 < w.length ? rest : (args[++i] ?? null) });
-      break;
-    }
-  }
-  return { flags, operands };
-}
-
 /** A repository as `-R` and `GH_REPO` take it, or null when it is not one. */
 function repoFrom(value: string | null | undefined, host: string): string | null {
   if (typeof value !== 'string') return null;
@@ -196,11 +152,18 @@ function afterCd(dirs: Dirs, target: string | null | undefined): Dirs {
 
 class CreateWalk {
   readonly found: PublishCreate[] = [];
+  /** Files put where strangers read them (uploads.ts). */
+  readonly uploads: PublicUpload[] = [];
+  private git = new GitState();
   private before: Before = { remotesChanged: false, env: new Map() };
   /** Plain assignments in the order they run (`cd x && R=o/n`): the shared
    *  table holds only the ones that surely run, which is stricter than the
    *  reading of a destination needs. */
   private vars = new Map<string, string | null>();
+  private scriptRuns = 0;
+
+  /** `scripts`: the files the command writes with text it spells out. */
+  constructor(private readonly scripts: Map<string, string> = new Map()) {}
 
   /** A word as text, or null when it cannot be read. A variable this walk
    *  followed has its value from here; the shared table reads the rest. */
@@ -366,25 +329,32 @@ class CreateWalk {
 
   /** Read one statement that runs in `dirs`; the folder it leaves behind. */
   private stmt(stmt: Node, dirs: Dirs, depth: number, enter: (s: Node) => void): Dirs {
-    if (!stmt || this.found.length >= MAX_CREATES) return dirs;
+    if (!stmt || this.found.length >= MAX_CREATES || this.uploads.length >= MAX_CREATES)
+      return dirs;
     enter(stmt);
     for (const r of stmt.Redirs || []) this.nested([r?.Word, r?.Hdoc], dirs, depth, enter);
     for (const s of stdinShellScripts(stmt)) this.child(() => this.run(s.code, depth + 1, dirs));
     if (stmt.Background || stmt.Coprocess) {
-      this.child(() => this.cmd(stmt.Cmd, dirs, depth, enter));
+      this.child(() => this.cmd(stmt.Cmd, dirs, depth, enter, stmt.Redirs));
       return dirs;
     }
-    return this.cmd(stmt.Cmd, dirs, depth, enter);
+    return this.cmd(stmt.Cmd, dirs, depth, enter, stmt.Redirs);
   }
 
-  private cmd(cmd: Node, dirs: Dirs, depth: number, enter: (s: Node) => void): Dirs {
+  private cmd(
+    cmd: Node,
+    dirs: Dirs,
+    depth: number,
+    enter: (s: Node) => void,
+    redirs?: Node[]
+  ): Dirs {
     if (!cmd) return dirs;
     const list = (stmts: Node[], from: Dirs): Dirs => this.list(stmts, from, depth, enter);
     const same = (a: Dirs, b: Dirs): boolean => JSON.stringify(a) === JSON.stringify(b);
     switch (cmd.kind) {
       case 'CallExpr':
         this.nested([...(cmd.Assigns || []), ...(cmd.Args || [])], dirs, depth, enter);
-        return this.call(cmd, dirs, depth, enter);
+        return this.call(cmd, dirs, depth, enter, redirs);
       case 'DeclClause':
         this.nested(cmd.Args || [], dirs, depth, enter);
         this.declare(cmd);
@@ -473,7 +443,13 @@ class CreateWalk {
     }
   }
 
-  private call(call: Node, dirs: Dirs, depth: number, enter: (s: Node) => void): Dirs {
+  private call(
+    call: Node,
+    dirs: Dirs,
+    depth: number,
+    enter: (s: Node) => void,
+    redirs?: Node[]
+  ): Dirs {
     const words: (string | null)[] = (call.Args || []).map((a: Node) => this.word(a));
     if (words.length === 0) {
       for (const a of call.Assigns || []) {
@@ -510,6 +486,36 @@ class CreateWalk {
       return dirs;
     }
 
+    // `find . -exec A ; -exec B ;` runs each action: one reading for each.
+    const find = words.findIndex((w) => baseWord(w) === 'find');
+    const actions =
+      find >= 0 && find <= unwrapCommandHead(words) ? findActionRanges(words, find) : [];
+    const one = (from: number[]): void =>
+      this.program(
+        call,
+        from.map((i) => words[i]),
+        () => from.map((i) => this.loose(call.Args[i])),
+        dirs,
+        depth,
+        redirs
+      );
+    const order = words.map((_, i) => i);
+    if (actions.length < 2) one(order);
+    else
+      for (const [from, to] of actions)
+        one([...order.slice(0, find + 1), ...order.slice(from - 1, to + 1)]);
+    return dirs;
+  }
+
+  /** One program a call runs, behind whatever wraps it. */
+  private program(
+    call: Node,
+    words: (string | null)[],
+    loose: () => string[],
+    dirs: Dirs,
+    depth: number,
+    redirs: Node[] | undefined
+  ): void {
     let at = unwrapCommandHead(words);
     // `env -i gh pr create`, `sudo -E gh ...`: the shared reading takes the
     // word after a wrapper's flag for the flag's value.
@@ -532,10 +538,16 @@ class CreateWalk {
       else if (w !== null && w.startsWith('--chdir=')) from = afterCd(from, w.slice(8));
     }
     const args = words.slice(at + 1);
-    if (head === 'gh') {
-      const loose = (): string[] => (call.Args || []).slice(at + 1).map((a: Node) => this.loose(a));
-      this.gh(args, env, from, loose);
-    } else if (head === 'git') {
+    if (head === 'gh' || head === 'git' || head === 'curl')
+      this.upload(head, {
+        args,
+        rough: head === 'git' ? [] : loose().slice(at + 1),
+        env,
+        dirs: from,
+        ...this.inputOf(words, at, redirs),
+      });
+    if (head === 'gh') this.gh(args, env, from, () => loose().slice(at + 1));
+    else if (head === 'git') {
       const verb = args.find((w) => w !== null && /^(?:remote|config)$/.test(w));
       const writes = args.some(
         (w) =>
@@ -555,9 +567,71 @@ class CreateWalk {
         // `eval` runs in this shell, `sh -c` in a new one.
         if (head === 'eval') this.run(payload, depth + 1, from);
         else this.child(() => this.run(payload, depth + 1, from));
-      }
+      } else this.writtenScript(words, at, from, depth);
     }
-    return dirs;
+  }
+
+  /** `printf 'gh gist create a.md' > up.sh; bash up.sh`: the text of a script
+   *  the command wrote is read where it runs. For uploads only. */
+  private writtenScript(words: (string | null)[], at: number, dirs: Dirs, depth: number): void {
+    if (this.scripts.size === 0) return;
+    const head = baseWord(words[at]);
+    const args = words.slice(at + 1);
+    let file: string | null | undefined;
+    if (head === '.' || head === 'source') file = args[0];
+    else if (POSIX_SHELLS.has(head)) {
+      const program = shellProgram(args, head);
+      if (program.kind === 'script') file = args[program.at];
+    } else file = words[at];
+    const name = file ? scriptName(file) : '';
+    const text = this.scripts.get(name);
+    if (text === undefined || this.scriptRuns >= MAX_SCRIPT_RUNS) return;
+    this.scriptRuns++;
+    this.scripts.delete(name); // a script that runs itself is read once
+    const found = this.found.length;
+    this.child(() => this.run(text, depth + 1, dirs));
+    this.found.length = found;
+    this.scripts.set(name, text);
+  }
+
+  /** What reaches the call from outside its words: the text on its stdin when
+   *  the command holds it, and operands another program fills in. */
+  private inputOf(
+    words: (string | null)[],
+    at: number,
+    redirs: Node[] | undefined
+  ): Pick<UploadCall, 'stdin' | 'filled'> {
+    const doc = (redirs || []).filter((r) => r?.Hdoc).pop();
+    const runner = words.slice(0, at).map((w) => baseWord(w));
+    return {
+      stdin: doc ? this.loose(doc.Hdoc) : null,
+      filled: runner.includes('xargs') || runner[0] === 'find',
+    };
+  }
+
+  /** One call that may put files where strangers read them. */
+  private upload(head: string, call: UploadCall): void {
+    let { args, rough } = call;
+    if (call.filled) {
+      // `find ... -exec gh gist create {} \;`: the name is find's to give.
+      const end = args.findIndex((w) => w === ';' || w === '+');
+      if (end >= 0) [args, rough] = [args.slice(0, end), rough.slice(0, end)];
+      args = args.map((w) => (w?.includes('{}') ? null : w));
+      rough = rough.map((w) => w.split('{}').join(UNREAD));
+    }
+    let made: PublicUpload | null = null;
+    if (head === 'git') made = this.git.git(args, call);
+    else if (head === 'curl') made = curlUpload(rough, call);
+    else {
+      const lead = leadingFlags(args);
+      const group = lead === null ? null : args[lead];
+      const rest = args.slice((lead ?? 0) + 1);
+      if (group === 'api') made = ghApiUpload(rough.slice((lead ?? 0) + 1), call);
+      else if (group === 'gist' && rest[0] === 'clone')
+        this.git.gistCloned(rest.slice(1), call.dirs);
+      else if (group === 'gist' || group === 'repo') made = ghUpload(group, rest, call);
+    }
+    if (made) this.uploads.push(made);
   }
 
   /** One `gh` call. */
@@ -568,14 +642,8 @@ class CreateWalk {
     loose: () => string[]
   ): void {
     const hostEnv = env.get('GH_HOST');
-    // `gh -R o/n pr create`: a flag before the subcommand belongs to it, and
-    // one written without its value takes the next word.
-    let lead = 0;
-    while (typeof args[lead] === 'string' && (args[lead] as string).startsWith('-')) {
-      const w = args[lead] as string;
-      if (w === '--help' || w === '-h' || w === '--version') return;
-      lead += w.includes('=') || (!w.startsWith('--') && w.length > 2) ? 1 : 2;
-    }
+    const lead = leadingFlags(args);
+    if (lead === null) return;
     const group = args[lead];
     if (typeof group !== 'string') return;
     const rest = [...args.slice(0, lead), ...args.slice(lead + 1)];
@@ -662,7 +730,7 @@ class CreateWalk {
     const unread =
       hostname === null || hostname?.includes(UNREAD) || path.split(/[?#]/)[0].includes(UNREAD);
     if (unread) {
-      const what = /(?:^repos\/.*|\0)\/(pulls|issues)\/?(?:[?#]|$)/i.exec(path);
+      const what = /(?:^repos\/.*|\uE000)\/(pulls|issues)\/?(?:[?#]|$)/i.exec(path);
       if (what)
         this.found.push({
           kind: what[1].toLowerCase() === 'pulls' ? 'pull request' : 'issue',
@@ -690,6 +758,33 @@ class CreateWalk {
     if (create.repo === undefined && envRepo === '') create.noEnvRepo = true;
     this.found.push(create);
   }
+}
+
+/** How many words of a `gh` call come before its subcommand (`gh -R o/n pr
+ *  create`), or null for a call that prints help. A flag written without its
+ *  value takes the next word. */
+function leadingFlags(args: (string | null)[]): number | null {
+  let lead = 0;
+  while (typeof args[lead] === 'string' && (args[lead] as string).startsWith('-')) {
+    const w = args[lead] as string;
+    if (w === '--help' || w === '-h' || w === '--version') return null;
+    lead += w.includes('=') || (!w.startsWith('--') && w.length > 2) ? 1 : 2;
+  }
+  return lead;
+}
+
+const scriptName = (p: string): string => p.replace(/^(?:\.\/)+/, '');
+
+/** The files a command writes with text it spells out, by name. */
+function writtenScripts(command: string): Map<string, string> {
+  const out = new Map<string, string>();
+  if (!/>|\btee\b/.test(command) || command.length > MAX_FALLBACK_CHARS) return out;
+  for (const op of shellFileOps(command)?.ops ?? []) {
+    if (op.op !== 'text' || !mayPublish(op.text)) continue;
+    const name = scriptName(op.path);
+    out.set(name, op.append ? `${out.get(name) ?? ''}${op.text}` : op.text);
+  }
+  return out;
 }
 
 /** Words of a compound command itself: a loop's list, a case's subject. */
@@ -772,24 +867,44 @@ function createsFromText(command: string): PublishCreate[] {
   return out;
 }
 
-const cache = new Map<string, PublishCreate[]>();
+interface Published {
+  creates: PublishCreate[];
+  uploads: PublicUpload[];
+}
+const NOTHING: Published = { creates: [], uploads: [] };
+const cache = new Map<string, Published>();
 const CACHE_MAX = 200;
 
-/** Every pull request and issue a shell command opens, in order. Never throws. */
-export function shellPublishCreates(command: string): PublishCreate[] {
-  if (typeof command !== 'string' || !PRESCREEN_RE.test(command.replace(/[\\'"]/g, ''))) return [];
+/** One walk of a command, for both lists. Never throws. */
+function published(command: string): Published {
+  if (typeof command !== 'string' || !mayPublish(command.replace(/[\\'"]/g, ''))) return NOTHING;
   const hit = cache.get(command);
   if (hit) return hit;
-  let found: PublishCreate[];
+  const fromText = (): Published => ({
+    creates: createsFromText(command),
+    uploads: command.length > MAX_FALLBACK_CHARS ? [] : uploadsFromText(command),
+  });
+  let found: Published;
   try {
-    const w = new CreateWalk();
-    found = w.run(command, 0, []) ? w.found : createsFromText(command);
+    const w = new CreateWalk(writtenScripts(command));
+    found = w.run(command, 0, []) ? { creates: w.found, uploads: w.uploads } : fromText();
   } catch {
-    found = createsFromText(command);
+    found = fromText();
   }
   if (cache.size >= CACHE_MAX) cache.clear();
   cache.set(command, found);
   return found;
+}
+
+/** Every pull request and issue a shell command opens, in order. Never throws. */
+export function shellPublishCreates(command: string): PublishCreate[] {
+  return published(command).creates;
+}
+
+/** Every call of a shell command that puts files in a gist or makes a
+ *  repository public, in order. Never throws. */
+export function shellPublicUploads(command: string): PublicUpload[] {
+  return published(command).uploads;
 }
 
 /** The tools of the GitHub MCP server that open one, by bare name. */

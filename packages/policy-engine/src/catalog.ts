@@ -732,6 +732,20 @@ const PRODUCT_CHECKS: readonly CheckDef[] = [
     defaultValue: 'log',
     legacy: ['outside-project', 'outside-project-unknown', '🛡️ Node9 Outside Project'],
   },
+  // node9Firewall#373: a gist and a repository's visibility, by command or by
+  // the GitHub MCP server. A row of its own, so that turning it off leaves the
+  // question about releases and deploys on (founder decision 2026-12-21).
+  {
+    id: 'actions.publish-github',
+    group: 'actions',
+    owasp: 'ASI09',
+    title: 'Files or a repository made public on GitHub',
+    catches:
+      'files uploaded to a gist, public or secret, or a repository created or made public, with gh, git push, the GitHub API or the GitHub MCP server',
+    values: ALL,
+    defaultValue: 'review',
+    legacy: ['gist-upload', 'repository-made-public', '🛡️ Node9 Made Public'],
+  },
   // node9Firewall#415 items 5 and 6 (step 6 of #416): settings and the main
   // branch through MCP tools. Review at every level (the founder's rule for
   // dangerous actions: ask, never block at a level).
@@ -942,6 +956,10 @@ export function checkIdForCheckedBy(checkedBy: string | undefined): string | und
     case 'outside-project-review':
     case 'outside-project-block':
       return 'actions.outside-project';
+    case 'made-public':
+    case 'made-public-review':
+    case 'made-public-block':
+      return 'actions.publish-github';
     case 'fanout':
     case 'fanout-review':
       return 'behavior.fanout';
