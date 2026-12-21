@@ -219,6 +219,11 @@ describe('actions.outside-project at the hook', () => {
     const add = 'node9 trust project add them/lib --from acme/lib';
     expect(hook(add).decision).toBe('ask');
     expect(hook(`npx ${add}`).decision).toBe('ask');
+  });
+
+  // The protected-file gate does not run on Windows (src/policy/file-access.ts).
+  it.skipIf(process.platform === 'win32')('nor write the list itself', () => {
+    config('standard', REVIEW);
     expect(hook(`echo '{}' > ~/.node9/trusted-projects.json`).decision).not.toBe('allow');
     expect(
       hook('', {

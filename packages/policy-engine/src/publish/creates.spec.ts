@@ -83,6 +83,13 @@ describe('shellPublishCreates: the repository named', () => {
     'if [ -f x ]; then R=acme/widget; gh pr create -R $R --fill; fi',
     'export GH_REPO=other/first; export GH_REPO=acme/widget; gh pr create --fill',
     "eval 'R=acme/widget'; gh pr create -R $R --fill",
+    'R=other/first; f() { gh pr create -R $R --fill; }; R=acme/widget; f',
+    'f() { local R=other/first; }; R=acme/widget; f; gh pr create -R $R --fill',
+    'f() { gh pr create -R $R --fill; }; R=acme/widget f',
+    'f() { export GH_REPO=acme/widget; }; f; gh pr create --fill',
+    'sudo -E gh pr create -R acme/widget --fill',
+    'f() { gh pr create --fill; }; GH_REPO=acme/widget f',
+    'gh api $FLAGS repos/acme/widget/issues -f title="$T"',
     'gh pr create --repo https://github.com/Acme/Widget.git --fill',
     'gh pr create --repo github.com/acme/widget --fill',
     'gh pr create -R other/first -R acme/widget --fill',
@@ -110,6 +117,12 @@ describe('shellPublishCreates: the repository named', () => {
     'cd /tmp && R=acme/widget && R=$(cat r) && gh pr create -R $R --fill',
     'GH_REPO=$(cat r) gh pr create --fill',
     'gh repo fork --remote && gh pr create --fill',
+    'gh api "repos/$OWNER/widget/issues" -f title=x',
+    'gh api repos/$REPO/pulls -f title=x -f head=b -f base=main',
+    'gh api "$API/issues" -f title=x',
+    'gh api -X "$M" repos/$REPO/issues',
+    'gh api --hostname $H repos/acme/widget/issues -f title=x',
+    'gh api graphql -f query="mutation { createIssue(input: { repositoryId: \\"$ID\\" }) { issue { id } } }"',
     'git remote add upstream https://github.com/a/b && gh pr create --fill',
     'gh pr create --fill $EXTRA',
     // Which of the values the call gets is not known.
@@ -117,7 +130,6 @@ describe('shellPublishCreates: the repository named', () => {
     'R=a/one; if [ -f x ]; then R=b/two; fi; gh pr create -R $R --fill',
     '[ -f x ] || R=b/two; gh pr create -R $R --fill',
     'case $x in 1) export GH_REPO=a/one ;; esac; gh pr create --fill',
-    'f() { export GH_REPO=a/one; }; f; gh pr create --fill',
     'if [ -f x ]; then gh repo set-default a/one; fi; gh pr create --fill',
     'r=a/one; for r in b/two c/three; do gh issue create -R $r -t x; done',
     'R=a/one; read -r R < f; gh pr create -R $R --fill',
@@ -134,6 +146,34 @@ describe('shellPublishCreates: the repository named', () => {
     'export GH_REPO=a/one; env -u GH_REPO gh pr create --fill',
   ])('a value the call does not get: %s', (command) => {
     expect(one(command).repo).toBeUndefined();
+  });
+
+  it.each([
+    'unset GH_REPO; gh pr create --fill',
+    'env -u GH_REPO gh pr create --fill',
+    'env -i gh pr create --fill',
+    'GH_REPO= gh pr create --fill',
+    'unset GH_REPO; gh api repos/{owner}/{repo}/issues -f title=x',
+  ])('the one in the environment is cleared: %s', (command) => {
+    expect(one(command)).toMatchObject({ noEnvRepo: true });
+  });
+
+  it.each([
+    'gh api repos/$REPO/issues/$N/comments -f body=x',
+    'gh api repos/$REPO/issues -X PATCH -f title=x',
+    'gh api repos/$REPO/issues',
+    'gh api "$URL" -f title=x',
+    'f() { f; }; f',
+  ])('opens nothing that can be named: %s', (command) => {
+    expect(shellPublishCreates(command)).toEqual([]);
+  });
+
+  it('functions that call each other many times end quickly', () => {
+    const names = Array.from({ length: 30 }, (_, i) => `f${i}`);
+    const text = names.map((n, i) => `${n}() { f${i + 1}; f${i + 1}; }`).join('\n');
+    const t0 = performance.now();
+    shellPublishCreates(`${text}\nf30() { gh pr create --fill; }\nf0`);
+    expect(performance.now() - t0).toBeLessThan(2000);
   });
 
   it('a value that cannot be read is no repository when its flag takes it', () => {
@@ -176,6 +216,19 @@ describe('shellPublishCreates: the folder', () => {
     ['if [ -d a ]; then cd a; fi; gh pr create --fill', null],
     ['cd - && gh pr create --fill', null],
     ['pushd a && popd && gh pr create --fill', null],
+    ['if cd /srv/app; then gh pr create --fill; fi', ['/srv/app']],
+    ['if cd a; then ls; else gh pr create --fill; fi', null],
+    ['if cd a; then ls; elif true; then gh pr create --fill; fi', null],
+    ['if git push; then gh pr create --fill; fi', []],
+    ['while cd /srv/app; do gh pr create --fill; break; done', ['/srv/app']],
+    ['until cd a; do gh pr create --fill; done', null],
+    ['go() { cd /srv/app; }; go; gh pr create --fill', ['/srv/app']],
+    ['go() { cd /srv/app; }; (go); gh pr create --fill', []],
+    ['f() { gh pr create --fill; }; cd /srv/app; f', ['/srv/app']],
+    ['f() { gh pr create --fill; }; g() { f; }; cd /srv/app && g', ['/srv/app']],
+    // Which body runs, or whether one does, is not known.
+    ['if [ -f x ]; then f() { cd a; }; else f() { cd b; }; fi; f; gh pr create --fill', null],
+    ['f() { gh pr create --fill; }; trap f EXIT', null],
   ])('%s', (command, dirs) => {
     expect(one(command).dirs).toEqual(dirs);
   });

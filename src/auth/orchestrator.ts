@@ -2985,7 +2985,9 @@ export async function _authorizeHeadlessCore(
       .slice(0, 1024);
     riskMetadata ??= computeRiskMetadata(args, 5, explainableLabel);
     riskMetadata.ruleDescription = policyRuleDescription;
-    if (outsideReview.trust) riskMetadata.trustProject = outsideReview.trust;
+    // One button says one thing: with another reason on the card, `trust`
+    // there is about that one.
+    if (alone && outsideReview.trust) riskMetadata.trustProject = outsideReview.trust;
   }
 
   /** What a stop by this review carries, so the agent is told where to open it. */
@@ -3433,7 +3435,7 @@ export async function _authorizeHeadlessCore(
           // The button writes a trust session only when the trust guard would
           // honour one; otherwise it is not offered (node9Firewall#343).
           standingTrustApplies(),
-          outsideReview?.trust !== undefined
+          riskMetadata?.trustProject !== undefined
         );
 
         if (decision === 'trust_recipients') {
@@ -3442,7 +3444,8 @@ export async function _authorizeHeadlessCore(
           // the organisation's; the call is still allowed once).
           if (config.policySource !== 'workspace') {
             for (const d of exposureDestinations) addTrustedRecipient(d, 'approval');
-            if (outsideReview?.trust) addTrustedProject(...outsideReview.trust, 'approval');
+            if (riskMetadata?.trustProject)
+              addTrustedProject(...riskMetadata.trustProject, 'approval');
           }
           return {
             approved: true,
@@ -3647,7 +3650,13 @@ export async function _authorizeHeadlessCore(
     await approveSessionExposure(meta.sessionId, exposureKeys);
   }
   // A person's yes holds for this copy and this project until the session ends.
-  if (finalResult.approved && finalResult.decidedBy === 'person' && outsideReview)
+  // `cloud` here is a click in the dashboard or in Slack: a review the cloud
+  // could answer by itself never gets this far (forceReview above).
+  if (
+    finalResult.approved &&
+    (finalResult.decidedBy === 'person' || finalResult.decidedBy === 'cloud') &&
+    outsideReview
+  )
     for (const key of outsideReview.keys) approveAddonForSession(meta?.sessionId, key);
 
   // Not for a cloud decision: the cloud made it (a cloud deny has no

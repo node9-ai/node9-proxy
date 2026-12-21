@@ -276,12 +276,31 @@ function pushedTo(commonDir: string, name: string): boolean {
   return false;
 }
 
+/**
+ * Did the remote `name` have another address when this repository was cloned?
+ * The log of a push names the remote and not the address, so after `git remote
+ * set-url` it says nothing about the repository the remote names now. git
+ * writes the first address in the log (`clone: from <url>`).
+ */
+function clonedFromElsewhere(c: Checkout, r: Remote, home: string): boolean {
+  const file = path.join(c.commonDir, 'logs', 'refs', 'remotes', ...r.name.split('/'), 'HEAD');
+  const m = /\tclone: from (.+?)\r?$/m.exec(readSmallFile(file, MAX_LOG_BYTES) ?? '');
+  if (!m || r.repo === null) return false;
+  const was = repoOfUrl(m[1], home);
+  return was === null || (was !== undefined && ownerOf(was) !== ownerOf(r.repo));
+}
+
 /** The owners this checkout shows a push to. */
-function pushedOwners(c: Checkout): Set<string> {
+function pushedOwners(c: Checkout, home: string): Set<string> {
   if (!c.pushed) {
     c.pushed = new Set();
     for (const r of c.remotes)
-      if (r.repo !== null && !c.pushed.has(ownerOf(r.repo)) && pushedTo(c.commonDir, r.name))
+      if (
+        r.repo !== null &&
+        !c.pushed.has(ownerOf(r.repo)) &&
+        !clonedFromElsewhere(c, r, home) &&
+        pushedTo(c.commonDir, r.name)
+      )
         c.pushed.add(ownerOf(r.repo));
   }
   return c.pushed;
@@ -384,11 +403,13 @@ function judge(create: PublishCreate, ctx: PublishContext): PublishPlace {
   let pickedByGh = false;
   if (create.repo !== undefined) repo = create.repo;
   else {
-    // The agent's shell has the environment the hook has.
+    // The agent's shell has the environment the hook has, unless the command
+    // clears it.
+    const ghRepo = create.noEnvRepo ? undefined : env.GH_REPO;
     const hostEnv = (create.host ?? env.GH_HOST)?.toLowerCase() || undefined;
-    const envRepo = env.GH_REPO ? /^(?:([^/]+)\/)?([^/]+)\/([^/]+)$/.exec(env.GH_REPO) : null;
+    const envRepo = ghRepo ? /^(?:([^/]+)\/)?([^/]+)\/([^/]+)$/.exec(ghRepo) : null;
     pickedByGh = true;
-    if (env.GH_REPO)
+    if (ghRepo)
       repo = envRepo
         ? `${envRepo[1] ?? hostEnv ?? DEFAULT_HOST}/${envRepo[2]}/${envRepo[3]}`.toLowerCase()
         : null;
@@ -402,7 +423,7 @@ function judge(create: PublishCreate, ctx: PublishContext): PublishPlace {
   const remembered = rememberedOwners(home);
   const pushed = new Set<string>();
   const look = (c: Checkout | null): void => {
-    if (c) for (const o of pushedOwners(c)) pushed.add(o);
+    if (c) for (const o of pushedOwners(c, home)) pushed.add(o);
   };
   look(here);
   if (project !== here) look(project);

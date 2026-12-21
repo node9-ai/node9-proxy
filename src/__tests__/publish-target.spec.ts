@@ -153,6 +153,31 @@ describe('where gh sends it', () => {
 });
 
 describe('whose it is', () => {
+  it('a push before the address changed says nothing about the new one', () => {
+    const dir = repo('lib', { origin: 'them/lib' });
+    pushed(dir, 'origin');
+    // Pushed there: mine. git's own line says the clone came from elsewhere: not.
+    expect(place(dir, {}, { sessionRoot: home }).state).toBe('mine');
+    fs.rmSync(path.join(home, '.node9', 'pushed-owners.json'), { force: true });
+    const head = path.join(dir, '.git', 'logs', 'refs', 'remotes', 'origin', 'HEAD');
+    const line = (from: string): string =>
+      `${'0'.repeat(40)} ${'1'.repeat(40)} A <a@b.example> 1 +0000\tclone: from ${from}\n`;
+    fs.writeFileSync(head, line(url('me/lib')));
+    expect(place(dir, {}, { sessionRoot: home }).state).toBe('other');
+    expect(fs.existsSync(path.join(home, '.node9', 'pushed-owners.json'))).toBe(false);
+    // The same repository over ssh is the same repository.
+    fs.writeFileSync(head, line('git@github.com:them/lib.git'));
+    expect(place(dir, {}, { sessionRoot: home }).state).toBe('mine');
+  });
+
+  it('GH_REPO of the environment, unless the command clears it', () => {
+    login('me');
+    const dir = repo('lib', { origin: 'me/lib', upstream: 'them/lib' });
+    const more = { env: { GH_REPO: 'me/lib' } };
+    expect(place(dir, {}, more).state).toBe('mine');
+    expect(place(dir, { noEnvRepo: true }, more)).toMatchObject({ repo: 'github.com/them/lib' });
+  });
+
   it('a fork cloned with gh: the original is not mine, my copy is', () => {
     login('me');
     const dir = repo('lib', { origin: 'me/lib', upstream: 'them/lib' });

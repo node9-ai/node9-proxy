@@ -16,6 +16,9 @@
 // a command: `cd x && gh ...`, `REPO=o/n; gh ... -R "$REPO"`, `url=$(gh ...)`,
 // `sh -c`. What it cannot follow it reports as unknown (null), never as a
 // guess. Pure: a string in, a list out, never throws.
+//
+// Not seen at all: a GraphQL request read from a file, and a
+// script file that calls gh.
 
 import {
   baseWord,
@@ -41,6 +44,8 @@ export interface PublishCreate {
    * none, so the tool picks one. Null: it names one that cannot be read.
    */
   repo?: string | null;
+  /** The call clears GH_REPO: the one in the agent's environment is not used. */
+  noEnvRepo?: true;
   /** The host set for the call (`GH_HOST`, `--hostname`), when it is not github.com. */
   host?: string;
   /**
@@ -66,6 +71,10 @@ const MAX_MASKED = 50;
 
 /** `gh` in any quoting, or nothing here to read. */
 const PRESCREEN_RE = /gh/;
+/** Stands for the part of a word that cannot be read; never in a real word. */
+const UNREAD = '\0';
+/** The most function bodies read for one command. */
+const MAX_BODIES = 200;
 const CREATE_VERBS = new Set(['create', 'new']);
 
 /** Short flags of `gh pr|issue create` that take a value. */
@@ -216,14 +225,90 @@ class CreateWalk {
     return add(w.Parts, (p) => p) ? text : null;
   }
 
+  /** Functions defined so far; null is one whose body depends on what ran. */
+  private funcs = new Map<string, Node | null>();
+  /** Every body defined, and the ones read at a call. */
+  private bodies: Node[] = [];
+  private bodiesRead = new Set<Node>();
+  private bodyReads = 0;
+  /** The values `local` hides, for the function being read. */
+  private locals: Map<string, string | null | undefined> | null = null;
+
+  /** A word with UNREAD for each part that cannot be read. */
+  private loose(w: Node): string {
+    const whole = this.word(w);
+    if (whole !== null) return whole;
+    let text = '';
+    const add = (parts: Node[], wrap: (p: Node) => Node): void => {
+      for (const p of parts || []) {
+        if (p.kind === 'DblQuoted') add(p.Parts, (q) => wrap({ ...p, Parts: [q] }));
+        else text += this.word({ ...w, Parts: [wrap(p)] }) ?? UNREAD;
+      }
+    };
+    add(w?.Parts, (p) => p);
+    return text;
+  }
+
   /** Read a child process: the values it sets end with it. What it writes to
    *  the git settings stays. */
   private child(read: () => void): void {
     const vars = new Map(this.vars);
     const env = new Map(this.before.env);
+    const funcs = new Map(this.funcs);
     read();
     this.vars = vars;
     this.before.env = env;
+    this.funcs = funcs;
+  }
+
+  /** Read a function's body where it is called: in this shell, from the
+   *  folder and with the values of that moment. The folder it leaves behind. */
+  private callFunction(
+    body: Node | null,
+    call: Node,
+    dirs: Dirs,
+    depth: number,
+    enter: (s: Node) => void
+  ): Dirs {
+    if (body === null || depth >= MAX_DEPTH || ++this.bodyReads > MAX_BODIES) return null;
+    this.bodiesRead.add(body);
+    const outer = this.locals;
+    const locals = (this.locals = new Map<string, string | null | undefined>());
+    // `R=x f`: the value is there while f runs, for what f starts as well.
+    const env = new Map<string, string | null | undefined>();
+    for (const a of call.Assigns || []) {
+      const name: string | undefined = a?.Name?.Value;
+      if (!name) continue;
+      const value = a.Value ? this.word(a.Value) : '';
+      if (!locals.has(name)) locals.set(name, this.vars.get(name));
+      if (!env.has(name)) env.set(name, this.before.env.get(name));
+      this.vars.set(name, value);
+      this.before.env.set(name, value);
+    }
+    const after = this.stmt(body, dirs, depth + 1, enter);
+    for (const [now, was] of [
+      [this.vars, locals],
+      [this.before.env, env],
+    ] as const)
+      for (const [name, value] of was)
+        if (value === undefined) now.delete(name);
+        else now.set(name, value);
+    this.locals = outer;
+    return after;
+  }
+
+  /** Bodies no call here was seen to run (`trap f EXIT`, `$cmd`, or never):
+   *  from which folder and with which values is not known. */
+  private uncalled(since: number, depth: number, enter: (s: Node) => void): void {
+    for (const body of this.bodies.slice(since)) {
+      if (this.bodiesRead.has(body)) continue;
+      this.bodiesRead.add(body);
+      this.child(() => {
+        for (const n of this.vars.keys()) this.vars.set(n, null);
+        for (const n of this.before.env.keys()) this.before.env.set(n, null);
+        this.stmt(body, null, depth, enter);
+      });
+    }
   }
 
   /** Read parts of which it is not known whether they ran: what one of them
@@ -231,8 +316,10 @@ class CreateWalk {
   private maybe(reads: (() => void)[]): void {
     const vars = new Map(this.vars);
     const env = new Map(this.before.env);
+    const funcs = new Map(this.funcs);
     const chosen = this.before.chosen;
     let choice = chosen;
+    const redefined = new Set<string>();
     const changed = { vars: new Set<string>(), env: new Set<string>() };
     const settle = (): void => {
       for (const [now, was, names] of [
@@ -241,6 +328,9 @@ class CreateWalk {
       ] as const)
         for (const n of new Set([...now.keys(), ...was.keys()]))
           if (now.get(n) !== was.get(n)) names.add(n);
+      for (const [n, body] of this.funcs) if (funcs.get(n) !== body) redefined.add(n);
+      this.funcs = new Map(funcs);
+      for (const n of redefined) this.funcs.set(n, null);
       if (this.before.chosen !== chosen) choice = null;
       this.vars = new Map(vars);
       this.before.env = new Map(env);
@@ -259,7 +349,9 @@ class CreateWalk {
     if (depth > MAX_DEPTH) return true;
     const read = (text: string): boolean =>
       withCommandScope(text, (file, enter) => {
+        const since = this.bodies.length;
         this.list(file.Stmts, dirs, depth, enter);
+        this.uncalled(since, depth, enter);
       }) === 'ok';
     if (read(command)) return true;
     const plain = maskUnreadableSubstitutions(command);
@@ -292,7 +384,7 @@ class CreateWalk {
     switch (cmd.kind) {
       case 'CallExpr':
         this.nested([...(cmd.Assigns || []), ...(cmd.Args || [])], dirs, depth, enter);
-        return this.call(cmd, dirs, depth);
+        return this.call(cmd, dirs, depth, enter);
       case 'DeclClause':
         this.nested(cmd.Args || [], dirs, depth, enter);
         this.declare(cmd);
@@ -318,21 +410,37 @@ class CreateWalk {
         return dirs;
       case 'Block':
         return list(cmd.Stmts, dirs);
+      case 'FuncDecl':
+        if (cmd.Name?.Value && cmd.Body) {
+          this.funcs.set(cmd.Name.Value, cmd.Body);
+          this.bodies.push(cmd.Body);
+        }
+        return dirs;
       default: {
-        // `if`, `for`, `while`, `case`, a function body: each list of
-        // statements runs from here. Which one ran is not known, so a folder
-        // changed inside one is not known after it.
-        let moved = false;
-        const lists = statementLists(cmd);
+        // `if`, `for`, `while`, `case`. Which part ran is not known, so a
+        // folder or a value changed inside one is not known after it.
         this.nested(ownWords(cmd), dirs, depth, enter);
         // A loop's own variable has another value each time round.
         if (cmd.Loop?.Name?.Value) this.vars.set(cmd.Loop.Name.Value, null);
-        this.maybe(
-          lists.map((l) => () => {
-            if (!same(list(l, dirs), dirs)) moved = true;
-          })
-        );
-        return moved && cmd.kind !== 'FuncDecl' ? null : dirs;
+        let entry: Dirs = dirs;
+        let moved = false;
+        const part = (cond: Node[] | undefined, body: Node[] | undefined, sure: boolean) => () => {
+          // `if cd x; then` goes on in x; the next part starts where a
+          // condition that failed left the shell, which may be either.
+          const at = list(cond ?? [], entry);
+          if (!same(list(body ?? [], sure || same(at, entry) ? at : null), dirs)) moved = true;
+          if (!same(at, entry)) entry = null;
+        };
+        const parts: (() => void)[] = [];
+        if (cmd.kind === 'IfClause')
+          for (let c = cmd; c; c = c.Else === c ? null : c.Else)
+            parts.push(part(c.Cond, c.Then, true));
+        else if (cmd.kind === 'TimeClause') parts.push(part([], cmd.Stmt ? [cmd.Stmt] : [], true));
+        else if (cmd.kind === 'CaseClause')
+          for (const item of cmd.Items || []) parts.push(part([], item?.Stmts, true));
+        else parts.push(part(cmd.Cond, cmd.Do, !cmd.Until));
+        this.maybe(parts);
+        return moved || entry === null ? null : dirs;
       }
     }
   }
@@ -351,9 +459,11 @@ class CreateWalk {
 
   /** `export GH_REPO=o/n`, `declare -x GH_HOST=h`, and `export GH_REPO`. */
   private declare(decl: Node): void {
+    const hides = this.locals !== null && /^(?:local|declare|typeset)$/.test(decl.Variant?.Value);
     for (const a of decl.Args || []) {
       const name: string | undefined = a?.Name?.Value;
       if (!name) continue;
+      if (hides && !this.locals!.has(name)) this.locals!.set(name, this.vars.get(name));
       if (a.Value || a.Array) this.vars.set(name, a.Value && !a.Append ? this.word(a.Value) : null);
       if (name !== 'GH_REPO' && name !== 'GH_HOST') continue;
       const value = this.vars.has(name)
@@ -363,7 +473,7 @@ class CreateWalk {
     }
   }
 
-  private call(call: Node, dirs: Dirs, depth: number): Dirs {
+  private call(call: Node, dirs: Dirs, depth: number, enter: (s: Node) => void): Dirs {
     const words: (string | null)[] = (call.Args || []).map((a: Node) => this.word(a));
     if (words.length === 0) {
       for (const a of call.Assigns || []) {
@@ -372,11 +482,15 @@ class CreateWalk {
         const value = a.Append || a.Index ? null : a.Value ? this.word(a.Value) : '';
         this.vars.set(name, value);
         // `GH_REPO=x;` reaches gh only when the name is exported already.
-        if (this.before.env.has(name)) this.before.env.set(name, value);
+        // After it was cleared, whether it does is not known.
+        const exported = this.before.env.get(name);
+        if (exported !== undefined) this.before.env.set(name, exported === '' ? null : value);
       }
       return dirs;
     }
     const first = words[0];
+    if (first !== null && this.funcs.has(first))
+      return this.callFunction(this.funcs.get(first) as Node | null, call, dirs, depth, enter);
     if (first === 'cd' || first === 'pushd') {
       const operands = words.slice(1).filter((w) => w !== '--' && w !== '-P' && w !== '-L');
       if (operands.length === 0) return first === 'cd' ? ['~'] : null;
@@ -391,12 +505,15 @@ class CreateWalk {
       for (const w of words.slice(1)) {
         if (w === null || w.startsWith('-')) continue;
         this.vars.set(w, '');
-        this.before.env.delete(w);
+        this.before.env.set(w, '');
       }
       return dirs;
     }
 
-    const at = unwrapCommandHead(words);
+    let at = unwrapCommandHead(words);
+    // `env -i gh pr create`, `sudo -E gh ...`: the shared reading takes the
+    // word after a wrapper's flag for the flag's value.
+    if (/^(?:pr|issue|api|repo)$/.test(words[at] ?? '') && baseWord(words[at - 1]) === 'gh') at--;
     const head = baseWord(words[at]);
     const env = new Map(this.before.env);
     let from = dirs;
@@ -406,15 +523,19 @@ class CreateWalk {
       const w = words[i];
       const m = w === null ? null : /^([A-Za-z_]\w*)=(.*)$/s.exec(w);
       if (m) env.set(m[1], m[2]);
-      if (w === '-u' && baseWord(words[0]) === 'env') env.delete(words[i + 1] ?? '');
+      if (w === '-u' && baseWord(words[0]) === 'env') env.set(words[i + 1] ?? '', '');
+      if ((w === '-i' || w === '--ignore-environment') && baseWord(words[0]) === 'env')
+        env.set('GH_REPO', '');
       // `env -C dir gh ...`
       if ((w === '-C' || w === '--chdir') && baseWord(words[0]) === 'env')
         from = afterCd(from, words[i + 1]);
       else if (w !== null && w.startsWith('--chdir=')) from = afterCd(from, w.slice(8));
     }
     const args = words.slice(at + 1);
-    if (head === 'gh') this.gh(args, env, from);
-    else if (head === 'git') {
+    if (head === 'gh') {
+      const loose = (): string[] => (call.Args || []).slice(at + 1).map((a: Node) => this.loose(a));
+      this.gh(args, env, from, loose);
+    } else if (head === 'git') {
       const verb = args.find((w) => w !== null && /^(?:remote|config)$/.test(w));
       const writes = args.some(
         (w) =>
@@ -440,7 +561,12 @@ class CreateWalk {
   }
 
   /** One `gh` call. */
-  private gh(args: (string | null)[], env: Map<string, string | null>, dirs: Dirs): void {
+  private gh(
+    args: (string | null)[],
+    env: Map<string, string | null>,
+    dirs: Dirs,
+    loose: () => string[]
+  ): void {
     const hostEnv = env.get('GH_HOST');
     // `gh -R o/n pr create`: a flag before the subcommand belongs to it, and
     // one written without its value takes the next word.
@@ -454,7 +580,8 @@ class CreateWalk {
     if (typeof group !== 'string') return;
     const rest = [...args.slice(0, lead), ...args.slice(lead + 1)];
     if (group === 'api') {
-      this.ghApi(rest, env, dirs);
+      const words = loose();
+      this.ghApi([...words.slice(0, lead), ...words.slice(lead + 1)], env, dirs);
       return;
     }
     if (group === 'repo') {
@@ -488,6 +615,7 @@ class CreateWalk {
     else if (envRepo !== undefined && envRepo !== '') create.repo = repoFrom(envRepo, host);
     else if (this.before.chosen !== undefined) create.repo = this.before.chosen;
     else if (this.before.remotesChanged) create.repo = null;
+    if (create.repo === undefined && envRepo === '') create.noEnvRepo = true;
     this.found.push(create);
   }
 
@@ -503,7 +631,7 @@ class CreateWalk {
   }
 
   /** `gh api repos/o/n/pulls -f title=...`, and the GraphQL mutations. */
-  private ghApi(args: (string | null)[], env: Map<string, string | null>, dirs: Dirs): void {
+  private ghApi(args: string[], env: Map<string, string | null>, dirs: Dirs): void {
     const { flags, operands } = readFlags(args, API_VALUE_LETTERS, (n) => API_VALUE_FLAGS.has(n));
     const value = (names: string[]): string | null | undefined =>
       flags.filter((f) => names.includes(f.name)).pop()?.value;
@@ -512,8 +640,11 @@ class CreateWalk {
     );
     const method = value(['-X', '--method']);
     const posts =
-      method === undefined ? fields.length > 0 : method === null || method.toUpperCase() === 'POST';
-    const endpoint = operands[0];
+      method === undefined
+        ? fields.length > 0
+        : method === null || method.includes(UNREAD) || method.toUpperCase() === 'POST';
+    // An option in a variable (`$FLAGS`) is not the address.
+    const endpoint = operands.find((o) => o !== UNREAD);
     if (!posts || typeof endpoint !== 'string') return;
     const hostname = value(['--hostname']) ?? env.get('GH_HOST');
     const host = typeof hostname === 'string' && hostname ? hostname.toLowerCase() : GITHUB;
@@ -525,6 +656,20 @@ class CreateWalk {
       ] as const)
         if (fields.some((f) => typeof f.value === 'string' && re.test(f.value)))
           this.found.push({ kind, via: 'gh api', repo: null, dirs });
+      return;
+    }
+    // `repos/$REPO/issues`, `$API/pulls`: somewhere, and not readable where.
+    const unread =
+      hostname === null || hostname?.includes(UNREAD) || path.split(/[?#]/)[0].includes(UNREAD);
+    if (unread) {
+      const what = /(?:^repos\/.*|\0)\/(pulls|issues)\/?(?:[?#]|$)/i.exec(path);
+      if (what)
+        this.found.push({
+          kind: what[1].toLowerCase() === 'pulls' ? 'pull request' : 'issue',
+          via: 'gh api',
+          repo: null,
+          dirs,
+        });
       return;
     }
     const m = /^repos\/([^/]+)\/([^/]+)\/(pulls|issues)\/?(?:[?#]|$)/i.exec(path);
@@ -542,26 +687,9 @@ class CreateWalk {
     else if (envRepo !== undefined && envRepo !== '') create.repo = repoFrom(envRepo, host);
     else if (this.before.chosen !== undefined) create.repo = this.before.chosen;
     else if (this.before.remotesChanged) create.repo = null;
+    if (create.repo === undefined && envRepo === '') create.noEnvRepo = true;
     this.found.push(create);
   }
-}
-
-/** The statement lists a compound command holds, each with its own order. */
-function statementLists(cmd: Node): Node[][] {
-  const lists: Node[][] = [];
-  const add = (l: unknown): void => {
-    if (Array.isArray(l) && l.length > 0) lists.push(l);
-  };
-  for (let c = cmd; c; c = c.Else) {
-    add(c.Cond);
-    add(c.Then);
-    if (c.kind === 'FuncDecl' && c.Body) lists.push([c.Body]);
-    add(c.Do);
-    for (const item of c.Items || []) add(item?.Stmts);
-    if (c.kind === 'TimeClause' && c.Stmt) lists.push([c.Stmt]);
-    if (!c.Else || c.Else === c) break;
-  }
-  return lists;
 }
 
 /** Words of a compound command itself: a loop's list, a case's subject. */
