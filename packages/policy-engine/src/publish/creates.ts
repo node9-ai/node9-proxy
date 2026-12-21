@@ -847,7 +847,9 @@ function createsFromText(command: string): PublishCreate[] {
   const out: PublishCreate[] = [];
   const dirs = /\b(?:cd|pushd|popd)\s/.test(command) ? null : [];
   for (const line of command.split(/\r?\n|&&|\|\||;/)) {
-    const m = /^\s*(?:\(|[A-Za-z_]\w*=\$\()?\s*gh\s+(pr|issue)\s+(?:create|new)\b(.*)$/.exec(line);
+    const m = /^(?:(?:\(|[A-Za-z_]\w*=\$\()\s*)?gh\s+(pr|issue)\s+(?:create|new)\b(.*)$/.exec(
+      line.trimStart()
+    );
     if (!m) continue;
     const rest = m[2];
     if (/\s(?:--web|-w|--dry-run|--help)(?:\s|$)/.test(rest)) continue;

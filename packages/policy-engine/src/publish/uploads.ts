@@ -71,7 +71,16 @@ const isUnread = (v: unknown): boolean => typeof v === 'string' && v.includes(UN
 
 const GIST_HOST = 'gist.github.com';
 
-const fileName = (p: string): string => p.replace(/[/\\]+$/, '').replace(/^.*[/\\]/, '') || p;
+const isSlash = (c: string): boolean => c === '/' || c === '\\';
+/** The last name of a path. Walked by hand: `/[/\\]+$/` takes quadratic time
+ *  on a long run of slashes. */
+function fileName(p: string): string {
+  let end = p.length;
+  while (end > 0 && isSlash(p[end - 1])) end--;
+  let start = end;
+  while (start > 0 && !isSlash(p[start - 1])) start--;
+  return p.slice(start, end) || p;
+}
 
 /** The files these operands name, as the fields of an upload. */
 function named(files: Words, call: UploadCall): Pick<PublicUpload, 'files' | 'unseen' | 'piped'> {
@@ -261,10 +270,7 @@ function apiUpload(
   body: Body,
   dirs: Dirs
 ): PublicUpload | null {
-  const at = path
-    .replace(/^\/+/, '')
-    .replace(/[?#].*$/, '')
-    .replace(/\/$/, '');
+  const at = path.replace(/^\/+/, '').split(/[?#]/)[0].replace(/\/$/, '');
   const { said, partial } = body;
   const gist = /^gists(?:\/([^/]+))?$/i.exec(at);
   if (gist && (gist[1] === undefined ? method === 'POST' : /^(?:PATCH|POST)$/.test(method))) {
@@ -594,8 +600,8 @@ export function uploadsFromText(command: string): PublicUpload[] {
   const out: PublicUpload[] = [];
   for (const line of command.split(/\r?\n|&&|\|\||[;|]/)) {
     const m =
-      /^\s*(?:\(|[A-Za-z_]\w*=\$\()?\s*gh\s+(gist\s+(?:create|new|edit)|repo\s+(?:create|new|edit))\b(.*)$/.exec(
-        line
+      /^(?:(?:\(|[A-Za-z_]\w*=\$\()\s*)?gh\s+(gist\s+(?:create|new|edit)|repo\s+(?:create|new|edit))\b(.*)$/.exec(
+        line.trimStart()
       );
     if (!m || /\s--help\b/.test(m[2])) continue;
     const [group, verb] = m[1].split(/\s+/);

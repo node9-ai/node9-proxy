@@ -390,3 +390,35 @@ describe('the GitHub MCP server', () => {
       expect(mcpPublicUpload('create_repository', server, { name: 'w' }), server).not.toBeNull();
   });
 });
+
+describe('a long run of one character', () => {
+  const N = 100_000;
+  // Each of these took seconds with an expression whose
+  // time grows with the square of the run.
+  it.each<[string, () => unknown, unknown]>([
+    [
+      'slashes in a file name',
+      () => shellPublicUploads(`gh gist create ${'/'.repeat(N)}x`)[0].files,
+      ['x'],
+    ],
+    [
+      'question marks in an API path',
+      () => shellPublicUploads(`gh api 'gists${'?'.repeat(N)}\n' -f a=b`).length,
+      1,
+    ],
+    [
+      'spaces in a command that does not parse',
+      () => shellPublicUploads(`${' '.repeat(N)}x gh gist create a.md; if`),
+      [],
+    ],
+    [
+      'the same for a pull request',
+      () => shellPublishCreates(`${' '.repeat(N)}x gh pr create; if`),
+      [],
+    ],
+  ])('%s is read in linear time', (_, read, want) => {
+    const t0 = process.cpuUsage().user;
+    expect(read()).toEqual(want);
+    expect((process.cpuUsage().user - t0) / 1000).toBeLessThan(2000);
+  });
+});

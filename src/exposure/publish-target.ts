@@ -135,7 +135,11 @@ function repoOfUrl(url: string, home: string): string | null | undefined {
   if (ssh) {
     const host = sshHost(ssh[1], home);
     if (host === null) return undefined;
-    repo = normalizeProject(`${host}/${ssh[2].replace(/^\/+|\/+$/g, '')}`);
+    // Walked by hand: `/\/+$/` takes quadratic time on a long run of slashes.
+    let [from, to] = [0, ssh[2].length];
+    while (from < to && ssh[2][from] === '/') from++;
+    while (to > from && ssh[2][to - 1] === '/') to--;
+    repo = normalizeProject(`${host}/${ssh[2].slice(from, to)}`);
   } else repo = gitRepoPath(url);
   if (repo === null) return null;
   const named = repo.replace(/^www\./, '');
