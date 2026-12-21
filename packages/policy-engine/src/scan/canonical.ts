@@ -926,7 +926,11 @@ export const LONG_OUTPUT_THRESHOLD_BYTES = 100 * 1024;
 // <<EOF`) is read by every rule that reads the code of `sh -c`, and the pipe
 // check reads both, each pipeline by itself. The
 // script runs in the directory its shell starts in. Histories scanned under v52 re-read.
-export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v53';
+// canonical-v54 (2026-12-21): a file `gh` sends by name is a file the command
+// reads: a credential file put in a gist is a jail read, one attached to a
+// release, a pull request, an issue or an API call is a jail copy. Histories
+// scanned under v53 re-read.
+export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v54';
 // 2026-12-19, hash bumped with NO version bump: shell/index.ts's destination
 // readers (extractShellDestinations, extractShellDestTokens) follow a command
 // handed to another program as text (`sh -c 'curl HOST'`). Only the live
@@ -1021,7 +1025,7 @@ export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v53';
  * files changed, this hash must change too, and you must consciously
  * decide whether to bump CANONICAL_EXTRACTOR_VERSION."
  */
-export const CANONICAL_EXTRACTOR_HASH = '7928bf0501c92b92';
+export const CANONICAL_EXTRACTOR_HASH = '18e1c5b1972cec33';
 
 // Dedupe key length cap — match what scan.ts:502 uses today.
 const DEDUPE_PREVIEW_LEN = 120;

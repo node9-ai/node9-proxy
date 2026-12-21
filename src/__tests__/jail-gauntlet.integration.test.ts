@@ -655,12 +655,14 @@ describe.skipIf(process.platform === 'win32')(
     // knows is exercised at the real gate, so a verb added there gains a row
     // here (the rule the reader and wrapper axes already follow).
     for (const verb of Object.keys(ENGINE_COPY_VERBS).sort()) {
-      it(`shell: \`${verb}\` copying the key is a review`, () => {
+      // A gist is read by whoever has the link: the read's own block.
+      const want = verb.startsWith('gh gist') ? 'block' : 'review';
+      it(`shell: \`${verb}\` copying the key is a ${want}`, () => {
         const { home, key } = builtinJailHome();
         const r = probe(home, 'Bash', { command: sampleCopyCommand(verb, key) });
         expect(r.error, 'spawn must not fail silently').toBeUndefined();
-        expect(r.status, 'a review rides on exit 0').toBe(0);
-        expect(r.verdict, r.stdout).toBe('review');
+        if (want === 'review') expect(r.status, 'a review rides on exit 0').toBe(0);
+        expect(r.verdict, r.stdout).toBe(want);
       });
     }
     it('shell: `sudo cp` of the key is a review (wrapped)', () => {

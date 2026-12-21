@@ -10,6 +10,7 @@ import {
   findStartPoints,
   readerPaths,
   copySourcePaths,
+  copyIsPublished,
   grewTooLong,
   handedValues,
   POSITIONAL_NAMES,
@@ -1246,6 +1247,15 @@ export function collectShellFileAccesses(
       const remote = operands.slice(1).some((o) => /^[^/\s]+:/.test(o));
       for (const p of copySourcePaths(words))
         add('read', locate(p), state, remote ? { upload: true, copy: true } : { copy: true });
+      return;
+    }
+    if (name === 'gh') {
+      // Every file gh sends leaves the machine; one put in a gist is judged
+      // as a read, any other as a copy (shell/index.ts, copyIsPublished).
+      const flags: Partial<FileAccess> = copyIsPublished(words)
+        ? { upload: true }
+        : { upload: true, copy: true };
+      for (const p of copySourcePaths(words)) add('read', locate(p), state, flags);
       return;
     }
     // Copy/archive source vocabulary already belongs to the credential jail.

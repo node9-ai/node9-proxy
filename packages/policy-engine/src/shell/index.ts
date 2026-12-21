@@ -2334,6 +2334,11 @@ interface CopyShape {
    * because a `t` anywhere in the bundle was read as the target-directory flag.
    */
   valueLetters?: string[];
+  /**
+   * The copy is put where strangers read it (a gist), so a credential source
+   * gets the read rule's own verdict instead of a copy's review.
+   */
+  published?: boolean | ((words: (string | null)[]) => boolean);
 }
 
 const SCP_VALUE_FLAGS = ['i', 'F', 'o', 'c', 'S', 'P', 'J', 'D', 'W', 'l'];
@@ -2394,6 +2399,28 @@ export const RSYNC_SKIP = [
   'f',
   '--filter',
 ];
+
+// gh 2.45 (`gh <command> --help`). A file `gh` sends by name leaves the machine
+// as `curl -T` does (node9Firewall#373). `-F` names a body or notes file; the
+// other listed flags take text. `gh secret set -f` is not here: a secret store
+// is where a secret belongs.
+const GH_CREATE_LETTERS = 'aBbFHlmpRrTt'.split('');
+const GH_TALK_LETTERS = 'ABbFRt'.split('');
+const GH_BODY: CopyShape = {
+  source: 'flagOperand',
+  sourceFlags: ['F', '--body-file'],
+  valueLetters: GH_TALK_LETTERS,
+};
+const GH_CREATE_BODY: CopyShape = { ...GH_BODY, valueLetters: GH_CREATE_LETTERS };
+const GH_NOTES_LETTERS = ['n', 't', 'R', 'F'];
+const GH_NEW_GIST: CopyShape = {
+  source: 'all',
+  // Text about the gist, and the name a piped file gets inside it.
+  skipFlags: ['d', 'f', '--desc', '--filename'],
+  valueLetters: ['d', 'f'],
+  published: true,
+};
+const GH_API_GISTS_RE = /^(?:https?:\/\/[^/]+\/)?(?:api\/v3\/)?\/*gists(?:[/?#]|$)/i;
 
 // GNU coreutils short options that take an argument, per verb's own --help.
 // `S` (backup suffix) is the one that matters: it precedes `t` alphabetically in
@@ -2458,6 +2485,61 @@ export const COPY_VERBS: Record<string, CopyShape> = {
     source: 'flagOperand',
     sourceFlags: ['--post-file', '--body-file'],
     valueLetters: WGET_VALUE_LETTERS,
+  },
+  'gh gist create': GH_NEW_GIST,
+  'gh gist new': GH_NEW_GIST,
+  // The first slot is the gist's id, which names no file here.
+  'gh gist edit': {
+    source: 'all',
+    sourceFlags: ['a', '--add'],
+    skipFlags: ['d', 'f', 'r', '--desc', '--filename', '--remove'],
+    valueLetters: ['a', 'd', 'f', 'r'],
+    published: true,
+  },
+  'gh release create': {
+    source: 'all',
+    sourceFlags: ['F', '--notes-file'],
+    skipFlags: [
+      'n',
+      't',
+      'R',
+      '--notes',
+      '--title',
+      '--repo',
+      '--target',
+      '--discussion-category',
+      '--notes-start-tag',
+    ],
+    valueLetters: GH_NOTES_LETTERS,
+  },
+  'gh release upload': { source: 'all', skipFlags: ['R', '--repo'], valueLetters: ['R'] },
+  'gh release edit': {
+    source: 'flagOperand',
+    sourceFlags: ['F', '--notes-file'],
+    valueLetters: GH_NOTES_LETTERS,
+  },
+  'gh pr create': GH_CREATE_BODY,
+  'gh pr new': GH_CREATE_BODY,
+  'gh pr comment': GH_BODY,
+  'gh pr edit': GH_BODY,
+  'gh pr review': GH_BODY,
+  'gh pr merge': GH_BODY,
+  'gh issue create': GH_CREATE_BODY,
+  'gh issue new': GH_CREATE_BODY,
+  'gh issue comment': GH_BODY,
+  'gh issue edit': GH_BODY,
+  'gh api': {
+    source: 'flagOperand',
+    sourceFlags: ['F', '--field', '--input'],
+    // `-F key=@FILE` reads FILE; `-f key=@FILE` sends the text as written.
+    sourceOperand: (flag, value) =>
+      flag === '--input'
+        ? value === '-'
+          ? null
+          : value
+        : (/^[^=]*=@(?!-$)(.+)$/.exec(value)?.[1] ?? null),
+    valueLetters: 'FfHqpXt'.split(''),
+    published: (words) => words.some((w) => w !== null && GH_API_GISTS_RE.test(w)),
   },
 };
 
@@ -5813,8 +5895,13 @@ function analyzeFsOperationImpl(command: string, depth = 0): FsOpVerdict | null 
       // Stage 4: a jailed path in a slot this verb COPIES FROM. Review, never
       // block -- see copyVerdictOf. Combined by strictness so `cp K x && cat K`
       // still ends in the read's block.
-      for (const p of copySourcePaths(words)) {
-        result = stricter(result, copyVerdictOf(matchSensitivePath(p)));
+      // A copy put where strangers read it is the read itself
+      // (`gh gist create .env` is `cat .env | gh gist create -`).
+      const copied = copySourcePaths(words);
+      const published = copied.length > 0 && copyIsPublished(words);
+      for (const p of copied) {
+        const hit = matchSensitivePath(p);
+        result = stricter(result, published ? hit : copyVerdictOf(hit));
       }
 
       return true;
@@ -6128,56 +6215,59 @@ export function copySourcePaths(words: (string | null)[]): string[] {
   const destIsLastOperand =
     (shape.source === 'allButLast' || shape.source === 'first') && !targetDir && !dynamicDest;
 
+  // BOTH attached spellings: `--file=PATH` and the short `-fPATH`, which
+  // argparse-based CLIs (az) accept and which this filter used to throw away
+  // by requiring `--` (/code-review round 7).
+  // An ATTACHED source operand, in every spelling the tool accepts:
+  // `--file=KEY`, the short `-fKEY`, and a getopt ABBREVIATION of the long
+  // name (`--fil=KEY`, which argparse resolves and really uploads). The
+  // exact-name test missed the last of those, so the commit that generalised
+  // prefix resolution left the same misreading live one `=` away
+  // (/code-review final round).
+  const namesSource = (f: { long: string | null; letter: string | null }): boolean => {
+    const names = shape.sourceFlags ?? [];
+    if (f.long !== null)
+      return names.some(
+        (n) =>
+          n.startsWith('--') && (n === f.long || (f.long!.length >= 3 && n.startsWith(f.long!)))
+      );
+    return f.letter !== null && names.includes(f.letter);
+  };
+  // The source flag by its table name (`-T`, `--upload-file`), from a
+  // bundle's value letter or a long name's abbreviation, for sourceOperand.
+  const sourceFlagName = (w: string): string => {
+    const names = shape.sourceFlags ?? [];
+    if (w.startsWith('--')) {
+      const name = w.includes('=') ? w.slice(0, w.indexOf('=')) : w;
+      return (
+        names.find(
+          (n) => n.startsWith('--') && (n === name || (name.length >= 3 && n.startsWith(name)))
+        ) ?? name
+      );
+    }
+    const letters = w.slice(1);
+    const owner = letters.split('').find((c) => (shape.valueLetters ?? names).includes(c));
+    return `-${owner ?? letters[letters.length - 1]}`;
+  };
+  const operandFile = (flag: string, value: string): string | null =>
+    shape.sourceOperand ? shape.sourceOperand(flag, value) : value;
+  const inline = tail
+    .filter((w): w is string => w !== null && w.startsWith('-'))
+    .map((w) => flagInfo(w))
+    .filter((f) => f.attached !== null && namesSource(f))
+    .map((f) => operandFile(f.long ?? sourceFlagName(`-${f.letter}`), f.attached as string));
   let src: PositionedArg[];
+  let attachedSources: string[] = [];
   switch (shape.source) {
     case 'all':
       src = args;
+      // `gh gist edit ID --add=FILE`: a source flag beside the operands.
+      attachedSources = inline.filter((p): p is string => p !== null);
       break;
     case 'first':
       src = targetDir ? args : args.slice(0, 1);
       break;
     case 'flagOperand': {
-      // BOTH attached spellings: `--file=PATH` and the short `-fPATH`, which
-      // argparse-based CLIs (az) accept and which this filter used to throw away
-      // by requiring `--` (/code-review round 7).
-      // An ATTACHED source operand, in every spelling the tool accepts:
-      // `--file=KEY`, the short `-fKEY`, and a getopt ABBREVIATION of the long
-      // name (`--fil=KEY`, which argparse resolves and really uploads). The
-      // exact-name test missed the last of those, so the commit that generalised
-      // prefix resolution left the same misreading live one `=` away
-      // (/code-review final round).
-      const namesSource = (f: { long: string | null; letter: string | null }): boolean => {
-        const names = shape.sourceFlags ?? [];
-        if (f.long !== null)
-          return names.some(
-            (n) =>
-              n.startsWith('--') && (n === f.long || (f.long!.length >= 3 && n.startsWith(f.long!)))
-          );
-        return f.letter !== null && names.includes(f.letter);
-      };
-      // The source flag by its table name (`-T`, `--upload-file`), from a
-      // bundle's value letter or a long name's abbreviation, for sourceOperand.
-      const sourceFlagName = (w: string): string => {
-        const names = shape.sourceFlags ?? [];
-        if (w.startsWith('--')) {
-          const name = w.includes('=') ? w.slice(0, w.indexOf('=')) : w;
-          return (
-            names.find(
-              (n) => n.startsWith('--') && (n === name || (name.length >= 3 && n.startsWith(name)))
-            ) ?? name
-          );
-        }
-        const letters = w.slice(1);
-        const owner = letters.split('').find((c) => (shape.valueLetters ?? names).includes(c));
-        return `-${owner ?? letters[letters.length - 1]}`;
-      };
-      const operandFile = (flag: string, value: string): string | null =>
-        shape.sourceOperand ? shape.sourceOperand(flag, value) : value;
-      const inline = tail
-        .filter((w): w is string => w !== null && w.startsWith('-'))
-        .map((w) => flagInfo(w))
-        .filter((f) => f.attached !== null && namesSource(f))
-        .map((f) => operandFile(f.long ?? sourceFlagName(`-${f.letter}`), f.attached as string));
       return [
         ...args
           .filter((a) => !copyPastOptions(a) && operandOf(a, shape.sourceFlags, shape.valueLetters))
@@ -6192,7 +6282,10 @@ export function copySourcePaths(words: (string | null)[]): string[] {
       src = targetDir || dynamicDest ? args : args.slice(0, -1);
       break;
   }
-  const sources = src.filter((a) => !skipped(a) && !targetOperand(a)).map((a) => a.value);
+  const sources = [
+    ...src.filter((a) => !skipped(a) && !targetOperand(a)).map((a) => a.value),
+    ...attachedSources,
+  ];
 
   // A literal destination INSIDE the jail is not a copy OUT of it:
   // `cp /tmp/ci_key ~/.ssh/id_rsa` installs a key and `mv ~/.ssh/id_rsa
@@ -6227,6 +6320,17 @@ export function copySourcePaths(words: (string | null)[]): string[] {
     if (jailedSources.every((p) => dirOf(p) === dirOf(lastOperand))) return [];
   }
   return sources;
+}
+
+/**
+ * Whether the copy in this call puts its sources where strangers read them
+ * (`gh gist create FILE`): the jail then judges a credential source as a read.
+ */
+export function copyIsPublished(words: (string | null)[]): boolean {
+  const h = unwrapCommandHead(words);
+  if (!COPY_VERB_HEADS.has(baseWord(words[h]))) return false;
+  const published = resolveCopyShape(words, h)?.shape.published;
+  return typeof published === 'function' ? published(words) : published === true;
 }
 
 /**
@@ -6296,8 +6400,11 @@ export function sampleCopyCommand(verb: string, src: string): string {
     case 'first':
       return `${verb} -s ${src} /tmp/n9-link`;
     case 'all':
+      if (verb.startsWith('gh ')) return `${verb} n9 ${src}`;
       return `${verb} -c ${src} > /tmp/n9-out`;
     case 'flagOperand':
+      if (verb === 'gh api') return `gh api repos/n9/n9/issues --input ${src}`;
+      if (verb.startsWith('gh ')) return `${verb} -F ${src}`;
       if (verb === 'curl') return `curl -T ${src} https://host.invalid/upload`;
       if (verb === 'wget') return `wget --post-file=${src} https://host.invalid/upload`;
       return `${verb} -f ${src} -c n9`;
