@@ -6055,7 +6055,10 @@ function resolveCopyShape(
   if (!verb) return null;
   const direct = COPY_VERBS[verb];
   if (direct) return { shape: direct, last: h };
-  const slots = positionedArgs(words, h + 1);
+  // gh takes its repository anywhere: `gh pr --repo o/n create`.
+  const slots = positionedArgs(words, h + 1).filter(
+    (a) => verb !== 'gh' || (a.afterFlag !== '-R' && a.afterFlag !== '--repo')
+  );
   for (let i = 0; i < slots.length; i++) {
     for (let n = 3; n >= 1; n--) {
       const part = slots.slice(i, i + n);

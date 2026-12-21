@@ -520,6 +520,15 @@ class CreateWalk {
     // `env -i gh pr create`, `sudo -E gh ...`: the shared reading takes the
     // word after a wrapper's flag for the flag's value.
     if (/^(?:pr|issue|api|repo)$/.test(words[at] ?? '') && baseWord(words[at - 1]) === 'gh') at--;
+    // The same for the two other programs that upload.
+    const taken = words.findIndex(
+      (w, i) =>
+        i > 0 &&
+        i < at &&
+        /^(?:git|curl)$/.test(baseWord(w)) &&
+        /^(?:-[EiHnSbA0]|--preserve-env|--ignore-environment)$/.test(words[i - 1] ?? '')
+    );
+    if (taken > 0) at = taken;
     const head = baseWord(words[at]);
     const env = new Map(this.before.env);
     let from = dirs;
@@ -541,7 +550,7 @@ class CreateWalk {
     if (head === 'gh' || head === 'git' || head === 'curl')
       this.upload(head, {
         args,
-        rough: head === 'git' ? [] : loose().slice(at + 1),
+        rough: loose().slice(at + 1),
         env,
         dirs: from,
         ...this.inputOf(words, at, redirs),
@@ -620,7 +629,7 @@ class CreateWalk {
       rough = rough.map((w) => w.split('{}').join(UNREAD));
     }
     let made: PublicUpload | null = null;
-    if (head === 'git') made = this.git.git(args, call);
+    if (head === 'git') made = this.git.git({ ...call, args, rough });
     else if (head === 'curl') made = curlUpload(rough, call);
     else {
       const lead = leadingFlags(args);

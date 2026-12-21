@@ -422,3 +422,72 @@ describe('a long run of one character', () => {
     expect((process.cpuUsage().user - t0) / 1000).toBeLessThan(2000);
   });
 });
+
+describe('found in the review before the release', () => {
+  const gists = (c: string) => shellPublicUploads(c).map((u) => u.gist ?? null);
+
+  it.each([
+    'git push "https://x-access-token:$(some-helper)@gist.github.com/abc.git" HEAD:main',
+    'git push https://$T@gist.github.com/me/abc main',
+    'git clone "https://x:$T@gist.github.com/abc.git" && cd abc && git push',
+    'git remote add g "https://$T@gist.github.com/abc.git" && git push g main',
+    'git remote set-url origin "https://x:$T@gist.github.com/abc.git" && git push',
+    'git config remote.origin.url "https://$T@gist.github.com/abc.git" && git push',
+    'git push $FLAGS https://gist.github.com/abc.git',
+  ])('a part of the address known only at run time: %s', (c) => {
+    expect(gists(c)).toEqual(['abc']);
+  });
+
+  it('a gist whose id cannot be read has no id on the card', () => {
+    expect(gists('git push "https://gist.github.com/$ID.git" main')).toEqual([null]);
+    expect(gists('git clone git@gist.github.com:$ID.git g && cd g && git push')).toEqual([null]);
+  });
+
+  it.each([
+    'git push "https://$T@github.com/acme/app.git"',
+    'git push "https://$HOST/acme/app"',
+    'git remote add o "https://$T@github.com/acme/app.git" && git push o main',
+  ])('another address stays quiet: %s', (c) => {
+    expect(shellPublicUploads(c)).toEqual([]);
+  });
+
+  it.each([
+    'env -i git push https://gist.github.com/abc.git',
+    'sudo -E git push https://gist.github.com/abc.git',
+    'sudo -E curl https://api.github.com/gists -d @a.json',
+  ])('behind a wrapper flag with no value: %s', (c) => {
+    expect(shellPublicUploads(c)).toHaveLength(1);
+  });
+
+  it('a user named git is not the program', () => {
+    expect(shellPublicUploads('sudo -u git gh gist create a.md')).toHaveLength(1);
+    expect(shellPublicUploads('sudo -u git bash -c "gh gist create a.md"')).toHaveLength(1);
+  });
+
+  it('a remote belongs to the folder it was written in', () => {
+    const app = 'cd app && git remote add origin https://github.com/acme/app.git && git push';
+    const [other, ...more] = shellPublicUploads(`${app}; cd ../shots && git push origin main`);
+    // The host reads the settings of the second folder.
+    expect(other.remote?.dirs).toEqual(['./app', '../shots']);
+    expect(more).toEqual([]);
+    const shots = 'cd shots && git remote add origin https://gist.github.com/abc.git && git push';
+    const both = shellPublicUploads(`${shots}; cd ../app && git push origin main`);
+    expect(both.map((u) => [u.gist, u.remote?.dirs])).toEqual([
+      ['abc', undefined],
+      [undefined, ['./shots', '../app']],
+    ]);
+  });
+
+  it('a repository created through GraphQL, by gh and by curl', () => {
+    const query = (v: string) =>
+      `mutation{createRepository(input:{name:\\"x\\",visibility:${v}}){clientMutationId}}`;
+    const curl = (v: string) => `curl https://api.github.com/graphql -d '{"query":"${query(v)}"}'`;
+    expect(shellPublicUploads(curl('PUBLIC'))[0]).toMatchObject({
+      what: 'repository',
+      via: 'curl',
+    });
+    expect(shellPublicUploads(curl('PRIVATE'))).toEqual([]);
+    const stdin = `gh api graphql --input - <<'E'\n{"query":"${query('PUBLIC')}"}\nE`;
+    expect(shellPublicUploads(stdin)[0]).toMatchObject({ what: 'repository', via: 'gh api' });
+  });
+});

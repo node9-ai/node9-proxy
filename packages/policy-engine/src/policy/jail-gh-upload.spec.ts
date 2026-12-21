@@ -70,6 +70,8 @@ describe('a credential file sent with any other gh command is a copy', () => {
     'gh release upload v1 .env',
     'gh release upload v1 app.zip .env --clobber',
     'gh -R acme/app release upload v1 .env',
+    'gh release --repo acme/app upload v1 .env',
+    'gh pr -R acme/app create -t x -F .env',
     'gh release create v1 .env -n "first"',
     // `FILE#LABEL`: the label is what the release page shows.
     "gh release upload v1 '.env#settings'",

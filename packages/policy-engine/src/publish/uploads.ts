@@ -324,6 +324,14 @@ function apiUpload(
   return null;
 }
 
+/** The `createRepository` mutation, in a query or its variables. */
+function graphqlUpload(via: string, text: string | null, dirs: Dirs): PublicUpload | null {
+  return text !== null && /\bcreateRepository\b/.test(text) && /\bPUBLIC\b/.test(text)
+    ? { what: 'repository', via, public: true, files: [], repo: null, dirs }
+    : null;
+}
+const GRAPHQL_RE = /^graphql(?:[?#]|$)/;
+
 /** `gh api ...`. */
 export function ghApiUpload(args: string[], call: UploadCall): PublicUpload | null {
   const { flags, operands } = readFlags(args, API_VALUE_LETTERS, (n) => API_VALUE_FLAGS.has(n));
@@ -337,13 +345,11 @@ export function ghApiUpload(args: string[], call: UploadCall): PublicUpload | nu
   } else if (!isPublicHost(hostOf(call, isUnread(hostname) ? null : hostname))) return null;
   const path = endpoint.replace(/^https?:\/\/[^/]+\//i, '').replace(/^\/+/, '');
   const fields = flags.filter((f) => ['-f', '-F', '--raw-field', '--field'].includes(f.name));
-  if (/^graphql(?:[?#]|$)/.test(path)) {
-    const text = fields.map((f) => f.value ?? '').join('\n');
-    return /\bcreateRepository\b/.test(text) && /\bPUBLIC\b/.test(text)
-      ? { what: 'repository', via: 'gh api', public: true, files: [], repo: null, dirs: call.dirs }
-      : null;
-  }
   const input = last(flags, ['--input'])?.value;
+  if (GRAPHQL_RE.test(path)) {
+    const text = input === '-' ? call.stdin : fields.map((f) => f.value ?? '').join('\n');
+    return graphqlUpload('gh api', text, call.dirs);
+  }
   const method = last(flags, ['-X', '--method'])?.value;
   let body: Body = { said: {}, partial: false };
   if (input !== undefined) body = input === '-' ? parseBody(call.stdin) : UNSEEN_BODY;
@@ -395,8 +401,11 @@ export function curlUpload(args: string[], call: UploadCall): PublicUpload | nul
   const data = flags.filter((f) => [...CURL_DATA, '-T', '--upload-file'].includes(f.name));
   const text = data.length === 1 && !/^(?:-T|--upload-file)$/.test(data[0].name) && data[0].value;
   let body: Body = data.length > 0 ? UNSEEN_BODY : { said: {}, partial: false };
-  if (typeof text === 'string')
-    body = parseBody(text.startsWith('@') ? (text === '@-' ? call.stdin : null) : text);
+  if (typeof text === 'string') {
+    const sent = text.startsWith('@') ? (text === '@-' ? call.stdin : null) : text;
+    if (GRAPHQL_RE.test(url)) return graphqlUpload('curl', sent, call.dirs);
+    body = parseBody(sent);
+  }
   // `-G` puts the data in the address and `-I` asks for the headers: both read.
   const reads = isOn(flags, ['-G', '--get', '-I', '--head']);
   const method =
@@ -433,12 +442,13 @@ export function gistOfUrl(url: string): string | null {
 export class GitState {
   /** The repositories the command cloned: a gist or not, and where. */
   private clones: { gist: string | null; at: string | null }[] = [];
-  /** The remotes it wrote, by name: the gist each names, or null. */
-  private remotes = new Map<string, string | null>();
+  /** The remotes it wrote, and in which folder: the gist each names, or null. */
+  private remotes: { name: string; gist: string | null; at: string | null }[] = [];
 
   cloned(address: string | null, folder: string | null | undefined, dirs: Dirs): void {
     const gist = address === null ? null : gistOfUrl(address);
-    const name = folder === undefined ? (address === null ? null : gistId(address)) : folder;
+    const named = folder === undefined ? (address === null ? null : gistId(address)) : folder;
+    const name = isUnread(named) ? null : named;
     const at = name === null ? null : joined(dirs === null ? null : [...dirs, spelled(name)]);
     // A folder that is written out whole is known wherever the command is.
     const whole = name !== null && /^(?:\/|~)/.test(name) ? joined([name]) : at;
@@ -457,8 +467,10 @@ export class GitState {
   }
 
   /** One git call: what it changes, and the upload it makes, or null. */
-  git(args: Words, call: UploadCall): PublicUpload | null {
-    const inv = readGit(args, call);
+  git(call: UploadCall): PublicUpload | null {
+    // `https://$TOKEN@gist.github.com/ID.git`: the host is written out.
+    const words = call.args.map((w, i) => w ?? (gistOfUrl(call.rough[i]) ? call.rough[i] : null));
+    const inv = readGit(words, call);
     if (inv === null) return null;
     const dirs =
       call.dirs === null || (inv.chdir ?? []).includes(null)
@@ -472,22 +484,27 @@ export class GitState {
     if (inv.sub === 'remote' && (inv.args[0] === 'add' || inv.args[0] === 'set-url')) {
       const o = parseOptions(inv.args.slice(1), 'tm', new Set(['--track', '--master']));
       const [name, url] = o.positional;
-      if (typeof name === 'string')
-        this.remotes.set(name, typeof url === 'string' ? gistOfUrl(url) : null);
+      if (typeof name === 'string') this.remote(name, url, dirs);
       return null;
     }
     if (inv.sub === 'config') {
       const at = inv.args.findIndex((w) => w !== null && /^remote\..+\.(?:push)?url$/i.test(w));
       const url = inv.args[at + 1];
       if (at >= 0 && typeof url === 'string')
-        this.remotes.set(
+        this.remote(
           (inv.args[at] as string).replace(/^remote\.(.+)\.(?:push)?url$/i, '$1'),
-          gistOfUrl(url)
+          url,
+          dirs
         );
       return null;
     }
     if (inv.sub !== 'push') return null;
     return this.push(inv, dirs);
+  }
+
+  private remote(name: string, url: string | null | undefined, dirs: Dirs): void {
+    const gist = typeof url === 'string' ? gistOfUrl(url) : null;
+    this.remotes.push({ name, gist, at: joined(dirs) });
   }
 
   private push(inv: GitInvocation, dirs: Dirs): PublicUpload | null {
@@ -500,32 +517,39 @@ export class GitState {
       public: null,
       existing: true,
       files: [],
-      ...(gist !== undefined && { gist }),
+      ...(gist !== undefined && !isUnread(gist) && { gist }),
       dirs,
       ...(remote && { remote }),
     });
     const { query } = callTargets(inv);
     if (query === null) {
-      // `git push "$URL"`: a guess only when the command holds one gist.
-      const gist = [...this.clones.map((c) => c.gist), ...this.remotes.values()].find(Boolean);
+      // `git push $FLAGS https://gist...`; and `git push "$URL"`, a guess only
+      // when the command holds a gist.
+      const gist = [
+        ...inv.args.map((w) => (w === null ? null : gistOfUrl(w))),
+        ...[...this.clones, ...this.remotes].map((c) => c.gist),
+      ].find(Boolean);
       return gist ? upload(gist) : null;
     }
     const direct = query.urls.map(gistOfUrl).find(Boolean);
     if (direct) return upload(direct);
     if (query.urls.length > 0) return upload(undefined, query);
-    for (const name of query.names.length > 0 ? query.names : ['origin']) {
-      const written = this.remotes.get(name);
-      if (written) return upload(written);
-      if (written === null) return null;
-    }
     const at = joined(dirs);
-    for (const c of [...this.clones].reverse()) {
-      const inside =
-        at === null || c.at === null
-          ? at === null && (c.at === null || c.gist !== null)
-          : at === c.at || at.startsWith(`${c.at}/`);
-      if (inside) return c.gist !== null ? upload(c.gist) : null;
+    /** The last of these that holds where the push runs. */
+    const here = <T extends { gist: string | null; at: string | null }>(all: T[]): T | undefined =>
+      [...all]
+        .reverse()
+        .find((c) =>
+          at === null || c.at === null
+            ? at === c.at || (at === null && c.gist !== null)
+            : at === c.at || at.startsWith(`${c.at}/`)
+        );
+    for (const name of query.names.length > 0 ? query.names : ['origin']) {
+      const written = here(this.remotes.filter((r) => r.name === name));
+      if (written) return written.gist !== null ? upload(written.gist) : null;
     }
+    const clone = here(this.clones);
+    if (clone) return clone.gist !== null ? upload(clone.gist) : null;
     return upload(undefined, query);
   }
 }
