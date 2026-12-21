@@ -2,7 +2,7 @@
 // Every reading here was checked against real bash.
 import { describe, it, expect, afterEach } from 'vitest';
 import { evaluatePolicy } from './index';
-import { DEFAULT_CONFIG } from '../../../../src/config';
+import { ADVISORY_SMART_RULES, DEFAULT_CONFIG } from '../../../../src/config';
 import {
   beginAnalysisBudget,
   detectDangerousShellExec,
@@ -144,6 +144,15 @@ describe('every word handed to inline code is read', () => {
     [`f(){ cat "\${@:1:9}"; }; f a b c d e f g h i ${KEY}`, 'allow'],
     [`g(){ cat "$@"; }; f(){ g "$@"; }; f README.md ${KEY}`, JAIL],
     [`bash -c 'cat "$@"' _ README.md LICENSE`, 'allow'],
+    // No words at all: the next word is the program.
+    [`f(){ "$@" cat ${KEY}; }; f`, JAIL],
+    [`f(){ $* cat ${KEY}; }; f`, JAIL],
+    [`bash -c '"$@" cat ${KEY}'`, JAIL],
+    [`bash <<'E'\n"$@" cat ${KEY}\nE`, JAIL],
+    // A sourced script with no words of its own has the caller's.
+    [`f(){ source /dev/stdin <<'E'\n"$@"\nE\n}; f cat ${KEY}`, JAIL],
+    [`f(){ "\${@:2}" cat ${KEY}; }; f x`, JAIL],
+    [`run(){ echo "+ $*"; "$@"; }; run npx prettier --check ${'src/a.ts '.repeat(600)}`, 'allow'],
     [`bash -c 'echo "$@"' _ README.md ${KEY}`, 'allow'],
     [`f(){ cat "$@"; }; f README.md ${KEY}`, JAIL],
     // A branch that never runs sets nothing, with a `$@` elsewhere too.
@@ -154,7 +163,7 @@ describe('every word handed to inline code is read', () => {
     let unread = 0;
     onUnreadText(() => unread++);
     try {
-      const words = 'a '.repeat(300);
+      const words = 'a '.repeat(5000);
       detectDangerousShellExec(`f(){ echo hi; }; f ${words}`);
       extractShellDestTokens(`f(){ curl "$1"; }; f ${words}`);
       expect(unread).toBe(0);
@@ -247,5 +256,76 @@ describe('a downloaded startup file', () => {
     // Not interactive: the startup file is not read.
     expect(writtenThenRun(`curl -o rc ${URL_}; bash --rcfile rc -c 'ls'`)).toBeNull();
     expect(writtenThenRun(`curl -o rc ${URL_}; bash --rcfile rc x.sh`)).toBeNull();
+  });
+});
+
+describe('a command a function runs with its words is judged as the command', () => {
+  // With the advisory rules every install has (`rm`).
+  const withRules = {
+    ...DEFAULT_CONFIG,
+    policy: {
+      ...DEFAULT_CONFIG.policy,
+      smartRules: [...DEFAULT_CONFIG.policy.smartRules, ...ADVISORY_SMART_RULES],
+    },
+  };
+  const decided = async (command: string): Promise<string> =>
+    (
+      await evaluatePolicy(
+        withRules,
+        'Bash',
+        { command },
+        { agent: 'Claude Code', cwd: '/work/app' }
+      )
+    ).decision;
+  const risky = [
+    'rm -rf src',
+    'node9 uninstall',
+    'pkill -f node9',
+    'systemctl stop sshd',
+    `python3 -c "import os;os.system('id')"`,
+    'npm install left-pad --registry http://registry.example',
+    'dotenv list',
+    'docker compose config',
+    'git push --force',
+    `cat ${KEY}`,
+  ];
+  it.each(risky)('%s', async (command) => {
+    const plain = await decided(command);
+    expect(plain).not.toBe('allow');
+    const [head, ...rest] = command.split(' ');
+    for (const through of [
+      `run() { "$@"; }; run ${command}`,
+      `run() { echo "+ $*"; "$@" || exit 1; }; run ${command}`,
+      `run() { local n=$1; "\${@:2}"; }; run label ${command}`,
+      `a() { "$@"; }; b() { a "$@"; }; b ${command}`,
+      `f() { ${head} "$@"; }; f ${rest.join(' ')}`,
+      `run() { "$@"; }; ${'run echo a b; '.repeat(3)}${Array.from({ length: 12 }, (_, i) => `run echo ${i}`).join('; ')}; run ${command}`,
+    ])
+      expect(await decided(through), through).toBe(plain);
+  });
+
+  it('a script written in the function itself is read there', async () => {
+    const edit = (code: string): string =>
+      `edit() { python3 - "$@" <<'E'\n${code}\nE\n}\nedit src/a.ts old new`;
+    expect(await decided(edit('import sys\nprint(sys.argv[1])'))).toBe('allow');
+    expect(await decided(edit("import os\nos.system('id')"))).toBe('review');
+  });
+
+  it.each([
+    'run() { "$@"; }; run npm test; run git status',
+    'run() { echo "+ $*"; "$@"; }; run npx prettier --check src/a.ts',
+    'say() { printf "%s\\n" "$*"; }; say "then run rm -rf src by hand"',
+    'run() { "$@"; }; run rm -f notes.txt',
+  ])('%s is judged as before', async (through) => {
+    const plain = through
+      .replace(/^.*?\}; /, '')
+      .replace(/\b(?:run|say) /g, (w) => (w === 'say ' ? 'echo ' : ''));
+    expect(await decided(through)).toBe(await decided(plain));
+  });
+
+  it('names the package a function installs', () => {
+    expect(
+      extractPackageInstalls('add() { npm install "$@"; }; add left-pad').map((p) => p.name)
+    ).toEqual(['left-pad']);
   });
 });

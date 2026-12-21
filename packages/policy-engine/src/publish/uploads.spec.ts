@@ -519,6 +519,23 @@ describe('a gist set up in one folder and pushed from below it', () => {
     expect(shellPublicUploads(c)[0]?.remote?.dirs).toEqual(['./shots']);
   });
 
+  it('a repository cloned below the gist is itself', () => {
+    const c = 'git clone https://github.com/acme/app.git';
+    const origin = ADD.replace(' g ', ' origin ');
+    expect(gists(`${origin}; ${c} && cd app && git push origin main`)).toEqual([]);
+    expect(gists(`${origin}; ${c}; cd app/src && git push`)).toEqual([]);
+    expect(gists(`${origin}; ${c}; git push`)).toEqual(['abc']);
+    expect(gists(`${c} && cd app && ${ADD} && git push g`)).toEqual(['abc']);
+    expect(gists(`${c} && cd app && ${ADD} && cd src && git push g`)).toEqual(['abc']);
+  });
+
+  it('a function called with no words uploads no file of its own', () => {
+    const [u] = shellPublicUploads('f() { gh gist create a.md "$@"; }; f');
+    expect(u.files).toEqual(['a.md']);
+    const [none] = shellPublicUploads('f() { gh gist create "$@"; }; f');
+    expect(none.files).toEqual([]);
+  });
+
   it('git and gh behind a function of their own name', () => {
     expect(gists('git() { command git "$@"; }; git push https://gist.github.com/abc.git')).toEqual([
       'abc',

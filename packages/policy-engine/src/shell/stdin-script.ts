@@ -89,8 +89,9 @@ function sliceNumber(bound: any): number | null {
   return text && /^\d+$/.test(text) ? Number(text) : null;
 }
 
-/** The most words a call binds, as `$1`, `${10}` and so on. */
-export const MAX_HANDED_WORDS = 255;
+/** The most words a call binds, as `$1`, `${10}` and so on: more than a list
+ *  of files a command spells out. */
+export const MAX_HANDED_WORDS = 4096;
 
 /** A name that a call's own words are read by: `1`, `10`, `@`, `*`, `#`. */
 export function isHandedName(name: string): boolean {
@@ -108,6 +109,8 @@ export function argumentWords(word: any, read: ReadWord = resolveWordLiteral): (
   if (name !== '@' && name !== '*') return [read(word)];
   const count = Number(read(variable('#')) ?? NaN);
   const slice = param.Slice;
+  const oneWord = name === '*' && word.Parts[0].kind === 'DblQuoted';
+  if (count === 0) return oneWord ? [''] : [];
   if (!(count > 1) && !slice) return [read(word)];
   if (!(count > 0)) return [null];
   if (count > MAX_HANDED_WORDS) markNotRead();
@@ -120,8 +123,25 @@ export function argumentWords(word: any, read: ReadWord = resolveWordLiteral): (
     if (!from || length === null) return [null];
     all = all.slice(from - 1, from - 1 + length);
   }
-  if (name === '@' || word.Parts[0].kind !== 'DblQuoted') return all;
+  if (!oneWord) return all;
   return [count > MAX_HANDED_WORDS || all.includes(null) ? null : all.join(' ')];
+}
+
+/** Every word of a call, `"$@"` as the words it stands for (argumentWords). */
+export function callArguments(call: any): (string | null)[] {
+  return (call?.Args ?? []).flatMap((a: any) => argumentWords(a));
+}
+
+/** Does a word of this call come from the words its function was called with? */
+export function usesHandedWords(call: any): boolean {
+  let found = false;
+  for (const arg of call?.Args ?? [])
+    walk(arg, (node: any) => {
+      const name = node?.kind === 'ParamExp' ? node.Param?.Value : undefined;
+      if (typeof name === 'string' && name !== '#' && isHandedName(name)) found = true;
+      return !found;
+    });
+  return found;
 }
 
 /** The descriptors after a statement's redirects, applied left to right. */

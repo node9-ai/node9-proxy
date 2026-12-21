@@ -24,6 +24,7 @@ import {
   unwrapCommandHead,
   walkCommandScope,
 } from './index';
+import { callArguments } from './stdin-script';
 import { packageManagerValueFlags } from './package-install';
 
 export interface RegistryOverride {
@@ -159,7 +160,7 @@ function collect(command: string, out: RegistryOverride[], depth: number): void 
       if (depth < MAX_PAYLOAD_DEPTH) readStdinScripts(n, (code) => collect(code, out, depth + 1));
       if (!n || n.kind !== 'CallExpr') return true;
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const words: (string | null)[] = ((n.Args || []) as any[]).map((a) => resolveWordLiteral(a));
+      const words: (string | null)[] = callArguments(n);
       if (words.length === 0) return true;
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const prefix: Array<[string, string | null]> = ((n.Assigns || []) as any[])

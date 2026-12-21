@@ -931,8 +931,9 @@ export const LONG_OUTPUT_THRESHOLD_BYTES = 100 * 1024;
 // release, a pull request, an issue or an API call is a jail copy. Histories
 // scanned under v53 re-read.
 // canonical-v55 (2026-12-21): the words behind `"$@"` past the ninth are read,
-// and so are the ones a function hands on to another. Anything scanned under
-// v54 re-read.
+// and so are the ones a function hands on to another. A command a function runs
+// with its words is read by the rules as well. Anything scanned under v54
+// re-read.
 export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v55';
 // 2026-12-19, hash bumped with NO version bump: shell/index.ts's destination
 // readers (extractShellDestinations, extractShellDestTokens) follow a command
@@ -1028,7 +1029,7 @@ export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v55';
  * files changed, this hash must change too, and you must consciously
  * decide whether to bump CANONICAL_EXTRACTOR_VERSION."
  */
-export const CANONICAL_EXTRACTOR_HASH = '973e7d3b6f5c824b';
+export const CANONICAL_EXTRACTOR_HASH = '867cba7d6a9c7345';
 
 // Dedupe key length cap — match what scan.ts:502 uses today.
 const DEDUPE_PREVIEW_LEN = 120;

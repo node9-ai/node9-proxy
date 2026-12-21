@@ -26,6 +26,7 @@ import {
 } from './shell-program';
 import {
   argumentWords,
+  callArguments,
   descriptorOfPath,
   holdsUnresolved,
   isHandedName,
@@ -33,6 +34,7 @@ import {
   stdinScriptAt,
   stdinShellScripts,
   textWithUnknowns,
+  usesHandedWords,
 } from './stdin-script';
 import { foldHomoglyphs } from '../dlp/normalize';
 import {
@@ -604,17 +606,58 @@ export function pipelineTexts(command: string): string[] {
   return [...out];
 }
 
+/** A word as a person types it: quoted only where the shell would change it. */
+function asTyped(word: string | null): string {
+  if (word === null) return '"$UNKNOWN"';
+  return /^[\w@%+=:,./*?~-]+$/.test(word) ? word : `'${word.replace(/'/g, `'\\''`)}'`;
+}
+
+/**
+ * What a command's functions run with the words they are called with, as a
+ * command line: `rm -rf src` for `run() { "$@"; }; run rm -rf src`. For the
+ * checks that read text, or that do not walk a function where it is called.
+ * Null when no function takes words. A word that is not known is written as an
+ * expansion, which every reader takes for an unknown word.
+ */
+export function functionCommands(command: string): string | null {
+  if (!/\(\s*\)|\bfunction\b/.test(command) || !/\$\{?[@*1-9]/.test(command)) return null;
+  const out = new Set<string>();
+  let length = 0;
+  try {
+    walkCommandScope(command, (node: unknown) => {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const n = node as any;
+      if (!n || callDepth === 0 || n.kind !== 'CallExpr' || !usesHandedWords(n)) return true;
+      const words = callArguments(n);
+      if (words.length === 0 || words[unwrapCommandHead(words)] == null) return true;
+      const line = words.map(asTyped).join(' ');
+      if (out.has(line)) return true;
+      length += line.length;
+      if (length > expansionLimit) {
+        markNotRead();
+        return false;
+      }
+      out.add(line);
+      return true;
+    });
+  } catch {
+    /* a walker error keeps what was read */
+  }
+  return out.size > 0 ? [...out].join('; ') : null;
+}
+
 /** Every literal shell payload a command runs, one nesting level per call. */
 function literalPayloadsOf(command: string, depth: number): string[] {
+  if (depth > 0) return [];
+  const called = functionCommands(command);
+  const out: string[] = called === null ? [] : [called];
   if (
-    depth > 0 ||
-    (!/\b(?:sh|bash|zsh|dash|ksh|mksh|ash|eval)\b/.test(command) &&
-      !COMMAND_SLOT_HINT.test(command))
+    !/\b(?:sh|bash|zsh|dash|ksh|mksh|ash|eval)\b/.test(command) &&
+    !COMMAND_SLOT_HINT.test(command)
   )
-    return [];
+    return out;
   const f = parseShared(command);
-  if (f === PARSE_FAIL) return [];
-  const out: string[] = [];
+  if (f === PARSE_FAIL) return out;
   try {
     walk(f, (node: unknown) => {
       if (!node || out.length >= MAX_READING_PAYLOADS) return false;
@@ -3536,13 +3579,21 @@ function inlineExecCalls(command: string, depth = 0): InlineCall[] | typeof PARS
   // `bash <<EOF` runs the commands of its script, inline code included.
   // A function called many times gives the same script each time: read once.
   const scripts = new Set<string>();
-  if (depth < MAX_UNWRAP_DEPTH)
-    eachStdinScript(command, (code) => {
-      const inner = calls.length < MAX_INLINE_CALLS ? inlineExecCalls(code, depth + 1) : [];
-      if (inner === PARSE_FAIL || scripts.has(JSON.stringify(inner))) return;
-      scripts.add(JSON.stringify(inner));
-      calls.push(...inner);
-    });
+  const readInner = (code: string, isScript = true): void => {
+    const read = calls.length < MAX_INLINE_CALLS ? inlineExecCalls(code, depth + 1) : [];
+    if (read === PARSE_FAIL) return;
+    // A line rebuilt from a function's call has no redirects: a program that
+    // reads its code from stdin (`python3 - "$@" <<EOF`) was judged above.
+    const inner = isScript ? read : read.filter((c) => c.source !== 'pipe');
+    if (scripts.has(JSON.stringify(inner))) return;
+    scripts.add(JSON.stringify(inner));
+    calls.push(...inner);
+  };
+  if (depth < MAX_UNWRAP_DEPTH) {
+    eachStdinScript(command, (code) => readInner(code));
+    const called = functionCommands(command);
+    if (called !== null) readInner(called, false);
+  }
   return calls;
 }
 
@@ -7399,7 +7450,7 @@ function enteredDirs(command: string, depth = 0, out: string[] = []): string[] {
       const n = node as any;
       readStdinScripts(n, (code) => enteredDirs(code, depth + 1, out));
       if (!n || n.kind !== 'CallExpr' || out.length >= MAX_ENTERED_DIRS) return true;
-      const words = callWords(n);
+      const words = callArguments(n);
       if (words.length === 0) return true;
       let head = unwrapCommandHead(words);
       if (baseWord(words[head]) === 'builtin') head++;
@@ -7472,7 +7523,7 @@ function dotenvCliReads(command: string, depth = 0): { paths: string[]; unknown:
     if (!n || n.kind !== 'CallExpr') return true;
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const args: any[] = n.Args || [];
-    const words = args.map((a) => resolveWordLiteral(a));
+    const words = callArguments(n);
     if (words.length === 0) return true;
     const call = readDotenvCli(words, unwrapCommandHead(words));
     if (!call) {
@@ -7560,7 +7611,7 @@ function composeConfigReads(command: string, depth = 0): (string | null)[] {
     const n = node as any;
     if (!n || n.kind !== 'CallExpr') return true;
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const words = ((n.Args || []) as any[]).map((a) => resolveWordLiteral(a));
+    const words = callArguments(n);
     if (words.length === 0) return true;
     const files = readComposeConfig(words, unwrapCommandHead(words));
     if (files) {
@@ -8162,14 +8213,16 @@ export function scriptPayload(
     if (program.kind === 'code') first = 0; // `sh -s -c CODE NAME WORD...`
   }
   const handed = handedWords(words, head, from, first);
-  handed.values.forEach((value, name) => {
-    values.set(name, value);
-  });
   // A sourced script with no words of its own keeps the caller's.
+  const ownPositionals = !sourced || from < words.length;
+  if (ownPositionals)
+    handed.values.forEach((value, name) => {
+      values.set(name, value);
+    });
   return {
     code,
     values,
-    ownPositionals: !sourced || from < words.length,
+    ownPositionals,
     args: handed.args,
   };
 }
@@ -8211,7 +8264,11 @@ function handedWords(
   args
     .slice(0, MAX_HANDED_WORDS + 1 - first)
     .forEach((value, i) => out.set(String(i + first), value));
-  if (viaXargs || args.length === 0) return { values: out };
+  if (viaXargs) return { values: out };
+  if (args.length === 0) {
+    out.set('#', '0');
+    return { values: out };
+  }
   const own = args.slice(1 - first);
   if (own.length === 1) {
     out.set('@', own[0]);

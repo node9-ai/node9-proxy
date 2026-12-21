@@ -434,7 +434,8 @@ function joined(dirs: Dirs): string | null {
 
 /** Is the folder `at` the folder `of`, or below it? Both from joined(): a
  *  relative one starts where the command does, and '' is that folder. */
-function within(at: string, of: string): boolean {
+function within(at: string | null, of: string | null): boolean {
+  if (at === null || of === null) return false;
   if (at === of) return true;
   if (of === '') return !/^(?:\/|~|\.\.(?:\/|$)|[A-Za-z]:)/.test(at);
   const rest = at.startsWith(`${of}/`) ? at.slice(of.length + 1) : null;
@@ -553,13 +554,15 @@ export class GitState {
             ? at === c.at || (at === null && c.gist !== null)
             : within(at, c.at)
         );
+    const clone = here(this.clones);
     for (const name of query.names.length > 0 ? query.names : ['origin']) {
       const written = here(this.remotes.filter((r) => r.name === name));
+      // A repository cloned below the folder of the remote is nearer.
+      if (written && clone && clone.at !== written.at && within(clone.at, written.at)) break;
       if (written?.gist) return upload(written.gist);
       // A folder below it may be a repository of its own: the disk says.
       if (written) return written.at === at ? null : upload(undefined, query);
     }
-    const clone = here(this.clones);
     if (clone) return clone.gist !== null ? upload(clone.gist) : null;
     return upload(undefined, query);
   }

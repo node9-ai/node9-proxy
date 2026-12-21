@@ -23,10 +23,10 @@ import {
   literalShellPayload,
   commandSlotPayload,
   readStdinScripts,
-  resolveWordLiteral,
   unwrapCommandHead,
   walkCommandScope,
 } from './index';
+import { argumentWords, callArguments } from './stdin-script';
 import {
   cmdPayload,
   directoryAfter,
@@ -316,10 +316,14 @@ export function analyzeNode9Disarm(
       if (shown !== null) return false;
       if (!n || n.kind !== 'CallExpr') return true;
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const words: (string | null)[] = (n.Args || []).map((a: any) => resolveWordLiteral(a));
+      const words: (string | null)[] = callArguments(n);
       if (words.length === 0) return true;
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const texts: string[] = (n.Args || []).map((a: any) => sourceText(bytes, a.pos, a.end));
+      const texts: string[] = (n.Args || []).flatMap((a: any) => {
+        const text = sourceText(bytes, a.pos, a.end);
+        const given = argumentWords(a);
+        return given.length === 1 ? [text] : given.map((w) => w ?? text);
+      });
       let h = unwrapCommandHead(words);
       // corepack runs the package manager named after it.
       if (toolName(words[h]) === 'corepack' && h + 1 < words.length)

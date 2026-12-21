@@ -293,6 +293,35 @@ describe('shellPublishCreates: a function that hands its words on', () => {
     expect(one('f() { :; }; f a/b; gh pr create -R "$1"').repo).toBeNull();
   });
 
+  it('a shell started inside a function has words of its own', () => {
+    const inner = 'gh pr create -R "$1"';
+    for (const start of [
+      `sh -c '${inner}' _ them/lib`,
+      `bash -s them/lib <<'E'\n${inner}\nE\n`,
+      `printf '${inner}' > up.sh; bash up.sh them/lib`,
+    ])
+      for (const c of shellPublishCreates(`f() { ${start}; }; f me/lib`.replace('\n;', '\n')))
+        expect(c.repo, start).toBeNull();
+    // `eval` and a subshell are the same shell.
+    expect(one(`f() { eval '${inner}'; }; f me/lib`).repo).toBe('github.com/me/lib');
+    expect(one(`f() { (${inner}); }; f me/lib`).repo).toBe('github.com/me/lib');
+  });
+
+  it('an unquoted word with spaces is several words', () => {
+    const more = '"--label bug --repo them/lib"';
+    expect(one(`f() { gh issue create -t "$1" $2; }; f a ${more}`).repo).toBe(
+      'github.com/them/lib'
+    );
+    expect(one(`X=${more}; gh issue create -t a $X`).repo).toBe('github.com/them/lib');
+    // Quoted, it is one: the title.
+    expect(one(`T=${more}; gh issue create -t "$T"`).repo).toBeUndefined();
+  });
+
+  it('a call with no words adds none', () => {
+    expect(one('f() { gh pr create "$@"; }; f').repo).toBeUndefined();
+    expect(one('f() { "$@" gh pr create -R them/lib; }; f').repo).toBe('github.com/them/lib');
+  });
+
   it('a function that runs something else opens nothing', () => {
     expect(shellPublishCreates('gh() { echo "$@"; }; gh pr create')).toEqual([]);
   });

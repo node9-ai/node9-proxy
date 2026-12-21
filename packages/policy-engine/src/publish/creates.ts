@@ -213,7 +213,12 @@ class CreateWalk {
   /** The words a call's arguments become: `"$@"` is every word of the call the
    *  function was run by. */
   private argWords(args: Node[], read: (w: Node) => string | null): (string | null)[] {
-    return (args || []).flatMap((a) => argumentWords(a, read));
+    return (args || []).flatMap((a) => {
+      const words = argumentWords(a, read);
+      // Unquoted, a value with spaces is several words (`X="-t a"; gh ... $X`).
+      if (!(a?.Parts ?? []).some((p: Node) => p.kind === 'ParamExp')) return words;
+      return words.flatMap((w) => (w === null ? [w] : w.split(/[ \t\n]+/).filter(Boolean)));
+    });
   }
 
   /** A word with UNREAD for each part that cannot be read. */
@@ -245,6 +250,18 @@ class CreateWalk {
     this.vars = vars;
     this.before.env = env;
     this.funcs = funcs;
+  }
+
+  /** Read what another shell runs (`sh -c`, a script): its `$1` and `"$@"` are
+   *  its own words, not those of the function that starts it. */
+  private shell(read: () => void): void {
+    const handed = this.handed;
+    this.child(() => {
+      this.handed = [];
+      for (const n of this.vars.keys()) if (isHandedName(n)) this.vars.set(n, null);
+      read();
+    });
+    this.handed = handed;
   }
 
   /** Read a function's body where it is called: in this shell, from the
@@ -375,7 +392,7 @@ class CreateWalk {
       return dirs;
     enter(stmt);
     for (const r of stmt.Redirs || []) this.nested([r?.Word, r?.Hdoc], dirs, depth, enter);
-    for (const s of stdinShellScripts(stmt)) this.child(() => this.run(s.code, depth + 1, dirs));
+    for (const s of stdinShellScripts(stmt)) this.shell(() => this.run(s.code, depth + 1, dirs));
     if (stmt.Background || stmt.Coprocess) {
       this.child(() => this.cmd(stmt.Cmd, dirs, depth, enter, stmt.Redirs));
       return dirs;
@@ -635,7 +652,7 @@ class CreateWalk {
       if (payload !== null) {
         // `eval` runs in this shell, `sh -c` in a new one.
         if (head === 'eval') this.run(payload, depth + 1, from);
-        else this.child(() => this.run(payload, depth + 1, from));
+        else this.shell(() => this.run(payload, depth + 1, from));
       } else this.writtenScript(words, at, from, depth);
     }
   }
@@ -658,7 +675,7 @@ class CreateWalk {
     this.scriptRuns++;
     this.scripts.delete(name); // a script that runs itself is read once
     const found = this.found.length;
-    this.child(() => this.run(text, depth + 1, dirs));
+    this.shell(() => this.run(text, depth + 1, dirs));
     this.found.length = found;
     this.scripts.set(name, text);
   }
