@@ -80,6 +80,7 @@ export {
   analyzeFsOperation,
   jailedGlobTarget,
   analysisBudgetSpent,
+  onUnreadText,
   beginAnalysisBudget,
   endAnalysisBudget,
   MAX_UNWRAP_DEPTH,

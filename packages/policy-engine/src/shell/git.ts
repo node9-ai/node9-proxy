@@ -37,7 +37,7 @@ import {
   walkCommandScope,
 } from './index';
 import { shellProgram } from './shell-program';
-import { stdinShellScripts } from './stdin-script';
+import { stdinScriptAt } from './stdin-script';
 
 export type GitCheckId =
   'commands.git-destructive' | 'commands.git-hooks-bypass' | 'commands.git-stage-all';
@@ -352,13 +352,12 @@ class GitWalk {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const n = node as any;
     const type = n.kind;
-    // A heredoc on the stdin of a bare shell is the script it runs:
-    // `bash <<'EOF' … EOF`. The redirect lives on the Stmt.
+    // A heredoc or a herestring a shell reads its program from (`bash <<'EOF'`),
+    // read where the shell starts: after the `cd` of `{ cd DIR; bash; } <<EOF`.
+    const script = depth < MAX_PAYLOAD_DEPTH ? stdinScriptAt(n) : null;
+    if (script) this.runPayload(script.code, depth);
     if (type === 'Stmt') {
       this.noteStatement(n);
-      // A heredoc or a herestring a shell reads its program from.
-      if (depth < MAX_PAYLOAD_DEPTH)
-        for (const script of stdinShellScripts(n)) this.runPayload(script.code, depth);
       this.visitPipeline(n, depth);
       this.visitHookWrite(n);
       this.recordScriptWrite(n);
@@ -657,6 +656,19 @@ class GitWalk {
       }
     }
 
+    // A string-wrapped command: `sh -c "git …"`, `eval "git …"`, also behind
+    // a wrapper (`sudo sh -c …`). Re-parsed once per distinct payload. Read
+    // before the heads below: find's first action is the head, and a later one
+    // may be the shell (`find . -exec rm {} \; -exec sh -c "git …" \;`).
+    if (depth < MAX_PAYLOAD_DEPTH) {
+      const payload = literalShellPayload(words, baseWord(words[0]));
+      if (payload !== null) {
+        this.runPayload(payload, depth);
+        // A git call beside it in the same find is not on its own.
+        this.direct = false;
+        this.directRefs = false;
+      }
+    }
     if (headWord === 'git') {
       this.visitGit(words.slice(head + 1), env, depth, viaXargs, fromAlias, shownOf(words));
       return;
@@ -683,12 +695,6 @@ class GitWalk {
       const m = code ? /rename\s*\(?\s*q[qw]?\s*[(\[{<'"]([^)\]}>'"]+)/.exec(code) : null;
       if (m && isLiveHookFile(m[1])) this.found(hooksBypassed(shownOf(words)));
       return;
-    }
-    // A string-wrapped command: `sh -c "git …"`, `eval "git …"`, also behind
-    // a wrapper (`sudo sh -c …`). Re-parsed once per distinct payload.
-    if (depth < MAX_PAYLOAD_DEPTH) {
-      const payload = literalShellPayload(words, baseWord(words[0]));
-      if (payload !== null) this.runPayload(payload, depth);
     }
   }
 

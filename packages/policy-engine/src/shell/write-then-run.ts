@@ -19,6 +19,8 @@
 import {
   baseWord,
   DOWNLOAD_CMDS,
+  eachStdinScript,
+  MAX_UNWRAP_DEPTH,
   parseShared,
   resolveWordLiteral,
   SHELL_INTERPRETERS,
@@ -261,13 +263,18 @@ function decoderTargets(verb: string, args: (string | null)[]): string[] {
  * `download` when the file came from the network, `unseen` when its bytes
  * came from anywhere else the command text does not show.
  */
-export function writtenThenRun(command: string): WrittenSource | null {
+export function writtenThenRun(command: string, depth = 0): WrittenSource | null {
   const f = parseShared(command);
   if (typeof f === 'symbol') return null;
   // The gate asks twice per command (the dynamic-exec check and the policy's
   // remote-script check); the shared parse is the same object both times.
   if (CACHE.has(f)) return CACHE.get(f) ?? null;
-  const out = readWrittenThenRun(command, f);
+  let out = readWrittenThenRun(command, f);
+  // `bash <<EOF`: the script may write a file and run it as well.
+  if (depth < MAX_UNWRAP_DEPTH)
+    eachStdinScript(command, (code) => {
+      if (out !== 'download') out = writtenThenRun(code, depth + 1) ?? out;
+    });
   CACHE.set(f, out);
   return out;
 }
@@ -358,6 +365,9 @@ function readWrittenThenRun(command: string, f: any): WrittenSource | null {
           inline = program.kind === 'code';
           script = program.kind === 'script' || program.kind === 'unknown';
           if (script) runs.push(operandNodes[program.at]);
+          // `bash --rcfile f` runs f first, but `bash --rcfile f x.sh` does not.
+          if (program.interactive || program.kind === 'stdin')
+            for (const at of program.startup) runs.push(operandNodes[at]);
           k = operands.length;
         }
         // `bun run f`, `deno run f`.

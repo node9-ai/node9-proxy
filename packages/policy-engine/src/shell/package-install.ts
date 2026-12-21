@@ -18,6 +18,7 @@
 // marketplace (code, codium and their siblings, --install-extension).
 import { COMMAND_WRAPPERS, parseShared, resolveWordLiteral } from './index';
 import { walk } from './plain-tree';
+import { POSIX_SHELLS, POWERSHELL_VALUE_FLAGS, shellCodeAt } from './shell-program';
 
 /**
  * The OSV ecosystem name, verbatim: it is the index directory, the bucket path
@@ -861,10 +862,7 @@ const MANAGER_HEADS = new Set([
   'poetry',
   'pipenv',
 ]);
-// Shells whose `-c` argument is a script we re-read (`bash -lc "npm i x"`).
-const SHELLS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'ash']);
 const MAX_NESTING = 3;
-const SHELL_VALUE_FLAGS = new Set(['--rcfile', '--init-file', '-O', '+O', '-o', '+o']);
 
 /**
  * Skip `sudo -u bob`, `env FOO=1`, `nice -n 5`, `timeout 30` … and return the
@@ -893,7 +891,7 @@ function skipWrappers(words: (string | null)[]): number {
           next != null &&
           !next.startsWith('-') &&
           !MANAGER_HEADS.has(nb) &&
-          !SHELLS.has(nb) &&
+          !POSIX_SHELLS.has(nb) &&
           !COMMAND_WRAPPERS.has(nb)
         )
           i++;
@@ -987,28 +985,14 @@ function fromCall(words: (string | null)[], out: PackageInstallRequest[], depth:
   const head = basename(words[start]);
 
   // `bash -lc "npm i x"` / `sh -c '…'` / `eval "…"`: re-read the script.
-  if (depth < MAX_NESTING && (SHELLS.has(head) || head === 'eval')) {
+  if (depth < MAX_NESTING && (POSIX_SHELLS.has(head) || head === 'eval')) {
     let script: string | null = null;
     if (head === 'eval') {
       const parts = words.slice(start + 1);
       if (parts.every((w) => w !== null)) script = parts.join(' ');
     } else {
-      for (let i = start + 1; i < words.length; i++) {
-        const w = words[i];
-        if (w === null || !/^[-+]/.test(w)) break;
-        // Shell options that take a separate value before -c (`+o`/`+O` unset).
-        if (SHELL_VALUE_FLAGS.has(w)) {
-          i++;
-          continue;
-        }
-        // A cluster of short options that includes c: -c, -lc, -xc. Tested
-        // as letters, then for the c: one pattern for both backtracked
-        // quadratically on a long cluster.
-        if (/^-[a-z]+$/i.test(w) && /c/i.test(w)) {
-          script = words[i + 1] ?? null;
-          break;
-        }
-      }
+      const at = shellCodeAt(words.slice(start + 1), head);
+      if (at >= 0) script = words[start + 1 + at] ?? null;
     }
     if (script) {
       collect(script, out, depth + 1);
@@ -1384,21 +1368,6 @@ function launchHead(command: string): string {
 }
 
 const WSL_VALUE_FLAGS = new Set(['-d', '--distribution', '-u', '--user', '--cd']);
-/** PowerShell switches that take a value, lowercase, without the dash. */
-const POWERSHELL_VALUE_FLAGS = new Set([
-  'executionpolicy',
-  'ep',
-  'ex',
-  'windowstyle',
-  'w',
-  'version',
-  'v',
-  'configurationname',
-  'inputformat',
-  'outputformat',
-  'workingdirectory',
-  'wd',
-]);
 
 /**
  * Step over one launcher in front of the real command, the ones MCP configs on

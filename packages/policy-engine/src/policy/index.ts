@@ -18,6 +18,7 @@ import { ssrfDestinationFloor, extractToolDestinations } from '../egress/destina
 import { scanArgumentSecrets } from '../dlp/arguments';
 import {
   detectDangerousShellExec,
+  pipelineTexts,
   downloadRunByShell,
   analyzeShellCommand,
   analyzeFsOperation,
@@ -1301,6 +1302,14 @@ async function evaluatePolicyCore(
     if (ptVerdict?.logged) noteLogged(ptVerdict);
     else if (ptVerdict?.decision === 'allow') return ptVerdict;
     else if (ptVerdict) candidates.push(ptVerdict);
+    // Each pipeline by itself, also after another statement and inside `sh -c
+    // CODE` or `bash <<EOF`. One to a trusted host is no reason to allow the
+    // rest of the command.
+    for (const inner of pipelineTexts(shellCommand)) {
+      const v = pipeChainVerdict(inner, isTrustedHost, cv('data.pipe-chain'));
+      if (v?.logged) noteLogged(v);
+      else if (v && v.decision !== 'allow') candidates.push(v);
+    }
 
     // Each candidate below goes through its check's value: `off` drops it,
     // `log` keeps it aside, review/block compete on strictness.

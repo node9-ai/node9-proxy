@@ -17,8 +17,21 @@ import { toPlainTree, walk } from './plain-tree';
 import { matchesPattern } from '../rules';
 import { isShellShapedTool, type InspectionInput } from './tool-input';
 import { writtenThenRun } from './write-then-run';
-import { POSIX_SHELLS, shellCodeAt, shellProgram } from './shell-program';
-import { descriptorOfPath, stdinShellScripts, textWithUnknowns } from './stdin-script';
+import {
+  POSIX_SHELLS,
+  powershellTakesValue,
+  shellCodeAt,
+  shellProgram,
+  type ShellProgram,
+} from './shell-program';
+import {
+  argumentWords,
+  descriptorOfPath,
+  holdsUnresolved,
+  stdinScriptAt,
+  stdinShellScripts,
+  textWithUnknowns,
+} from './stdin-script';
 import { foldHomoglyphs } from '../dlp/normalize';
 import {
   SYSTEM_AUTH_DIRS,
@@ -101,6 +114,8 @@ export const SHELL_INTERPRETERS = new Set([
   'powershell',
   'pwsh',
 ]);
+/** Every shell that runs the code it is handed. */
+const CODE_SHELLS = new Set([...SHELL_INTERPRETERS, ...POSIX_SHELLS]);
 // Remote download tools whose presence in a CmdSubst is high-confidence
 // malicious. PowerShell's curl/wget ARE aliases of Invoke-WebRequest, so the
 // spelled-out cmdlets and their short aliases belong here with them.
@@ -207,6 +222,7 @@ const PARSE_FAIL = Symbol('parse-fail');
 // (`node9 check`); without one, nothing changes.
 let analysisDeadline: number | null = null;
 let analysisSpent = false;
+let unreadTextListener: (() => void) | null = null;
 
 /** Start the budget for one call: `ms` from now, or none (`null`). */
 export function beginAnalysisBudget(ms: number | null): void {
@@ -240,7 +256,17 @@ let expansionLimit = MAX_EXPANDED_TEXT;
 
 /** Part of the call was not read. */
 export function markNotRead(): void {
+  unreadTextListener?.();
   if (analysisDeadline !== null) analysisSpent = true;
+}
+
+/**
+ * Called for every text left unread, budget or not. A host that starts no
+ * budget (the MCP gateway, the daemon) judges several calls in one process: it
+ * knows which call is running and marks that one.
+ */
+export function onUnreadText(listener: (() => void) | null): void {
+  unreadTextListener = listener;
 }
 
 /** True, and the call is marked as not fully read, when a text built from
@@ -536,12 +562,52 @@ export function readingsPastLimit(command: string, depth = 0): boolean {
 }
 
 const MAX_READING_PAYLOADS = 8;
+const MAX_NESTED_PAYLOADS = 64;
+
+/** Every command line a command hands a shell as text, at any depth: the code
+ *  of `sh -c` and `eval`, a script on stdin. For a check that reads text. */
+export function nestedCommands(command: string): string[] {
+  const out = new Set<string>();
+  let level = [command];
+  for (let depth = 0; depth < MAX_UNWRAP_DEPTH && level.length > 0; depth++) {
+    level = level.flatMap((c) => literalPayloadsOf(c, 0)).filter((c) => !out.has(c));
+    for (const c of level) if (out.size < MAX_NESTED_PAYLOADS) out.add(c);
+  }
+  out.delete(command);
+  return [...out];
+}
+
+/** The text of each pipeline a command runs, in what it hands a shell too: a
+ *  check that reads a pipe's stages as text would otherwise take the statement
+ *  before it for the first stage (`npm run build; cat F | nc HOST 9`). */
+export function pipelineTexts(command: string): string[] {
+  const out = new Set<string>();
+  for (const line of [command, ...nestedCommands(command)]) {
+    if (!line.includes('|')) continue;
+    const f = parseShared(line);
+    if (f === PARSE_FAIL) continue;
+    const bytes = new TextEncoder().encode(line);
+    try {
+      walk(f, (node: unknown) => {
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        const n = node as any;
+        if (n?.kind === 'BinaryCmd' && !listOps().has(n.Op) && out.size < MAX_NESTED_PAYLOADS)
+          out.add(new TextDecoder().decode(bytes.subarray(n.pos, n.end)));
+        return true;
+      });
+    } catch {
+      /* a walker error keeps what was found */
+    }
+  }
+  return [...out];
+}
 
 /** Every literal shell payload a command runs, one nesting level per call. */
 function literalPayloadsOf(command: string, depth: number): string[] {
   if (
     depth > 0 ||
-    (!/\b(?:sh|bash|zsh|dash|ksh|eval)\b/.test(command) && !COMMAND_SLOT_HINT.test(command))
+    (!/\b(?:sh|bash|zsh|dash|ksh|mksh|ash|eval)\b/.test(command) &&
+      !COMMAND_SLOT_HINT.test(command))
   )
     return [];
   const f = parseShared(command);
@@ -552,6 +618,9 @@ function literalPayloadsOf(command: string, depth: number): string[] {
       if (!node || out.length >= MAX_READING_PAYLOADS) return false;
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const n = node as any;
+      readStdinScripts(n, (code) => {
+        if (code !== command) out.push(code);
+      });
       if (n.kind !== 'CallExpr') return true;
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const words: (string | null)[] = (n.Args || []).map((a: any) => resolveWordLiteral(a));
@@ -1054,7 +1123,16 @@ function scanArgsForDynamicExec(args: any[], startIdx: number): 'block' | 'revie
  * Cannot be fooled by quoted strings that happen to contain "eval" or "curl"
  * (e.g. git commit -m "fix eval bypass" → null).
  */
-export function detectDangerousShellExec(command: string): 'block' | 'review' | null {
+export function detectDangerousShellExec(command: string, depth = 0): 'block' | 'review' | null {
+  let result = dangerousShellExecOf(command);
+  if (depth < MAX_UNWRAP_DEPTH)
+    eachStdinScript(command, (code) => {
+      if (result !== 'block') result = detectDangerousShellExec(code, depth + 1) ?? result;
+    });
+  return result;
+}
+
+function dangerousShellExecOf(command: string): 'block' | 'review' | null {
   try {
     // One parse per command (fw#410): the shared tree, not a third parse.
     const f = parseShared(command);
@@ -1137,7 +1215,7 @@ export function detectDangerousShellExec(command: string): 'block' | 'review' | 
         // eval <args...> — inspect all remaining args
         const v = scanArgsForDynamicExec(args, 1);
         if (v === 'block' || (v === 'review' && result === null)) result = v;
-      } else if (SHELL_INTERPRETERS.has(cmdName)) {
+      } else if (CODE_SHELLS.has(cmdName)) {
         // bash/sh/zsh -c "<cmd>": inspect the code word (and what follows it).
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         const at = inlineShellCodeAt(
@@ -1409,7 +1487,7 @@ function opaqueExecutable(
 /* eslint-enable @typescript-eslint/no-explicit-any */
 
 /** Every shell that runs the program on its stdin. */
-const STDIN_SHELLS = new Set([...SHELL_INTERPRETERS, ...POSIX_SHELLS, 'csh', 'tcsh']);
+const STDIN_SHELLS = new Set([...CODE_SHELLS, 'csh', 'tcsh']);
 
 /**
  * The descriptor a shell at `words[head]` reads its program from: `0` for a
@@ -1453,6 +1531,28 @@ function otherShellReadsStdin(args: ReadonlyArray<string | null>): boolean {
     if (!arg.startsWith('-')) return false;
   }
   return true;
+}
+
+/** shellProgram for every shell. fish and PowerShell have options of their own
+ *  (`-NoLogo` holds an `o` that takes nothing): a dash word is an option, and
+ *  the first other word is the script. */
+function codeShellProgram(
+  args: ReadonlyArray<string | null>,
+  shell: string
+): Pick<ShellProgram, 'kind' | 'at' | 'startup'> {
+  if (POSIX_SHELLS.has(shell)) return shellProgram(args, shell);
+  let at = 0;
+  for (; at < args.length; at++) {
+    const arg = args[at];
+    if (arg === null || arg === '-' || !arg.startsWith('-')) break;
+    if (isInlineCodeFlag(shell, arg)) return { kind: 'code', at: at + 1, startup: [] };
+    if (arg === '-o' || arg === '-O' || powershellTakesValue(shell, arg)) at++;
+    if (arg === '--') {
+      at++;
+      break;
+    }
+  }
+  return { kind: at < args.length && args[at] !== '-' ? 'script' : 'stdin', at, startup: [] };
 }
 
 /** The index in `words` of the code a shell at `words[head]` is handed with
@@ -1548,9 +1648,18 @@ function shellReadsStdinProgram(stmt: any, depth = 0): boolean {
  * other program, and a download handed to a program as data
  * (`diff <(curl URL) f`, `bash check.sh <(curl URL)`).
  */
-export function downloadRunByShell(command: string): boolean {
+export function downloadRunByShell(command: string, depth = 0): boolean {
   // Only a command that names a download program can hit; skip the walk otherwise.
   if (!DOWNLOAD_WORD_RE.test(command)) return false;
+  let hit = runsDownload(command);
+  if (depth < MAX_UNWRAP_DEPTH)
+    eachStdinScript(command, (code) => {
+      hit ||= downloadRunByShell(code, depth + 1);
+    });
+  return hit;
+}
+
+function runsDownload(command: string): boolean {
   const f = parseShared(command);
   if (f === PARSE_FAIL) return false;
   let hit = false;
@@ -1567,11 +1676,11 @@ export function downloadRunByShell(command: string): boolean {
       const words = args.map((a) => resolveWordLiteral(a));
       const head = unwrapCommandHead(words);
       const name = baseWord(words[head]);
-      const isShell = SHELL_INTERPRETERS.has(name);
+      const isShell = CODE_SHELLS.has(name);
       if (!isShell && name !== 'source' && name !== '.') return true;
       // The program operand: the first word after the shell's own options. A
       // substitution resolves to no text, so it is the word the reading stops at.
-      const program = isShell ? shellProgram(words.slice(head + 1), name) : null;
+      const program = isShell ? codeShellProgram(words.slice(head + 1), name) : null;
       // `bash --rcfile <(curl URL)`: an interactive shell runs it first.
       for (const at of program?.startup ?? []) {
         const file = inputProcSubst(args[head + 1 + at]);
@@ -3105,6 +3214,7 @@ function inlineExecCall(stmt: any, pipeFed: boolean): InlineCall | null {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const redirs: any[] = stmt.Redirs || cmd.Redirs || [];
   const stdinFed = redirs.some((r) => r && redirStdinOps().has(r.Op));
+  const preload: InlinePreload = {};
   const fromStdin = (): InlineCall => {
     if (stdinFed) {
       const { code, source } = stdinCodeOf(redirs);
@@ -3126,18 +3236,19 @@ function inlineExecCall(stmt: any, pipeFed: boolean): InlineCall | null {
       if (payload === null) return { interp, code: [null], source: 'variable' };
       return shellPayloadNeedsReview(payload) ? { interp, code: [null], source: 'payload' } : null;
     }
-    if (shellProgram(args, interp).kind !== 'stdin') return null;
+    const program = shellProgram(args, interp);
+    if (program.kind !== 'stdin') return null;
     // Shells are excluded from the IMPLICIT stdin forms: `curl … | bash`
     // belongs to the eval-remote / pipe-to-shell family (Class A tiers that own
     // it, and flagging it here would DOWNGRADE their block to a review), and
     // `bash <<'EOF'` is the everyday multi-command idiom.
-    return args.includes('-') ? fromStdin() : null;
+    // Only the shell's own `-` asks for it: `bash -s -- import -` hands one on.
+    return args.slice(0, program.at).includes('-') ? fromStdin() : null;
   }
 
   let positionals = 0;
   let selectedProgram = false; // a script operand or `-m module` was chosen
   const codes: Array<string | null> = [];
-  const preload: InlinePreload = {};
   const nodeFamily = inlineLanguageOf(interp) === 'node';
   const rubyFamily = inlineLanguageOf(interp) === 'ruby';
   for (let i = 0; i < args.length; i++) {
@@ -3287,7 +3398,7 @@ function shellPayloadNeedsReview(payload: string): boolean {
 const MAX_INLINE_CALLS = 16;
 
 /** Every statement in a command that runs inline code, or PARSE_FAIL. */
-function inlineExecCalls(command: string): InlineCall[] | typeof PARSE_FAIL {
+function inlineExecCalls(command: string, depth = 0): InlineCall[] | typeof PARSE_FAIL {
   const f = parseShared(command);
   if (f === PARSE_FAIL) return PARSE_FAIL;
   const calls: InlineCall[] = [];
@@ -3316,6 +3427,16 @@ function inlineExecCalls(command: string): InlineCall[] | typeof PARSE_FAIL {
   } catch {
     // partial result on walker error
   }
+  // `bash <<EOF` runs the commands of its script, inline code included.
+  // A function called many times gives the same script each time: read once.
+  const scripts = new Set<string>();
+  if (depth < MAX_UNWRAP_DEPTH)
+    eachStdinScript(command, (code) => {
+      const inner = calls.length < MAX_INLINE_CALLS ? inlineExecCalls(code, depth + 1) : [];
+      if (inner === PARSE_FAIL || scripts.has(JSON.stringify(inner))) return;
+      scripts.add(JSON.stringify(inner));
+      calls.push(...inner);
+    });
   return calls;
 }
 
@@ -3641,7 +3762,7 @@ function extractLiteralArgs(callExpr: any): {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const rawArgs: any[] = callExpr.Args || [];
   if (rawArgs.length === 0) return { name: '', flags: [], paths: [], words: [], args: [] };
-  const words = rawArgs.map((a) => windowsDrivePathSpelling(a) ?? resolveWordLiteral(a));
+  const words = rawArgs.flatMap((a) => windowsDrivePathSpelling(a) ?? argumentWords(a));
   // Basenamed: `/bin/cat K` is `cat K`. Until 2026-09-12 only the copy tier
   // basenamed its verb, so an absolute path reached the weaker rule and not
   // the stronger one (/code-review).
@@ -3759,7 +3880,7 @@ export function devNetRedirectHost(word: string | null): string | null {
   const m = /^\/dev\/(tcp|udp)\/([^/\s]+)\/([^/\s]+)$/i.exec(word.trim());
   if (!m) return null;
   const host = m[2].toLowerCase();
-  return host.length <= 253 ? host : null;
+  return host.length <= 253 && !holdsUnresolved(host) ? host : null;
 }
 
 /** The redirect words of a statement, literal-resolved (null = dynamic). */
@@ -4287,7 +4408,7 @@ export function recordedExpansion(name: string | undefined): string | null | und
   return rec.value;
 }
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-function isPlainParam(p: any): boolean {
+export function isPlainParam(p: any): boolean {
   if (p.kind !== 'ParamExp') return false;
   // Any modifier means the value is computed, not the variable itself.
   return !(p.Excl || p.Length || p.Width || p.Index || p.Slice || p.Repl || p.Exp);
@@ -4685,7 +4806,7 @@ export function parseDestHost(token: string): string | null {
   if (/^[a-z][a-z0-9+.-]*:\/\//i.test(t)) {
     try {
       const h = new URL(t).hostname.toLowerCase();
-      return h || null;
+      return h && !holdsUnresolved(h) ? h : null;
     } catch {
       return null;
     }
@@ -4931,7 +5052,7 @@ export function extractShellDestinations(command: string): ShellDestination[] {
         if (callArgs.length === 0) return true;
         // `sudo curl`, `env X=1 curl`, `timeout 5 curl`: the network binary is
         // the head after the wrappers (fw#318 P1.1), as everywhere else.
-        const words = callArgs.map((a) => resolveWordLiteral(a));
+        const words = callArgs.flatMap((a) => argumentWords(a));
         const at = unwrapCommandHead(words);
         const name = (words[at] || '').toLowerCase().split('/').pop() ?? '';
         if (!NET_BINARIES.has(name)) return true;
@@ -5004,7 +5125,7 @@ export function extractShellDestTokens(command: string): ShellDestToken[] {
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         const callArgs: any[] = n.Args || [];
         if (callArgs.length === 0) return true;
-        const words = callArgs.map((a) => resolveWordLiteral(a));
+        const words = callArgs.flatMap((a) => argumentWords(a));
         const head = unwrapCommandHead(words);
         const name = (words[head] || '').toLowerCase().split('/').pop() ?? '';
         if (!NET_BINARIES.has(name)) return true;
@@ -5016,7 +5137,7 @@ export function extractShellDestTokens(command: string): ShellDestToken[] {
           const { scheme, authority } = tokenAuthority(raw.trim());
           const hasScheme = scheme !== null;
           const tok = authorityHost(authority);
-          if (!tok) continue;
+          if (!tok || holdsUnresolved(tok)) continue;
           // A bare decimal with no scheme is nearly always a numeric flag value
           // that VALUE_FLAGS does not happen to cover (`--max-redirs 0`, `-w 0`),
           // and `0` parses as the packed address 0.0.0.0, which is a
@@ -5464,6 +5585,14 @@ function analyzeFsOperationImpl(command: string, depth = 0): FsOpVerdict | null 
     [...(outerTable ?? [])].map(([k, r]) => [k, { value: r.value, at: -1 }])
   );
   currentStmtOffset = Number.MAX_SAFE_INTEGER;
+  const readPayload = (payload: ShellPayload): 'seen' | 'exhausted' | FsOpVerdict | null =>
+    // Past the limit a payload is not read: say so, as for the budget.
+    depth >= MAX_UNWRAP_DEPTH
+      ? 'exhausted'
+      : withHandedValues(payload, () => {
+          const claim = claimPayload(payload.code);
+          return claim === 'ok' ? analyzeFsOperationImpl(payload.code, depth + 1) : claim;
+        });
   // Filled from UNCONDITIONAL TOP-LEVEL statements only, before the walk judges
   // anything. Recording during the walk read assignments the shell may never run
   // -- `if false; then HOME=$(mktemp -d); fi; cat $HOME/.ssh/id_rsa` recorded an
@@ -5495,9 +5624,18 @@ function analyzeFsOperationImpl(command: string, depth = 0): FsOpVerdict | null 
         // one, and stopping here handed back the weaker answer. Two checks on
         // one input resolve by MAX, never by order.
         result = stricter(result, jailedRedirectRead(n));
+        stdinScriptAt(n); // held for the shell's own call, below
         return result?.verdict !== 'block';
       }
       if (nodeType !== 'CallExpr') return true;
+      // `bash <<EOF`: the script is read like an `sh -c` payload.
+      const script = stdinScriptAt(n);
+      if (script) {
+        const inner = readPayload(script);
+        if (inner !== 'seen')
+          result = stricter(result, inner === 'exhausted' ? UNANALYSABLE_NESTING : inner);
+        if (result?.verdict === 'block') return false;
+      }
       const { name, flags, paths, words } = extractLiteralArgs(n);
       if (!name) return true;
 
@@ -5588,14 +5726,6 @@ function analyzeFsOperationImpl(command: string, depth = 0): FsOpVerdict | null 
       // Each payload is read with the values it is handed (`sh -c 'cat "$1"' _
       // KEY`, `U=KEY sh -c 'cat $U'`), once per distinct set of them.
       const payloads = shellPayloads(words, name, undefined, n.Assigns);
-      const readPayload = (payload: ShellPayload): 'seen' | 'exhausted' | FsOpVerdict | null =>
-        // Past the limit a payload is not read: say so, as for the budget.
-        depth >= MAX_UNWRAP_DEPTH
-          ? 'exhausted'
-          : withHandedValues(payload, () => {
-              const claim = claimPayload(payload.code);
-              return claim === 'ok' ? analyzeFsOperationImpl(payload.code, depth + 1) : claim;
-            });
       if (name === 'find') {
         for (const payload of payloads) {
           const inner = readPayload(payload);
@@ -6288,7 +6418,16 @@ function printsEnvironment(words: string[]): boolean {
 /** `source .env; env`: a jailed file loaded into the environment and the
  *  environment printed in the same command. Loading alone (`source .env &&
  *  npm run dev`) is everyday work and stays allowed. */
-function sourcedAndPrinted(command: string): FsOpVerdict | null {
+function sourcedAndPrinted(command: string, depth = 0): FsOpVerdict | null {
+  let hit = sourcedAndPrintedHere(command);
+  if (depth < MAX_UNWRAP_DEPTH)
+    eachStdinScript(command, (code) => {
+      hit ??= sourcedAndPrinted(code, depth + 1);
+    });
+  return hit;
+}
+
+function sourcedAndPrintedHere(command: string): FsOpVerdict | null {
   const f = parseShared(command);
   if (typeof f === 'symbol') return null;
   const sourced: string[] = [];
@@ -7102,6 +7241,7 @@ function enteredDirs(command: string, depth = 0, out: string[] = []): string[] {
     walkCommandScope(command, (node: unknown) => {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const n = node as any;
+      readStdinScripts(n, (code) => enteredDirs(code, depth + 1, out));
       if (!n || n.kind !== 'CallExpr' || out.length >= MAX_ENTERED_DIRS) return true;
       const words = callWords(n);
       if (words.length === 0) return true;
@@ -7164,7 +7304,13 @@ function dotenvCliReads(command: string, depth = 0): { paths: string[]; unknown:
     typeof from === 'number' && typeof to === 'number' && from >= 0 && to > from
       ? new TextDecoder().decode(bytes.subarray(from, to))
       : '';
+  const readInner = (code: string): void => {
+    const inner = dotenvCliReads(code, depth + 1);
+    out.paths.push(...inner.paths);
+    out.unknown ||= inner.unknown;
+  };
   walkCommandScope(command, (node: unknown) => {
+    readStdinScripts(node, readInner);
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const n = node as any;
     if (!n || n.kind !== 'CallExpr') return true;
@@ -7176,11 +7322,7 @@ function dotenvCliReads(command: string, depth = 0): { paths: string[]; unknown:
     if (!call) {
       // `sh -c 'dotenv list'`: the payload is a command line of its own.
       const payload = literalShellPayload(words, baseWord(words[0]));
-      if (payload !== null) {
-        const inner = dotenvCliReads(payload, depth + 1);
-        out.paths.push(...inner.paths);
-        out.unknown ||= inner.unknown;
-      }
+      if (payload !== null) readInner(payload);
       return true;
     }
     let shown = call.mode === 'print';
@@ -7257,6 +7399,7 @@ function composeConfigReads(command: string, depth = 0): (string | null)[] {
   const out: (string | null)[] = [];
   if (depth > MAX_COMPOSE_PAYLOAD_DEPTH || !/compose/i.test(command)) return out;
   walkCommandScope(command, (node: unknown) => {
+    readStdinScripts(node, (code) => out.push(...composeConfigReads(code, depth + 1)));
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const n = node as any;
     if (!n || n.kind !== 'CallExpr') return true;
@@ -7782,6 +7925,10 @@ export interface ShellPayload {
   /** The code has words of its own, so the caller's `$1` is not its `$1`.
    *  `eval` runs in the caller's shell and keeps them. */
   ownPositionals: boolean;
+  /** The words behind its `"$@"`, when it is given any of its own. */
+  args?: (string | null)[];
+  /** For a script on stdin: the call of the shell that runs it. */
+  call?: object;
 }
 
 /**
@@ -7832,10 +7979,11 @@ export function shellPayloads(
   // An empty extglob group in the payload, respelt (parseableCommand).
   code = parseableCommand(code);
   if (head === 'eval') return [{ code, values, ownPositionals: false }];
-  handedWords(words, h, at + 1, 0).forEach((value, name) => {
+  const handed = handedWords(words, h, at + 1, 0);
+  handed.values.forEach((value, name) => {
     values.set(name, value);
   });
-  return [{ code, values, ownPositionals: true }];
+  return [{ code, values, ownPositionals: true, args: handed.args }];
 }
 
 /**
@@ -7860,11 +8008,17 @@ export function scriptPayload(
     from = head + 1 + program.at + (program.kind === 'stdin' ? 0 : 1);
     if (program.kind === 'code') first = 0; // `sh -s -c CODE NAME WORD...`
   }
-  handedWords(words, head, from, first).forEach((value, name) => {
+  const handed = handedWords(words, head, from, first);
+  handed.values.forEach((value, name) => {
     values.set(name, value);
   });
   // A sourced script with no words of its own keeps the caller's.
-  return { code, values, ownPositionals: !sourced || from < words.length };
+  return {
+    code,
+    values,
+    ownPositionals: !sourced || from < words.length,
+    args: handed.args,
+  };
 }
 
 /** The inline environment's known values. One built at run time is left out:
@@ -7886,13 +8040,14 @@ function knownEnvironment(
 
 /** The words a payload is given, from `words[from]` on; the first is `$first`.
  *  One that is not there stays unknown (`xargs` adds words of its own). `$@` is
- *  one word to the resolver, so it is exact for a single argument only. */
+ *  one word to the resolver, so as a value it is exact for a single argument
+ *  only; `args` holds them all. */
 function handedWords(
   words: (string | null)[],
   head: number,
   from: number,
   first: 0 | 1
-): Map<string, string | null> {
+): { values: Map<string, string | null>; args?: (string | null)[] } {
   const out = new Map<string, string | null>();
   const viaXargs = words.slice(0, head).some((w) => w !== null && baseWord(w) === 'xargs');
   // `xargs -I % sh -c CODE _ %`: the word is replaced by each input line.
@@ -7901,14 +8056,14 @@ function handedWords(
     .slice(from)
     .map((w) => (w !== null && mark !== null && w.includes(mark) ? null : w));
   args.slice(0, 10 - first).forEach((value, i) => out.set(String(i + first), value));
-  if (viaXargs || args.length === 0) return out;
+  if (viaXargs || args.length === 0) return { values: out };
   const own = args.slice(1 - first);
   if (own.length === 1) {
     out.set('@', own[0]);
     out.set('*', own[0]);
   }
   out.set('#', String(own.length));
-  return out;
+  return { values: out, args: own };
 }
 
 /** The word xargs replaces: `-I %`, `-I%`, `-i`, `--replace[=%]`. */
@@ -7927,6 +8082,30 @@ function xargsMark(words: (string | null)[]): string | null {
     if (w.startsWith('--replace=')) return w.slice(10);
   }
   return null;
+}
+
+/**
+ * The scripts a statement's redirects give a local shell (`bash <<EOF`,
+ * `bash <<< '...'`), each handed to `visit` as a command line of its own with
+ * the values it is given. For a walk that already reads `sh -c` payloads: call
+ * it on every node.
+ */
+export function readStdinScripts(node: unknown, visit: (code: string) => void): void {
+  const script = stdinScriptAt(node);
+  if (script) withHandedValues(script, () => visit(script.code));
+}
+
+/** The same for a whole command, for a check with no such walk of its own. */
+export function eachStdinScript(command: string, visit: (code: string) => void): void {
+  if (!command.includes('<<')) return;
+  try {
+    walkCommandScope(command, (node: unknown) => {
+      readStdinScripts(node, visit);
+      return true;
+    });
+  } catch {
+    /* a walker error keeps what was read */
+  }
 }
 
 /**

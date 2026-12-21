@@ -18,6 +18,9 @@ export interface ShellProgram {
   /** `sh -s -c CODE`: dash runs the code and then its stdin, bash the code
    *  only. `sh` may be either. */
   alsoStdin: boolean;
+  /** `-i` was given. A shell that has code or a script of its own reads its
+   *  startup files only then. */
+  interactive: boolean;
 }
 
 /** The shells whose options this reads. fish and PowerShell have their own. */
@@ -61,12 +64,13 @@ export function shellProgram(
   let code = false;
   let stdin = false;
   let short = false;
+  let interactive = false;
   let i = from;
   for (; i < args.length; i++) {
     const arg = args[i];
     if (arg === null) {
       if (code || stdin) break;
-      return { kind: 'unknown', at: i, startup, alsoStdin: false };
+      return { kind: 'unknown', at: i, startup, alsoStdin: false, interactive };
     }
     if (arg === '-' || arg === '--') {
       i++;
@@ -91,14 +95,15 @@ export function shellProgram(
         i++;
       } else if (letter === 'c') code = true;
       else if (letter === 's') stdin = true;
+      else if (letter === 'i' && arg[0] === '-') interactive = true;
     }
   }
   if (code) {
     const alsoStdin = stdin && (shell === 'sh' || shell === 'dash' || shell === 'ash');
-    return { kind: 'code', at: i, startup, alsoStdin };
+    return { kind: 'code', at: i, startup, alsoStdin, interactive };
   }
   const kind = stdin || i >= args.length ? 'stdin' : 'script';
-  return { kind, at: i, startup, alsoStdin: false };
+  return { kind, at: i, startup, alsoStdin: false, interactive };
 }
 
 /**
@@ -110,4 +115,28 @@ export function shellCodeAt(args: ReadonlyArray<string | null>, shell: string): 
   let program = shellProgram(args, shell);
   while (program.kind === 'unknown') program = shellProgram(args, shell, program.at + 1);
   return program.kind === 'code' ? program.at : -1;
+}
+
+/** PowerShell switches that take a value, lowercase, without the dash. */
+export const POWERSHELL_VALUE_FLAGS = new Set([
+  'executionpolicy',
+  'ep',
+  'ex',
+  'windowstyle',
+  'w',
+  'version',
+  'v',
+  'configurationname',
+  'inputformat',
+  'outputformat',
+  'workingdirectory',
+  'wd',
+]);
+
+/** True for a PowerShell option whose value is the next word. */
+export function powershellTakesValue(shell: string, arg: string): boolean {
+  return (
+    (shell === 'pwsh' || shell === 'powershell') &&
+    POWERSHELL_VALUE_FLAGS.has(arg.toLowerCase().replace(/^--?/, ''))
+  );
 }

@@ -21,6 +21,7 @@ import {
   baseWord,
   literalShellPayload,
   commandSlotPayload,
+  readStdinScripts,
   resolveWordLiteral,
   unwrapCommandHead,
   walkCommandScope,
@@ -77,6 +78,9 @@ export function detectSystemProcessStop(command: string, depth = 0): SystemProce
   walkCommandScope(command, (node: unknown) => {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const n = node as any;
+    // `bash <<EOF`: the script is a command line of its own, like `sh -c`.
+    if (!direct && depth < MAX_PAYLOAD_DEPTH)
+      readStdinScripts(n, (code) => (direct ??= detectSystemProcessStop(code, depth + 1)));
     if (direct || !n || n.kind !== 'CallExpr') return true;
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const words: (string | null)[] = ((n.Args || []) as any[]).map((a) => resolveWordLiteral(a));

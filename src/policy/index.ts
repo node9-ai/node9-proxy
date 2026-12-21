@@ -5,6 +5,7 @@ import {
   checkValue,
   fileToolOperation,
 } from '@node9/policy-engine';
+import { AsyncLocalStorage } from 'async_hooks';
 // src/policy/index.ts
 // Host wrapper around @node9/policy-engine.
 //
@@ -55,6 +56,7 @@ import {
   catalogSettingsFromConfig,
   type PolicyVerdict,
   analysisBudgetSpent,
+  onUnreadText,
 } from '@node9/policy-engine';
 
 export {
@@ -76,7 +78,20 @@ import {
 
 // ── evaluatePolicy — host wrapper that injects config + I/O hooks ───────────
 
-export async function evaluatePolicy(
+/** The call being judged: calls may overlap in a host that judges many. */
+const judgement = new AsyncLocalStorage<{ unread: boolean }>();
+onUnreadText(() => {
+  const judged = judgement.getStore();
+  if (judged) judged.unread = true;
+});
+
+export function evaluatePolicy(
+  ...call: Parameters<typeof evaluatePolicyIn>
+): Promise<PolicyVerdict> {
+  return judgement.run({ unread: false }, () => evaluatePolicyIn(...call));
+}
+
+async function evaluatePolicyIn(
   toolName: string,
   args?: unknown,
   agent?: string,
@@ -95,6 +110,7 @@ export async function evaluatePolicy(
     mcpServer?: string;
   }
 ): Promise<PolicyVerdict> {
+  const judged = judgement.getStore() ?? { unread: false };
   const config = opts?.config ?? getConfig(cwd);
   const prepared =
     opts?.fileAccess ?? prepareFileAccesses(toolName, args, cwd, inspectionLayers(config.policy));
@@ -142,7 +158,8 @@ export async function evaluatePolicy(
   // a review here would turn a credential read the jail would have blocked
   // into one click (/code-review). Real commands take milliseconds; a command
   // that needs more than the budget is split into parts. node9Firewall#383.
-  if (analysisBudgetSpent()) return ANALYSIS_BUDGET_BLOCK;
+  // A text too large to read counts in a host that starts no budget as well.
+  if (analysisBudgetSpent() || judged.unread) return ANALYSIS_BUDGET_BLOCK;
   return verdict;
 }
 

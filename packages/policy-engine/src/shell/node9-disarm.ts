@@ -22,6 +22,7 @@ import { normalizeFilePath } from '../files/paths';
 import {
   literalShellPayload,
   commandSlotPayload,
+  readStdinScripts,
   resolveWordLiteral,
   unwrapCommandHead,
   walkCommandScope,
@@ -295,11 +296,24 @@ export function analyzeNode9Disarm(
     return false;
   };
   const bytes = new TextEncoder().encode(command);
+  /** A command line handed to a shell as text, run where the walk stands. */
+  const readInner = (code: string): void => {
+    if (!code || shown !== null) return;
+    const inner = analyzeNode9Disarm(
+      code,
+      daemonPid,
+      { ...host, cwd: dir ?? undefined },
+      depth + 1
+    );
+    if (inner) shown = inner.reason.replace(/^node9 switched off by the agent: /, '');
+  };
   try {
     walkCommandScope(command, (node: unknown) => {
       if (shown !== null) return false;
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const n = node as any;
+      readStdinScripts(n, readInner);
+      if (shown !== null) return false;
       if (!n || n.kind !== 'CallExpr') return true;
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const words: (string | null)[] = (n.Args || []).map((a: any) => resolveWordLiteral(a));
@@ -323,16 +337,8 @@ export function analyzeNode9Disarm(
           literalShellPayload(words, base(words[0])),
           commandSlotPayload(words, n.Assigns),
           cmdPayload(words, h),
-        ]) {
-          if (!payload || shown !== null) continue;
-          const inner = analyzeNode9Disarm(
-            payload,
-            daemonPid,
-            { ...host, cwd: dir ?? undefined },
-            depth + 1
-          );
-          if (inner) shown = inner.reason.replace(/^node9 switched off by the agent: /, '');
-        }
+        ])
+          if (payload) readInner(payload);
       }
       return true;
     });

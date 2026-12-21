@@ -11,6 +11,7 @@
 /* eslint-disable @typescript-eslint/no-explicit-any -- mvdan-sh nodes are untyped */
 import {
   grewTooLong,
+  isPlainParam,
   parseShared,
   programDescriptor,
   resolveWordLiteral,
@@ -35,9 +36,22 @@ const OPS = lazy(() => {
   };
 });
 
+/** What stands in a script for a part known only at run time. Inside single
+ *  quotes it is plain text there, so a reader of names must not take it for one
+ *  (holdsUnresolved). */
+const UNRESOLVED_PART = '$N9_UNRESOLVED';
+
+/** True when a name read from a script holds a part that is not known. */
+export function holdsUnresolved(name: string): boolean {
+  return name.toUpperCase().includes(UNRESOLVED_PART);
+}
+
 /** Descriptor to the heredoc or herestring that fills it; null when something
  *  else does (a file, a pipe, a closed descriptor). */
 type Descriptors = ReadonlyMap<string, any | null>;
+/** In a Descriptors value: a copy of the stdin the statement was started with
+ *  (`3<&0`, `3< /dev/stdin`). On descriptor 0 itself that is no change. */
+const OWN_STDIN = Symbol('stdin');
 const NONE: Descriptors = new Map();
 
 /** The descriptor a path names: `/dev/stdin`, `/dev/fd/3`, `/proc/self/fd/3`. */
@@ -46,13 +60,17 @@ export function descriptorOfPath(path: string | null | undefined): string | null
   return /^(?:\/dev|\/proc\/self)\/fd\/(\d+)$/.exec(path ?? '')?.[1] ?? null;
 }
 
-/** The variable a word is, when it is only one (`$fd`, `"$fd"`). */
-function plainParam(word: any): string | null {
+/** The expansion a word is, when it is only one (`$fd`, `"$fd"`, `"${@:2}"`). */
+function onlyParam(word: any): any | null {
   const parts = word?.Parts ?? [];
   const only = parts[0]?.kind === 'DblQuoted' ? parts[0].Parts : parts;
-  return parts.length === 1 && only?.length === 1 && only[0].kind === 'ParamExp'
-    ? (only[0].Param?.Value ?? null)
-    : null;
+  return parts.length === 1 && only?.length === 1 && only[0].kind === 'ParamExp' ? only[0] : null;
+}
+
+/** The variable a word is, when it is only one and nothing changes its value. */
+function plainParam(word: any): string | null {
+  const param = onlyParam(word);
+  return param && isPlainParam(param) ? (param.Param?.Value ?? null) : null;
 }
 
 /** The literal text of a word, or null. The file walk has its own variables and
@@ -63,14 +81,33 @@ const variable = (name: string): any => ({
   Parts: [{ kind: 'ParamExp', Param: { Value: name } }],
 });
 
+/** A slice's bound when it is written as a plain number. */
+function sliceNumber(bound: any): number | null {
+  const text = bound?.Parts ? resolveWordLiteral(bound)?.trim() : null;
+  return text && /^\d+$/.test(text) ? Number(text) : null;
+}
+
 /** The words an argument becomes: `"$@"` is one for each the caller was given,
- *  where they are known (nine at most, the names a call binds). */
-function readWords(word: any, read: ReadWord): (string | null)[] {
-  const name = plainParam(word);
+ *  where they are known (nine at most, the names a call binds), and a quoted
+ *  `"$*"` is all of them in one word. `"${@:2}"` is the words from the second
+ *  on; any other change to the words (`"${@%/}"`) is read as the words. */
+export function argumentWords(word: any, read: ReadWord = resolveWordLiteral): (string | null)[] {
+  const param = onlyParam(word);
+  const name = param?.Param?.Value;
   if (name !== '@' && name !== '*') return [read(word)];
   const count = Number(read(variable('#')) ?? NaN);
-  if (!(count > 1)) return [read(word)];
-  return Array.from({ length: Math.min(count, 9) }, (_, i) => read(variable(String(i + 1))));
+  const slice = param.Slice;
+  if (!(count > 1) && !slice) return [read(word)];
+  if (!(count > 0)) return [null];
+  let all = Array.from({ length: Math.min(count, 9) }, (_, i) => read(variable(String(i + 1))));
+  if (slice) {
+    const from = sliceNumber(slice.Offset);
+    const length = slice.Length ? sliceNumber(slice.Length) : count;
+    if (!from || length === null) return [null];
+    all = all.slice(from - 1, from - 1 + length);
+  }
+  if (name === '@' || word.Parts[0].kind !== 'DblQuoted') return all;
+  return [count > 9 || all.includes(null) ? null : all.join(' ')];
 }
 
 /** The descriptors after a statement's redirects, applied left to right. */
@@ -79,6 +116,11 @@ function descriptorsAfter(stmt: any, inherited: Descriptors): Descriptors {
   if (redirs.length === 0) return inherited;
   const ops = OPS();
   const out = new Map(inherited);
+  const copy = (to: string, from: string | null | undefined): void => {
+    const held = from === '0' && !out.has('0') ? OWN_STDIN : from ? (out.get(from) ?? null) : null;
+    if (held === OWN_STDIN && to === '0') out.delete('0');
+    else out.set(to, held);
+  };
   for (const redir of redirs) {
     if (!redir) continue;
     const named: string | undefined = redir.N?.Value;
@@ -87,13 +129,11 @@ function descriptorsAfter(stmt: any, inherited: Descriptors): Descriptors {
     if (redir.Hdoc || redir.Op === ops.herestring) out.set(named ?? '0', redir);
     else if (viaName !== undefined) out.set(named ?? '0', viaName);
     else if (ops.read.has(redir.Op)) {
-      const from = descriptorOfPath(resolveWordLiteral(redir.Word));
-      out.set(named ?? '0', from === null ? null : (out.get(from) ?? null));
+      copy(named ?? '0', descriptorOfPath(resolveWordLiteral(redir.Word)));
     } else if (ops.dup.has(redir.Op)) {
       // `<&3`, `0>&3`, `<&3-` (move). `<&-` closes; a run-time word is unknown.
       const from = /^(\d+)-?$/.exec(resolveWordLiteral(redir.Word) ?? '')?.[1];
-      const to = named ?? (redir.Op === ops.dupIn ? '0' : '1');
-      out.set(to, from === undefined ? null : (out.get(from) ?? null));
+      copy(named ?? (redir.Op === ops.dupIn ? '0' : '1'), from);
     }
   }
   return out;
@@ -101,7 +141,16 @@ function descriptorsAfter(stmt: any, inherited: Descriptors): Descriptors {
 
 /** The heredoc or herestring a statement's own redirects leave on its stdin. */
 export function stdinRedirect(stmt: any): any | null {
-  return descriptorsAfter(stmt, NONE).get('0') ?? null;
+  return textOnDescriptor([stmt], '0') ?? null;
+}
+
+/** The heredoc or herestring on descriptor `fd` inside nested statements,
+ *  outermost first. Null when something else fills it, undefined when it is the
+ *  stdin the outermost was started with. */
+export function textOnDescriptor(stmts: any[], fd: string): any | null | undefined {
+  const held = stmts.reduce((outer, stmt) => descriptorsAfter(stmt, outer), NONE);
+  if (held.get(fd) === OWN_STDIN || (fd === '0' && !held.has('0'))) return undefined;
+  return held.get(fd) ?? null;
 }
 
 /**
@@ -124,7 +173,7 @@ export function redirectedScript(redir: any, read: ReadWord = resolveWordLiteral
         : (part.Value ?? '').replace(/\\([$`\\\n])/g, (_: string, c: string) =>
             c === '\n' ? '' : c
           );
-    else text += read({ Parts: [part] }) ?? '$N9_UNRESOLVED';
+    else text += read({ Parts: [part] }) ?? UNRESOLVED_PART;
     if (grewTooLong(text.length)) break;
   }
   return text;
@@ -144,7 +193,7 @@ export function textWithUnknowns(word: any, read: ReadWord = resolveWordLiteral)
         text += textWithUnknowns({ Parts: [{ ...part, Parts: [inner] }] }, read);
         if (grewTooLong(text.length)) break;
       }
-    else text += '$N9_UNRESOLVED';
+    else text += UNRESOLVED_PART;
   }
   return text;
 }
@@ -165,6 +214,34 @@ export function stdinShellScripts(stmt: any, read: ReadWord = resolveWordLiteral
   return [...found.scripts.values()];
 }
 
+/** The scripts whose shell a walk has not reached yet, by the shell's call. */
+const WAITING = new WeakMap<object, ShellPayload>();
+
+/**
+ * For a walk that visits every node: the script the shell at this node runs, or
+ * null. The redirect is on a statement around the shell (`{ cd DIR; bash; }
+ * <<EOF`), and the script runs where the shell starts, after that `cd`: the
+ * statement is where it is found, the shell's own call where it is given.
+ */
+export function stdinScriptAt(node: any): ShellPayload | null {
+  if (node?.kind === 'Stmt') holdStdinScripts(node);
+  return node?.kind === 'CallExpr' ? takeStdinScript(node) : null;
+}
+
+/** Finds a statement's scripts and holds each for the call of its shell. */
+export function holdStdinScripts(stmt: any, read?: ReadWord): ShellPayload[] {
+  const scripts = stdinShellScripts(stmt, read);
+  for (const script of scripts) if (script.call) WAITING.set(script.call, script);
+  return scripts;
+}
+
+/** The script held for a shell's call. Given once. */
+export function takeStdinScript(call: object | undefined): ShellPayload | null {
+  const script = call ? WAITING.get(call) : undefined;
+  if (call) WAITING.delete(call);
+  return script ?? null;
+}
+
 const MAX_COMPOUND_DEPTH = 16;
 
 /** What one walk gathers. A redirect's text is built once however many shells
@@ -181,11 +258,11 @@ function collect(stmt: any, inherited: Descriptors, found: Found, depth: number)
   const descriptors = descriptorsAfter(stmt, inherited);
   if (cmd.kind === 'CallExpr') {
     const { read, texts, scripts } = found;
-    const words: (string | null)[] = (cmd.Args ?? []).flatMap((a: any) => readWords(a, read));
+    const words: (string | null)[] = (cmd.Args ?? []).flatMap((a: any) => argumentWords(a, read));
     const head = unwrapCommandHead(words);
     const from = programDescriptor(words, head);
     const redir = from === null ? null : descriptors.get(from);
-    if (!redir) return;
+    if (!redir || redir === OWN_STDIN) return;
     const text = texts.get(redir) ?? redirectedScript(redir, read);
     texts.set(redir, text);
     // `U=x bash`, and `U+=x bash`, which adds to the value the shell holds.
@@ -196,7 +273,7 @@ function collect(stmt: any, inherited: Descriptors, found: Found, depth: number)
         const before = a.Append ? read(variable(a.Name.Value)) : '';
         return [a.Name.Value, value === null || before === null ? null : before + value];
       });
-    const script = scriptPayload(text, words, head, env);
+    const script = { ...scriptPayload(text, words, head, env), call: cmd };
     const key = `${[...texts.keys()].indexOf(redir)}${JSON.stringify([...script.values])}`;
     if (!scripts.has(key)) scripts.set(key, script);
     return;

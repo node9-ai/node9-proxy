@@ -25,7 +25,13 @@ import {
 } from './index';
 import { type FileAccess, type FileAccessContext } from '../files/paths';
 import { hasGlobSyntax, shellGlobMode } from './glob-match';
-import { redirectedScript, stdinRedirect, stdinShellScripts } from './stdin-script';
+import {
+  redirectedScript,
+  stdinRedirect,
+  holdStdinScripts,
+  takeStdinScript,
+  textOnDescriptor,
+} from './stdin-script';
 
 interface Word {
   value: string;
@@ -652,7 +658,10 @@ export function collectShellFileAccesses(
       if (report) report.exhausted = true;
       return;
     }
-    if (grewTooLong(payload.length)) return;
+    if (grewTooLong(payload.length)) {
+      if (report) report.exhausted = true;
+      return;
+    }
     const f = parseShared(parseableCommand(payload));
     if (typeof f !== 'symbol') statements(f.Stmts ?? [], state, depth + 1);
   }
@@ -662,12 +671,31 @@ export function collectShellFileAccesses(
     const [only] = values;
     return values.length === 1 && !only.dynamic && !only.pattern ? only.value : null;
   }
-  /** A payload read with the values it is handed ($1, the inline environment). */
-  function handedPayload(payload: ShellPayload, state: State, depth: number): void {
+  /** A payload read with the values it is handed ($1, the inline environment).
+   *  `patterns` are the values that stand for the names a pattern selects. */
+  function handedPayload(
+    payload: ShellPayload,
+    state: State,
+    depth: number,
+    patterns?: ReadonlyMap<string, string>
+  ): void {
     const inner = clone(state);
     if (payload.ownPositionals) for (const key of POSITIONAL_NAMES) inner.vars.delete(key);
-    for (const [key, value] of handedValues(payload))
-      inner.vars.set(key, value === null ? null : [value]);
+    const values = new Map(handedValues(payload));
+    for (const [key, value] of values) inner.vars.set(key, value === null ? null : [value]);
+    // `"$@"` holds every word as an alternative, as in a function call.
+    const args = payload.args ?? [];
+    if (values.has('#') && args.length > 1 && args.every((v) => v !== null)) {
+      inner.vars.set('@', unique(args as string[]));
+      inner.vars.set('*', unique(args as string[]));
+    }
+    for (const key of patterns?.size ? POSITIONAL_NAMES : [])
+      for (const value of inner.vars.get(key) ?? []) {
+        const pattern = patterns?.get(value);
+        if (pattern === undefined) continue;
+        inner.globItems = state.globItems ??= new Map();
+        inner.globItems.set(`${key}\0${value}`, pattern);
+      }
     nestedPayload(payload.code, inner, depth);
   }
   function assignments(items: any[], state: State): void {
@@ -830,10 +858,14 @@ export function collectShellFileAccesses(
       return;
     }
     // A word that stands for names found at run time (find's `{}`, a pattern) is
-    // not a value the payload can be read with.
-    const given = words.map((w, i) => (tokens[i]?.pattern ? null : w));
+    // not a value the payload can be read with. The credential jail judges
+    // patterns, so there it is the names that pattern selects.
+    const given = words.map((w, i) => (tokens[i]?.pattern && !jail ? null : w));
+    const patterns = new Map(
+      jail ? tokens.flatMap((w) => (w?.pattern ? [[w.value, w.pattern] as const] : [])) : []
+    );
     for (const payload of shellPayloads(given, base(given[0]), words))
-      handedPayload(payload, nested, depth);
+      handedPayload(payload, nested, depth, patterns);
     const locate = (p: string): Word => tokens.find((w) => w?.value === p) ?? { value: p };
     if (name === 'sed') {
       let inplace = false,
@@ -1390,6 +1422,8 @@ export function collectShellFileAccesses(
   function call(cmd: any, state: State, depth: number): void {
     // The substitutions below walk statements of their own, which set it.
     const fed = currentFed;
+    const script = takeStdinScript(cmd);
+    if (script) handedPayload(script, state, depth);
     const nested = clone(state);
     assignments(cmd.Assigns, nested);
     const nodes: any[] = cmd.Args ?? [];
@@ -1437,22 +1471,34 @@ export function collectShellFileAccesses(
    * the names `read` sets hold the text's lines and words. Every name gets
    * every word and line: wider than bash, never narrower.
    */
-  function bindReadLoop(loop: any, text: string | null, state: State): void {
-    if (text === null) return;
-    const conds: any[] = loop.Cond ?? [];
-    const last = conds[conds.length - 1]?.Cmd;
+  function bindReadLoop(stmt: any, state: State): void {
+    const conds: any[] = stmt.Cmd.Cond ?? [];
+    const reads = conds[conds.length - 1];
+    const last = reads?.Cmd;
     if (!last || last.kind !== 'CallExpr') return;
     const words = (last.Args ?? []).map((a: any) => resolveWordLiteral(a));
     if (words[0] !== 'read' || words.some((w: string | null) => w === null)) return;
     const names: string[] = [];
+    let fd = '0';
     for (let i = 1; i < words.length; i++) {
       const w = words[i] as string;
-      if (/^-[dnNptua]$/.test(w)) {
-        if (w === '-a' && words[i + 1]) names.push(words[i + 1] as string);
-        i++;
+      // `-u 3`, `-u3`, `-ru 3`: the value is the rest of the word or the next.
+      const option = /^-[ers]*([adinNptu])(.*)$/s.exec(w);
+      if (option) {
+        const value = option[2] || (words[++i] as string | undefined);
+        if (option[1] === 'a' && value) names.push(value);
+        if (option[1] === 'u' && value) fd = value.replace(/^0+(?=\d)/, '');
       } else if (!w.startsWith('-')) names.push(w);
     }
     if (!names.length) names.push('REPLY');
+    // The loop's redirects, then the read's own (`read f <&3`).
+    const redir = textOnDescriptor([stmt, reads], fd);
+    const text = redir
+      ? resolveWordLiteral(redir.Hdoc ?? redir.Word)
+      : redir === undefined
+        ? (pipedStdin.get(stmt) ?? null)
+        : null;
+    if (text === null) return;
     const lines = text
       .split('\n')
       .map((l) => l.trim())
@@ -1697,11 +1743,6 @@ export function collectShellFileAccesses(
     const decoded = decodeAnsiC(text);
     return decodes || decoded === text ? [decoded] : [text, decoded];
   }
-  /** `bash <<EOF`, `bash <<< '...'`: the shell runs its stdin text. */
-  function stdinScript(stmt: any, state: State, depth: number): void {
-    for (const script of stdinShellScripts(stmt, (w) => literalOf(w, state)))
-      handedPayload(script, state, depth);
-  }
   function statement(stmt: any, state: State, depth: number): void {
     if (!stmt || depth > MAX_DEPTH) return;
     state.onSuccess = undefined;
@@ -1744,7 +1785,9 @@ export function collectShellFileAccesses(
     }
     const cmd = stmt.Cmd;
     if (!cmd) return;
-    stdinScript(stmt, state, depth);
+    // `bash <<EOF`, `bash <<< '...'`: the shell runs its stdin text, where it
+    // starts. `call` reads it, after the `cd` of `{ cd DIR; bash; } <<EOF`.
+    const scripts = holdStdinScripts(stmt, (w) => literalOf(w, state));
     // `xargs CMD <<< NAMES`: the names reach CMD as operands.
     const fedText = stdinText(stmt);
     if (fedText !== null) nestedPayload(xargsPayload(stmt, fedText), clone(state), depth);
@@ -1837,7 +1880,7 @@ export function collectShellFileAccesses(
       }
       case 'WhileClause': {
         const local = clone(state);
-        bindReadLoop(cmd, stdinText(stmt) ?? pipedStdin.get(stmt) ?? null, local);
+        bindReadLoop(stmt, local);
         statements(cmd.Cond, local, depth + 1);
         statements(cmd.Do, local, depth + 1);
         merge(state, local);
@@ -1884,6 +1927,11 @@ export function collectShellFileAccesses(
         // Test, arithmetic and let clauses have no file operands of their own,
         // but the substitutions inside them still run.
         substitutions(cmd, state, depth);
+    }
+    // A shell the walk did not reach still runs its script.
+    for (const { call: shell } of scripts) {
+      const script = takeStdinScript(shell);
+      if (script) handedPayload(script, state, depth);
     }
   }
   function statements(stmts: any[], state: State, depth: number): void {

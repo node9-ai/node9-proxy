@@ -33,6 +33,7 @@ import {
   analyzeFsOperation,
   analyzeShellCommand,
   detectDangerousShellExec,
+  pipelineTexts,
   downloadRunByShell,
   resolveShellInput,
   shellRuleArgs,
@@ -918,7 +919,14 @@ export const LONG_OUTPUT_THRESHOLD_BYTES = 100 * 1024;
 // A payload is read with what it is handed (`sh -c 'cat "$1"' _ FILE`,
 // `U=FILE sh -c 'cat $U'`).
 // Histories scanned under v51 re-read.
-export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v52';
+// canonical-v53 (2026-12-21): every word behind `"$@"` is read, a shell in
+// find's action is read with the names find selects, a read loop takes its
+// names from the descriptor its `read` uses, and an error no longer ends the
+// inline-code reading at `bash - <<EOF`. A script on a shell's stdin (`bash
+// <<EOF`) is read by every rule that reads the code of `sh -c`, and the pipe
+// check reads both, each pipeline by itself. The
+// script runs in the directory its shell starts in. Histories scanned under v52 re-read.
+export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v53';
 // 2026-12-19, hash bumped with NO version bump: shell/index.ts's destination
 // readers (extractShellDestinations, extractShellDestTokens) follow a command
 // handed to another program as text (`sh -c 'curl HOST'`). Only the live
@@ -1013,7 +1021,7 @@ export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v52';
  * files changed, this hash must change too, and you must consciously
  * decide whether to bump CANONICAL_EXTRACTOR_VERSION."
  */
-export const CANONICAL_EXTRACTOR_HASH = '1917b5e76f0ac2ae';
+export const CANONICAL_EXTRACTOR_HASH = '2e54b42f4453e14d';
 
 // Dedupe key length cap — match what scan.ts:502 uses today.
 const DEDUPE_PREVIEW_LEN = 120;
@@ -1353,8 +1361,10 @@ export function extractCanonicalFindings(
   }
 
   // ── Pipe-to-shell (sensitive-source pipe to network sink) ────────────────
-  const pipe = analyzePipeChain(command);
-  if (pipe.isPipeline && pipe.risk === 'critical') {
+  const pipe = [command, ...pipelineTexts(command)]
+    .map(analyzePipeChain)
+    .find((p) => p.isPipeline && p.risk === 'critical');
+  if (pipe) {
     out.push(
       makeFinding({
         type: 'pipe-to-shell',
