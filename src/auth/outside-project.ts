@@ -103,8 +103,8 @@ export function judgeOutsideProject(opts: {
   if (opts.value === 'off') return null;
   const creates = createsOf(opts.toolName, opts.args, opts.shellCommand, opts.mcpServer);
   if (creates.length === 0) return null;
-  // node9 cannot tell where it goes: a record at Standard and below, a
-  // question at Strict, never a block.
+  // node9 cannot tell where it goes, or who the user is: a record at Standard
+  // and below, a question at Strict, never a block.
   const strict = ['strict', 'block-all'].includes(levelOf(opts.mode));
   const texts: string[] = [];
   const keys: string[] = [];
@@ -113,7 +113,7 @@ export function judgeOutsideProject(opts: {
   for (const create of creates) {
     const place = publishPlace(create, opts.ctx);
     if (place.state === 'mine') continue;
-    if (place.state !== 'unknown') {
+    if (place.state !== 'unknown' && !(place.unproven && !strict)) {
       const to = place.repo as string;
       if (!opts.workspacePolicy && isTrustedProject(place.from, to, opts.ctx.home)) continue;
       const key = `outside-project:${place.from}>${to}`;

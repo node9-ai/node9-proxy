@@ -719,8 +719,8 @@ const PRODUCT_CHECKS: readonly CheckDef[] = [
     legacy: generalActionRuleNames('publishing'),
   },
   // node9Firewall#593: `gh` picks the project from the git settings, and in a
-  // fork that is often the original. Recorded at Standard for one release
-  // before it asks there (founder decision 2026-12-21).
+  // fork that is often the original. 2.98 recorded it at Standard; it asks
+  // there since (founder decision 2026-12-21). Soft records it (levels.ts).
   {
     id: 'actions.outside-project',
     group: 'actions',
@@ -729,7 +729,7 @@ const PRODUCT_CHECKS: readonly CheckDef[] = [
     catches:
       'a pull request or an issue opened, with gh or the GitHub MCP server, in a project that is not yours',
     values: ALL,
-    defaultValue: 'log',
+    defaultValue: 'review',
     legacy: ['outside-project', 'outside-project-unknown', '🛡️ Node9 Outside Project'],
   },
   // node9Firewall#373: a gist and a repository's visibility, by command or by
