@@ -110,6 +110,13 @@ export const CHECK_TEXT: Readonly<Record<string, CheckText>> = {
     advice:
       'Keep Review. Set Log on a release machine whose pipeline publishes on purpose, never on a developer laptop.',
   },
+  'actions.outside-project': {
+    plain:
+      'The agent opens a pull request or an issue in a project that is not yours. In a fork, gh sends it to the original project unless told otherwise, and in a public project the text stays readable after it is closed.',
+    example: 'gh pr create in your copy of a library, which opens it in the library itself',
+    advice:
+      'Set Review in a company that works in copies of public projects. A yes holds for the session; for a project you contribute to, run node9 trust project add OWNER/NAME.',
+  },
   'actions.settings': {
     plain:
       'The agent changes a setting that opens a door: a repository made public, a deploy key or webhook added, a CI secret written, branch protection changed, mail forwarded to another address, a public share link.',

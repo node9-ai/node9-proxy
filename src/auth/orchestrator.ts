@@ -76,6 +76,14 @@ import {
 import { maybeSessionExposed } from '../exposure/marker';
 import { toolRole, splitMcpToolName, sourceWord, EXPOSURE_LABEL } from '../exposure/roles';
 import { isTrustedRecipient, addTrustedRecipient } from './trusted-recipients';
+import { addTrustedProject } from './trusted-projects';
+import {
+  judgeOutsideProject,
+  OUTSIDE_PROJECT_CHECK,
+  OUTSIDE_PROJECT_LABEL,
+  type OutsideProject,
+} from './outside-project';
+import { approveAddonForSession } from '../addons/session-approvals';
 import { isTrustedHost, matchesTrustedHost } from './trusted-hosts';
 import { getConfig, getCredentials } from '../config';
 import { forecastRun, noteForecastUnknown } from './forecast-context';
@@ -226,8 +234,9 @@ export interface AuthResult {
    *  agent, to be redone with a tool node9 can read. At the hook it comes
    *  without `review` and is delivered as a stop; in a forecast it rides on
    *  the review the call would otherwise have been. */
-  blockKind?: 'protected-path' | 'memory-redirect';
-  /** The path as the agent wrote it, for that message. Not a secret. */
+  blockKind?: 'protected-path' | 'memory-redirect' | 'outside-project';
+  /** The path as the agent wrote it (the project, for `outside-project`),
+   *  for that message. Not a secret. */
   blockedPath?: string;
   /** Verdict was "review" and the caller opted in via `deferReview`: the caller
    *  (an ask-capable agent's hook) renders the approve/deny prompt itself. The
@@ -263,6 +272,9 @@ export interface AuthResult {
   checkId?: string;
   /** fw#318: the keys an exposure review held, for the inline-ask marker. */
   exposureKeys?: string[];
+  /** node9Firewall#593: what a yes to an outside-project review covers for
+   *  the rest of the session, for the inline-ask marker. */
+  outsideProjectKeys?: string[];
   /** fw#318 2b: the eid of the read a held send followed (the audit edge). */
   exposureFromEid?: string;
   /** Observe mode: this decision would have been blocked in standard mode. */
@@ -496,6 +508,9 @@ export async function authorizeHeadless(
     /** The folder the agent was started in, as its host reports it to the
      *  hook (fw#536, exposure/own.ts). Unvalidated here. */
     sessionRoot?: string;
+    /** The folder the hook process runs in, for an agent that starts hooks in
+     *  the session's folder and reports the command's own as `cwd` (Codex). */
+    startDir?: string;
     /** The caller classes this tool as state-changing (the MCP gateway: any
      *  tool the server does not declare `readOnlyHint`), so a tainted session
      *  routes it to review like a write or network call. Left undefined (the
@@ -643,6 +658,9 @@ export async function _authorizeHeadlessCore(
     /** The folder the agent was started in, as its host reports it to the
      *  hook (fw#536, exposure/own.ts). Unvalidated here. */
     sessionRoot?: string;
+    /** The folder the hook process runs in, for an agent that starts hooks in
+     *  the session's folder and reports the command's own as `cwd` (Codex). */
+    startDir?: string;
     sessionTaintGated?: boolean;
     subagentId?: string;
     rejudged?: boolean;
@@ -730,6 +748,8 @@ export async function _authorizeHeadlessCore(
   let packageReview: string | null = null; // the package check asked for review
   let handoffReview: string | null = null; // the brief to a subagent carries an instruction
   let fanoutReview: string | null = null; // subagents spawned past the limit
+  // A pull request or issue in someone else's project, held for review.
+  let outsideReview: OutsideProject | null = null;
   let policyMatchedField: string | undefined;
   let policyMatchedWord: string | undefined;
   // The engine verdict behind a review, for the inline-ask result and the
@@ -1263,6 +1283,61 @@ export async function _authorizeHeadlessCore(
     }
     // At 75% and 90% nothing is decided here: the hook tells the user once
     // per session and level on an allowed call (check.ts, budgetNotice).
+  }
+
+  // ── A PULL REQUEST OR ISSUE IN SOMEONE ELSE'S PROJECT (node9Firewall#593) ─
+  // `gh` picks the destination from the machine's git settings, and in a fork
+  // that is often the original project. Judged by where the call goes, read
+  // from the same settings; nothing is read for a call that opens nothing.
+  if (!isManual) {
+    const outside = judgeOutsideProject({
+      toolName,
+      args,
+      shellCommand: shellInput.kind === 'shell' ? shellInput.command : null,
+      mcpServer: meta?.mcpServer,
+      sessionId: forecast ? undefined : meta?.sessionId,
+      value: checkValue(settingsNow, OUTSIDE_PROJECT_CHECK),
+      mode: config.settings.mode,
+      workspacePolicy: config.policySource === 'workspace',
+      ctx: {
+        cwd: options?.cwd,
+        sessionRoot: options?.sessionRoot ?? options?.startDir,
+        remember: !forecast,
+      },
+    });
+    if (outside) {
+      const rowMeta = { ...meta, ruleName: outside.ruleName, checkId: OUTSIDE_PROJECT_CHECK };
+      const stops = outside.decision === 'block' && !isObserveMode;
+      appendLocalAudit(
+        toolName,
+        args,
+        stops ? 'deny' : 'allow',
+        outside.decision === 'log'
+          ? 'outside-project'
+          : isObserveMode
+            ? 'observe-mode-outside-project-would-block'
+            : `outside-project-${outside.decision}`,
+        outside.decision === 'log' ? { ...rowMeta, logged: true } : rowMeta,
+        hashAuditArgs
+      );
+      if (stops)
+        return {
+          approved: false,
+          reason: `🛑 node9: not opened. ${outside.text}`,
+          blockedBy: 'local-config',
+          blockedByLabel: OUTSIDE_PROJECT_LABEL,
+          blockKind: 'outside-project',
+          blockedPath: outside.project,
+          ruleDescription: outside.text,
+          ruleHit: outside.ruleName,
+          checkId: OUTSIDE_PROJECT_CHECK,
+        };
+      if (outside.decision === 'review' && !isObserveMode) {
+        outsideReview = outside;
+        policyReviewRule = outside.ruleName;
+        policyReviewCheckId = OUTSIDE_PROJECT_CHECK;
+      }
+    }
   }
 
   // ── SESSION EXPOSURE (fw#318 layer 4) ─────────────────────────────────────
@@ -2170,6 +2245,7 @@ export async function _authorizeHeadlessCore(
     !!exposureReview ||
     !!handoffReview ||
     !!fanoutReview ||
+    !!outsideReview ||
     !!packageReview;
   /** A trust session may answer this call. ONE definition for the two places
    *  that must agree: the trust guard that honours a session, and the native
@@ -2873,6 +2949,54 @@ export async function _authorizeHeadlessCore(
     riskMetadata = computeRiskMetadata(args, 5, explainableLabel, undefined, undefined, 'fanout');
     riskMetadata.ruleDescription = fanoutReview.slice(0, 1024);
   }
+  if (outsideReview) {
+    // Where it goes is what the person has to know, so it is said first, also
+    // when another check asked about the same call (that check's label and
+    // sentence stay).
+    const alone =
+      !hardBlockDowngraded &&
+      !taintWarning &&
+      !exposureReview &&
+      !appPermReview &&
+      !packageReview &&
+      !handoffReview &&
+      !fanoutReview &&
+      !dlpReviewFlagged &&
+      !fileReview &&
+      !shellReview;
+    if (alone) {
+      explainableLabel = OUTSIDE_PROJECT_LABEL;
+      riskMetadata = computeRiskMetadata(
+        args,
+        5,
+        explainableLabel,
+        undefined,
+        undefined,
+        outsideReview.ruleName
+      );
+    }
+    const also =
+      alone && policyReviewRule === outsideReview.ruleName
+        ? undefined
+        : (riskMetadata?.ruleDescription ?? policyRuleDescription);
+    policyRuleDescription = [outsideReview.text, also]
+      .filter((c): c is string => !!c)
+      .join('\n')
+      .slice(0, 1024);
+    riskMetadata ??= computeRiskMetadata(args, 5, explainableLabel);
+    riskMetadata.ruleDescription = policyRuleDescription;
+    if (outsideReview.trust) riskMetadata.trustProject = outsideReview.trust;
+  }
+
+  /** What a stop by this review carries, so the agent is told where to open it. */
+  const outsideStop = (): Pick<AuthResult, 'blockKind' | 'blockedPath' | 'ruleDescription'> =>
+    outsideReview && explainableLabel === OUTSIDE_PROJECT_LABEL
+      ? {
+          blockKind: 'outside-project',
+          blockedPath: outsideReview.project,
+          ruleDescription: policyRuleDescription,
+        }
+      : {};
 
   // ── INLINE-ASK DEFER (review → caller renders the prompt) ────────────────
   // When the caller opts in (check.ts, for an ask-capable agent), a `review`
@@ -2931,6 +3055,7 @@ export async function _authorizeHeadlessCore(
     !taintWarning &&
     !handoffReview &&
     !fanoutReview &&
+    !outsideReview &&
     !packageReview &&
     !policyReviewRule &&
     !policyReviewCheckId
@@ -2971,10 +3096,14 @@ export async function _authorizeHeadlessCore(
         handoffReview ||
         fanoutReview ||
         exposureReview ||
+        outsideReview?.text ||
         explainableLabel ||
         'Node9 flagged this action for review.',
       ...(exposureReview && exposureKeys.length > 0 ? { exposureKeys } : {}),
       ...(exposureReview && exposureFromEid ? { exposureFromEid } : {}),
+      ...(outsideReview && outsideReview.keys.length > 0
+        ? { outsideProjectKeys: outsideReview.keys }
+        : {}),
       ...(policyReviewRule && { ruleHit: policyReviewRule }),
       ...(policyReviewCheckId && { checkId: policyReviewCheckId }),
       ruleDescription: policyRuleDescription,
@@ -3303,7 +3432,8 @@ export async function _authorizeHeadlessCore(
           exposureDestinations,
           // The button writes a trust session only when the trust guard would
           // honour one; otherwise it is not offered (node9Firewall#343).
-          standingTrustApplies()
+          standingTrustApplies(),
+          outsideReview?.trust !== undefined
         );
 
         if (decision === 'trust_recipients') {
@@ -3312,6 +3442,7 @@ export async function _authorizeHeadlessCore(
           // the organisation's; the call is still allowed once).
           if (config.policySource !== 'workspace') {
             for (const d of exposureDestinations) addTrustedRecipient(d, 'approval');
+            if (outsideReview?.trust) addTrustedProject(...outsideReview.trust, 'approval');
           }
           return {
             approved: true,
@@ -3447,6 +3578,7 @@ export async function _authorizeHeadlessCore(
         `REASON: Action blocked because no approval channels are available. (Native/Browser UI is disabled in config, and this terminal is non-interactive).`,
       blockedBy: 'no-approval-mechanism',
       blockedByLabel: explainableLabel,
+      ...outsideStop(),
     };
   }
 
@@ -3514,6 +3646,9 @@ export async function _authorizeHeadlessCore(
   ) {
     await approveSessionExposure(meta.sessionId, exposureKeys);
   }
+  // A person's yes holds for this copy and this project until the session ends.
+  if (finalResult.approved && finalResult.decidedBy === 'person' && outsideReview)
+    for (const key of outsideReview.keys) approveAddonForSession(meta?.sessionId, key);
 
   // Not for a cloud decision: the cloud made it (a cloud deny has no
   // checkedBy, and used to be PATCHed back as decidedBy "local").
@@ -3563,7 +3698,7 @@ export async function _authorizeHeadlessCore(
   // don't carry this field — we re-attach it here from the policy evaluation.
   const enrichedResult =
     !finalResult.approved && policyRuleDescription && !finalResult.ruleDescription
-      ? { ...finalResult, ruleDescription: policyRuleDescription }
+      ? { ...finalResult, ruleDescription: policyRuleDescription, ...outsideStop() }
       : finalResult;
 
   return enrichedResult;

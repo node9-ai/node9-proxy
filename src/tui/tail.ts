@@ -100,6 +100,7 @@ interface ApprovalRequest {
     ruleDescription?: string;
     /** fw#318: the destinations an exposure review holds; enables [s]. */
     exposureDestinations?: string[];
+    trustProject?: [from: string, to: string];
   };
   /** When set, shows the [1]/[2]/[3] recovery menu instead of the standard [y/n/a/t] prompt. */
   recoveryCommand?: string;
@@ -537,6 +538,14 @@ export function deadlineLine(deadline: number | null | undefined, now = Date.now
   return `Auto-denies in ${m > 0 ? `${m}m ` : ''}${sec}s (at ${at}) if nobody answers`;
 }
 
+/** What [s] trusts on this card, or null: a card that asks where something
+ *  goes offers to trust that place, and no tool-wide standing answer. */
+function trustNoun(req: ApprovalRequest): string | null {
+  const addresses = req.riskMetadata?.exposureDestinations?.length ?? 0;
+  if (addresses > 0) return addresses === 1 ? 'this address' : 'these addresses';
+  return req.riskMetadata?.trustProject ? 'this project' : null;
+}
+
 /** Exported for its label rows: what each standing answer says it covers. */
 export function buildCardLines(req: ApprovalRequest, localCount: number = 0): string[] {
   // Recovery menu: stateful rule with a recoveryCommand uses a different card layout
@@ -597,7 +606,8 @@ export function buildCardLines(req: ApprovalRequest, localCount: number = 0): st
   const trusted = trustPrefix ? ` "${safeMessage(trustPrefix, 32)}"` : '';
 
   // 💡 Insight: show after 2+ prior terminal approvals for this tool (i.e. the 3rd prompt onward)
-  if (localCount >= 2 && exposure.length === 0) {
+  const offersTrust = trustNoun(req) !== null;
+  if (localCount >= 2 && !offersTrust) {
     lines.push(
       `${CYAN}║${RESET} ${YELLOW}💡${RESET} Approved ${localCount}× before: ${BOLD}[a]${RESET}${YELLOW} allows ${always} from now on${RESET}`
     );
@@ -610,8 +620,8 @@ export function buildCardLines(req: ApprovalRequest, localCount: number = 0): st
     `${CYAN}╚${RESET}`,
     ...(timing ? [`  ${GRAY}${timing}${RESET}`] : []),
     ``,
-    exposure.length > 0
-      ? `  ${BOLD}${GREEN}[↵/y]${RESET} Allow   ${BOLD}${RED}[n]${RESET} Deny   ${BOLD}${CYAN}[s]${RESET} Allow + trust ${exposure.length === 1 ? 'this address' : 'these addresses'}`
+    offersTrust
+      ? `  ${BOLD}${GREEN}[↵/y]${RESET} Allow   ${BOLD}${RED}[n]${RESET} Deny   ${BOLD}${CYAN}[s]${RESET} Allow + trust ${trustNoun(req)}`
       : `  ${BOLD}${GREEN}[↵/y]${RESET} Allow   ${BOLD}${RED}[n]${RESET} Deny   ${BOLD}${YELLOW}[a]${RESET} Always allow ${always}   ${BOLD}${CYAN}[t]${RESET} Trust${trusted} 30m`,
     ``
   );
@@ -1033,11 +1043,11 @@ export async function startTail(options: TailOptions = {}): Promise<void> {
           settle('allow');
         } else if (name === 'n' || name === 'd' || (key?.ctrl && name === 'c')) {
           settle('deny');
-        } else if (name === 's' && (req.riskMetadata?.exposureDestinations?.length ?? 0) > 0) {
+        } else if (name === 's' && trustNoun(req) !== null) {
           settle('trust-recipients');
-        } else if (name === 'a' && !(req.riskMetadata?.exposureDestinations?.length ?? 0)) {
+        } else if (name === 'a' && trustNoun(req) === null) {
           settle('always-allow');
-        } else if (name === 't' && !(req.riskMetadata?.exposureDestinations?.length ?? 0)) {
+        } else if (name === 't' && trustNoun(req) === null) {
           settle('trust');
         }
       }

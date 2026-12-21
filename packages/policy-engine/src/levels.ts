@@ -132,6 +132,8 @@ const STRICT: Readonly<Record<string, Verdict>> = {
   'loading.skill-tamper': 'block',
   // Standard records money moves (catalog default log); Strict asks.
   'actions.money': 'review',
+  // So are pull requests and issues in someone else's project.
+  'actions.outside-project': 'review',
 };
 
 // Block all is Strict plus what strict meant before the levels: the catch-all

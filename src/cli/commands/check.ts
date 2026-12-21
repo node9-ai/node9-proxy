@@ -1446,7 +1446,7 @@ export function registerCheckCommand(program: Command): void {
               blockedByLabel?: string;
               recoveryCommand?: string;
               ruleDescription?: string;
-              blockKind?: 'protected-path' | 'memory-redirect';
+              blockKind?: 'protected-path' | 'memory-redirect' | 'outside-project';
               blockedPath?: string;
               /** Who decided (DecisionRecord): only 'person' is a human decision. */
               decidedBy?: string;
@@ -1621,6 +1621,7 @@ export function registerCheckCommand(program: Command): void {
             reason?: string;
             exposureKeys?: string[];
             exposureFromEid?: string;
+            outsideProjectKeys?: string[];
           }) => {
             noteFlaggedRun();
             const msg = buildReviewMessage(
@@ -1649,6 +1650,9 @@ export function registerCheckCommand(program: Command): void {
                   ...(result.exposureKeys?.length ? { exposureKeys: result.exposureKeys } : {}),
                   ...(result.exposureFromEid ? { exposureFromEid: result.exposureFromEid } : {}),
                   ...(addon.action === 'review' ? { addonRule: addon.ruleName } : {}),
+                  ...(result.outsideProjectKeys?.length
+                    ? { outsideProjectKeys: result.outsideProjectKeys }
+                    : {}),
                 });
               }
             } catch {
@@ -1937,12 +1941,16 @@ export function registerCheckCommand(program: Command): void {
           // this hook process (fw#536): the project for the exposure gate
           // even after the session moved with `cd`.
           const sessionRoot = sessionRootFromEnv();
+          // Codex runs its hooks in the session's folder and sends the folder
+          // of the command itself in the payload.
+          const startDir = agent === 'Codex' ? process.cwd() : undefined;
           const callId = (payload as { tool_use_id?: unknown }).tool_use_id;
           const result = await authorizeHeadless(toolName, toolInput, meta, {
             cwd: safeCwdForAuth,
             deferReview: askMode,
             ...(typeof callId === 'string' && callId ? { callId } : {}),
             ...(sessionRoot && { sessionRoot }),
+            ...(startDir && { startDir }),
             ...(typeof scratchpadDir === 'string' && path.isAbsolute(scratchpadDir)
               ? { scratchpadDir }
               : {}),
@@ -2098,6 +2106,7 @@ export function registerCheckCommand(program: Command): void {
               const retry = await authorizeHeadless(toolName, toolInput, meta, {
                 cwd: safeCwdForAuth,
                 ...(sessionRoot && { sessionRoot }),
+                ...(startDir && { startDir }),
                 ...(typeof scratchpadDir === 'string' && path.isAbsolute(scratchpadDir)
                   ? { scratchpadDir }
                   : {}),

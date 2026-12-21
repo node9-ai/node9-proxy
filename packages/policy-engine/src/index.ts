@@ -314,6 +314,8 @@ export {
   shellCallList,
 } from './exposure/shell';
 export type { ShellCallWords } from './exposure/shell';
+export type { PublishCreate } from './publish/creates';
+export { shellPublishCreates, mcpPublishCreate } from './publish/creates';
 export { sedLiteralEdits } from './shell/file-access';
 export type {
   CallFacts,

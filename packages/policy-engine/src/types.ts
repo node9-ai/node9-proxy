@@ -148,4 +148,7 @@ export interface RiskMetadata {
   /** fw#318: the destinations an exposure review holds ('email:x@y', 'host:h'),
    *  for the "Approve and trust this address" button. Local surfaces only. */
   exposureDestinations?: string[];
+  /** node9Firewall#593: the pair (the user's copy, the outside project) that
+   *  "Allow and trust this project" stores. Local surfaces only. */
+  trustProject?: [from: string, to: string];
 }

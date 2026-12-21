@@ -91,6 +91,38 @@ describe('allow + trust this address', () => {
     ).toBeUndefined();
   });
 
+  itUnix('a card about an outside project stores the pair (node9Firewall#593)', async () => {
+    const reg = await post('/check', {
+      toolName: 'Bash',
+      args: { command: 'gh pr create --title a --body b' },
+      agent: 'Codex',
+      fromCLI: false,
+      skipBackgroundAuth: true,
+      sessionId: 'trust-btn',
+      riskMetadata: {
+        intent: 'EXEC',
+        tier: 5,
+        blockedByLabel: 'Node9 Outside Project',
+        trustProject: ['github.com/acme/lib', 'github.com/them/lib'],
+      },
+    });
+    const id = (reg.json as { id: string }).id;
+    const dec = await post(`/decision/${id}`, {
+      decision: 'allow',
+      source: 'terminal',
+      trustRecipients: true,
+    });
+    expect(dec.status).toBe(200);
+    const file = path.join(h.home, '.node9', 'trusted-projects.json');
+    expect(JSON.parse(fs.readFileSync(file, 'utf8')).entries).toEqual([
+      expect.objectContaining({
+        from: 'github.com/acme/lib',
+        to: 'github.com/them/lib',
+        addedBy: 'approval',
+      }),
+    ]);
+  });
+
   itUnix('a card without destinations ignores the flag', async () => {
     const reg = await post('/check', {
       toolName: 'Bash',

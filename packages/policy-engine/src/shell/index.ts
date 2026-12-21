@@ -4658,6 +4658,23 @@ export function walkCommandScope(
   return 'ok';
 }
 
+/**
+ * walkCommandScope for a reader that goes through the statements itself, in
+ * the order the shell runs them (publish/creates.ts follows `cd`). `body`
+ * gets the parsed command and a function to call on each statement before
+ * reading it, so a variable is known only after it was assigned.
+ */
+export function withCommandScope(
+  command: string,
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  body: (file: any, enter: (stmt: any) => void) => void
+): 'ok' | 'parse-fail' {
+  const f = parseShared(command);
+  if (f === PARSE_FAIL) return 'parse-fail';
+  withAssignments(command, f, () => body(f, trackStatement));
+  return 'ok';
+}
+
 /** The statement offset a visitor sets on each Stmt, so a later assignment stays invisible. */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function trackStatement(n: any): void {

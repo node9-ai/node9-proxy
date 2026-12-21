@@ -454,6 +454,20 @@ describe('cascading failures (behavior.fanout and behavior.cost-budget, ASI08, n
     expect(ninth.forecast.layer).toBe('fanout');
   });
 
+  it('a pull request nobody can place: the forecast names the check the hook names (#593)', async () => {
+    writeConfig({ checks: { 'actions.outside-project': 'log' } });
+    const r = await both('Bash', { command: 'gh pr create -R "$R" --title a --body b' });
+    expect(live.rows.find((x) => x.checkedBy === 'outside-project')?.checkId).toBe(
+      'actions.outside-project'
+    );
+    expect(r.forecast.decision).toBe('log');
+    expect(r.forecast.checkId).toBe('actions.outside-project');
+    expect(r.forecast.layer).toBe('outside-project');
+    const named = await both('Bash', { command: 'gh pr create -R them/lib --title a --body b' });
+    expect(named.liveDecision.decision).toBe('log');
+    expect(named.forecast.checkId).toBe('actions.outside-project');
+  });
+
   it('at review the ninth spawn is reviewed on both paths', async () => {
     writeConfig({ checks: { 'behavior.fanout': 'review' } });
     const state = new ForecastSessionState(SESSION);

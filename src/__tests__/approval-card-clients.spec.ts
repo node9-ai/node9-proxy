@@ -80,6 +80,17 @@ describe('node9 tail: the standing answers say what they cover', () => {
     expect(text).not.toContain('[a]');
     expect(text).toContain('[s] Allow + trust this address');
   });
+
+  it('a card about an outside project offers to trust the project, nothing wider', () => {
+    const text = card(
+      'Bash',
+      { command: 'gh pr create' },
+      { riskMetadata: { trustProject: ['github.com/acme/lib', 'github.com/them/lib'] } }
+    );
+    expect(text).not.toContain('[a]');
+    expect(text).not.toContain('[t]');
+    expect(text).toContain('[s] Allow + trust this project');
+  });
 });
 
 describe('native popup: the trust button says one hour and its scope', () => {
@@ -95,6 +106,14 @@ describe('native popup: the trust button says one hour and its scope', () => {
       false,
       trustScope
     );
+
+  it('an outside project: the button trusts the project', () => {
+    const args = ['Bash', 'gh pr create', 'Codex', 'Policy', false, 1, undefined, true] as const;
+    expect(buildPlainMessage(...args, null, 'this project')).toContain(
+      '"Allow & trust" = this project is fine from now on'
+    );
+    expect(buildPlainMessage(...args)).toContain('this address is fine from now on');
+  });
 
   it('names the button, the scope and the duration', () => {
     const text = message('commands starting with "git push"');

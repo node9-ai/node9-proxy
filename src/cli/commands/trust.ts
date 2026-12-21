@@ -16,6 +16,14 @@ import {
   addTrustedRecipient,
   removeTrustedRecipient,
 } from '../../auth/trusted-recipients.js';
+import {
+  addTrustedProject,
+  NO_REPOSITORY,
+  readTrustedProjects,
+  removeTrustedProject,
+} from '../../auth/trusted-projects.js';
+import { originRepo } from '../../exposure/publish-target.js';
+import { normalizeProject, showProject } from '../../exposure/project-name.js';
 
 /** Loose hostname validator: FQDN or wildcard glob (*.example.com). */
 function isValidHost(host: string): boolean {
@@ -139,4 +147,87 @@ export function registerTrustCommand(program: Command): void {
       }
       console.log('');
     });
+
+  // ── trust project (node9Firewall#593) ──────────────────────────────────────
+  // A project of someone else's where the agent may open pull requests and
+  // issues without a question, for work that comes from one repository: a
+  // personal fork is trusted without a company's copy of the same library.
+  const project = trustCmd
+    .command('project')
+    .description(
+      "Manage other people's projects where the agent may open pull requests and issues without asking"
+    );
+
+  project
+    .command('add <project>')
+    .description('Trust a project (OWNER/NAME) for work from the repository of this folder')
+    .option('--from <repository>', 'The repository the work comes from (OWNER/NAME)')
+    .action((value: string, opts: { from?: string }) => {
+      if (!cliGuardPolicyWrite(`trust project add ${value}`)) return;
+      const from = opts.from ?? originRepo(process.cwd()) ?? NO_REPOSITORY;
+      const bad =
+        normalizeProject(value) === null
+          ? value
+          : from !== NO_REPOSITORY && normalizeProject(from) === null
+            ? from
+            : null;
+      if (bad === null && opts.from === undefined && normalizeProject(value) === from) {
+        console.error(
+          chalk.yellow(`\n⚠️  This folder is a clone of ${showProject(from)} itself.\n`) +
+            chalk.gray('   Name your copy: node9 trust project add OWNER/NAME --from YOU/NAME\n')
+        );
+        process.exit(1);
+      }
+      const stored = bad === null ? addTrustedProject(from, value) : null;
+      if (!stored) {
+        console.error(
+          chalk.red(`\n❌ Not a repository: "${bad ?? value}"\n`) +
+            chalk.gray('   Use OWNER/NAME, HOST/OWNER/NAME or its URL.\n')
+        );
+        process.exit(1);
+      }
+      console.log(
+        chalk.green(
+          `\n✅ ${showProject(stored.to)} is trusted for work from ${source(stored.from)}.`
+        )
+      );
+      console.log(
+        chalk.gray('   The agent opens pull requests and issues there without asking.\n')
+      );
+    });
+
+  project
+    .command('remove <project>')
+    .description('Stop trusting a project')
+    .action((value: string) => {
+      if (!cliGuardPolicyWrite(`trust project remove ${value}`)) return;
+      if (removeTrustedProject(value) === 0) {
+        console.error(chalk.yellow(`\n⚠️  "${value}" is not in the trusted projects list.\n`));
+        process.exit(1);
+      }
+      console.log(chalk.green(`\n✅ ${value} removed from trusted projects.\n`));
+    });
+
+  project
+    .command('list')
+    .description('Show all trusted projects')
+    .action(() => {
+      const entries = readTrustedProjects();
+      if (entries.length === 0) {
+        console.log(chalk.gray('\n  No trusted projects.\n'));
+        console.log(`  Add one: ${chalk.cyan('node9 trust project add OWNER/NAME')}\n`);
+        return;
+      }
+      console.log(chalk.bold('\n🔓 Trusted Projects\n'));
+      for (const e of entries) {
+        const date = new Date(e.addedAt).toLocaleDateString();
+        console.log(
+          `  ${chalk.cyan(showProject(e.to).padEnd(44))} ${chalk.gray(`for work from ${source(e.from)}, added ${date} (${e.addedBy})`)}`
+        );
+      }
+      console.log('');
+    });
 }
+
+const source = (from: string): string =>
+  from === NO_REPOSITORY ? 'a folder with no repository' : showProject(from);

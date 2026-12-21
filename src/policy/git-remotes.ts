@@ -230,6 +230,30 @@ function currentBranch(gitDir: string | null, read: ReadText): string | null {
   return m ? m[1] : null;
 }
 
+/** The repository at `dir` as git reads it: its shared git folder and every
+ *  config entry in force, includes followed. Null when there is none. */
+export function repositoryConfig(
+  dir: string
+): { gitDir: string; commonDir: string; entries: ConfigEntry[] } | null {
+  const memo = newReadMemo();
+  const gitDir = findGitDir(dir, memo.text);
+  if (gitDir === null) return null;
+  const none: GitRemoteQuery = {
+    dirs: [],
+    config: [],
+    urls: [],
+    names: [],
+    all: false,
+    upstream: false,
+    push: false,
+  };
+  return {
+    gitDir,
+    commonDir: commonDir(gitDir, memo.text),
+    entries: readConfigEntries(gitDir, dir, none, memo),
+  };
+}
+
 /**
  * Answer an egress query: the URLs the call contacts. `cwd` is the host's
  * working directory for the call (the hook payload's, validated absolute).

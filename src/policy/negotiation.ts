@@ -8,7 +8,8 @@ import { stripTerminalEscapes } from '@node9/policy-engine';
 /** What the block was about, from the verdict itself (AuthResult.blockKind /
  *  blockedPath), so the message does not have to guess from the label. */
 export interface BlockContext {
-  kind?: 'protected-path' | 'memory-redirect';
+  kind?: 'protected-path' | 'memory-redirect' | 'outside-project';
+  /** The file, or for `outside-project` the project (absent when unknown). */
   path?: string;
   /** A person stopped the call and gave the agent an instruction instead
    *  (node9 tail recovery choice [2]); humanReason is that instruction. */
@@ -255,6 +256,24 @@ INSTRUCTIONS:
 - Do NOT retry, and do NOT reach the file another way (cat, grep, a copy, a script, a redirect).
 - If this step needs that file, ask the user to provide what you need or to do the step themselves.
 - Tell the user node9 protected this file, then ask how to proceed.`
+    );
+  }
+
+  // node9Firewall#593: a pull request or issue that would open in someone
+  // else's project. The agent can still do the work right, in the user's own
+  // copy, so it is told how; the generic text would tell it to give up.
+  if (context?.kind === 'outside-project') {
+    const where = context.path ? userLineValue(context.path) : '';
+    return withUserLine(
+      where
+        ? `Node9 blocked: ${where} does not look like your project`
+        : 'Node9 blocked: it cannot tell in which project this would open',
+      `NODE9: Not opened. Nothing was sent.
+REASON: ${oneLine(context.ruleDescription || humanReason || '')}
+INSTRUCTIONS:
+- If this work belongs in the user's own copy, open it there.
+- If the user asked for ${context.path || 'that project'} by name, stop and tell them: the decision is theirs.
+- Do NOT open it there another way (another tool, the API, a script).`
     );
   }
 

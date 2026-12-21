@@ -417,6 +417,8 @@ export const MAP_GOVERNED: ReadonlySet<string> = new Set([
   'actions.money',
   'actions.access',
   'actions.publish',
+  // node9Firewall#593: the detector reads the map.
+  'actions.outside-project',
   'actions.settings',
   'actions.protected-branch',
 ]);
