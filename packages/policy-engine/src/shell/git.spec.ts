@@ -171,6 +171,7 @@ describe('commands.git-destructive: indirect forms are findings', () => {
     'cmd=\'git reset --hard\'; sh -c "$cmd"',
     // functions
     'g() { git "$@"; }; g reset --hard',
+    'g() { git "$@"; }; g -c a.b=1 -c a.c=2 -c a.d=3 -c a.e=4 reset --hard',
     'nuke() { git reset --hard; }; nuke',
     'function wipe { git clean -fd; }\nwipe',
     // aliases defined in the same command

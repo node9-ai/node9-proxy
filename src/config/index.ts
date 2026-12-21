@@ -692,7 +692,7 @@ const VERDICT_ORDER = ['allow', 'review', 'block'] as const;
 // This is the "Safe by Default" safety net: operations that are dangerous enough
 // to require human review out-of-the-box, but where shields can upgrade the
 // verdict to 'block' for teams that want stricter enforcement.
-const ADVISORY_SMART_RULES: SmartRule[] = [
+export const ADVISORY_SMART_RULES: SmartRule[] = [
   // ── rm safety ─────────────────────────────────────────────────────────────
   // tool: '*' so they cover bash, shell, run_shell_command, and Gemini's Shell.
   // Pattern '(^|&&|\|\||;)\s*rm\b' matches rm as a shell command (including in

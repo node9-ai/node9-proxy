@@ -254,10 +254,16 @@ describe('JAIL-14a — the table survives a wrapper and an && chain', () => {
     // whole left subtree at every level. One pass that returns bare-ness up the
     // recursion took a 400-link spine from 1624ms to 102ms.
     const spine = (n: number) => `cat ${K}${' && true'.repeat(n)}`;
+    // CPU time, and the best of three: one pause on a busy CI runner is not
+    // the reader's cost. A new last word each time, so no reading is reused.
+    let run = 0;
     const ms = (c: string) => {
-      const t0 = Date.now();
-      expect(v(c)).toBe('block');
-      return Date.now() - t0;
+      const times = [1, 2, 3].map(() => {
+        const t0 = process.cpuUsage().user;
+        expect(v(`${c} && echo n${run++}`)).toBe('block');
+        return (process.cpuUsage().user - t0) / 1000;
+      });
+      return Math.min(...times);
     };
     ms(spine(50));
     const small = ms(spine(100));

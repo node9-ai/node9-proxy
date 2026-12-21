@@ -432,6 +432,16 @@ function joined(dirs: Dirs): string | null {
   return out.join('/');
 }
 
+/** Is the folder `at` the folder `of`, or below it? Both from joined(): a
+ *  relative one starts where the command does, and '' is that folder. */
+function within(at: string | null, of: string | null): boolean {
+  if (at === null || of === null) return false;
+  if (at === of) return true;
+  if (of === '') return !/^(?:\/|~|\.\.(?:\/|$)|[A-Za-z]:)/.test(at);
+  const rest = at.startsWith(`${of}/`) ? at.slice(of.length + 1) : null;
+  return rest !== null && !/^\.\.(?:\/|$)/.test(rest);
+}
+
 /** The gist a git address names, or null for any other address. */
 export function gistOfUrl(url: string): string | null {
   return gitUrlHost(url) === GIST_HOST ? gistId(url) : null;
@@ -542,13 +552,17 @@ export class GitState {
         .find((c) =>
           at === null || c.at === null
             ? at === c.at || (at === null && c.gist !== null)
-            : at === c.at || at.startsWith(`${c.at}/`)
+            : within(at, c.at)
         );
+    const clone = here(this.clones);
     for (const name of query.names.length > 0 ? query.names : ['origin']) {
       const written = here(this.remotes.filter((r) => r.name === name));
-      if (written) return written.gist !== null ? upload(written.gist) : null;
+      // A repository cloned below the folder of the remote is nearer.
+      if (written && clone && clone.at !== written.at && within(clone.at, written.at)) break;
+      if (written?.gist) return upload(written.gist);
+      // A folder below it may be a repository of its own: the disk says.
+      if (written) return written.at === at ? null : upload(undefined, query);
     }
-    const clone = here(this.clones);
     if (clone) return clone.gist !== null ? upload(clone.gist) : null;
     return upload(undefined, query);
   }

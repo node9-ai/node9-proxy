@@ -16,7 +16,7 @@
 // dotnet tool install, nuget install), Maven (mvn dependency:get), Packagist
 // (composer require / create-project) and VS Code extensions from either
 // marketplace (code, codium and their siblings, --install-extension).
-import { COMMAND_WRAPPERS, parseShared, resolveWordLiteral } from './index';
+import { COMMAND_WRAPPERS, functionCommands, parseShared, resolveWordLiteral } from './index';
 import { walk } from './plain-tree';
 import { POSIX_SHELLS, POWERSHELL_VALUE_FLAGS, shellCodeAt } from './shell-program';
 
@@ -1739,6 +1739,8 @@ function collect(command: string, out: PackageInstallRequest[], depth: number): 
   const f = parseShared(command);
   if (typeof f === 'symbol') return;
   const contexts = depth === 0 ? localContexts(f) : new Map<number, string[]>();
+  const called = depth < MAX_NESTING ? functionCommands(command) : null;
+  if (called !== null) collect(called, out, depth + 1);
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   walk(f, (node: any) => {
     if (node && node.kind === 'CallExpr') {

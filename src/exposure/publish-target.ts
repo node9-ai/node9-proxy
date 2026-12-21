@@ -72,6 +72,8 @@ interface Remote {
 interface Checkout {
   commonDir: string;
   remotes: Remote[];
+  /** An address as git contacts it, after `url.<base>.insteadOf`. */
+  rewritten: (url: string) => string;
   pushed?: Set<string>;
 }
 
@@ -182,6 +184,7 @@ function readCheckout(dir: string, home: string): Checkout | null {
     }
     out = {
       commonDir: cfg.commonDir,
+      rewritten,
       remotes: [...names.values()].filter((r): r is Remote => r !== null),
     };
   }
@@ -284,13 +287,13 @@ function pushedTo(commonDir: string, name: string): boolean {
  * Did the remote `name` have another address when this repository was cloned?
  * The log of a push names the remote and not the address, so after `git remote
  * set-url` it says nothing about the repository the remote names now. git
- * writes the first address in the log (`clone: from <url>`).
+ * writes the first address in the log (`clone: from <url>`), as it was typed.
  */
 function clonedFromElsewhere(c: Checkout, r: Remote, home: string): boolean {
   const file = path.join(c.commonDir, 'logs', 'refs', 'remotes', ...r.name.split('/'), 'HEAD');
   const m = /\tclone: from (.+?)\r?$/m.exec(readSmallFile(file, MAX_LOG_BYTES) ?? '');
   if (!m || r.repo === null) return false;
-  const was = repoOfUrl(m[1], home);
+  const was = repoOfUrl(c.rewritten(m[1]), home);
   return was === null || (was !== undefined && ownerOf(was) !== ownerOf(r.repo));
 }
 

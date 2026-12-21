@@ -170,6 +170,23 @@ describe('whose it is', () => {
     expect(place(dir, {}, { sessionRoot: home }).state).toBe('mine');
   });
 
+  it('a clone made through a short address is a clone of the same repository', () => {
+    const dir = repo('lib', { origin: 'gh:them/lib' });
+    git(dir, 'config', 'url.https://github.com/.insteadOf', 'gh:');
+    pushed(dir, 'origin');
+    const head = path.join(dir, '.git', 'logs', 'refs', 'remotes', 'origin', 'HEAD');
+    const from = (address: string): void =>
+      fs.writeFileSync(
+        head,
+        `${'0'.repeat(40)} ${'1'.repeat(40)} A <a@b.example> 1 +0000\tclone: from ${address}\n`
+      );
+    from('gh:them/lib');
+    expect(place(dir, {}, { sessionRoot: home }).state).toBe('mine');
+    fs.rmSync(path.join(home, '.node9', 'pushed-owners.json'), { force: true });
+    from('gh:me/lib');
+    expect(place(dir, {}, { sessionRoot: home }).state).toBe('other');
+  });
+
   it('GH_REPO of the environment, unless the command clears it', () => {
     login('me');
     const dir = repo('lib', { origin: 'me/lib', upstream: 'them/lib' });

@@ -12,6 +12,7 @@
 import {
   grewTooLong,
   isPlainParam,
+  markNotRead,
   parseShared,
   programDescriptor,
   resolveWordLiteral,
@@ -77,7 +78,8 @@ function plainParam(word: any): string | null {
  *  passes its own; the other readers share the assignment table. */
 export type ReadWord = (word: any) => string | null;
 
-const variable = (name: string): any => ({
+/** The word `$name`. */
+export const variable = (name: string): any => ({
   Parts: [{ kind: 'ParamExp', Param: { Value: name } }],
 });
 
@@ -87,8 +89,18 @@ function sliceNumber(bound: any): number | null {
   return text && /^\d+$/.test(text) ? Number(text) : null;
 }
 
+/** The most words a call binds, as `$1`, `${10}` and so on: more than a list
+ *  of files a command spells out. */
+export const MAX_HANDED_WORDS = 4096;
+
+/** A name that a call's own words are read by: `1`, `10`, `@`, `*`, `#`. */
+export function isHandedName(name: string): boolean {
+  return /^(?:[1-9]\d*|[@*#])$/.test(name);
+}
+
 /** The words an argument becomes: `"$@"` is one for each the caller was given,
- *  where they are known (nine at most, the names a call binds), and a quoted
+ *  where they are known (past MAX_HANDED_WORDS the call is marked as not fully
+ *  read), and a quoted
  *  `"$*"` is all of them in one word. `"${@:2}"` is the words from the second
  *  on; any other change to the words (`"${@%/}"`) is read as the words. */
 export function argumentWords(word: any, read: ReadWord = resolveWordLiteral): (string | null)[] {
@@ -97,17 +109,39 @@ export function argumentWords(word: any, read: ReadWord = resolveWordLiteral): (
   if (name !== '@' && name !== '*') return [read(word)];
   const count = Number(read(variable('#')) ?? NaN);
   const slice = param.Slice;
+  const oneWord = name === '*' && word.Parts[0].kind === 'DblQuoted';
+  if (count === 0) return oneWord ? [''] : [];
   if (!(count > 1) && !slice) return [read(word)];
   if (!(count > 0)) return [null];
-  let all = Array.from({ length: Math.min(count, 9) }, (_, i) => read(variable(String(i + 1))));
+  if (count > MAX_HANDED_WORDS) markNotRead();
+  let all = Array.from({ length: Math.min(count, MAX_HANDED_WORDS) }, (_, i) =>
+    read(variable(String(i + 1)))
+  );
   if (slice) {
     const from = sliceNumber(slice.Offset);
     const length = slice.Length ? sliceNumber(slice.Length) : count;
     if (!from || length === null) return [null];
     all = all.slice(from - 1, from - 1 + length);
   }
-  if (name === '@' || word.Parts[0].kind !== 'DblQuoted') return all;
-  return [count > 9 || all.includes(null) ? null : all.join(' ')];
+  if (!oneWord) return all;
+  return [count > MAX_HANDED_WORDS || all.includes(null) ? null : all.join(' ')];
+}
+
+/** Every word of a call, `"$@"` as the words it stands for (argumentWords). */
+export function callArguments(call: any): (string | null)[] {
+  return (call?.Args ?? []).flatMap((a: any) => argumentWords(a));
+}
+
+/** Does a word of this call come from the words its function was called with? */
+export function usesHandedWords(call: any): boolean {
+  let found = false;
+  for (const arg of call?.Args ?? [])
+    walk(arg, (node: any) => {
+      const name = node?.kind === 'ParamExp' ? node.Param?.Value : undefined;
+      if (typeof name === 'string' && name !== '#' && isHandedName(name)) found = true;
+      return !found;
+    });
+  return found;
 }
 
 /** The descriptors after a statement's redirects, applied left to right. */

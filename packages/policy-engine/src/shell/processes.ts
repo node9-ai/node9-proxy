@@ -22,10 +22,10 @@ import {
   literalShellPayload,
   commandSlotPayload,
   readStdinScripts,
-  resolveWordLiteral,
   unwrapCommandHead,
   walkCommandScope,
 } from './index';
+import { callArguments } from './stdin-script';
 import { serviceNamedIn, serviceOf } from './services';
 
 export interface SystemProcessFinding {
@@ -83,7 +83,7 @@ export function detectSystemProcessStop(command: string, depth = 0): SystemProce
       readStdinScripts(n, (code) => (direct ??= detectSystemProcessStop(code, depth + 1)));
     if (direct || !n || n.kind !== 'CallExpr') return true;
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const words: (string | null)[] = ((n.Args || []) as any[]).map((a) => resolveWordLiteral(a));
+    const words: (string | null)[] = callArguments(n);
     if (words.length === 0) return true;
     // `xargs [-r] kill`: the pids come from the pipe, whatever the flags.
     if (baseWord(words[0]) === 'xargs' && words.some((w) => w !== null && baseWord(w) === 'kill')) {
