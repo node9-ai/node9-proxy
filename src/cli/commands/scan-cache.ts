@@ -94,6 +94,7 @@ const SIDECAR_FILES = [
   'decisions.json',
   'trusted-hosts.json',
   'trusted-recipients.json',
+  'trusted-projects.json',
   'rules-cache.json',
   path.join('osv', 'npm', 'meta.json'),
   path.join('osv', 'PyPI', 'meta.json'),

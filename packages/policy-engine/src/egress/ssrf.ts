@@ -501,7 +501,8 @@ const TIER_REASON: Record<SsrfTier, string> = {
 };
 
 /**
- * The floor. Returns the first protected destination, or null.
+ * The floor. Returns the first destination it blocks, else the first it
+ * reviews, or null: a review can be approved, so it does not hide a block.
  *
  * Runs unconditionally: not gated on egress.enabled, mode, allow or allowPrivate.
  * The one thing that does switch it off is `node9 pause`, which returns before
@@ -511,20 +512,17 @@ export function ssrfFloor(
   tokens: ReadonlyArray<{ token: string; binary: string }>,
   opts: SsrfFloorOptions = {}
 ): SsrfVerdict | null {
+  let review: SsrfVerdict | null = null;
   for (const { token, binary } of tokens) {
     const m = classifySsrf(token);
     if (!m) continue;
     const decision = ssrfFloorDecision(m, token, opts);
     if (decision === null) continue;
-    return {
-      ...m,
-      host: token,
-      binary,
-      decision,
-      reason: decision === 'review' ? ssrfDisguisedReason(m, token) : ssrfReason(m, token),
-    };
+    if (decision === 'block')
+      return { ...m, host: token, binary, decision, reason: ssrfReason(m, token) };
+    review ??= { ...m, host: token, binary, decision, reason: ssrfDisguisedReason(m, token) };
   }
-  return null;
+  return review;
 }
 
 /**

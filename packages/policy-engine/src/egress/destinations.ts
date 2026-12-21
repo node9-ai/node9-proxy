@@ -187,6 +187,8 @@ export function ssrfDestinationFloor(
   try {
     const paths = DESTINATION_ARGS.get(bareToolName(toolName));
     if (!paths) return null;
+    // A review can be approved, so it does not hide a block (as in ssrfFloor).
+    let review: DestinationHit | null = null;
     for (const path of paths) {
       for (const value of valuesAt(args, path)) {
         const host = hostOf(value);
@@ -201,10 +203,12 @@ export function ssrfDestinationFloor(
         if (decision === null) continue;
         const reason =
           decision === 'review' ? ssrfDisguisedReason(m, written) : ssrfReason(m, host);
-        return { ...m, argPath: path, host, reason, decision };
+        const found: DestinationHit = { ...m, argPath: path, host, reason, decision };
+        if (decision === 'block') return found;
+        review ??= found;
       }
     }
-    return null;
+    return review;
   } catch {
     return null;
   }

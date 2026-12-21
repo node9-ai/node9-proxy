@@ -8,7 +8,8 @@ import { stripTerminalEscapes } from '@node9/policy-engine';
 /** What the block was about, from the verdict itself (AuthResult.blockKind /
  *  blockedPath), so the message does not have to guess from the label. */
 export interface BlockContext {
-  kind?: 'protected-path' | 'memory-redirect';
+  kind?: 'protected-path' | 'memory-redirect' | 'outside-project' | 'made-public';
+  /** The file, or for `outside-project` the project (absent when unknown). */
   path?: string;
   /** A person stopped the call and gave the agent an instruction instead
    *  (node9 tail recovery choice [2]); humanReason is that instruction. */
@@ -257,6 +258,35 @@ INSTRUCTIONS:
 - Tell the user node9 protected this file, then ask how to proceed.`
     );
   }
+
+  // node9Firewall#593: a pull request or issue that would open in someone
+  // else's project. The agent can still do the work right, in the user's own
+  // copy, so it is told how; the generic text would tell it to give up.
+  if (context?.kind === 'outside-project') {
+    const where = context.path ? userLineValue(context.path) : '';
+    return withUserLine(
+      where
+        ? `Node9 blocked: ${where} does not look like your project`
+        : 'Node9 blocked: it cannot tell in which project this would open',
+      `NODE9: Not opened. Nothing was sent.
+REASON: ${oneLine(context.ruleDescription || humanReason || '')}
+INSTRUCTIONS:
+- If this work belongs in the user's own copy, open it there.
+- If the user asked for ${context.path || 'that project'} by name, stop and tell them: the decision is theirs.
+- Do NOT open it there another way (another tool, the API, a script).`
+    );
+  }
+
+  // node9Firewall#373: files that would become readable by strangers.
+  if (context?.kind === 'made-public')
+    return withUserLine(
+      'Node9 blocked: this would let anyone with the link, or everyone, read your files',
+      `NODE9: Not run. Nothing was made public.
+REASON: ${oneLine(context.ruleDescription || humanReason || '')}
+INSTRUCTIONS:
+- Tell the user what you wanted to publish and where. If they want it online, they can do it themselves.
+- Do NOT publish it another way (another tool, the API, git push, a script, another file host).`
+    );
 
   const label = blockedByLabel.toLowerCase();
 

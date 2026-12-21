@@ -60,12 +60,13 @@ describe('package parsing stays linear on crafted words', () => {
   });
 });
 
-describe('the rewritten patterns read the same words as before', () => {
+describe('a shell reads the words bash reads', () => {
   it.each([
     ['bash -c "npm i left-pad"', ['left-pad']],
     ['bash -lc "npm i left-pad"', ['left-pad']],
     ['sh -xc "npm i left-pad"', ['left-pad']],
-    ['bash -C "npm i left-pad"', ['left-pad']],
+    // `-C` is noclobber: the word after it is a script file.
+    ['bash -C "npm i left-pad"', []],
     ['bash -l "npm i left-pad"', []],
     ['bash --c "npm i left-pad"', []],
   ])('%s', (cmd, want) => {

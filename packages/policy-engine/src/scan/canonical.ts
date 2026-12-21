@@ -33,6 +33,7 @@ import {
   analyzeFsOperation,
   analyzeShellCommand,
   detectDangerousShellExec,
+  pipelineTexts,
   downloadRunByShell,
   resolveShellInput,
   shellRuleArgs,
@@ -907,7 +908,29 @@ export const LONG_OUTPUT_THRESHOLD_BYTES = 100 * 1024;
 // the entry itself, judged for node9's own files only: a history that holds
 // `chmod -x ~/.node9/bin/hook` now reports review-node9-disarm. No other file
 // check reads it. Histories scanned under v50 re-read.
-export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v51';
+// canonical-v52 (2026-12-20): one reading of what a shell runs. Its options are
+// read as bash reads them (`bash -euo pipefail <<EOF` and `| bash -eo pipefail`
+// take the program from stdin, `bash -c -- CODE` and `-oc pipefail CODE` name
+// the code), and a `-c` after a script file is the script's own argument.
+// The script a redirect gives a shell is the one bash runs: the last redirect on
+// the descriptor (`bash <<A <<B`), also for a shell in a block or subshell and
+// for `source /dev/stdin`.
+// A shell in any of find's actions is followed for git and process findings.
+// A payload is read with what it is handed (`sh -c 'cat "$1"' _ FILE`,
+// `U=FILE sh -c 'cat $U'`).
+// Histories scanned under v51 re-read.
+// canonical-v53 (2026-12-21): every word behind `"$@"` is read, a shell in
+// find's action is read with the names find selects, a read loop takes its
+// names from the descriptor its `read` uses, and an error no longer ends the
+// inline-code reading at `bash - <<EOF`. A script on a shell's stdin (`bash
+// <<EOF`) is read by every rule that reads the code of `sh -c`, and the pipe
+// check reads both, each pipeline by itself. The
+// script runs in the directory its shell starts in. Histories scanned under v52 re-read.
+// canonical-v54 (2026-12-21): a file `gh` sends by name is a file the command
+// reads: a credential file put in a gist is a jail read, one attached to a
+// release, a pull request, an issue or an API call is a jail copy. Histories
+// scanned under v53 re-read.
+export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v54';
 // 2026-12-19, hash bumped with NO version bump: shell/index.ts's destination
 // readers (extractShellDestinations, extractShellDestTokens) follow a command
 // handed to another program as text (`sh -c 'curl HOST'`). Only the live
@@ -1002,7 +1025,7 @@ export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v51';
  * files changed, this hash must change too, and you must consciously
  * decide whether to bump CANONICAL_EXTRACTOR_VERSION."
  */
-export const CANONICAL_EXTRACTOR_HASH = 'd129989365398343';
+export const CANONICAL_EXTRACTOR_HASH = '99e318bc316cf042';
 
 // Dedupe key length cap — match what scan.ts:502 uses today.
 const DEDUPE_PREVIEW_LEN = 120;
@@ -1342,8 +1365,10 @@ export function extractCanonicalFindings(
   }
 
   // ── Pipe-to-shell (sensitive-source pipe to network sink) ────────────────
-  const pipe = analyzePipeChain(command);
-  if (pipe.isPipeline && pipe.risk === 'critical') {
+  const pipe = [command, ...pipelineTexts(command)]
+    .map(analyzePipeChain)
+    .find((p) => p.isPipeline && p.risk === 'critical');
+  if (pipe) {
     out.push(
       makeFinding({
         type: 'pipe-to-shell',

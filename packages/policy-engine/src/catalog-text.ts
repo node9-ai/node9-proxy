@@ -110,6 +110,21 @@ export const CHECK_TEXT: Readonly<Record<string, CheckText>> = {
     advice:
       'Keep Review. Set Log on a release machine whose pipeline publishes on purpose, never on a developer laptop.',
   },
+  'actions.outside-project': {
+    plain:
+      'The agent opens a pull request or an issue in a project that is not yours. In a fork, gh sends it to the original project unless told otherwise, and in a public project the text stays readable after it is closed.',
+    example: 'gh pr create in your copy of a library, which opens it in the library itself',
+    advice:
+      'Set Review in a company that works in copies of public projects. A yes holds for the session; for a project you contribute to, run node9 trust project add OWNER/NAME.',
+  },
+  'actions.publish-github': {
+    plain:
+      'The agent uploads files to a gist, or creates a public repository, or makes one public. A gist opens for anyone who has its link, also when GitHub calls it secret, and a repository shows its whole history.',
+    example:
+      'gh gist create report.md, a git push to gist.github.com, or gh repo edit --visibility public',
+    advice:
+      'Keep Review. Set Log if you share files through gists every day. A credential file is blocked by its own check, whatever this one says.',
+  },
   'actions.settings': {
     plain:
       'The agent changes a setting that opens a door: a repository made public, a deploy key or webhook added, a CI secret written, branch protection changed, mail forwarded to another address, a public share link.',

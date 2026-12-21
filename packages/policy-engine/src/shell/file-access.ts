@@ -10,17 +10,29 @@ import {
   findStartPoints,
   readerPaths,
   copySourcePaths,
-  literalShellPayload,
+  copyIsPublished,
+  grewTooLong,
+  handedValues,
+  POSITIONAL_NAMES,
+  setExpansionLimit,
+  shellPayloads,
+  type ShellPayload,
   commandSlotPayload,
-  shellConsumesPipe,
+  shellReadsStdin,
   decodeAnsiC,
   FS_READ_TOOLS,
-  SHELL_INTERPRETERS,
   functionBodies,
   rebindsPositionals,
 } from './index';
 import { type FileAccess, type FileAccessContext } from '../files/paths';
 import { hasGlobSyntax, shellGlobMode } from './glob-match';
+import {
+  redirectedScript,
+  stdinRedirect,
+  holdStdinScripts,
+  takeStdinScript,
+  textOnDescriptor,
+} from './stdin-script';
 
 interface Word {
   value: string;
@@ -209,7 +221,6 @@ const ops = lazy(() => ({
   READS: new Set(['<x', '<>x'].map(opOf)),
   /** `>&word` with a non-numeric word is `&>word` in bash. */
   DUP_OUT: opOf('>&x'),
-  HERE_STRING: opOf('<<<x'),
   AND: parseShared('a && b').Stmts[0].Cmd.Op as number,
   OR: parseShared('a || b').Stmts[0].Cmd.Op as number,
   /** `${x:-d}` `${x-d}` `${x:=d}` `${x=d}`: the default is the value when x is unset. */
@@ -320,6 +331,8 @@ function wordValues(word: any, state: State): Word[] {
       out = next.slice(0, MAX_ALTERNATIVES);
     };
     for (const node of nodes) {
+      // Grown past the limit by its variables: the rest is not read.
+      if (out.some((piece) => grewTooLong(piece.value.length))) return { out, dynamic: true };
       const kind = node.kind;
       let pieces: Word[] | null;
       if (kind === 'ParamExp') pieces = paramValues(node, quoted);
@@ -345,7 +358,7 @@ function wordValues(word: any, state: State): Word[] {
       if (pieces === null) return { out, dynamic: true };
       combine(pieces);
     }
-    return { out, dynamic: false };
+    return { out, dynamic: out.some((piece) => grewTooLong(piece.value.length)) };
   };
   const { out, dynamic } = expand(word?.Parts ?? [], false);
   if (!dynamic) return out.map(asWord);
@@ -596,6 +609,7 @@ export function collectShellFileAccesses(
 ): FileAccess[] {
   // An empty extglob group, which the parser rejects, respelt (shell/index.ts).
   const command = parseableCommand(written);
+  setExpansionLimit(command);
   // `shopt -s dotglob`, `nocaseglob`: every pattern of the command is read so.
   const globMode = shellGlobMode(command);
   const out: FileAccess[] = [];
@@ -645,8 +659,45 @@ export function collectShellFileAccesses(
       if (report) report.exhausted = true;
       return;
     }
+    if (grewTooLong(payload.length)) {
+      if (report) report.exhausted = true;
+      return;
+    }
     const f = parseShared(parseableCommand(payload));
     if (typeof f !== 'symbol') statements(f.Stmts ?? [], state, depth + 1);
+  }
+  /** A word's one literal value in this walk's variables, or null. */
+  function literalOf(word: any, state: State): string | null {
+    const values = wordValues(word, state);
+    const [only] = values;
+    return values.length === 1 && !only.dynamic && !only.pattern ? only.value : null;
+  }
+  /** A payload read with the values it is handed ($1, the inline environment).
+   *  `patterns` are the values that stand for the names a pattern selects. */
+  function handedPayload(
+    payload: ShellPayload,
+    state: State,
+    depth: number,
+    patterns?: ReadonlyMap<string, string>
+  ): void {
+    const inner = clone(state);
+    if (payload.ownPositionals) for (const key of POSITIONAL_NAMES) inner.vars.delete(key);
+    const values = new Map(handedValues(payload));
+    for (const [key, value] of values) inner.vars.set(key, value === null ? null : [value]);
+    // `"$@"` holds every word as an alternative, as in a function call.
+    const args = payload.args ?? [];
+    if (values.has('#') && args.length > 1 && args.every((v) => v !== null)) {
+      inner.vars.set('@', unique(args as string[]));
+      inner.vars.set('*', unique(args as string[]));
+    }
+    for (const key of patterns?.size ? POSITIONAL_NAMES : [])
+      for (const value of inner.vars.get(key) ?? []) {
+        const pattern = patterns?.get(value);
+        if (pattern === undefined) continue;
+        inner.globItems = state.globItems ??= new Map();
+        inner.globItems.set(`${key}\0${value}`, pattern);
+      }
+    nestedPayload(payload.code, inner, depth);
   }
   function assignments(items: any[], state: State): void {
     for (const item of items ?? []) {
@@ -807,17 +858,15 @@ export function collectShellFileAccesses(
       if (script && !script.dynamic) nestedPayload(script.value, clone(nested), depth);
       return;
     }
-    let payload = literalShellPayload(words.slice(head), name);
-    // `sh -c -- 'script'`: the option terminator is not the script.
-    if (payload === '--') payload = words[words.indexOf('--', head) + 1] ?? null;
-    if (payload !== null) {
-      // env assignments are inherited by the nested shell.
-      for (const token of words.slice(0, head)) {
-        const assignment = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(token ?? '');
-        if (assignment) nested.vars.set(assignment[1], [assignment[2]]);
-      }
-      nestedPayload(payload, clone(nested), depth);
-    }
+    // A word that stands for names found at run time (find's `{}`, a pattern) is
+    // not a value the payload can be read with. The credential jail judges
+    // patterns, so there it is the names that pattern selects.
+    const given = words.map((w, i) => (tokens[i]?.pattern && !jail ? null : w));
+    const patterns = new Map(
+      jail ? tokens.flatMap((w) => (w?.pattern ? [[w.value, w.pattern] as const] : [])) : []
+    );
+    for (const payload of shellPayloads(given, base(given[0]), words))
+      handedPayload(payload, nested, depth, patterns);
     const locate = (p: string): Word => tokens.find((w) => w?.value === p) ?? { value: p };
     if (name === 'sed') {
       let inplace = false,
@@ -1200,6 +1249,15 @@ export function collectShellFileAccesses(
         add('read', locate(p), state, remote ? { upload: true, copy: true } : { copy: true });
       return;
     }
+    if (name === 'gh') {
+      // Every file gh sends leaves the machine; one put in a gist is judged
+      // as a read, any other as a copy (shell/index.ts, copyIsPublished).
+      const flags: Partial<FileAccess> = copyIsPublished(words)
+        ? { upload: true }
+        : { upload: true, copy: true };
+      for (const p of copySourcePaths(words)) add('read', locate(p), state, flags);
+      return;
+    }
     // Copy/archive source vocabulary already belongs to the credential jail.
     for (const p of copySourcePaths(words)) add('read', locate(p), state, { copy: true });
   }
@@ -1374,6 +1432,8 @@ export function collectShellFileAccesses(
   function call(cmd: any, state: State, depth: number): void {
     // The substitutions below walk statements of their own, which set it.
     const fed = currentFed;
+    const script = takeStdinScript(cmd);
+    if (script) handedPayload(script, state, depth);
     const nested = clone(state);
     assignments(cmd.Assigns, nested);
     const nodes: any[] = cmd.Args ?? [];
@@ -1421,22 +1481,34 @@ export function collectShellFileAccesses(
    * the names `read` sets hold the text's lines and words. Every name gets
    * every word and line: wider than bash, never narrower.
    */
-  function bindReadLoop(loop: any, text: string | null, state: State): void {
-    if (text === null) return;
-    const conds: any[] = loop.Cond ?? [];
-    const last = conds[conds.length - 1]?.Cmd;
+  function bindReadLoop(stmt: any, state: State): void {
+    const conds: any[] = stmt.Cmd.Cond ?? [];
+    const reads = conds[conds.length - 1];
+    const last = reads?.Cmd;
     if (!last || last.kind !== 'CallExpr') return;
     const words = (last.Args ?? []).map((a: any) => resolveWordLiteral(a));
     if (words[0] !== 'read' || words.some((w: string | null) => w === null)) return;
     const names: string[] = [];
+    let fd = '0';
     for (let i = 1; i < words.length; i++) {
       const w = words[i] as string;
-      if (/^-[dnNptua]$/.test(w)) {
-        if (w === '-a' && words[i + 1]) names.push(words[i + 1] as string);
-        i++;
+      // `-u 3`, `-u3`, `-ru 3`: the value is the rest of the word or the next.
+      const option = /^-[ers]*([adinNptu])(.*)$/s.exec(w);
+      if (option) {
+        const value = option[2] || (words[++i] as string | undefined);
+        if (option[1] === 'a' && value) names.push(value);
+        if (option[1] === 'u' && value) fd = value.replace(/^0+(?=\d)/, '');
       } else if (!w.startsWith('-')) names.push(w);
     }
     if (!names.length) names.push('REPLY');
+    // The loop's redirects, then the read's own (`read f <&3`).
+    const redir = textOnDescriptor([stmt, reads], fd);
+    const text = redir
+      ? resolveWordLiteral(redir.Hdoc ?? redir.Word)
+      : redir === undefined
+        ? (pipedStdin.get(stmt) ?? null)
+        : null;
+    if (text === null) return;
     const lines = text
       .split('\n')
       .map((l) => l.trim())
@@ -1543,15 +1615,12 @@ export function collectShellFileAccesses(
     if (!cmd || cmd.kind !== 'CallExpr') return false;
     const words = (cmd.Args ?? []).map((a: any) => resolveWordLiteral(a));
     const head = unwrapCommandHead(words);
-    return SHELL_INTERPRETERS.has(base(words[head])) && shellConsumesPipe(words.slice(head + 1));
+    return shellReadsStdin(words, head);
   }
   /** The literal text a statement feeds to stdin: a heredoc or a herestring. */
   function stdinText(stmt: any): string | null {
-    for (const redir of stmt?.Redirs ?? []) {
-      if (redir.Hdoc) return resolveWordLiteral(redir.Hdoc);
-      if (redir.Op === ops().HERE_STRING) return resolveWordLiteral(redir.Word);
-    }
-    return null;
+    const redir = stdinRedirect(stmt);
+    return redir && resolveWordLiteral(redir.Hdoc ?? redir.Word);
   }
   /** The literal text a pipeline stage writes: `cat <<EOF`, `echo ...`, `printf '...'`. */
   function producedText(stmt: any): string | null {
@@ -1577,32 +1646,6 @@ export function collectShellFileAccesses(
         .slice(1)
         .map((a) => a + sep)
         .join('');
-    }
-    return null;
-  }
-  /**
-   * A heredoc body as the script a shell receives (node9Firewall#300). The
-   * outer shell expands an unquoted body before the inner one parses it, so a
-   * part this walk can resolve is put in as text, and one it cannot is left as
-   * an unknown variable: the literal lines stay readable instead of the whole
-   * body being skipped for one `$X` in it.
-   */
-  function heredocScript(word: any): string {
-    let text = '';
-    for (const part of word?.Parts ?? []) {
-      if (part?.kind === 'Lit') {
-        text += part.Value ?? '';
-        continue;
-      }
-      text += resolveWordLiteral({ Parts: [part] }) ?? '$N9_UNRESOLVED';
-    }
-    return text;
-  }
-  /** The script a statement feeds a shell on stdin: a heredoc or a herestring. */
-  function stdinScriptText(stmt: any): string | null {
-    for (const redir of stmt?.Redirs ?? []) {
-      if (redir.Hdoc) return heredocScript(redir.Hdoc);
-      if (redir.Op === ops().HERE_STRING) return resolveWordLiteral(redir.Word);
     }
     return null;
   }
@@ -1695,8 +1738,8 @@ export function collectShellFileAccesses(
     if (cmd.kind !== 'CallExpr') return [];
     const words: (string | null)[] = (cmd.Args ?? []).map((w: any) => resolveWordLiteral(w));
     if (words.length === 1 && base(words[0]) === 'cat') {
-      const text = stdinScriptText(stmt);
-      return text === null ? [] : [text];
+      const redir = stdinRedirect(stmt);
+      return redir ? [redirectedScript(redir)] : [];
     }
     const formatted = printfText(stmt);
     if (formatted !== null) return [decodeAnsiC(formatted)];
@@ -1709,10 +1752,6 @@ export function collectShellFileAccesses(
       .some((w) => w !== null && /^-[neE]+$/.test(w) && w.includes('e'));
     const decoded = decodeAnsiC(text);
     return decodes || decoded === text ? [decoded] : [text, decoded];
-  }
-  /** `bash <<EOF`, `bash <<< '...'`: the shell runs its stdin text. */
-  function stdinScript(stmt: any, state: State, depth: number): void {
-    if (readsScriptFromStdin(stmt)) nestedPayload(stdinScriptText(stmt), clone(state), depth);
   }
   function statement(stmt: any, state: State, depth: number): void {
     if (!stmt || depth > MAX_DEPTH) return;
@@ -1756,7 +1795,9 @@ export function collectShellFileAccesses(
     }
     const cmd = stmt.Cmd;
     if (!cmd) return;
-    stdinScript(stmt, state, depth);
+    // `bash <<EOF`, `bash <<< '...'`: the shell runs its stdin text, where it
+    // starts. `call` reads it, after the `cd` of `{ cd DIR; bash; } <<EOF`.
+    const scripts = holdStdinScripts(stmt, (w) => literalOf(w, state));
     // `xargs CMD <<< NAMES`: the names reach CMD as operands.
     const fedText = stdinText(stmt);
     if (fedText !== null) nestedPayload(xargsPayload(stmt, fedText), clone(state), depth);
@@ -1849,7 +1890,7 @@ export function collectShellFileAccesses(
       }
       case 'WhileClause': {
         const local = clone(state);
-        bindReadLoop(cmd, stdinText(stmt) ?? pipedStdin.get(stmt) ?? null, local);
+        bindReadLoop(stmt, local);
         statements(cmd.Cond, local, depth + 1);
         statements(cmd.Do, local, depth + 1);
         merge(state, local);
@@ -1896,6 +1937,11 @@ export function collectShellFileAccesses(
         // Test, arithmetic and let clauses have no file operands of their own,
         // but the substitutions inside them still run.
         substitutions(cmd, state, depth);
+    }
+    // A shell the walk did not reach still runs its script.
+    for (const { call: shell } of scripts) {
+      const script = takeStdinScript(shell);
+      if (script) handedPayload(script, state, depth);
     }
   }
   function statements(stmts: any[], state: State, depth: number): void {

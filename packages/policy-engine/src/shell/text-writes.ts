@@ -28,6 +28,7 @@ import { baseWord, parseShared, resolveWordLiteral, unwrapCommandHead } from './
 import { offsetMapper } from './derived-writes';
 import { lazy } from './mvdan';
 import { walk } from './plain-tree';
+import { POSIX_SHELLS, shellCodeAt, shellProgram } from './shell-program';
 
 export type ShellFileOp =
   | {
@@ -103,7 +104,6 @@ const OPS = lazy(() => {
   };
 });
 
-const SHELLS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'ash']);
 /** Verbs that put one file's bytes into another: the last operand is the target. */
 const COPY_VERBS = new Set(['cp', 'mv', 'install', 'ln', 'rsync', 'scp']);
 /** The flags of each copy verb that take a value, so the value is not read as a
@@ -580,13 +580,14 @@ class Reader {
       this.push({ op: 'cd', to: p && !p.dynamic && p.text !== '-' ? p.text : null });
     }
 
-    if (SHELLS.has(verb) || verb === 'eval') {
+    if (POSIX_SHELLS.has(verb) || verb === 'eval') {
       // `bash -c '…'`, `eval "…"`, `sh <<EOF`: the script is a command.
       if (verb === 'eval') this.nested(words.join(' '));
       else {
-        const k = words.findIndex((w) => /^-[a-z]*c[a-z]*$/i.test(w) && !w.startsWith('--'));
-        if (k >= 0) this.nested(words[k + 1] ?? '');
-        else if (operands.length === 0) {
+        const known = rest.map((p) => (p && !p.dynamic ? p.text : null));
+        const k = shellCodeAt(known, verb);
+        if (k >= 0) this.nested(words[k] ?? '');
+        else if (shellProgram(known, verb).kind === 'stdin') {
           const fed = this.stdinText(stmt.Redirs || []);
           if (fed) this.nested(fed.text);
         }

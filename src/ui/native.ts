@@ -193,7 +193,8 @@ export function buildPlainMessage(
   allowCount: number = 1,
   ruleDescription?: string,
   exposure = false,
-  trustScope: string | null = null
+  trustScope: string | null = null,
+  trustNoun = 'this address'
 ): string {
   const lines: string[] = [];
 
@@ -218,7 +219,7 @@ export function buildPlainMessage(
     lines.push('');
     lines.push(
       exposure
-        ? '↵ Enter = Allow once   |   ⎋ Esc = Block   |   "Allow & trust" = this address is fine from now on'
+        ? `↵ Enter = Allow once   |   ⎋ Esc = Block   |   "Allow & trust" = ${trustNoun} is fine from now on`
         : trustScope
           ? `↵ Enter = Allow ↵   |   ⎋ Esc = Block ⎋   |   "${TRUST_BUTTON}" = no prompt for ${trustScope} for 1 hour`
           : '↵ Enter = Allow ↵   |   ⎋ Esc = Block ⎋'
@@ -237,7 +238,8 @@ function buildPangoMessage(
   allowCount: number = 1,
   ruleDescription?: string,
   exposure = false,
-  trustScope: string | null = null
+  trustScope: string | null = null,
+  trustNoun = 'this address'
 ): string {
   const lines: string[] = [];
 
@@ -265,7 +267,7 @@ function buildPangoMessage(
     lines.push('');
     lines.push(
       exposure
-        ? '<small>↵ Enter = <b>Allow once</b>   |   ⎋ Esc = <b>Block</b>   |   "Allow &amp; trust" = this address is fine from now on</small>'
+        ? `<small>↵ Enter = <b>Allow once</b>   |   ⎋ Esc = <b>Block</b>   |   "Allow &amp; trust" = ${trustNoun} is fine from now on</small>`
         : trustScope
           ? `<small>↵ Enter = <b>Allow ↵</b>   |   ⎋ Esc = <b>Block ⎋</b>   |   "${TRUST_BUTTON}" = no prompt for ${escapePango(trustScope)} for 1 hour</small>`
           : '<small>↵ Enter = <b>Allow ↵</b>   |   ⎋ Esc = <b>Block ⎋</b></small>'
@@ -294,15 +296,23 @@ export async function askNativePopup(
    * not offered. It used to be shown and silently allow once
    * (node9Firewall#343).
    */
-  trustOffered = false
+  trustOffered = false,
+  /** node9Firewall#593: the card asks about someone else's project, and
+   *  "Allow & trust" stores that project. */
+  projectTrust = false
 ): Promise<'allow' | 'deny' | 'always_allow' | 'trust_recipients'> {
   if (isTestEnv()) return 'deny';
   // The same scope the trust session is written with (auth/state.ts).
   const trustScope = trustOffered
     ? trustScopeText(toolName, extractCommandPattern(toolName, args))
     : null;
+  const trustNoun = exposureDestinations.length > 0 ? 'this address' : 'this project';
   const thirdButton =
-    exposureDestinations.length > 0 ? 'Allow & trust' : trustScope ? TRUST_BUTTON : null;
+    exposureDestinations.length > 0 || projectTrust
+      ? 'Allow & trust'
+      : trustScope
+        ? TRUST_BUTTON
+        : null;
 
   const { message: formattedArgs, intent } = formatArgs(args, matchedField, matchedWord);
   const intentLabel = intent === 'EDIT' ? 'Code Edit' : 'Action Approval';
@@ -316,8 +326,9 @@ export async function askNativePopup(
     locked,
     allowCount,
     ruleDescription,
-    exposureDestinations.length > 0,
-    trustScope
+    exposureDestinations.length > 0 || projectTrust,
+    trustScope,
+    trustNoun
   );
 
   return new Promise((resolve) => {
@@ -361,8 +372,9 @@ export async function askNativePopup(
           locked,
           allowCount,
           ruleDescription,
-          exposureDestinations.length > 0,
-          trustScope
+          exposureDestinations.length > 0 || projectTrust,
+          trustScope,
+          trustNoun
         );
         // No --timeout: zenity's timeout exit code is 0 on X11/XWayland, which
         // the close handler would silently treat as "allow". Instead we rely on

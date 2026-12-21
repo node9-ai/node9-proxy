@@ -132,6 +132,7 @@ const WRITE_METHODS = new Set(['post', 'put', 'patch', 'delete']);
 const GH_READ = new Set(['view', 'list', 'diff', 'checks', 'status', 'download', 'clone']);
 const GH_WRITE = new Set([
   'create',
+  'new', // gh's own alias of `pr create` and `issue create`
   'comment',
   'edit',
   'close',
@@ -275,7 +276,7 @@ export interface ShellCall {
 
 /** A repository named by `-R`/`gh repo` operands: `owner/name`,
  *  `host/owner/name` or a url. */
-function ghRepoArg(v: string, defaultHost: string): { host: string; repo: string } {
+export function ghRepoArg(v: string, defaultHost: string): { host: string; repo: string } {
   if (/:\/\/|@/.test(v)) {
     const r = gitRepoPath(v);
     if (r) return { host: r.split('/')[0], repo: r };
@@ -532,10 +533,11 @@ function classifyCall(
         // The repository reached: -R, a gist or a new repository (never one
         // of the project's), `gh repo <verb> owner/name`, or the current one.
         const rIdx = args.findIndex((w) => w === '-R' || w === '--repo');
-        const rEq = args.find((w) => w !== null && /^(-R|--repo)=/.test(w));
+        // `--repo=o/n`, `-R=o/n`, and the value attached to the letter: `-Ro/n`.
+        const rEq = args.find((w) => w !== null && /^(?:--repo=|-R.)/.test(w));
         const rVal =
           rEq !== undefined && rEq !== null
-            ? rEq.slice(rEq.indexOf('=') + 1)
+            ? rEq.replace(/^(?:--repo=|-R=?)/, '')
             : rIdx >= 0
               ? args[rIdx + 1]
               : undefined;

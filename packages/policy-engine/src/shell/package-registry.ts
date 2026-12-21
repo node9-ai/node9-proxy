@@ -19,6 +19,7 @@ import {
   baseWord,
   literalShellPayload,
   commandSlotPayload,
+  readStdinScripts,
   resolveWordLiteral,
   unwrapCommandHead,
   walkCommandScope,
@@ -155,6 +156,7 @@ function collect(command: string, out: RegistryOverride[], depth: number): void 
     walkCommandScope(command, (node: unknown) => {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const n = node as any;
+      if (depth < MAX_PAYLOAD_DEPTH) readStdinScripts(n, (code) => collect(code, out, depth + 1));
       if (!n || n.kind !== 'CallExpr') return true;
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const words: (string | null)[] = ((n.Args || []) as any[]).map((a) => resolveWordLiteral(a));

@@ -36,6 +36,8 @@ import {
   unwrapCommandHead,
   walkCommandScope,
 } from './index';
+import { shellProgram } from './shell-program';
+import { stdinScriptAt } from './stdin-script';
 
 export type GitCheckId =
   'commands.git-destructive' | 'commands.git-hooks-bypass' | 'commands.git-stage-all';
@@ -247,7 +249,7 @@ const CONFIG_VALUE_FLAGS = new Set(['-f', '--file', '--blob', '-t', '--type']);
  * `git --help` lists them. Each is skipped so the subcommand is read where
  * git reads it; `-c` is kept because it may define an alias or a hook path.
  */
-const GLOBAL_VALUE_OPTIONS = new Set([
+export const GLOBAL_VALUE_OPTIONS = new Set([
   '-C',
   '-c',
   '--git-dir',
@@ -350,11 +352,12 @@ class GitWalk {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const n = node as any;
     const type = n.kind;
-    // A heredoc on the stdin of a bare shell is the script it runs:
-    // `bash <<'EOF' … EOF`. The redirect lives on the Stmt.
+    // A heredoc or a herestring a shell reads its program from (`bash <<'EOF'`),
+    // read where the shell starts: after the `cd` of `{ cd DIR; bash; } <<EOF`.
+    const script = depth < MAX_PAYLOAD_DEPTH ? stdinScriptAt(n) : null;
+    if (script) this.runPayload(script.code, depth);
     if (type === 'Stmt') {
       this.noteStatement(n);
-      this.visitHeredocShell(n, depth);
       this.visitPipeline(n, depth);
       this.visitHookWrite(n);
       this.recordScriptWrite(n);
@@ -653,6 +656,19 @@ class GitWalk {
       }
     }
 
+    // A string-wrapped command: `sh -c "git …"`, `eval "git …"`, also behind
+    // a wrapper (`sudo sh -c …`). Re-parsed once per distinct payload. Read
+    // before the heads below: find's first action is the head, and a later one
+    // may be the shell (`find . -exec rm {} \; -exec sh -c "git …" \;`).
+    if (depth < MAX_PAYLOAD_DEPTH) {
+      const payload = literalShellPayload(words, baseWord(words[0]));
+      if (payload !== null) {
+        this.runPayload(payload, depth);
+        // A git call beside it in the same find is not on its own.
+        this.direct = false;
+        this.directRefs = false;
+      }
+    }
     if (headWord === 'git') {
       this.visitGit(words.slice(head + 1), env, depth, viaXargs, fromAlias, shownOf(words));
       return;
@@ -679,12 +695,6 @@ class GitWalk {
       const m = code ? /rename\s*\(?\s*q[qw]?\s*[(\[{<'"]([^)\]}>'"]+)/.exec(code) : null;
       if (m && isLiveHookFile(m[1])) this.found(hooksBypassed(shownOf(words)));
       return;
-    }
-    // A string-wrapped command: `sh -c "git …"`, `eval "git …"`, also behind
-    // a wrapper (`sudo sh -c …`). Re-parsed once per distinct payload.
-    if (depth < MAX_PAYLOAD_DEPTH) {
-      const payload = literalShellPayload(words, baseWord(words[0]));
-      if (payload !== null) this.runPayload(payload, depth);
     }
   }
 
@@ -818,36 +828,20 @@ class GitWalk {
     const words = ((cmd.Args || []) as any[]).map((a) => resolveWordLiteral(a));
     const head = unwrapCommandHead(words);
     const name = baseWord(words[head]);
-    let ran: string | null = null;
+    let ran: Array<string | null> = [];
     if (PAYLOAD_SHELLS.has(name) && name !== 'eval') {
-      const operand = words.slice(head + 1).find((w) => w === null || !w.startsWith('-'));
-      if (typeof operand === 'string') ran = operand;
+      const args = words.slice(head + 1);
+      const program = shellProgram(args, name);
+      // `--rcfile F` runs F before the shell's own program.
+      ran = program.startup.map((i) => args[i]);
+      if (program.kind === 'script') ran.push(args[program.at]);
     } else if (typeof words[head] === 'string' && this.written.has(words[head] as string)) {
-      ran = words[head] as string;
+      ran = [words[head]];
     }
-    if (ran === null) return;
-    const text = this.written.get(ran);
-    if (typeof text === 'string') this.runPayload(text, depth);
-  }
-
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  private visitHeredocShell(stmt: any, depth: number): void {
-    const cmd = stmt.Cmd;
-    if (!cmd || cmd.kind !== 'CallExpr' || depth >= MAX_PAYLOAD_DEPTH) return;
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const redirs: any[] = stmt.Redirs || [];
-    const hdoc = redirs.find((r) => r?.Hdoc && (r.N == null || r.N.Value === '0'));
-    if (!hdoc) return;
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const words = ((cmd.Args || []) as any[]).map((a) => resolveWordLiteral(a));
-    const head = unwrapCommandHead(words);
-    const shell = baseWord(words[head]);
-    if (!PAYLOAD_SHELLS.has(shell) || shell === 'eval') return;
-    // A shell with a script operand or `-c` reads that, not stdin.
-    if (words.slice(head + 1).some((w) => w === null || !w.startsWith('-'))) return;
-    if (words.slice(head + 1).some((w) => w === '-c')) return;
-    const text = resolveWordLiteral(hdoc.Hdoc);
-    if (text !== null) this.runPayload(text, depth);
+    for (const file of ran) {
+      const text = file === null ? null : this.written.get(file);
+      if (typeof text === 'string') this.runPayload(text, depth);
+    }
   }
 
   /** The words after `git`: global options, then the subcommand. */

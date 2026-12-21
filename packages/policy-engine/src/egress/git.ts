@@ -246,7 +246,7 @@ function envConfig(env: Map<string, string | null>): Array<[string, string]> {
   return out;
 }
 
-interface CallTargets {
+export interface CallTargets {
   /** URLs judged as written (taught to git by this call). */
   taught: string[];
   /** The call teaches git a URL node9 cannot read (`git remote add b "$U"`). */
@@ -290,7 +290,7 @@ function emptyQuery(
 }
 
 /** The destinations of one git call. */
-function callTargets(inv: GitInvocation): CallTargets {
+export function callTargets(inv: GitInvocation): CallTargets {
   const taught: string[] = [];
   const sub = inv.sub;
   if (!sub) return { taught, query: null };

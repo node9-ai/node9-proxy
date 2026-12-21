@@ -45,6 +45,9 @@ export interface PendingReview {
   /** fw#376: the add-on whose `review` this prompt asked about; approved for
    *  the rest of the session when the prompt is accepted. */
   addonRule?: string;
+  /** node9Firewall#593: the copy and project pairs this prompt asked about;
+   *  a yes covers them for the rest of the session. */
+  outsideProjectKeys?: string[];
 }
 
 interface Store {

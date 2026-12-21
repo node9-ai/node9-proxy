@@ -572,6 +572,12 @@ export function registerLogCommand(program: Command): void {
           // (the tool ran): that add-on is approved for the rest of the session.
           if (resolvedReview?.addonRule && typeof payloadSessionId === 'string')
             approveAddonForSession(payloadSessionId, resolvedReview.addonRule);
+          // node9Firewall#593: the same for a pull request or issue in someone
+          // else's project: the next one there does not ask again.
+          if (Array.isArray(resolvedReview?.outsideProjectKeys))
+            for (const key of resolvedReview.outsideProjectKeys)
+              if (typeof payloadSessionId === 'string' && typeof key === 'string')
+                approveAddonForSession(payloadSessionId, key);
 
           // v2 (review-ask-inline-v2-spec.md): the dev's inline approve is a real
           // DECISION and must reach the dashboard — the post-hook row above has no

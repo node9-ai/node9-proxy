@@ -18,6 +18,7 @@ import path from 'path';
 import os from 'os';
 import { randomUUID } from 'crypto';
 import { addTrustedRecipient } from '../auth/trusted-recipients';
+import { addTrustedProject } from '../auth/trusted-projects';
 import {
   CARD_PROTOCOL,
   CHANNELS,
@@ -356,7 +357,8 @@ export function startDaemon(): void {
   /** The "Allow + trust" half of a decision on an exposure card (fw#318 P5). */
   const applyTrustRecipients = (entry: CardRequest): void => {
     const dests = entry.riskMetadata?.exposureDestinations ?? [];
-    if (dests.length === 0) return;
+    const project = entry.riskMetadata?.trustProject;
+    if (dests.length === 0 && !project) return;
     let policySource: string | undefined;
     try {
       policySource = getConfig().policySource;
@@ -371,8 +373,15 @@ export function startDaemon(): void {
           /* a bad value is skipped; the allow still stands */
         }
       }
+      if (project) {
+        try {
+          addTrustedProject(project[0], project[1], 'approval');
+        } catch {
+          /* not stored: the person is asked again */
+        }
+      }
     }
-    if (entry.sessionId) {
+    if (entry.sessionId && dests.length > 0) {
       sessionExposureStore.approve(
         entry.sessionId,
         dests.map((d) => `${entry.toolName}|${d}`)

@@ -80,6 +80,7 @@ export {
   analyzeFsOperation,
   jailedGlobTarget,
   analysisBudgetSpent,
+  onUnreadText,
   beginAnalysisBudget,
   endAnalysisBudget,
   MAX_UNWRAP_DEPTH,
@@ -313,6 +314,10 @@ export {
   shellCallList,
 } from './exposure/shell';
 export type { ShellCallWords } from './exposure/shell';
+export type { PublishCreate } from './publish/creates';
+export { shellPublishCreates, shellPublicUploads, mcpPublishCreate } from './publish/creates';
+export type { PublicUpload } from './publish/uploads';
+export { gistOfUrl, mcpPublicUpload } from './publish/uploads';
 export { sedLiteralEdits } from './shell/file-access';
 export type {
   CallFacts,

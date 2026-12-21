@@ -72,11 +72,12 @@ describe('the level table', () => {
     });
   });
 
-  it('a level never touches an app protection; of the action checks only Strict raises money', () => {
+  it('a level never touches an app protection; of the action checks only Strict raises money and outside projects', () => {
     for (const level of LEVELS) {
       for (const id of Object.keys(levelChecks(level))) {
         expect(id.startsWith('packs.')).toBe(false);
-        if (id.startsWith('actions.')) expect(id).toBe('actions.money');
+        if (id.startsWith('actions.'))
+          expect(['actions.money', 'actions.outside-project']).toContain(id);
       }
     }
   });
@@ -97,6 +98,19 @@ describe('the level table', () => {
     // Access and publishing were not part of the decision: still review.
     expect(resolveCheck({ mode: 'standard' }, 'actions.access')!.value).toBe('review');
     expect(resolveCheck({ mode: 'standard' }, 'actions.publish')!.value).toBe('review');
+  });
+
+  it('a pull request in an outside project: recorded up to Standard, asked at Strict', () => {
+    for (const level of ['audit', 'soft', 'standard'])
+      expect(resolveCheck({ mode: level }, 'actions.outside-project')!.value, level).toBe('log');
+    for (const level of ['strict', 'block-all'])
+      expect(resolveCheck({ mode: level }, 'actions.outside-project')!.value, level).toBe('review');
+  });
+
+  it('files made public on GitHub: a question at every level that asks', () => {
+    // Founder decision 2026-12-21: asks from its first release.
+    for (const level of LEVELS)
+      expect(resolveCheck({ mode: level }, 'actions.publish-github')!.value, level).toBe('review');
   });
 
   it('what Soft blocks is the same at every level: Soft lowers no block', () => {
