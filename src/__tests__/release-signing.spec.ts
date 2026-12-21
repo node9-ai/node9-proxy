@@ -68,13 +68,15 @@ describe('release workflow signing', () => {
     expect(subjects.sort()).toEqual([...github![1].assets].sort());
   });
 
-  it('guards both signing steps on the detection result', () => {
-    for (const name of [
-      'Sign the release artifacts',
-      'Attach the signature to the GitHub release',
-    ]) {
-      expect(steps[indexOf(name)]?.if).toBe("steps.released.outputs.released == 'true'");
-    }
+  it('guards both signing steps on the detection result, not on the npm steps', () => {
+    // A re-run detects no release, so signatures skipped by a failed npm step
+    // (a slow registry, the wrapper) would be lost for good.
+    expect(steps[indexOf('Sign the release artifacts')]?.if).toBe(
+      "${{ !cancelled() && steps.released.outputs.released == 'true' }}"
+    );
+    expect(steps[indexOf('Attach the signature to the GitHub release')]?.if).toBe(
+      "${{ !cancelled() && steps.attest.outcome == 'success' }}"
+    );
   });
 
   it('grants the permission the signing step needs', () => {

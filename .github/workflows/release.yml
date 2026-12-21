@@ -188,6 +188,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.AUTO_PR_TOKEN }}
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
+          set -euo pipefail
           VERSION=$(node -p "require('./package.json').version")
           # Skip wrapper publish when this version is already on npm.
           # Happens when the triggering release was docs-only / refactor and
@@ -197,6 +198,11 @@ jobs:
             echo "node9-ai@$VERSION already on npm — no proxy version bump this cycle, skipping wrapper publish"
             exit 0
           fi
+          # The wrapper pins @node9/proxy exactly, and npm serves a new version
+          # minutes after it accepts it: wait, or installing node9-ai fails for
+          # everyone until then. On a timeout nothing is published here, and a
+          # re-run of this job picks up from this step.
+          bash scripts/wait-for-npm.sh @node9/proxy "$VERSION"
           git clone https://x-access-token:${GITHUB_TOKEN}@github.com/node9-ai/node9-wrapper.git /tmp/node9-wrapper
           # Copy README — stay in $GITHUB_WORKSPACE so setup-node npm auth applies
           cp README.md /tmp/node9-wrapper/README.md
@@ -249,8 +255,10 @@ jobs:
 
       # Signing runs last on purpose. Everything above has already published,
       # so a failure here is loud without blocking a release that shipped.
+      # They also run when an npm step above failed: a re-run of the job detects
+      # no release, so a signature skipped now would never be made.
       - name: Sign the release artifacts
-        if: steps.released.outputs.released == 'true'
+        if: ${{ !cancelled() && steps.released.outputs.released == 'true' }}
         id: attest
         # Produces a Sigstore bundle binding each dist file to this workflow,
         # this commit and this runner. Keyless: the signing identity is the
@@ -262,7 +270,7 @@ jobs:
             dist/*.mjs
 
       - name: Attach the signature to the GitHub release
-        if: steps.released.outputs.released == 'true'
+        if: ${{ !cancelled() && steps.attest.outcome == 'success' }}
         env:
           GITHUB_TOKEN: ${{ secrets.AUTO_PR_TOKEN }}
           TAG: ${{ steps.released.outputs.tag }}
