@@ -1078,7 +1078,14 @@ rl.on('line', (line) => {
 
   itUnix('tools/call to a changed tool is refused (the tool is held)', () => {
     const home = makeTempHome({
-      settings: { mode: 'standard', autoStartDaemon: false },
+      // No approver: a changed tool is put to a person when it is called
+      // (mcp-pin-call-review.integration.test.ts), and here there is none.
+      settings: {
+        mode: 'standard',
+        autoStartDaemon: false,
+        approvalTimeoutMs: 0,
+        approvers: { native: false, browser: false, cloud: false, terminal: false },
+      },
       policy: { ignoredTools: ['send_email'] },
     });
     writeMockToolDefs([

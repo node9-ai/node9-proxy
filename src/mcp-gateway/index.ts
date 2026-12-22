@@ -21,6 +21,8 @@ import { randomUUID } from 'crypto';
 import { execa } from 'execa';
 import { authorizeHeadless } from '../auth/orchestrator';
 import { _resetConfigCache, getConfig } from '../config';
+import { checkPause } from '../auth/state';
+import { isRecordOnly } from '@node9/policy-engine';
 import { auditLocalAllow } from '../auth/cloud';
 import { getCredentials } from '../config';
 import { buildNegotiationMessage, isHumanDecision } from '../policy/negotiation';
@@ -32,7 +34,14 @@ import {
   instructionsText,
   pinCatalog,
 } from '../mcp-pin';
-import { applyPinnedCatalog, recordApprovedCatalog, type HeldTool } from '../mcp-definitions';
+import {
+  applyPinnedCatalog,
+  approvePending,
+  readDefinitions,
+  recordApprovedCatalog,
+  type HeldTool,
+} from '../mcp-definitions';
+import { changeKinds } from '../mcp-definition-diff';
 import { tokenize } from '../mcp-cmd';
 import { mcpIdentityFromCommand, mcpPackageFromCommand } from '../addons/identity';
 import { maliciousVerdict, type AddonVerdict } from '../addons/policy';
@@ -537,6 +546,11 @@ export async function runMcpGateway(
   // Which pin file decided: a repository's pin is lifted by a commit.
   let pinSource: 'repo' | 'home' = 'home';
   let heldReported = false;
+  // A change a person declined, by tool and by the hash that was shown: the
+  // session does not ask about the same change twice.
+  const declinedChanges = new Map<string, string>();
+  // Set once the handshake told the client that the tool list can change.
+  let clientToldListChanges = false;
   const quote = (name: string) => JSON.stringify(stripControlChars(name).slice(0, 80));
   const heldToolError = (name: string, hold: HeldTool | undefined) =>
     hold
@@ -726,18 +740,38 @@ export async function runMcpGateway(
 
       // ── Per-tool pin ─────────────────────────────────────────────────────
       // A held tool does not run, and neither does a name that was never in
-      // an approved catalog: the agent cannot have been shown it.
-      {
-        const called = String(message.params?.name ?? message.params?.tool_name ?? 'unknown');
-        const hold = heldTools.get(called);
-        if (hold || (approvedNames && !approvedNames.has(called))) {
-          if (message.id === undefined || message.id === null) return;
-          process.stdout.write(
-            JSON.stringify({ jsonrpc: '2.0', id: message.id, error: heldToolError(called, hold) }) +
-              '\n'
-          );
-          return;
-        }
+      // an approved catalog: the agent cannot have been shown it. One case
+      // goes on to a person: a tool that CHANGED, pinned on this machine. The
+      // agent was served its approved definition and is calling it, so the
+      // change is put on the approval card (below). A tool the server added
+      // was never shown to the agent, and a repository's pin changes by a
+      // commit: neither is asked about here.
+      const called = String(message.params?.name ?? message.params?.tool_name ?? 'unknown');
+      const hold = heldTools.get(called);
+      // At a level that only records, or with node9 paused, the authorizer
+      // answers without asking anyone, and an answer nobody gave accepts no
+      // definition: the tool stays held, with no card and no "allowed" row.
+      let somebodyAnswers = true;
+      try {
+        somebodyAnswers =
+          process.env.NODE9_PAUSED !== '1' &&
+          !checkPause().paused &&
+          !isRecordOnly(getConfig().settings.mode);
+      } catch {
+        /* no readable config: ask; an answer nobody gave is refused below */
+      }
+      const askAboutChange =
+        hold?.kind === 'changed' &&
+        pinSource === 'home' &&
+        somebodyAnswers &&
+        declinedChanges.get(called) !== hold.hash;
+      if (!askAboutChange && (hold || (approvedNames && !approvedNames.has(called)))) {
+        if (message.id === undefined || message.id === null) return;
+        process.stdout.write(
+          JSON.stringify({ jsonrpc: '2.0', id: message.id, error: heldToolError(called, hold) }) +
+            '\n'
+        );
+        return;
       }
 
       // Pause the stream so we don't process the next request while waiting for approval.
@@ -773,6 +807,36 @@ export async function runMcpGateway(
         } catch {
           /* no readable list enforces nothing: node9 failing never stops the agent */
         }
+        // The review slot carries one verdict. A changed definition asks a
+        // person through it too: a block of the add-on wins, two reviews are
+        // one card with both sentences. The sentence goes to every approval
+        // surface, the cloud's included, so it names the tool and the kinds
+        // of change and carries no text of the definition.
+        let review: AddonVerdict = addon;
+        // A blocked add-on is refused as one: its reason is the one to give.
+        const changeAsked = askAboutChange && !!hold && addon.action !== 'block';
+        if (changeAsked && hold) {
+          let kinds: string[] = [];
+          try {
+            const store = readDefinitions(serverKey);
+            const has = (o: object) => Object.prototype.hasOwnProperty.call(o, called);
+            kinds = changeKinds(
+              has(store.approved) ? store.approved[called] : null,
+              has(store.pending) ? store.pending[called].definitions : null
+            );
+          } catch {
+            /* the card then says only that the tool changed */
+          }
+          const sentence =
+            `The MCP server changed the tool ${quote(called)} since you approved it` +
+            (kinds.length > 0 ? `: ${kinds.join(', ')}. ` : '. ') +
+            'Approving accepts the new definition and runs this call.';
+          review = {
+            action: 'review',
+            reason: addon.action === 'review' ? `${sentence}\n${addon.reason}` : sentence,
+            ruleName: `mcp-definition:${stripControlChars(called).slice(0, 80)}`,
+          };
+        }
         const result = await authorizeHeadless(
           toolName,
           toolArgs,
@@ -783,7 +847,7 @@ export async function runMcpGateway(
             // hash) — pass it so authorizeHeadless can enforce block/review.
             serverKey,
             sessionId: gatewaySessionId,
-            ...(addon.action !== 'allow' && { addon }),
+            ...(review.action !== 'allow' && { addon: review }),
           },
           // cwd: the gateway's own working directory is the project the agent
           // launched it from; without it every write would be "outside".
@@ -791,6 +855,55 @@ export async function runMcpGateway(
         );
 
         addonGate.record(addon, result.approved);
+        if (changeAsked && hold) {
+          // Only an answer a person gave accepts a definition (decision D1):
+          // the Audit level, a paused node9 or a missing approver return
+          // "approved" or "no channel" without anyone having read the card.
+          const answered = result.decidedBy === 'person' || result.decidedBy === 'cloud';
+          let refusal: ReturnType<typeof heldToolError> | null = null;
+          if (result.approved && answered) {
+            try {
+              // The snapshot the card was about, by its hash: a tool that
+              // changed again meanwhile is not what was approved.
+              approvePending(serverKey, { tool: called, expectHash: hold.hash, cwd: gatewayCwd });
+              heldTools.delete(called);
+              readOnlyTools.delete(called);
+              console.error(
+                chalk.green(
+                  `✅ Node9: the new definition of the tool ${quote(called)} is approved.`
+                )
+              );
+              // The client reads the list again and gets the new definition.
+              if (clientToldListChanges)
+                process.stdout.write(
+                  JSON.stringify({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' }) +
+                    '\n'
+                );
+            } catch (err) {
+              console.error(
+                chalk.red(
+                  `🛑 Node9: the new definition of ${quote(called)} was not approved: ${err instanceof Error ? err.message : String(err)}`
+                )
+              );
+              refusal = heldToolError(called, hold);
+            }
+          } else {
+            // Declined, or nobody answered in time: asked once a session.
+            if (answered || result.decidedBy === 'timer') declinedChanges.set(called, hold.hash);
+            // A person's "no" is told as any denial is (below). Every other
+            // outcome (approved with nobody asked, no approver, no answer, a
+            // rule) leaves the tool held, and the agent is told how a person
+            // lifts that.
+            if (result.approved || !answered) refusal = heldToolError(called, hold);
+          }
+          if (refusal) {
+            if (message.id !== undefined && message.id !== null)
+              process.stdout.write(
+                JSON.stringify({ jsonrpc: '2.0', id: message.id, error: refusal }) + '\n'
+              );
+            return; // 'finally' resumes the stream
+          }
+        }
         if (!result.approved) {
           console.error(chalk.red(`\n🛑 Node9 MCP Gateway: Action Blocked`));
           console.error(chalk.gray(`   Tool: ${toolName}`));
@@ -1079,6 +1192,17 @@ export async function runMcpGateway(
             clientName
           );
         }
+        // After an approval at call time the gateway tells the client that
+        // the tool list changed, and a client listens only to a server that
+        // said it may. Declared for every server that has tools.
+        const caps = (parsed.result as { capabilities?: unknown }).capabilities;
+        if (caps && typeof caps === 'object' && !Array.isArray(caps)) {
+          const toolsCap = (caps as { tools?: unknown }).tools;
+          if (toolsCap && typeof toolsCap === 'object' && !Array.isArray(toolsCap)) {
+            (toolsCap as { listChanged?: boolean }).listChanged = true;
+            clientToldListChanges = true;
+          }
+        }
         if (instructionsHold) {
           // The handshake completes, so the agent can be told why its calls
           // are refused; the text it would have read as instructions is not
@@ -1264,6 +1388,9 @@ export async function runMcpGateway(
           if (typeof tool?.name === 'string' && tool.annotations?.readOnlyHint === true)
             readOnlyTools.add(tool.name);
         }
+        // A tool whose definition is not approved is no read-only tool yet,
+        // whatever the definition it is served with says.
+        for (const name of held.keys()) readOnlyTools.delete(name);
         const token = getInternalToken();
 
         // B-Tier2: report the tool inventory to the SaaS ("server exposes N
