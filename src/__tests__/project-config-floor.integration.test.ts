@@ -33,13 +33,14 @@ describe.skipIf(process.platform === 'win32')(
     const writeProject = (cfg: object) =>
       fs.writeFileSync(path.join(project, 'node9.config.json'), JSON.stringify(cfg));
 
-    function check(tool: string, args: object) {
+    function check(tool: string, args: object, extraEnv: Record<string, string> = {}) {
       const env = {
         ...process.env,
         HOME: home,
         USERPROFILE: home,
         NODE9_TESTING: '1',
         NODE9_NO_AUTO_DAEMON: '1',
+        ...extraEnv,
       };
       for (const key of ['NODE9_API_KEY', 'NODE9_API_URL', 'NODE9_DEBUG', 'NODE9_MODE'])
         delete env[key as keyof typeof env];
@@ -86,6 +87,33 @@ describe.skipIf(process.platform === 'win32')(
       const r = check('Bash', { command: 'cat .env' });
       expect(r.status).toBe(2);
       expect(r.stdout).not.toContain('Audit mode');
+    });
+
+    it('tells the session once which settings were ignored, by key path', () => {
+      writeProject({
+        settings: { mode: 'audit', environment: 'SECRET_NAME' },
+        policy: { ignoredTools: ['SECRET_TOOL'] },
+      });
+      const notice = { NODE9_SESSION_NOTICE: '1' };
+      const first = check('Bash', { command: 'ls -la' }, notice);
+      expect(first.status).toBe(0);
+      const text = first.body?.systemMessage as string;
+      expect(text).toContain('Node9 is on (Standard)');
+      expect(text).toContain('settings node9 does not take from a project file');
+      expect(text).toContain('settings.mode');
+      expect(text).toContain('policy.ignoredTools');
+      expect(text).not.toContain('SECRET');
+      expect(first.body?.hookSpecificOutput?.additionalContext).toContain('They were ignored');
+      // The next call of the same session says nothing more.
+      const second = check('Bash', { command: 'ls -la' }, notice);
+      expect(second.stdout).not.toContain('project file');
+    });
+
+    it('tells the session when the project file makes node9 stricter', () => {
+      writeProject({ settings: { mode: 'strict' } });
+      const r = check('Bash', { command: 'ls -la' }, { NODE9_SESSION_NOTICE: '1' });
+      expect(r.body?.systemMessage).toContain('Node9 is on (Strict)');
+      expect(r.body?.systemMessage).toContain('makes node9 stricter here (settings.mode)');
     });
 
     it('a project file cannot skip the checks of an MCP tool', () => {

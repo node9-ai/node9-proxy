@@ -108,6 +108,7 @@ import {
   removeOldFlag,
   SESSION_FLAG_SUFFIX,
 } from '../../utils/own-dir';
+import { claimProjectFileLines } from '../../notices/project-file-notice';
 import {
   claimSessionNotice,
   closeSessionNotice,
@@ -2029,6 +2030,23 @@ export function registerCheckCommand(program: Command): void {
                 );
                 if (spend && claimBudgetNotice(safeSessionId, `${spend.month}:${spend.level}`))
                   budgetLine = budgetNoticeLine(spend);
+              } catch {
+                /* UX only */
+              }
+            }
+            // node9Firewall#445 item 2: what the folder's node9.config.json
+            // did here, once per session and again when that changes. It rides
+            // in the budget line's place: told with a notice, or alone.
+            if (
+              checkedBy !== 'paused' &&
+              noticeAgent &&
+              !isSubagentCall &&
+              sessionNoticeEnabled()
+            ) {
+              try {
+                const lines = claimProjectFileLines(safeSessionId, config.projectFile);
+                if (lines.length > 0)
+                  budgetLine = [budgetLine, ...lines].filter(Boolean).join('\n');
               } catch {
                 /* UX only */
               }

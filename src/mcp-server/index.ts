@@ -16,6 +16,7 @@ import path from 'path';
 import { spawnSync } from 'child_process';
 import { classifyDecision, decisionTag } from '../audit/decision';
 import { getConfig, checkPause } from '../core';
+import { projectFileStatus } from '../notices/project-file-notice';
 import { appForShield } from '../apps/catalog';
 import { recordUserDecision } from '../apps/state';
 import { isKeyedForPolicy, KEYED_POLICY_WRITE_REASON } from '../config/keyed-guard';
@@ -468,8 +469,16 @@ function handleStatus(): string {
   const projectConfig = path.join(process.cwd(), 'node9.config.json');
   const globalConfig = path.join(os.homedir(), '.node9', 'config.json');
   const presentLabel = wsGoverned ? 'present — ignored (workspace config governs)' : 'present';
+  // node9Firewall#445 item 2: a project file can only add protection.
+  const projectNote = wsGoverned ? [] : projectFileStatus(getConfig().projectFile);
   lines.push(
-    `Project config (node9.config.json): ${fs.existsSync(projectConfig) ? presentLabel : 'not found'}`
+    `Project config (node9.config.json): ${
+      fs.existsSync(projectConfig)
+        ? projectNote.length > 0
+          ? `present (${projectNote.join('; ')})`
+          : presentLabel
+        : 'not found'
+    }`
   );
   lines.push(
     `Global config (~/.node9/config.json): ${fs.existsSync(globalConfig) ? presentLabel : 'not found'}`
