@@ -76,8 +76,8 @@ export interface PublishCreate {
    * hook's own folder; null is a folder that cannot be read.
    */
   dirs: string[] | null;
-  /** `gh pr create` with no `--head OWNER:BRANCH`: the branch it offers is on
-   *  a remote of its folder. */
+  /** `gh pr create` with no `--head`: the branch it offers is on a remote of
+   *  its folder as the folder is now. */
   ownBranch?: true;
 }
 
@@ -773,10 +773,11 @@ class CreateWalk {
     else if (this.before.chosen !== undefined) create.repo = this.before.chosen;
     else if (this.before.remotesChanged) create.repo = null;
     if (create.repo === undefined && envRepo === '') create.noEnvRepo = true;
-    const heads = flags.filter((f) => f.name === '--head' || f.name === '-H');
+    // `--head BRANCH` may name a branch somebody else pushed to the project.
     if (
       group === 'pr' &&
-      heads.every((f) => typeof f.value === 'string' && !f.value.includes(':')) &&
+      !flags.some((f) => f.name === '--head' || f.name === '-H') &&
+      !this.before.remotesChanged &&
       !operands.slice(1).includes(null)
     )
       create.ownBranch = true;

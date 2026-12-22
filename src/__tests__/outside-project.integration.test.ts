@@ -346,6 +346,14 @@ describe('what is not a question about somebody else', () => {
     expect(run('cd api && git push -u origin fix && gh pr create --fill')).toBe('allow');
     // A branch of another copy can be offered with no right to write there.
     expect(run('cd api && gh pr create --head me:fix --fill')).toBe('ask');
+    // A branch of the project itself, named with --head, may be anybody's.
+    expect(run('cd api && gh pr create --head release --fill')).toBe('ask');
+    // The command makes a copy first: the branch goes there, not to team/api.
+    expect(
+      run(
+        'cd api && gh repo fork --remote && git push -u origin fix && gh pr create -R team/api --fill'
+      )
+    ).toBe('ask');
     expect(run('cd api && gh issue create --title a --body b')).toBe('ask');
     // In a fork the original is one of two remotes: still a question.
     git('remote', 'add', 'upstream', 'https://github.com/them/api.git');
@@ -361,5 +369,11 @@ describe('what is not a question about somebody else', () => {
     expect(rows()).toMatchObject([{ ruleName: 'outside-project-unknown', decision: 'allow' }]);
     config('strict');
     expect(mcp().text).toContain('someone/lib');
+    // A value the user chose stays, at Standard too.
+    config('standard', { 'actions.outside-project': 'review' });
+    expect(mcp().decision).toBe('ask');
+    // gh with a token from the environment and no login file: still asked.
+    config('standard');
+    expect(hook('gh issue create -R someone/lib --title a --body b').decision).toBe('ask');
   });
 });
