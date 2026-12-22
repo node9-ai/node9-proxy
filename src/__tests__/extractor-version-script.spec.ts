@@ -41,6 +41,7 @@ const SOURCE_FILES = [
   'packages/policy-engine/src/shell/inline-code.ts',
   'packages/policy-engine/src/shell/dotenv-cli.ts',
   'packages/policy-engine/src/shell/compose-config.ts',
+  'packages/policy-engine/src/shell/slashes.ts',
   'packages/policy-engine/src/shell/write-then-run.ts',
   'packages/policy-engine/src/shell/shell-program.ts',
   'packages/policy-engine/src/shell/stdin-script.ts',

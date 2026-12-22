@@ -23,6 +23,7 @@ import {
   functionBodies,
   rebindsPositionals,
 } from './index';
+import { trimTrailingSlashes } from './slashes';
 import { type FileAccess, type FileAccessContext } from '../files/paths';
 import { hasGlobSyntax, shellGlobMode } from './glob-match';
 import {
@@ -196,7 +197,10 @@ function uploadedFile(tool: string, flag: string, value: Word): Word | null {
   if (tool === 'wget' && ['--post-file', '--body-file'].includes(flag)) return file(v);
   return null;
 }
-const base = (s: string | null): string => (s ?? '').replace(/\/+$/, '').split('/').pop() ?? '';
+const base = (s: string | null): string =>
+  trimTrailingSlashes(s ?? '')
+    .split('/')
+    .pop() ?? '';
 const quoteGlob = (s: string): string => s.replace(/[\\*?\[\]{}()!+@]/g, '\\$&');
 const asWord = (p: Piece): Word => ({ value: p.value, ...(p.glob ? { pattern: p.pattern } : {}) });
 
@@ -1341,7 +1345,7 @@ export function collectShellFileAccesses(
       // aria2c's -o names a file inside its -d directory.
       const spelled =
         name === 'aria2c' && dir?.value && !out.value.startsWith('/')
-          ? { ...out, value: `${dir.value.replace(/\/+$/, '')}/${out.value}` }
+          ? { ...out, value: `${trimTrailingSlashes(dir.value)}/${out.value}` }
           : out;
       // curl's -o "file_#1" names files from the URL glob: any file there.
       if (name === 'curl' && /#\d/.test(spelled.value))
@@ -1350,7 +1354,7 @@ export function collectShellFileAccesses(
     }
     const remote = name === 'curl' ? remoteName || serverNamed : !document || serverNamed;
     if (!remote) return;
-    const into = dir?.value ? dir.value.replace(/\/+$/, '') : '.';
+    const into = dir?.value ? trimTrailingSlashes(dir.value) : '.';
     if (serverNamed || urls.length === 0) {
       add('write', { value: '', pattern: `${quoteGlob(into)}/*`, dot: true }, state);
       return;
@@ -1406,7 +1410,7 @@ export function collectShellFileAccesses(
       if (flag === '-maxdepth' && /^[01]$/.test(next.value)) shallow = true;
     }
     const reach = (start: string): string => {
-      const root = start.replace(/\/+$/, '');
+      const root = trimTrailingSlashes(start);
       return pathFilter ?? `${root}${shallow ? '' : '/**'}/${nameFilter ?? '*'}`;
     };
     for (let i = head + 1; i < tokens.length; i++) {

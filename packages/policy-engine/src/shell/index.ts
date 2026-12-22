@@ -54,6 +54,7 @@ import {
 import { collectShellFileAccesses, wordGlobText } from './file-access';
 import { readDotenvCli } from './dotenv-cli';
 import { readComposeConfig } from './compose-config';
+import { trimTrailingSlashes } from './slashes';
 import { gitContentReads } from './git';
 import {
   inlineLanguageOf,
@@ -3668,14 +3669,6 @@ function isJailedCodePath(literal: string, jailPaths: readonly string[]): boolea
     if (tail !== null && (tail === home || tail.startsWith(home + '/'))) return true;
   }
   return false;
-}
-
-/** `s` without its trailing slashes. A loop: `/\/+$/` is quadratic on a long
- *  run of slashes that does not end the string. */
-function trimTrailingSlashes(s: string): string {
-  let end = s.length;
-  while (end > 0 && s.charCodeAt(end - 1) === 47) end--;
-  return s.slice(0, end);
 }
 
 /** The part of a home path after `~/`, `$HOME/`, `/home/<u>/`, `/Users/<u>/`

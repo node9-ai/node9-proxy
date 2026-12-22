@@ -37,6 +37,7 @@ import {
   unwrapCommandHead,
   walkCommandScope,
 } from './index';
+import { trimTrailingSlashes } from './slashes';
 import { shellProgram } from './shell-program';
 import { MAX_HANDED_WORDS, stdinScriptAt, variable } from './stdin-script';
 
@@ -2550,7 +2551,7 @@ export function gitContentReads(command: string): string[] {
         known = false;
         continue;
       }
-      const clean = d.replace(/\/+$/, '');
+      const clean = trimTrailingSlashes(d);
       if (clean === '' || clean === '.') continue;
       const rooted = clean.startsWith('/') || clean.startsWith('~');
       if (rooted) known = true;

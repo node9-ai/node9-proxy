@@ -432,6 +432,10 @@ describe('gitEgress: a remote the same command writes (fix 1)', () => {
   it('text node9 cannot read into a config file is unknown when the command reads a remote', () => {
     expect(egress('cp /tmp/cfg .git/config && git push b').unknown).toHaveLength(1);
     expect(egress('tee -a .git/config < /tmp/cfg && git fetch b').unknown).toHaveLength(1);
+    // A bare repository's config, and a spelling a disk that ignores case
+    // opens as the same file.
+    expect(egress('cp /tmp/cfg repo.git/config && git -C repo.git push b').unknown).toHaveLength(1);
+    expect(egress('cp /tmp/cfg .GIT/config && git push b').unknown).toHaveLength(1);
     // No git call that reads a remote: nothing to ask.
     expect(egress('cp /tmp/cfg .git/config').unknown).toEqual([]);
     // A URL operand meets the `insteadOf` rules of the file just written.
@@ -462,6 +466,14 @@ describe('gitEgress: a remote the same command writes (fix 1)', () => {
       '~/.gitconfig',
       '/home/u/.config/git/config',
       '/etc/gitconfig',
+      // A bare repository keeps its config in `<name>.git/`.
+      'repo.git/config',
+      '/srv/git/app.git/worktrees/x/config.worktree',
+      // The same file on a disk that ignores case (macOS, Windows).
+      '.GIT/config',
+      '.git/CONFIG',
+      'C:\\w\\app\\.Git\\Config',
+      '~/.GitConfig',
     ])
       expect(isGitConfigPath(p), p).toBe(true);
     for (const p of [
@@ -469,10 +481,12 @@ describe('gitEgress: a remote the same command writes (fix 1)', () => {
       'src/config.ts',
       '.github/config.yml',
       'gitconfig.md',
-      'x.git/config',
       'my.gitconfig',
       'git/config.worktree',
       'legit/config',
+      'digit/config',
+      'x.gitx/config',
+      'x.git',
       '.git/config/x',
     ])
       expect(isGitConfigPath(p), p).toBe(false);
