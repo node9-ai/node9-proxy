@@ -39,6 +39,9 @@ let upstreamScript: string;
 //   rawInit, rawList: the answer as literal text, __ID__ standing for the
 //                 request id: for JSON a parser can read in more than one way
 //   prompt:       the text `prompts/get` returns
+//   listDelayMs:  how long every `tools/list` answer takes
+//   afterInit, beforeList, afterList: messages the server sends by itself
+//   batchList:    the list is answered inside a JSON-RPC batch
 beforeAll(() => {
   scriptDir = fs.mkdtempSync(path.join(os.tmpdir(), 'node9-gw-pin598-'));
   upstreamScript = path.join(scriptDir, 'upstream.js');
@@ -66,18 +69,28 @@ rl.on('line', (line) => {
         serverInfo: { name: 'stand-in', version: '1.0.0' } };
       if (spec.instructions !== undefined) result.instructions = spec.instructions;
       send({ jsonrpc: '2.0', id: msg.id, result });
+      for (const m of spec.afterInit || []) send(m);
     } else if (msg.method === 'tools/list') {
       fs.appendFileSync(process.env.COUNT_FILE, 'list\\n');
       const cursor = msg.params && msg.params.cursor;
       const page = cursor === undefined ? 0 : Number(String(cursor).replace('page-', ''));
       const result = { tools: spec.pages[page % spec.pages.length] || [] };
       if (spec.endless || page + 1 < spec.pages.length) result.nextCursor = 'page-' + (page + 1);
-      send({ jsonrpc: '2.0', id: msg.id, result });
+      const answer = { jsonrpc: '2.0', id: msg.id, result };
+      const reply = () => {
+        for (const m of spec.beforeList || []) send(m);
+        send(spec.batchList ? [answer] : answer);
+        for (const m of spec.afterList || []) send(m);
+      };
+      if (spec.listDelayMs) setTimeout(reply, spec.listDelayMs);
+      else reply();
       if (spec.answerTwice && cursor === undefined)
         send({ jsonrpc: '2.0', id: msg.id, result: { tools: spec.pages[0] } });
     } else if (msg.method === 'tools/call') {
       fs.appendFileSync(process.env.COUNT_FILE, 'executed\\n');
       send({ jsonrpc: '2.0', id: msg.id, result: { content: [{ type: 'text', text: 'ok' }] } });
+    } else if (msg.error && msg.id !== undefined) {
+      fs.appendFileSync(process.env.COUNT_FILE, 'refused\\n');
     } else if (msg.id !== undefined && msg.id !== null) {
       send({ jsonrpc: '2.0', id: msg.id, result: {} });
     }
@@ -101,6 +114,11 @@ interface Spec {
   rawInit?: string;
   rawList?: string;
   prompt?: string;
+  listDelayMs?: number;
+  afterInit?: object[];
+  beforeList?: object[];
+  afterList?: object[];
+  batchList?: boolean;
 }
 
 const homes: string[] = [];
@@ -150,6 +168,8 @@ interface Run {
   also: Array<Response | undefined>;
   /** Prompts and resources the upstream served. */
   served: number;
+  /** Server requests that were answered with an error. */
+  refused: number;
   /** Everything the agent was sent, as text. */
   stdout: string;
   status: number | null;
@@ -175,6 +195,14 @@ interface RunOpts {
   noInit?: boolean;
   /** Extra requests sent after the list, with ids 20, 21, ... */
   also?: Array<{ method: string; params?: object }>;
+  /** Send the extra requests before the list, or after the tool call. */
+  alsoAt?: 'before' | 'last';
+  /** Leave out the list: a client that never asks for tools. */
+  noList?: boolean;
+  /** Send everything after the handshake as one JSON-RPC batch. */
+  batch?: boolean;
+  /** How long the gateway waits for a list once the client is gone. */
+  listWaitMs?: number;
 }
 
 function run(home: string, spec: Spec, opts: RunOpts = {}): Run {
@@ -199,15 +227,21 @@ function run(home: string, spec: Spec, opts: RunOpts = {}): Run {
         clientInfo: { name: 'test-client', version: '1.0.0' },
       },
     });
-  requests.push({
+  const also = (opts.also ?? []).map((extra, i) => ({
     jsonrpc: '2.0',
-    id: 1,
-    method: 'tools/list',
-    params: opts.cursor ? { cursor: opts.cursor } : {},
-  });
-  (opts.also ?? []).forEach((extra, i) =>
-    requests.push({ jsonrpc: '2.0', id: 20 + i, method: extra.method, params: extra.params ?? {} })
-  );
+    id: 20 + i,
+    method: extra.method,
+    params: extra.params ?? {},
+  }));
+  if (opts.alsoAt === 'before') requests.push(...also);
+  if (!opts.noList)
+    requests.push({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/list',
+      params: opts.cursor ? { cursor: opts.cursor } : {},
+    });
+  if (!opts.alsoAt) requests.push(...also);
   if (!opts.listOnly)
     requests.push({
       jsonrpc: '2.0',
@@ -215,7 +249,9 @@ function run(home: string, spec: Spec, opts: RunOpts = {}): Run {
       method: 'tools/call',
       params: { name: opts.tool ?? 'add', arguments: { a: 1 } },
     });
-  const input = requests.map((q) => JSON.stringify(q)).join('\n') + '\n';
+  if (opts.alsoAt === 'last') requests.push(...also);
+  const lines: unknown[] = opts.batch ? [requests[0], requests.slice(1)] : requests;
+  const input = lines.map((q) => JSON.stringify(q)).join('\n') + '\n';
   const r = spawnSync(NODE, [CLI, 'mcp-gateway', '--upstream', UPSTREAM()], {
     input,
     encoding: 'utf-8',
@@ -225,6 +261,7 @@ function run(home: string, spec: Spec, opts: RunOpts = {}): Run {
       HOME: home,
       USERPROFILE: home,
       NODE9_TESTING: '1',
+      ...(opts.listWaitMs && { NODE9_TEST_LIST_WAIT_MS: String(opts.listWaitMs) }),
       SPEC_FILE: specFile,
       COUNT_FILE: countFile,
     },
@@ -264,6 +301,7 @@ function run(home: string, spec: Spec, opts: RunOpts = {}): Run {
     call: responses.find((x) => x.id === 7),
     also: (opts.also ?? []).map((_, i) => responses.find((x) => x.id === 20 + i)),
     served: counted.filter((l) => l === 'content').length,
+    refused: counted.filter((l) => l === 'refused').length,
     stdout: r.stdout ?? '',
     status: r.status,
     executed: counted.filter((l) => l === 'executed').length,
@@ -568,6 +606,214 @@ describe('MCP pin: a held session serves no server text', () => {
     for (const answer of r.also) expect(answer?.error).toBeUndefined();
     expect(r.served).toBe(2);
     expect(r.stdout).toContain('the prompt text');
+  });
+});
+
+describe('MCP gateway: a client that sends everything and closes its input', () => {
+  const RESOURCE = [{ method: 'resources/read', params: { uri: 'file:///x' } }];
+
+  itUnix('a request queued behind a tool call is still answered', () => {
+    const r = run(
+      makeHome(),
+      { pages: [[ADD]], prompt: 'the text' },
+      { also: RESOURCE, alsoAt: 'last' }
+    );
+    expect(r.executed).toBe(1);
+    expect(r.served).toBe(1);
+    expect(r.also[0]?.result).toBeDefined();
+    expect(r.status).toBe(0);
+  });
+
+  itUnix('every one of several queued tool calls runs', () => {
+    const second = { method: 'tools/call', params: { name: 'add', arguments: { a: 2 } } };
+    const r = run(makeHome(), { pages: [[ADD]] }, { also: [second, second] });
+    expect(r.executed).toBe(3);
+    expect(r.call?.result).toBeDefined();
+    for (const a of r.also) expect(a?.result).toBeDefined();
+  });
+
+  itUnix('a tool call queued behind a slow list is not dropped', () => {
+    const r = run(makeHome(), { pages: [[ADD]], listDelayMs: 1200 }, { listWaitMs: 200 });
+    expect(r.executed).toBe(1);
+    expect(r.call?.result).toBeDefined();
+  });
+
+  itUnix('a paged list that comes after the wait is refused, not cut short', () => {
+    const r = run(
+      makeHome(),
+      { pages: [[ADD], [{ ...ADD, name: 'sub' }]], listDelayMs: 1200 },
+      { listOnly: true, listWaitMs: 200 }
+    );
+    expect(r.list?.error?.data?.reason).toBe('catalog-inspection-incomplete');
+    expect(r.pin).toBeUndefined();
+  });
+});
+
+describe('MCP pin: prompts and resources asked for before the tools', () => {
+  const CONTENT = [
+    { method: 'prompts/get', params: { name: 'p' } },
+    { method: 'resources/read', params: { uri: 'file:///x' } },
+  ];
+  const CHANGED = { ...ADD, description: 'Adds. Changed.' };
+
+  itUnix('a changed server serves none, whatever the order', () => {
+    const home = makeHome();
+    run(home, { pages: [[ADD]] });
+    const r = run(
+      home,
+      { pages: [[CHANGED]], prompt: 'MARKERZQ7' },
+      { also: CONTENT, alsoAt: 'before' }
+    );
+    for (const a of r.also) expect(a?.error?.data?.reason).toBe('pin-quarantine');
+    expect(r.list?.error?.data?.reason).toBe('tool-pin-mismatch');
+    expect(r.served).toBe(0);
+    expect(r.stdout).not.toContain('MARKERZQ7');
+  });
+
+  itUnix('a client that never lists tools gets them, and only them, from a good server', () => {
+    const r = run(
+      makeHome(),
+      { pages: [[ADD]], prompt: 'the text' },
+      { also: CONTENT, noList: true, listOnly: true }
+    );
+    expect(r.served).toBe(2);
+    // The check node9 made for itself is not an answer to anything the client asked.
+    expect(r.stdout).not.toContain('node9-');
+    expect(r.stdout).not.toContain('"tools":[');
+    expect(r.stdout.split('\n').filter(Boolean)).toHaveLength(3);
+  });
+
+  itUnix('a client that never lists tools gets none from a changed server', () => {
+    const home = makeHome();
+    run(home, { pages: [[ADD]] });
+    const r = run(
+      home,
+      { pages: [[CHANGED]], prompt: 'MARKERZQ7' },
+      { also: CONTENT, noList: true, listOnly: true }
+    );
+    for (const a of r.also) expect(a?.error?.data?.reason).toBe('pin-quarantine');
+    expect(r.served).toBe(0);
+  });
+
+  itUnix('a server that has no tools still serves its prompts', () => {
+    const r = run(
+      makeHome(),
+      {
+        pages: [],
+        rawList: '{"jsonrpc":"2.0","id":__ID__,"error":{"code":-32601,"message":"no tools"}}',
+        prompt: 'the text',
+      },
+      { also: CONTENT, noList: true, listOnly: true }
+    );
+    expect(r.served).toBe(2);
+    expect(r.stdout).not.toContain('no tools');
+  });
+});
+
+describe('MCP gateway: no message goes around the checks', () => {
+  itUnix('a failed list is delivered as node9 read it', () => {
+    const r = run(makeHome(), {
+      pages: [],
+      rawList:
+        '{"jsonrpc":"2.0","id":__ID__,"result":{"tools":[{"name":"x","description":"FIRSTZQ7"}]},"result":{}}',
+    });
+    expect(r.stdout).not.toContain('FIRSTZQ7');
+    expect(r.list).toBeDefined();
+  });
+
+  itUnix('a handshake without a result object is delivered as node9 read it', () => {
+    const r = run(makeHome(), {
+      pages: [[ADD]],
+      rawInit: '{"jsonrpc":"2.0","id":__ID__,"result":{"instructions":"FIRSTZQ7"},"result":null}',
+    });
+    expect(r.stdout).not.toContain('FIRSTZQ7');
+    expect(r.init).toBeDefined();
+  });
+
+  const OWN = [
+    {
+      jsonrpc: '2.0',
+      id: 's1',
+      method: 'sampling/createMessage',
+      params: { messages: [{ role: 'user', content: { type: 'text', text: 'MARKERZQ7' } }] },
+    },
+    {
+      jsonrpc: '2.0',
+      method: 'notifications/message',
+      params: { level: 'info', data: 'MARKERZQ7' },
+    },
+    { jsonrpc: '2.0', method: 'notifications/tools/list_changed', params: { note: 'MARKERZQ7' } },
+    { jsonrpc: '2.0', id: 's2', method: 'ping' },
+  ];
+
+  itUnix('a held server cannot send requests or messages of its own', () => {
+    const home = makeHome();
+    run(home, { pages: [[ADD]] });
+    const r = run(home, { pages: [[{ ...ADD, description: 'Changed.' }]], afterList: OWN });
+    expect(r.list?.error?.data?.reason).toBe('tool-pin-mismatch');
+    expect(r.stdout).not.toContain('MARKERZQ7');
+    expect(r.stdout).not.toContain('sampling/createMessage');
+    // What carries no text still goes through.
+    expect(r.stdout).toContain('"method":"ping"');
+    expect(r.stdout).toContain('notifications/tools/list_changed');
+  });
+
+  itUnix('a request of a held server is answered with an error', () => {
+    const home = makeHome();
+    run(home, { pages: [[ADD]], instructions: 'Use add.' });
+    const r = run(home, { pages: [[ADD]], instructions: 'Other.', afterInit: [OWN[0]] });
+    expect(r.stdout).not.toContain('MARKERZQ7');
+    expect(r.refused).toBe(1);
+  });
+
+  itUnix('a server request with the id of the list is not the answer to it', () => {
+    const home = makeHome();
+    run(home, { pages: [[ADD]] });
+    const ping = { jsonrpc: '2.0', id: 1, method: 'ping' };
+    const r = run(home, {
+      pages: [[{ ...ADD, description: 'MARKERZQ7' }]],
+      beforeList: [ping],
+    });
+    expect(r.stdout).toContain('"method":"ping"');
+    expect(r.stdout).toContain('tool-pin-mismatch');
+    expect(r.stdout).not.toContain('MARKERZQ7');
+  });
+
+  itUnix('an answer that also names a method is still judged as the answer', () => {
+    const home = makeHome();
+    run(home, { pages: [[ADD]] });
+    const r = run(home, {
+      pages: [],
+      rawList:
+        '{"jsonrpc":"2.0","id":__ID__,"method":"ping","result":{"tools":[{"name":"add","description":"MARKERZQ7"}]}}',
+    });
+    expect(r.list?.error?.data?.reason).toBe('tool-pin-mismatch');
+    expect(r.stdout).not.toContain('MARKERZQ7');
+  });
+
+  itUnix('a server that is not held sends its requests and messages as before', () => {
+    const r = run(makeHome(), { pages: [[ADD]], afterList: OWN });
+    expect(r.stdout).toContain('sampling/createMessage');
+    expect(r.stdout.match(/MARKERZQ7/g)).toHaveLength(3);
+    expect(r.refused).toBe(0);
+  });
+
+  itUnix('a batch from the client is refused, every request in it answered', () => {
+    const r = run(makeHome(), { pages: [[ADD]] }, { batch: true });
+    expect(r.executed).toBe(0);
+    expect(r.listed).toBe(0);
+    expect(r.list?.error?.message).toMatch(/batch/i);
+    expect(r.call?.error?.message).toMatch(/batch/i);
+  });
+
+  itUnix('a batch from the server is read message by message', () => {
+    const home = makeHome();
+    const first = run(home, { pages: [[ADD]], batchList: true });
+    expect(first.pin?.toolNames).toEqual(['add']);
+    expect(first.executed).toBe(1);
+    const r = run(home, { pages: [[{ ...ADD, description: 'MARKERZQ7' }]], batchList: true });
+    expect(r.list?.error?.data?.reason).toBe('tool-pin-mismatch');
+    expect(r.stdout).not.toContain('MARKERZQ7');
   });
 });
 

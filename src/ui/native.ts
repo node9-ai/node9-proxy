@@ -1,5 +1,6 @@
 // src/ui/native.ts
 import { spawn, ChildProcess } from 'child_process';
+import fs from 'fs';
 import path from 'path';
 import { smartTruncate, extractContext } from '../context-sniper';
 import { safeMessage } from '../utils/safe-text';
@@ -147,6 +148,24 @@ export function formatArgs(
   }
 
   return { intent: 'EXEC', message: smartTruncate(JSON.stringify(parsed), 200) };
+}
+
+/** True when `sendDesktopNotification` has a way to reach the user here. For a
+ *  change node9 makes by itself, which nobody would otherwise hear of. */
+export function canShowDesktopNotification(): boolean {
+  if (isTestEnv()) return false;
+  if (process.platform === 'darwin') return true;
+  if (process.platform !== 'linux') return false;
+  const runtimeDir = process.env.XDG_RUNTIME_DIR;
+  const hasBus =
+    !!process.env.DBUS_SESSION_BUS_ADDRESS ||
+    (!!runtimeDir && fs.existsSync(path.join(runtimeDir, 'bus')));
+  return (
+    hasBus &&
+    (process.env.PATH ?? '')
+      .split(path.delimiter)
+      .some((dir) => dir !== '' && fs.existsSync(path.join(dir, 'notify-send')))
+  );
 }
 
 export function sendDesktopNotification(title: string, body: string): void {

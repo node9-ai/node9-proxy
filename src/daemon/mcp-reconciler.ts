@@ -19,8 +19,10 @@ import {
   type McpEntry,
 } from '../mcp-wrap';
 import { tokenize } from '../mcp-cmd';
-import { mcpIdentityFromCommand } from '../addons/identity';
-import { sendDesktopNotification } from '../ui/native';
+import { parseNode9Launch } from '../mcp-entry';
+import { isWrapSettled, settleWrap } from '../mcp-choice';
+import { declinedIsReadable, loadDeclined } from './hook-baseline';
+import { canShowDesktopNotification, sendDesktopNotification } from '../ui/native';
 import { getConfig, getCredentials } from '../config';
 import { auditLocalAllow } from '../auth/cloud';
 import { appendToLog, HOOK_DEBUG_LOG } from '../audit/index.js';
@@ -88,21 +90,48 @@ function reportToCloud(
 // unwrapped in another agent's config: counted in real use, where it had been
 // added after setup and notified once. The person already chose to have this
 // server checked, so the other config follows that choice, `mcpAutoWrap` or
-// not. Once per entry: the mark stays in the baseline, and a server the user
-// unwraps again (`node9 mcp ungateway`) is left alone. A TOML config is never
-// rewritten here (see runMcpReconcile); its user is told the command instead.
+// not. Once per entry, and never against the user: an entry they unwrapped or
+// declined (mcp-choice) and an agent they removed node9 from are left alone.
+// Nothing is rewritten where the user cannot be told, without a launcher that
+// is known to start, or in a TOML config (see runMcpReconcile).
 
-const FOLLOW_MARK = 'follow:';
 /** A config key that can be shown in a notification as it is. */
 const PLAIN_NAME = /^[A-Za-z0-9][A-Za-z0-9._@/-]{0,39}$/;
 
-/** The identity the Add-ons page gives a server: of the upstream, for a wrap. */
-function entryIdentity(e: McpEntry): string {
-  if (e.state !== 'gatewayed') return mcpIdentityFromCommand(e.command, e.args);
-  const upstream = entryUpstream(e);
-  if (!upstream) return 'unknown';
-  const [command, ...args] = tokenize(upstream);
-  return mcpIdentityFromCommand(command ?? '', args);
+/** What an entry starts, of the upstream for a wrap: argv and folder. */
+function entryProgram(e: McpEntry): { argv: string[]; cwd: string } | null {
+  const upstream = e.state === 'gatewayed' ? entryUpstream(e) : null;
+  const argv =
+    e.state !== 'gatewayed' ? [e.command, ...e.args] : upstream ? tokenize(upstream) : [];
+  if (!argv[0]) return null;
+  const cwd = (e.raw as { cwd?: unknown }).cwd;
+  return { argv, cwd: typeof cwd === 'string' ? cwd : '' };
+}
+
+/**
+ * The same program: one command line, or one that only adds flags to the other
+ * (`trail mcp` and `trail mcp --client cursor`). Not the Add-ons identity: that
+ * names the runner for `uv run ...` and `npx mcp-remote <url>`, which start a
+ * different server for each argument.
+ */
+function sameProgram(a: McpEntry, b: McpEntry): boolean {
+  const [x, y] = [entryProgram(a), entryProgram(b)];
+  if (!x || !y || x.cwd !== y.cwd) return false;
+  const [short, long] = x.argv.length <= y.argv.length ? [x.argv, y.argv] : [y.argv, x.argv];
+  if (!short.every((word, i) => word === long[i])) return false;
+  return short.length === long.length || long[short.length].startsWith('-');
+}
+
+/** A launcher that starts whatever PATH the agent has, or null. */
+function dependableLauncher(sibling: McpEntry): string[] | null {
+  const ready = readyLauncherArgv();
+  if (path.isAbsolute(ready[0])) return ready;
+  // The wrap the user already runs, when it names its Node and script in full.
+  const launch = parseNode9Launch(sibling.raw);
+  return launch?.form === 'runtime' &&
+    launch.launcher.every((p) => path.isAbsolute(p) && fs.existsSync(p))
+    ? launch.launcher
+    : null;
 }
 
 interface Follower {
@@ -117,41 +146,41 @@ function followWrappedSiblings(
   baseline: Set<string>,
   creds: { apiKey: string; apiUrl: string } | null
 ): boolean {
-  const governed = inv
-    .filter((e) => e.state === 'gatewayed')
-    .map((e) => ({ e, identity: entryIdentity(e) }))
-    .filter((g) => g.identity !== 'unknown');
+  const governed = inv.filter((e) => e.state === 'gatewayed');
   if (governed.length === 0) return false;
+  const declined = loadDeclined();
 
   const wrapped: Follower[] = [];
   const told: Follower[] = [];
   for (const e of inv) {
-    if (e.state !== 'ungoverned') continue;
-    const mark = FOLLOW_MARK + idKey(e);
-    if (baseline.has(mark)) continue;
-    const identity = entryIdentity(e);
+    if (e.state !== 'ungoverned' || declined.has(e.agent)) continue;
     // Same config name and same program. The name alone is not enough: two
     // agents may each call a different server `db`.
     const sibling = governed.find(
-      (g) => g.e.agent !== e.agent && g.e.name === e.name && g.identity === identity
+      (g) => g.agent !== e.agent && g.name === e.name && sameProgram(g, e)
     );
-    if (!sibling) continue;
+    if (!sibling || isWrapSettled(e.mcpFile, e.name)) continue;
+    // Not settled in these two cases: it is done once there is a way to tell
+    // the user, and once the list of removed agents can be read.
+    if (!canShowDesktopNotification() || !declinedIsReadable()) break;
 
-    // Marked whatever happens next: a config that cannot be written is told
-    // once, like every other notification of this pass.
+    // Settled whatever happens next: a config that cannot be written is told
+    // once, like every other notification of this pass. When that cannot be
+    // recorded nothing is done, or a later unwrap would be undone.
+    if (!settleWrap(e.mcpFile, [e.name])) continue;
     const known = baseline.has(idKey(e));
-    baseline.add(mark);
     baseline.add(idKey(e));
     let ok = false;
-    if (e.format !== 'toml') {
+    const launcher = dependableLauncher(sibling);
+    if (e.format !== 'toml' && launcher) {
       try {
-        writeMcpEntry(e.mcpFile, e.format, e.name, toGateway(e.raw, e.name, readyLauncherArgv()));
+        writeMcpEntry(e.mcpFile, e.format, e.name, toGateway(e.raw, e.name, launcher));
         ok = true;
         appendToLog(HOOK_DEBUG_LOG, {
           event: 'mcp-follow-wrapped',
           agent: e.agent,
           name: e.name,
-          checkedIn: sibling.e.agent,
+          checkedIn: sibling.agent,
         });
       } catch (err) {
         appendToLog(HOOK_DEBUG_LOG, {
@@ -165,7 +194,7 @@ function followWrappedSiblings(
     // An entry left unwrapped that the new-server pass reported long ago is
     // not reported a second time.
     if (ok || !known) reportToCloud(e, ok, creds);
-    (ok ? wrapped : told).push({ entry: e, siblingLabel: sibling.e.agentLabel });
+    (ok ? wrapped : told).push({ entry: e, siblingLabel: sibling.agentLabel });
   }
 
   const named = (list: Follower[]): Follower | null =>
@@ -381,7 +410,8 @@ export function runMcpReconcile(): void {
   let nudgedCount = 0;
   let failedCount = 0;
   for (const e of fresh) {
-    const doWrap = autoWrap && e.format !== 'toml';
+    // A server the user unwrapped is reported, never wrapped again.
+    const doWrap = autoWrap && e.format !== 'toml' && !isWrapSettled(e.mcpFile, e.name);
     let wrapped = false;
     if (doWrap) {
       try {
