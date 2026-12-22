@@ -374,7 +374,13 @@ export function checkPinnedCatalog(
   const { entry, source } = found;
   const current = hashTools(tools);
   const v2 = isV2(entry);
-  const matches = v2 ? sameTools(entry.tools, current) : entry.toolsHash === legacyHash(tools);
+  // An empty hash is no hash: `legacyHash` gives '' for a catalog it cannot
+  // take, and '' must never equal the '' of a damaged entry.
+  const matches = v2
+    ? sameTools(entry.tools, current)
+    : typeof entry.toolsHash === 'string' &&
+      entry.toolsHash !== '' &&
+      entry.toolsHash === legacyHash(tools);
   if (!matches) return 'mismatch';
 
   const takeInstructions = instructions !== undefined && entry.instructionsHash === undefined;

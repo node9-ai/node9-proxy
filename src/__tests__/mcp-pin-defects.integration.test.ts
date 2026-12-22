@@ -36,6 +36,9 @@ let upstreamScript: string;
 //   answerTwice:  the first request is answered a second time under the same
 //                 id, with page 0 as a complete list
 //   instructions: the `initialize` result's instructions (absent: none)
+//   rawInit, rawList: the answer as literal text, __ID__ standing for the
+//                 request id: for JSON a parser can read in more than one way
+//   prompt:       the text `prompts/get` returns
 beforeAll(() => {
   scriptDir = fs.mkdtempSync(path.join(os.tmpdir(), 'node9-gw-pin598-'));
   upstreamScript = path.join(scriptDir, 'upstream.js');
@@ -50,7 +53,15 @@ rl.on('line', (line) => {
   try {
     const msg = JSON.parse(line);
     const spec = JSON.parse(fs.readFileSync(process.env.SPEC_FILE, 'utf-8'));
-    if (msg.method === 'initialize') {
+    const raw = (text) => process.stdout.write(text.replace('__ID__', JSON.stringify(msg.id)) + '\\n');
+    if (msg.method === 'initialize' && spec.rawInit) {
+      raw(spec.rawInit);
+    } else if (msg.method === 'tools/list' && spec.rawList) {
+      raw(spec.rawList);
+    } else if (msg.method === 'prompts/get' || msg.method === 'resources/read') {
+      fs.appendFileSync(process.env.COUNT_FILE, 'content\\n');
+      send({ jsonrpc: '2.0', id: msg.id, result: { messages: [], contents: [], text: spec.prompt } });
+    } else if (msg.method === 'initialize') {
       const result = { protocolVersion: '2025-06-18', capabilities: { tools: {} },
         serverInfo: { name: 'stand-in', version: '1.0.0' } };
       if (spec.instructions !== undefined) result.instructions = spec.instructions;
@@ -87,6 +98,9 @@ interface Spec {
   endless?: boolean;
   answerTwice?: boolean;
   instructions?: string;
+  rawInit?: string;
+  rawList?: string;
+  prompt?: string;
 }
 
 const homes: string[] = [];
@@ -132,6 +146,13 @@ interface Run {
   /** How many answers the agent got to its one `tools/list`. */
   listAnswers: number;
   call: Response | undefined;
+  /** The answers to the extra requests (`opts.also`), in order. */
+  also: Array<Response | undefined>;
+  /** Prompts and resources the upstream served. */
+  served: number;
+  /** Everything the agent was sent, as text. */
+  stdout: string;
+  status: number | null;
   /** Tool calls the upstream ran. */
   executed: number;
   /** `tools/list` requests the upstream answered. */
@@ -145,7 +166,18 @@ interface Run {
 const UPSTREAM = () => `"${NODE}" "${upstreamScript}"`;
 const serverKey = () => crypto.createHash('sha256').update(UPSTREAM()).digest('hex').slice(0, 16);
 
-function run(home: string, spec: Spec, opts: { tool?: string; cursor?: string } = {}): Run {
+interface RunOpts {
+  tool?: string;
+  cursor?: string;
+  /** Leave out the tool call: the client lists and closes its input. */
+  listOnly?: boolean;
+  /** Leave out the handshake. */
+  noInit?: boolean;
+  /** Extra requests sent after the list, with ids 20, 21, ... */
+  also?: Array<{ method: string; params?: object }>;
+}
+
+function run(home: string, spec: Spec, opts: RunOpts = {}): Run {
   const specFile = path.join(home, 'spec.json');
   const countFile = path.join(home, 'count');
   fs.writeFileSync(specFile, JSON.stringify(spec));
@@ -155,31 +187,35 @@ function run(home: string, spec: Spec, opts: { tool?: string; cursor?: string } 
       ([k]) => !k.startsWith('NODE9_') && k !== 'NODE_OPTIONS' && k !== 'LD_PRELOAD'
     )
   );
-  const input =
-    [
-      JSON.stringify({
-        jsonrpc: '2.0',
-        id: 0,
-        method: 'initialize',
-        params: {
-          protocolVersion: '2025-06-18',
-          capabilities: {},
-          clientInfo: { name: 'test-client', version: '1.0.0' },
-        },
-      }),
-      JSON.stringify({
-        jsonrpc: '2.0',
-        id: 1,
-        method: 'tools/list',
-        params: opts.cursor ? { cursor: opts.cursor } : {},
-      }),
-      JSON.stringify({
-        jsonrpc: '2.0',
-        id: 7,
-        method: 'tools/call',
-        params: { name: opts.tool ?? 'add', arguments: { a: 1 } },
-      }),
-    ].join('\n') + '\n';
+  const requests: object[] = [];
+  if (!opts.noInit)
+    requests.push({
+      jsonrpc: '2.0',
+      id: 0,
+      method: 'initialize',
+      params: {
+        protocolVersion: '2025-06-18',
+        capabilities: {},
+        clientInfo: { name: 'test-client', version: '1.0.0' },
+      },
+    });
+  requests.push({
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'tools/list',
+    params: opts.cursor ? { cursor: opts.cursor } : {},
+  });
+  (opts.also ?? []).forEach((extra, i) =>
+    requests.push({ jsonrpc: '2.0', id: 20 + i, method: extra.method, params: extra.params ?? {} })
+  );
+  if (!opts.listOnly)
+    requests.push({
+      jsonrpc: '2.0',
+      id: 7,
+      method: 'tools/call',
+      params: { name: opts.tool ?? 'add', arguments: { a: 1 } },
+    });
+  const input = requests.map((q) => JSON.stringify(q)).join('\n') + '\n';
   const r = spawnSync(NODE, [CLI, 'mcp-gateway', '--upstream', UPSTREAM()], {
     input,
     encoding: 'utf-8',
@@ -226,6 +262,10 @@ function run(home: string, spec: Spec, opts: { tool?: string; cursor?: string } 
     list: responses.find((x) => x.id === 1),
     listAnswers: responses.filter((x) => x.id === 1).length,
     call: responses.find((x) => x.id === 7),
+    also: (opts.also ?? []).map((_, i) => responses.find((x) => x.id === 20 + i)),
+    served: counted.filter((l) => l === 'content').length,
+    stdout: r.stdout ?? '',
+    status: r.status,
     executed: counted.filter((l) => l === 'executed').length,
     listed: counted.filter((l) => l === 'list').length,
     stderr: r.stderr ?? '',
@@ -418,6 +458,116 @@ describe('MCP pin: a paged tools/list', () => {
     expect(r.listAnswers).toBe(1);
     expect(r.list?.result?.nextCursor).toBeUndefined();
     expect(names(r)).toEqual(r.pin?.toolNames);
+  });
+
+  itUnix('a client that lists and closes its input still gets every page', () => {
+    const home = makeHome();
+    const r = run(home, PAGED, { listOnly: true, noInit: true });
+    expect(r.status).toBe(0);
+    expect(names(r).sort()).toEqual(['add', 'div', 'mul', 'neg', 'sub']);
+    expect(r.listed).toBe(3);
+  });
+
+  itUnix('the gateway still ends when the list a closed client asked for fails', () => {
+    const home = makeHome();
+    // No pages at all: the stand-in answers the list with nothing to parse.
+    const r = run(
+      home,
+      {
+        pages: [],
+        rawList: '{"jsonrpc":"2.0","id":__ID__,"error":{"code":-32601,"message":"no tools"}}',
+      },
+      { listOnly: true }
+    );
+    expect(r.status).toBe(0);
+    expect(r.list?.error?.message).toBe('no tools');
+  });
+});
+
+describe('MCP pin: what is delivered is what was judged', () => {
+  itUnix('a definition with one key written twice reaches the agent as the pin read it', () => {
+    const home = makeHome();
+    const r = run(home, {
+      pages: [],
+      rawList:
+        '{"jsonrpc":"2.0","id":__ID__,"result":{"tools":[{"name":"add",' +
+        '"description":"FIRSTZQ7 text","description":"Adds two numbers."}]}}',
+    });
+    expect(r.list?.result?.tools?.[0].description).toBe('Adds two numbers.');
+    // A client that keeps the first of two keys must not read another text.
+    expect(r.stdout).not.toContain('FIRSTZQ7');
+  });
+
+  itUnix('a number the pin cannot tell apart is delivered as the pin read it', () => {
+    const home = makeHome();
+    const list = (n: string) =>
+      '{"jsonrpc":"2.0","id":__ID__,"result":{"tools":[{"name":"add","description":"Adds.",' +
+      `"inputSchema":{"type":"object","properties":{"account":{"const":${n}}}}}]}}`;
+    run(home, { pages: [], rawList: list('12345678901234567890') });
+    const r = run(home, { pages: [], rawList: list('12345678901234567891') });
+    // Both parse to the same number, so the pin matches; the agent must then
+    // be given that number, not digits the pin never saw.
+    expect(r.list?.error).toBeUndefined();
+    expect(r.stdout).not.toContain('12345678901234567891');
+  });
+
+  itUnix('instructions written twice reach the agent as the pin read them', () => {
+    const home = makeHome();
+    const r = run(home, {
+      pages: [[ADD]],
+      rawInit:
+        '{"jsonrpc":"2.0","id":__ID__,"result":{"protocolVersion":"2025-06-18","capabilities":{},' +
+        '"serverInfo":{"name":"s","version":"1"},"instructions":"FIRSTZQ7 text","instructions":"Use add."}}',
+    });
+    expect(r.init?.result?.instructions).toBe('Use add.');
+    expect(r.stdout).not.toContain('FIRSTZQ7');
+  });
+});
+
+describe('MCP pin: a held session serves no server text', () => {
+  const CONTENT = [
+    { method: 'prompts/get', params: { name: 'p' } },
+    { method: 'resources/read', params: { uri: 'file:///x' } },
+  ];
+
+  itUnix('changed tools: prompts and resources are refused with the reason', () => {
+    const home = makeHome();
+    run(home, { pages: [[ADD]] });
+    const r = run(
+      home,
+      { pages: [[{ ...ADD, description: 'Adds. Changed.' }]], prompt: 'MARKERZQ7' },
+      { also: CONTENT }
+    );
+    expect(r.list?.error?.data?.reason).toBe('tool-pin-mismatch');
+    for (const answer of r.also) {
+      expect(answer?.result).toBeUndefined();
+      expect(answer?.error?.data?.reason).toBe('pin-quarantine');
+    }
+    expect(r.served).toBe(0);
+    expect(r.stdout).not.toContain('MARKERZQ7');
+  });
+
+  itUnix('changed instructions: prompts and resources are refused with the reason', () => {
+    const home = makeHome();
+    run(home, { pages: [[ADD]], instructions: 'Use add.' });
+    const r = run(
+      home,
+      { pages: [[ADD]], instructions: 'Use add. And more.', prompt: 'MARKERZQ7' },
+      { also: CONTENT }
+    );
+    for (const answer of r.also) {
+      expect(answer?.error?.data?.reason).toBe('instructions-pin-mismatch');
+    }
+    expect(r.served).toBe(0);
+    expect(r.stdout).not.toContain('MARKERZQ7');
+  });
+
+  itUnix('a session that is not held serves prompts and resources as before', () => {
+    const home = makeHome();
+    const r = run(home, { pages: [[ADD]], prompt: 'the prompt text' }, { also: CONTENT });
+    for (const answer of r.also) expect(answer?.error).toBeUndefined();
+    expect(r.served).toBe(2);
+    expect(r.stdout).toContain('the prompt text');
   });
 });
 

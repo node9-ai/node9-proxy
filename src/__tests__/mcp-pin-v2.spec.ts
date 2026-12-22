@@ -237,6 +237,18 @@ describe('the pin file, v2', () => {
     expect(checkPinnedCatalog('srv', [ADD], tmpRepo)).toBe('match');
   });
 
+  it('an entry with an empty hash matches nothing, not even a catalog that has no legacy hash', () => {
+    const unhashable = [
+      { name: 7, description: 'x' },
+      { name: 8, description: 'y' },
+    ];
+    expect(() => hashToolDefinitions(unhashable)).toThrow();
+    updatePin('srv', 'npx srv', '', ['unknown']);
+    expect(checkPinnedCatalog('srv', unhashable, tmpRepo)).toBe('mismatch');
+    expect(checkPinnedCatalog('srv', [], tmpRepo)).toBe('mismatch');
+    expect(entry().v).toBeUndefined();
+  });
+
   it('the move to v2 leaves the other servers of the file alone', () => {
     updatePin('other', 'npx other', 'f'.repeat(64), ['t']);
     updatePin('srv', 'npx srv', hashToolDefinitions([ADD]), ['add']);
