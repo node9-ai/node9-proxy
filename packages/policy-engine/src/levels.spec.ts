@@ -284,3 +284,34 @@ describe('resolveCheck under a level', () => {
     }
   });
 });
+
+// A project's node9.config.json may raise the level and never lower it
+// (node9Firewall#445 item 2). That rule compares levels by their place in
+// LEVELS, which is only sound while a higher level never gives a check a
+// weaker value than a lower one does.
+describe('a higher level never weakens a check', () => {
+  const RANK = { off: 0, log: 1, review: 2, block: 3 } as const;
+  const enforcing = LEVELS.filter((l) => l !== 'audit');
+
+  it('holds for every check in the catalog, from Soft up to Block all', () => {
+    const maps = enforcing.map((level) => resolveCheckMap({ mode: level }));
+    const weakened: string[] = [];
+    for (const id of Object.keys(maps[0])) {
+      for (let i = 1; i < maps.length; i++) {
+        if (RANK[maps[i][id]] < RANK[maps[i - 1][id]])
+          weakened.push(
+            `${id}: ${enforcing[i - 1]}=${maps[i - 1][id]} ${enforcing[i]}=${maps[i][id]}`
+          );
+      }
+    }
+    expect(weakened).toEqual([]);
+  });
+
+  it('the level switches only ever add at Strict and Block all', () => {
+    for (const on of [reviewsEveryInline, reviewsEveryAgentFileWrite, boostsHandoffAfterExposure]) {
+      expect(on('standard')).toBe(false);
+      expect(on('strict')).toBe(true);
+      expect(on('block-all')).toBe(true);
+    }
+  });
+});

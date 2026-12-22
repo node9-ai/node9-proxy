@@ -56,10 +56,12 @@ import { authorizeHeadless, _resetConfigCache } from '../core.js';
 
 // ── Config mock helper ────────────────────────────────────────────────────────
 
-function mockProjectConfig(config: object) {
-  const projectPath = path.join(process.cwd(), 'node9.config.json');
-  existsSpy.mockImplementation((p) => String(p) === projectPath);
-  readSpy.mockImplementation((p) => (String(p) === projectPath ? JSON.stringify(config) : ''));
+// The machine owner's config: a project file may only add protection
+// (node9Firewall#445 item 2), so the mode and the rules are stated at home.
+function mockUserConfig(config: object) {
+  const userPath = path.join('/mock/home', '.node9', 'config.json');
+  existsSpy.mockImplementation((p) => String(p) === userPath);
+  readSpy.mockImplementation((p) => (String(p) === userPath ? JSON.stringify(config) : ''));
 }
 
 // ── Lifecycle ─────────────────────────────────────────────────────────────────
@@ -78,7 +80,7 @@ describe('stateful smart rules — dependsOnState', () => {
   it('block rule without dependsOnState always hard-blocks', async () => {
     // Use ./deploy.sh — does not match any built-in default smart rule,
     // so the project rule fires first without being shadowed.
-    mockProjectConfig({
+    mockUserConfig({
       settings: { mode: 'standard', approvalTimeoutMs: 100 },
       policy: {
         smartRules: [
@@ -104,7 +106,7 @@ describe('stateful smart rules — dependsOnState', () => {
   it('block rule with dependsOnState fires when predicate is satisfied', async () => {
     mockCheckState.mockResolvedValue({ no_test_passed_since_last_edit: true });
 
-    mockProjectConfig({
+    mockUserConfig({
       settings: { mode: 'standard', approvalTimeoutMs: 100 },
       policy: {
         smartRules: [
@@ -135,7 +137,7 @@ describe('stateful smart rules — dependsOnState', () => {
   it('block rule with dependsOnState is skipped when predicate is false (tests passed)', async () => {
     mockCheckState.mockResolvedValue({ no_test_passed_since_last_edit: false });
 
-    mockProjectConfig({
+    mockUserConfig({
       settings: { mode: 'standard', approvalTimeoutMs: 100, approvers: { native: false } },
       policy: {
         smartRules: [
@@ -165,7 +167,7 @@ describe('stateful smart rules — dependsOnState', () => {
   it('block rule with dependsOnState is skipped when daemon is unreachable', async () => {
     mockCheckState.mockResolvedValue(null); // daemon unreachable
 
-    mockProjectConfig({
+    mockUserConfig({
       settings: { mode: 'standard', approvalTimeoutMs: 100, approvers: { native: false } },
       policy: {
         smartRules: [
@@ -188,7 +190,7 @@ describe('stateful smart rules — dependsOnState', () => {
   });
 
   it('rule conditions that do not match never trigger state check', async () => {
-    mockProjectConfig({
+    mockUserConfig({
       settings: { mode: 'standard', approvalTimeoutMs: 100 },
       policy: {
         smartRules: [

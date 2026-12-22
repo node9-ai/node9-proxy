@@ -499,7 +499,9 @@ describe('getConfig — environments layer merge', () => {
   });
 
   it('merges multiple environments independently', () => {
-    const projectPath = path.join(process.cwd(), 'node9.config.json');
+    // The home file: `requireApproval: false` waives approval, which a project
+    // file may not do (node9Firewall#445 item 2).
+    const projectPath = path.join(os.homedir(), '.node9', 'config.json');
     existsSpy.mockImplementation((p) => String(p) === projectPath);
     readSpy.mockImplementation((p) =>
       String(p) === projectPath

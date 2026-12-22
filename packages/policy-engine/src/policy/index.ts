@@ -508,10 +508,48 @@ export async function evaluatePolicy(
   context: PolicyContext = {},
   hostHooks: PolicyHostHooks = {}
 ): Promise<PolicyVerdict> {
-  const v = await evaluatePolicyVerdict(config, toolName, args, context, hostHooks);
+  const v = await evaluateWithProjectRules(config, toolName, args, context, hostHooks);
   return v.decision === 'block' && v.checkId !== undefined && NOT_OVERRIDABLE_CHECKS.has(v.checkId)
     ? { ...v, overridable: false }
     : v;
+}
+
+const DECISION_RANK: Readonly<Record<PolicyVerdict['decision'], number>> = {
+  allow: 0,
+  review: 1,
+  block: 2,
+};
+
+/**
+ * Rules a project's node9.config.json added may only raise a verdict
+ * (node9Firewall#445 item 2). Smart rules are first match wins, and a matching
+ * rule ends the evaluation ahead of the later checks, so a project rule that
+ * asks about everything would otherwise turn a later block into a question.
+ * Their place in the list cannot prevent that. So the call is judged without
+ * them, then with them, and the stricter answer stands. The second evaluation
+ * runs only where a project file carries rules.
+ */
+async function evaluateWithProjectRules(
+  config: PolicyConfig,
+  toolName: string,
+  args: unknown,
+  context: PolicyContext,
+  hostHooks: PolicyHostHooks
+): Promise<PolicyVerdict> {
+  const rules = config.policy.smartRules;
+  if (!rules.some((r) => r.project)) {
+    return evaluatePolicyVerdict(config, toolName, args, context, hostHooks);
+  }
+  const base = await evaluatePolicyVerdict(
+    { ...config, policy: { ...config.policy, smartRules: rules.filter((r) => !r.project) } },
+    toolName,
+    args,
+    context,
+    hostHooks
+  );
+  if (base.decision === 'block') return base;
+  const withProject = await evaluatePolicyVerdict(config, toolName, args, context, hostHooks);
+  return DECISION_RANK[withProject.decision] > DECISION_RANK[base.decision] ? withProject : base;
 }
 
 async function evaluatePolicyVerdict(

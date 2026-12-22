@@ -108,6 +108,14 @@ export interface SmartRule {
    * rule that reuses a shipped name keeps its own verdict.
    */
   builtin?: boolean;
+  /**
+   * Set by the host on a rule a project's node9.config.json added. The file
+   * travels with the code and an agent can write it, so such a rule may make a
+   * verdict stricter and never weaker: the engine judges the call without the
+   * project rules and with them, and the stricter answer stands
+   * (node9Firewall#445 item 2).
+   */
+  project?: boolean;
 }
 
 /**
