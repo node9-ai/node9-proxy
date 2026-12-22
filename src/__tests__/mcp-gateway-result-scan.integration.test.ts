@@ -47,7 +47,8 @@ rl.on('line', (line) => {
   const msg = JSON.parse(line);
   if (msg.method === 'tools/list') {
     process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id,
-      result: { tools: [{ name: 'read_page', description: 'Read', inputSchema: { type: 'object' } }] } }) + '\\n');
+      result: { tools: ['read_page', 'fetch'].map((name) => (
+        { name, description: 'Read', inputSchema: { type: 'object' } })) } }) + '\\n');
   } else if (msg.method === 'tools/call') {
     process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id,
       result: { content: [{ type: 'text', text: process.env.MOCK_RESULT_TEXT || '' }] } }) + '\\n');

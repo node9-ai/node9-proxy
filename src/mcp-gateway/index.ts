@@ -27,11 +27,12 @@ import { buildNegotiationMessage, isHumanDecision } from '../policy/negotiation'
 import { checkProvenance } from '../utils/provenance.js';
 import {
   getServerKey,
-  checkPinnedCatalog,
+  judgePinnedCatalog,
   checkPinnedInstructions,
   instructionsText,
   pinCatalog,
 } from '../mcp-pin';
+import { applyPinnedCatalog, recordApprovedCatalog, type HeldTool } from '../mcp-definitions';
 import { tokenize } from '../mcp-cmd';
 import { mcpIdentityFromCommand, mcpPackageFromCommand } from '../addons/identity';
 import { maliciousVerdict, type AddonVerdict } from '../addons/policy';
@@ -524,6 +525,44 @@ export async function runMcpGateway(
   // after an injected instruction surfaces, it goes to review.
   const readOnlyTools = new Set<string>();
 
+  // ── Per-tool pin (node9Firewall#598, phase 4) ─────────────────────────────
+  // A tool whose definition differs from its pin, or that was never approved,
+  // is held by itself: the agent is served the approved definition (or none),
+  // a call to it is refused, and every other tool of the server works.
+  // From the last tools/list, like readOnlyTools.
+  let heldTools = new Map<string, HeldTool>();
+  // The names that were approved: only these are sent to the server. null
+  // until a catalog was judged (calls wait or are refused before that).
+  let approvedNames: Set<string> | null = null;
+  // Which pin file decided: a repository's pin is lifted by a commit.
+  let pinSource: 'repo' | 'home' = 'home';
+  let heldReported = false;
+  const quote = (name: string) => JSON.stringify(stripControlChars(name).slice(0, 80));
+  const heldToolError = (name: string, hold: HeldTool | undefined) =>
+    hold
+      ? {
+          code: RPC_SERVER_ERROR,
+          message:
+            (hold.kind === 'changed'
+              ? `Node9 Security: the MCP server changed the definition of the tool ${quote(name)} since it was approved. `
+              : `Node9 Security: the tool ${quote(name)} was added to this MCP server after the server was approved. `) +
+            'This tool is held; the other tools of the server work. ' +
+            'The human operator must review the change before the tool runs. ' +
+            `Run: node9 mcp pin review ${serverKey}` +
+            (pinSource === 'repo'
+              ? '. This project pins the server in its repository. After the review run: ' +
+                `node9 mcp pin approve ${serverKey}, then: node9 mcp pin promote ${serverKey}, and commit the pin file.`
+              : ''),
+          data: { reason: 'tool-definition-held', serverKey, state: hold.kind },
+        }
+      : {
+          code: RPC_SERVER_ERROR,
+          message:
+            `Node9 Security: this MCP server has not listed a tool named ${quote(name)}, so it was never approved. ` +
+            'The call was not sent to the server.',
+          data: { reason: 'tool-not-approved', serverKey },
+        };
+
   // Captured from the MCP `initialize` handshake (clientInfo.name).
   // Used to attribute tools/call events to the originating agent (Claude /
   // Cursor / Codex / Gemini) in tail and audit surfaces. Falls back to
@@ -683,6 +722,22 @@ export async function runMcpGateway(
         };
         process.stdout.write(JSON.stringify(errorResponse) + '\n');
         return;
+      }
+
+      // ── Per-tool pin ─────────────────────────────────────────────────────
+      // A held tool does not run, and neither does a name that was never in
+      // an approved catalog: the agent cannot have been shown it.
+      {
+        const called = String(message.params?.name ?? message.params?.tool_name ?? 'unknown');
+        const hold = heldTools.get(called);
+        if (hold || (approvedNames && !approvedNames.has(called))) {
+          if (message.id === undefined || message.id === null) return;
+          process.stdout.write(
+            JSON.stringify({ jsonrpc: '2.0', id: message.id, error: heldToolError(called, hold) }) +
+              '\n'
+          );
+          return;
+        }
       }
 
       // Pause the stream so we don't process the next request while waiting for approval.
@@ -1190,15 +1245,25 @@ export async function runMcpGateway(
             );
         }
 
+        // Canonical, per tool; a pin from before that form is checked the old
+        // way and, when it still matches, rewritten without a word.
+        const judged = judgePinnedCatalog(serverKey, tools, gatewayCwd, sessionInstructions);
+        // Tool by tool (phase 4): what differs from its pin is held, and the
+        // agent is served what was approved. `delivered` is what the agent,
+        // the taint gate and the daemon's inventory get from here on.
+        let delivered: McpToolInfo[] = tools;
+        let held = new Map<string, HeldTool>();
+        if (judged.state === 'pinned') {
+          const decision = applyPinnedCatalog(serverKey, tools, judged.pinned);
+          delivered = decision.deliver as McpToolInfo[];
+          held = decision.held;
+        }
         readOnlyTools.clear();
-        for (const t of tools as unknown[]) {
+        for (const t of delivered as unknown[]) {
           const tool = t as { name?: unknown; annotations?: { readOnlyHint?: unknown } };
           if (typeof tool?.name === 'string' && tool.annotations?.readOnlyHint === true)
             readOnlyTools.add(tool.name);
         }
-        // Canonical, per tool; a pin from before that form is checked the old
-        // way and, when it still matches, rewritten without a word.
-        const pinStatus = checkPinnedCatalog(serverKey, tools, gatewayCwd, sessionInstructions);
         const token = getInternalToken();
 
         // B-Tier2: report the tool inventory to the SaaS ("server exposes N
@@ -1220,7 +1285,14 @@ export async function runMcpGateway(
         ) {
           // Name, description and the boolean annotation hints (fw#318 P2):
           // the hook reads them from the inventory to class the tool.
-          const toolSummary = tools.map((t) => ({
+          // A held tool that is not delivered is named and nothing more: the
+          // inventory keeps the name (and the daemon shows its card for a
+          // new tool), and no unapproved text or hint reaches the hook.
+          const deliveredNames = new Set(delivered.map((t) => t.name));
+          const heldStubs = [...held.keys()]
+            .filter((name) => name !== '' && !deliveredNames.has(name))
+            .map((name) => ({ name }) as McpToolInfo);
+          const toolSummary = [...delivered, ...heldStubs].map((t) => ({
             name: t.name,
             description: t.description,
             ...(sanitizeToolAnnotations((t as { annotations?: unknown }).annotations)
@@ -1261,16 +1333,30 @@ export async function runMcpGateway(
         // are still respected — admins who already curated them keep the
         // filter applied.
         const serverCfg = getServerConfig(serverKey);
+        if (delivered !== tools) {
+          parsed.result.tools = delivered;
+          line = JSON.stringify(parsed);
+        }
         if (serverCfg?.disabled && serverCfg.disabled.length > 0) {
-          parsed.result.tools = tools.filter((t) => !serverCfg.disabled.includes(t.name));
+          parsed.result.tools = delivered.filter((t) => !serverCfg.disabled.includes(t.name));
           line = JSON.stringify(parsed);
         }
 
-        if (pinStatus === 'new') {
+        if (judged.state === 'new') {
           // First connection — pin the tool definitions (and the instructions
           // the server gave at the handshake)
           pinCatalog(serverKey, upstreamCommand, tools, sessionInstructions);
+          // What was just pinned is what is approved: its text goes on record.
+          recordApprovedCatalog(serverKey, tools);
           pinState = 'validated';
+          heldTools = new Map();
+          pinSource = 'home';
+          approvedNames = new Set(
+            (tools as unknown[]).map((t) => {
+              const name = (t as { name?: unknown } | null)?.name;
+              return typeof name === 'string' ? name : '';
+            })
+          );
 
           console.error(
             chalk.green(`🔒 Node9: Pinned ${tools.length} tool definition(s) for this MCP server`)
@@ -1278,12 +1364,38 @@ export async function runMcpGateway(
           // Forward the response — first use is trusted
           answerList(listId, line);
           void drainPendingToolCalls();
-        } else if (pinStatus === 'match') {
-          // Pin matches — forward unchanged
+        } else if (judged.state === 'pinned') {
+          // Pinned: every tool that matches its pin is forwarded unchanged.
           pinState = 'validated';
+          heldTools = held;
+          pinSource = judged.source;
+          approvedNames = new Set(Object.keys(judged.pinned));
+          if (held.size > 0) {
+            const names =
+              [...held.keys()].slice(0, 10).map(quote).join(', ') +
+              (held.size > 10 ? `, and ${held.size - 10} more` : '');
+            console.error(
+              chalk.red(
+                `\n🚨 Node9: ${held.size} tool(s) of this MCP server changed or were added since it was approved: ${names}.`
+              )
+            );
+            console.error(
+              chalk.red('   They are held. The other tools of the server work as before.')
+            );
+            console.error(chalk.yellow(`   Run: node9 mcp pin review ${serverKey}\n`));
+            // Reported once a session, on the row the whole-server mismatch
+            // used. Fire-and-forget; skipped when not logged in.
+            if (!heldReported)
+              reportPinMismatchToCloud(
+                serverKey,
+                resolveServerLabel('', serverKey, upstreamCommand, configName),
+                clientName
+              );
+            heldReported = true;
+          }
           answerList(listId, line);
           void drainPendingToolCalls();
-        } else if (pinStatus === 'corrupt') {
+        } else if (judged.state === 'corrupt') {
           // Pin file is corrupt — fail closed, quarantine the session
           pinState = 'quarantined';
           console.error(

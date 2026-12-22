@@ -313,12 +313,12 @@ export function checkPin(
   return found.entry.toolsHash === currentHash ? 'match' : 'mismatch';
 }
 
-type ResolvedPin =
+export type ResolvedPin =
   { state: 'pinned'; entry: PinEntry; source: 'repo' | 'home' } | { state: 'new' | 'corrupt' };
 
 /** The entry that decides for `serverKey`: the repo file's when it has one,
  *  else the home file's (#179). */
-function resolvePinEntry(serverKey: string, cwd?: string): ResolvedPin {
+export function resolvePinEntry(serverKey: string, cwd?: string): ResolvedPin {
   const found = findPinsFilePath(cwd);
 
   // Repo entry (if a repo file is in play).
@@ -369,8 +369,38 @@ export function checkPinnedCatalog(
   cwd?: string,
   instructions?: string
 ): 'match' | 'mismatch' | 'new' | 'corrupt' {
+  const judged = judgePinnedCatalog(serverKey, tools, cwd, instructions);
+  if (judged.state !== 'pinned') return judged.state;
+  return sameTools(judged.pinned, hashTools(tools)) ? 'match' : 'mismatch';
+}
+
+export type CatalogJudgment =
+  | { state: 'new' | 'corrupt' | 'mismatch' }
+  | {
+      state: 'pinned';
+      /** The file the deciding entry is in. */
+      source: 'repo' | 'home';
+      /** Tool name -> the hash that was approved. */
+      pinned: Record<string, string>;
+    };
+
+/**
+ * The per-tool form of `checkPinnedCatalog` (node9Firewall#598, phase 4):
+ * the approved hashes come back, and the caller holds the tools that differ.
+ *   'pinned'    a v2 entry: `pinned` is what it approved, tool by tool. Also
+ *               a legacy entry that still matches (then `pinned` is the
+ *               catalog itself, and a home entry was rewritten as v2).
+ *   'mismatch'  a legacy entry that no longer matches. It has one hash for
+ *               the whole list, so it cannot say which tool changed.
+ */
+export function judgePinnedCatalog(
+  serverKey: string,
+  tools: unknown[],
+  cwd?: string,
+  instructions?: string
+): CatalogJudgment {
   const found = resolvePinEntry(serverKey, cwd);
-  if (found.state !== 'pinned') return found.state;
+  if (found.state !== 'pinned') return found;
   const { entry, source } = found;
   const current = hashTools(tools);
   const v2 = isV2(entry);
@@ -381,7 +411,8 @@ export function checkPinnedCatalog(
     : typeof entry.toolsHash === 'string' &&
       entry.toolsHash !== '' &&
       entry.toolsHash === legacyHash(tools);
-  if (!matches) return 'mismatch';
+  if (!matches)
+    return v2 ? { state: 'pinned', source, pinned: entry.tools } : { state: 'mismatch' };
 
   const takeInstructions = instructions !== undefined && entry.instructionsHash === undefined;
   if (source === 'home' && (!v2 || takeInstructions)) {
@@ -400,7 +431,7 @@ export function checkPinnedCatalog(
       // The pin matched; a failed rewrite only leaves it in the old form.
     }
   }
-  return 'match';
+  return { state: 'pinned', source, pinned: current };
 }
 
 /**

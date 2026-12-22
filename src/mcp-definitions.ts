@@ -1,0 +1,363 @@
+// src/mcp-definitions.ts
+// The tool definitions node9 approved, per MCP server (node9Firewall#598,
+// phase 4). The pin file keeps hashes; this store keeps the text, so that:
+//   - a tool the server changed is served to the agent as it was approved,
+//     and only that tool is held, not the whole server;
+//   - the change waits here, as served, until a person reviews it. Approving
+//     accepts this stored snapshot, never a fresh fetch from the server.
+//
+// Storage: ~/.node9/mcp-pin-definitions/<serverKey>.json, mode 0600, home
+// only. (~/.node9/mcp-definitions holds the findings of the definition scan.)
+// Definition text never goes into a repository or to the cloud.
+//
+// The store is never trusted by itself: an approved definition is served only
+// when its hash equals the hash in the pin file.
+
+import fs from 'fs';
+import path from 'path';
+import os from 'os';
+import {
+  hashToolDefinitions,
+  hashTools,
+  readMcpPins,
+  resolvePinEntry,
+  writeMcpPins,
+  type PinEntry,
+} from './mcp-pin';
+import { atomicWriteSync } from './utils/atomic-write';
+
+export interface PendingDefinition {
+  /** `hashTools` of the definitions that wait. */
+  hash: string;
+  /** The tool objects as served; null when they are over the storage bound. */
+  definitions: unknown[] | null;
+  /** ISO 8601: when this exact change was first seen. */
+  firstSeen: string;
+}
+
+export interface DefinitionStore {
+  /** Tool name -> the tool objects as served when they were approved. A name
+   *  maps to a list because a server may serve several tools under one name. */
+  approved: Record<string, unknown[]>;
+  /** Tool name -> the change that waits for a review. */
+  pending: Record<string, PendingDefinition>;
+}
+
+/** Definitions of one name above this many characters are kept as a hash
+ *  only: the tool can still be held and approved, without a text to show. */
+const MAX_NAME_CHARS = 64_000;
+/** The whole store of one server. Far above any real catalog. */
+const MAX_STORE_CHARS = 4_000_000;
+
+const KEY_RE = /^[0-9a-f]{16}$/;
+
+function definitionsDir(): string {
+  return path.join(os.homedir(), '.node9', 'mcp-pin-definitions');
+}
+
+/** The store file of a server. Throws on a key that is not a server key: the
+ *  key becomes a file name. */
+export function definitionsPath(serverKey: string): string {
+  if (!KEY_RE.test(serverKey)) throw new Error(`[node9] not an MCP server key: ${serverKey}`);
+  return path.join(definitionsDir(), `${serverKey}.json`);
+}
+
+/** An object without a prototype: a tool may be named `__proto__`. */
+function bare<T>(entries: Iterable<[string, T]> = []): Record<string, T> {
+  const out = Object.create(null) as Record<string, T>;
+  for (const [key, value] of entries) out[key] = value;
+  return out;
+}
+
+const own = <T>(obj: Record<string, T>, key: string): T | undefined =>
+  Object.prototype.hasOwnProperty.call(obj, key) ? obj[key] : undefined;
+
+/** Read a server's store. A missing or unreadable file is an empty store:
+ *  nothing approved is on record, so a changed tool is hidden, not served. */
+export function readDefinitions(serverKey: string): DefinitionStore {
+  const empty = (): DefinitionStore => ({ approved: bare(), pending: bare() });
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(fs.readFileSync(definitionsPath(serverKey), 'utf-8'));
+  } catch {
+    return empty();
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return empty();
+  const raw = parsed as { approved?: unknown; pending?: unknown };
+  const store = empty();
+  if (raw.approved && typeof raw.approved === 'object' && !Array.isArray(raw.approved))
+    for (const [name, list] of Object.entries(raw.approved))
+      if (Array.isArray(list)) store.approved[name] = list;
+  if (raw.pending && typeof raw.pending === 'object' && !Array.isArray(raw.pending))
+    for (const [name, value] of Object.entries(raw.pending)) {
+      const p = value as Partial<PendingDefinition> | null;
+      if (!p || typeof p !== 'object' || typeof p.hash !== 'string' || !p.hash) continue;
+      store.pending[name] = {
+        hash: p.hash,
+        definitions: Array.isArray(p.definitions) ? p.definitions : null,
+        firstSeen: typeof p.firstSeen === 'string' ? p.firstSeen : '',
+      };
+    }
+  return store;
+}
+
+/** Atomic write of a server's store (tmp + rename), private to the user. */
+export function writeDefinitions(serverKey: string, store: DefinitionStore): void {
+  const file = definitionsPath(serverKey);
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  atomicWriteSync(file, JSON.stringify(store, null, 2), { mode: 0o600 });
+}
+
+/** Forget a server's stored definitions (its pin was removed). */
+export function removeDefinitions(serverKey: string): void {
+  try {
+    fs.rmSync(definitionsPath(serverKey), { force: true });
+  } catch {
+    /* a bad key has no file */
+  }
+}
+
+/** Forget every stored definition (the pins were reset). */
+export function clearAllDefinitions(): void {
+  fs.rmSync(definitionsDir(), { recursive: true, force: true });
+}
+
+/** The served tools, grouped under the name `hashTools` files them under. */
+function groupByName(tools: unknown[]): Map<string, unknown[]> {
+  const groups = new Map<string, unknown[]>();
+  for (const tool of tools) {
+    const name = (tool as { name?: unknown } | null)?.name;
+    const key = typeof name === 'string' ? name : '';
+    const list = groups.get(key);
+    if (list) list.push(tool);
+    else groups.set(key, [tool]);
+  }
+  return groups;
+}
+
+/** The hash of a stored list under `name`, or undefined when the list is not
+ *  a list of tools of that name. */
+function storedHash(name: string, definitions: unknown[] | undefined): string | undefined {
+  if (!definitions || definitions.length === 0) return undefined;
+  const hashes = hashTools(definitions);
+  return Object.keys(hashes).length === 1 ? own(hashes, name) : undefined;
+}
+
+export interface HeldTool {
+  /** changed: the name is pinned and its definition differs.
+   *  new: the name was never approved. */
+  kind: 'changed' | 'new';
+  /** `hashTools` of what the server serves now. */
+  hash: string;
+}
+
+export interface CatalogDecision {
+  /** What the agent is served: every approved tool as the server sent it, a
+   *  changed tool as it was approved, a new tool not at all. */
+  deliver: unknown[];
+  /** The tools that are held in this session, by name. */
+  held: Map<string, HeldTool>;
+}
+
+/**
+ * Judge a complete catalog tool by tool against the pinned hashes, and keep
+ * the store in step: what matches its pin is recorded as approved, what does
+ * not waits as pending. Never throws: a store that cannot be written holds
+ * the same tools, only without a text to review.
+ */
+export function applyPinnedCatalog(
+  serverKey: string,
+  tools: unknown[],
+  pinned: Record<string, string>
+): CatalogDecision {
+  const current = hashTools(tools);
+  const groups = groupByName(tools);
+  const store = readDefinitions(serverKey);
+  const held = new Map<string, HeldTool>();
+  const pending = bare<PendingDefinition>();
+  let dirty = false;
+  let budget = MAX_STORE_CHARS;
+  // Every definition the store keeps after this listing is charged, so the
+  // file of one server stays bounded.
+  const fits = (definitions: unknown[]): boolean => {
+    const size = JSON.stringify(definitions).length;
+    if (size > MAX_NAME_CHARS || size > budget) return false;
+    budget -= size;
+    return true;
+  };
+
+  for (const [name, group] of groups) {
+    const hash = current[name];
+    const pinnedHash = own(pinned, name);
+    if (pinnedHash === hash) {
+      const kept = storedHash(name, own(store.approved, name)) === hash;
+      if (fits(group)) {
+        if (!kept) {
+          store.approved[name] = group;
+          dirty = true;
+        }
+      } else if (own(store.approved, name)) {
+        delete store.approved[name];
+        dirty = true;
+      }
+      continue;
+    }
+    held.set(name, { kind: pinnedHash === undefined ? 'new' : 'changed', hash });
+    const before = own(store.pending, name);
+    const text = fits(group) ? group : null;
+    pending[name] =
+      before && before.hash === hash && (before.definitions === null) === (text === null)
+        ? before
+        : {
+            hash,
+            definitions: text,
+            firstSeen: before?.hash === hash ? before.firstSeen : new Date().toISOString(),
+          };
+  }
+  // Pending is exactly what this listing holds: a change the server took
+  // back is gone, a tool it changed again waits in its latest form only.
+  if (JSON.stringify(pending) !== JSON.stringify(store.pending)) {
+    store.pending = pending;
+    dirty = true;
+  }
+  if (dirty) {
+    try {
+      writeDefinitions(serverKey, store);
+    } catch (err) {
+      try {
+        fs.appendFileSync(
+          path.join(os.homedir(), '.node9', 'hook-debug.log'),
+          `[${new Date().toISOString()}] mcp-definitions: store not written for ${serverKey}: ${String(err)}\n`
+        );
+      } catch {
+        /* nowhere to say it */
+      }
+    }
+  }
+
+  // Nothing held: the agent gets the catalog exactly as it was judged.
+  if (held.size === 0) return { deliver: tools, held };
+  const deliver: unknown[] = [];
+  const served = new Set<string>();
+  for (const tool of tools) {
+    const raw = (tool as { name?: unknown } | null)?.name;
+    const name = typeof raw === 'string' ? raw : '';
+    const hold = held.get(name);
+    if (!hold) {
+      deliver.push(tool);
+      continue;
+    }
+    if (hold.kind !== 'changed' || served.has(name)) continue;
+    served.add(name);
+    const approved = own(store.approved, name);
+    // Served only when it is the definition the pin names.
+    if (storedHash(name, approved) === own(pinned, name)) deliver.push(...approved!);
+  }
+  return { deliver, held };
+}
+
+/** Put a catalog that was just pinned on record as the approved text. The
+ *  pin is new, so whatever an earlier pin left in the store goes. */
+export function recordApprovedCatalog(serverKey: string, tools: unknown[]): void {
+  removeDefinitions(serverKey);
+  applyPinnedCatalog(serverKey, tools, hashTools(tools));
+}
+
+const isV2 = (entry: PinEntry): entry is PinEntry & { tools: Record<string, string> } =>
+  entry.v === 2 && !!entry.tools && typeof entry.tools === 'object' && !Array.isArray(entry.tools);
+
+/**
+ * Approve what waits for a server: one tool, or all of them. The stored
+ * snapshot becomes the approved definition and its hash goes into the home
+ * pin. `expectHash` refuses a snapshot that is no longer the one a person
+ * looked at. Throws with a sentence for the person when there is nothing to
+ * approve or the pin cannot take it.
+ *
+ * A server pinned only in a repository gets a home entry copied from the
+ * repository's first: `node9 mcp pin promote` then carries the approval back.
+ */
+export function approvePending(
+  serverKey: string,
+  opts: { tool?: string; expectHash?: string; cwd?: string } = {}
+): { approved: string[] } {
+  const store = readDefinitions(serverKey);
+  const names = opts.tool === undefined ? Object.keys(store.pending).sort() : [opts.tool];
+  if (names.length === 0) throw new Error('Nothing is waiting for review on this server.');
+  for (const name of names)
+    if (!own(store.pending, name)) throw new Error(`Nothing is waiting for the tool "${name}".`);
+
+  const pins = readMcpPins(); // throws on a corrupt file
+  let entry = own(pins.servers, serverKey);
+  if (!entry) {
+    const found = resolvePinEntry(serverKey, opts.cwd);
+    if (found.state !== 'pinned') throw new Error(`No pin found for server key "${serverKey}".`);
+    entry = { ...found.entry };
+  }
+  if (!isV2(entry))
+    throw new Error(
+      'This pin was made before tools were pinned one by one. ' +
+        `Run: node9 mcp pin update ${serverKey}`
+    );
+
+  const tools = bare(Object.entries(entry.tools));
+  for (const name of names) {
+    const waiting = store.pending[name];
+    if (opts.expectHash !== undefined && waiting.hash !== opts.expectHash)
+      throw new Error(`The tool "${name}" changed again since it was reviewed.`);
+    tools[name] = waiting.hash;
+    if (waiting.definitions) store.approved[name] = waiting.definitions;
+    else delete store.approved[name];
+    delete store.pending[name];
+  }
+  const sortedNames = Object.keys(tools).sort();
+  entry.tools = Object.fromEntries(sortedNames.map((name) => [name, tools[name]]));
+  entry.toolNames = sortedNames.map((name) => name || 'unknown');
+  entry.toolCount = sortedNames.length;
+  // The one-hash form an older node9 reads: recomputed when every approved
+  // text is on record, else left empty (an older node9 then reads a change).
+  const all: unknown[] = [];
+  let complete = true;
+  for (const name of sortedNames) {
+    const approved = own(store.approved, name);
+    if (storedHash(name, approved) === tools[name]) all.push(...approved!);
+    else complete = false;
+  }
+  entry.toolsHash = '';
+  if (complete) {
+    try {
+      entry.toolsHash = hashToolDefinitions(all);
+    } catch {
+      /* a nameless tool: no legacy hash */
+    }
+  }
+  // The pin first: with the pin written and the store not, the next
+  // connection matches the pin and fills the store. The other order would
+  // leave a text the pin does not name.
+  pins.servers[serverKey] = entry;
+  writeMcpPins(pins);
+  writeDefinitions(serverKey, store);
+  return { approved: names };
+}
+
+/** How many tools wait for a review on a server. */
+export function pendingCount(serverKey: string): number {
+  try {
+    return Object.keys(readDefinitions(serverKey).pending).length;
+  } catch {
+    return 0;
+  }
+}
+
+/** The server keys that have something waiting. */
+export function serversWithPending(): string[] {
+  let files: string[];
+  try {
+    files = fs.readdirSync(definitionsDir());
+  } catch {
+    return [];
+  }
+  return files
+    .map((f) => f.replace(/\.json$/, ''))
+    .filter((key) => KEY_RE.test(key) && pendingCount(key) > 0)
+    .sort();
+}
