@@ -217,8 +217,7 @@ describe('memory writes after outside content: Standard', () => {
     expect(always.reason).toMatch(/It writes: "v4\.2 is out\. Nothing here is copied\."/);
     h.writeConfig({}, { mode: 'strict' });
     const strict = write(text);
-    expect(strict.ask ?? `status ${strict.status}`).toBeDefined();
-    expect(strict.ask).not.toBe('allow');
+    expect(strict.ask ?? `status ${strict.status}`, strict.reason).toBe('ask');
     h.writeConfig({});
     const back = write(text);
     expect(back.ask, back.reason).toBeUndefined();
