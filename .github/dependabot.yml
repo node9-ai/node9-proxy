@@ -6,9 +6,16 @@
 # dependency and GitHub Actions bumps never change the published package, so
 # they are chore(deps-dev) and ci(deps), which release nothing.
 #
-# PRs target dev, so an update ships with the next dev-to-main release.
-# GitHub reads this file from main only: a change here takes effect after
-# that release.
+# Weekly version updates target dev, so an update ships with the next
+# dev-to-main release. GitHub reads this file from main only: a change here
+# takes effect after that release.
+#
+# Security updates always open against main, and an entry with target-branch
+# does not apply to them: without their own entries their commits lose the
+# fix/chore types above, and a merged runtime fix releases nothing. So each
+# ecosystem has a second entry with no target-branch and
+# open-pull-requests-limit: 0 (no version updates), which only carries the
+# commit types for security updates.
 #
 # Majors held back (version updates only, security updates still open a PR):
 # - semantic-release 26 and its plugins need Node >=26.13, and the release job
@@ -40,6 +47,17 @@ updates:
       prefix-development: chore
       include: scope
 
+  # Security updates for / (see the header).
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 0
+    commit-message:
+      prefix: fix
+      prefix-development: chore
+      include: scope
+
   - package-ecosystem: npm
     directory: /packages/policy-engine
     target-branch: dev
@@ -58,6 +76,17 @@ updates:
       prefix-development: chore
       include: scope
 
+  # Security updates for /packages/policy-engine.
+  - package-ecosystem: npm
+    directory: /packages/policy-engine
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 0
+    commit-message:
+      prefix: fix
+      prefix-development: chore
+      include: scope
+
   - package-ecosystem: github-actions
     directory: /
     target-branch: dev
@@ -67,6 +96,16 @@ updates:
     groups:
       actions:
         patterns: ['*']
+    commit-message:
+      prefix: ci
+      include: scope
+
+  # Security updates for the workflows.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 0
     commit-message:
       prefix: ci
       include: scope
