@@ -16,6 +16,7 @@ import {
 import { getConfig } from '../../config';
 import { reviewCorrelationKey, resolvePendingReview } from '../../review-pending';
 import { approveAddonForSession } from '../../addons/session-approvals';
+import { rememberPush } from '../../exposure/publish-target';
 import { resolveBlockedCall } from '../../blocked-calls';
 import { checkedCallState, noteCheckedCall, reportableCallKey } from '../../checked-calls';
 import { HOOK_ERROR_CHECKED_BY, recordHookError } from '../../hook-error';
@@ -470,6 +471,10 @@ export function registerLogCommand(program: Command): void {
               await carryTaintAcrossWrites(command, safeCwd);
             }
           }
+
+          // node9Firewall#593: a push shows whose project this folder is.
+          const ran = (rawInput as { command?: unknown } | null)?.command;
+          if (typeof ran === 'string' && /\bgit\b[^\n]*\bpush\b/.test(ran)) rememberPush(safeCwd);
 
           // Test result detection for stateful smart rules (e.g. "block push if no
           // passing test since last edit"). Only fires when daemon is running and

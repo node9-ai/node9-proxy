@@ -46,6 +46,9 @@ export interface PublishPlace {
   pickedByGh?: boolean;
   /** The user's own copy of that project, when this folder shows one. */
   copy?: string;
+  /** Nothing on this machine shows who the user is on GitHub: no login of gh,
+   *  no push, no repository here. `other` is then only "not known to be theirs". */
+  unproven?: boolean;
   /** The repository the work comes from, or NO_REPOSITORY: half of a trust entry. */
   from: string;
 }
@@ -348,6 +351,19 @@ function rememberOwners(home: string, known: Set<string>, found: Set<string>): v
   }
 }
 
+/**
+ * After a `git push` that ran in `dir`: keep the owner it reached. The next
+ * session may start in a folder that shows nothing about the user.
+ */
+export function rememberPush(dir: string | undefined, home: string = os.homedir()): void {
+  try {
+    const c = dir === undefined || !path.isAbsolute(dir) ? null : readCheckout(dir, home);
+    if (c) rememberOwners(home, rememberedOwners(home), pushedOwners(c, home));
+  } catch {
+    /* a hint: the check looks at the checkout itself when it needs to */
+  }
+}
+
 /** The checkouts directly inside the session's folder. */
 function childCheckouts(root: string, home: string): Checkout[] {
   const out: Checkout[] = [];
@@ -464,6 +480,9 @@ function judge(create: PublishCreate, ctx: PublishContext): PublishPlace {
     );
     mine = origin !== null && ownerOf(origin) === owner && !copyElsewhere;
   }
+  // `origin` is the only remote here, so the branch of this pull request has to
+  // be pushed there first: only somebody who may write to it can open it.
+  if (!mine && create.ownBranch && here?.remotes.length === 1) mine = originOf(here) === repo;
   if (ctx.remember !== false) rememberOwners(home, remembered, pushed);
   if (mine) return { state: 'mine', repo, pickedByGh, from };
 
@@ -477,10 +496,17 @@ function judge(create: PublishCreate, ctx: PublishContext): PublishPlace {
   const copy =
     others.find((r) => proven(ownerOf(r.repo!)) && related(r)) ??
     others.find((r) => r.name === 'origin' && related(r));
+  const unproven =
+    logins.users.size === 0 &&
+    remembered.size === 0 &&
+    pushed.size === 0 &&
+    originOf(project) === null &&
+    originOf(here) === null;
   return {
     state: 'other',
     repo,
     pickedByGh,
+    ...(unproven && { unproven }),
     // A clone of the original with the user's copy as another remote: the
     // work comes from the copy.
     from: from === repo && copy?.repo ? copy.repo : from,

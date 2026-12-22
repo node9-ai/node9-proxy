@@ -1304,6 +1304,7 @@ export async function _authorizeHeadlessCore(
       mcpServer: meta?.mcpServer,
       sessionId: forecast ? undefined : meta?.sessionId,
       value: checkValue(settingsNow, OUTSIDE_PROJECT_CHECK),
+      chosen: config.policy.checkSources?.[OUTSIDE_PROJECT_CHECK] !== undefined,
       mode: config.settings.mode,
       workspacePolicy: config.policySource === 'workspace',
       ctx: {

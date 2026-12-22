@@ -115,7 +115,7 @@ export const CHECK_TEXT: Readonly<Record<string, CheckText>> = {
       'The agent opens a pull request or an issue in a project that is not yours. In a fork, gh sends it to the original project unless told otherwise, and in a public project the text stays readable after it is closed.',
     example: 'gh pr create in your copy of a library, which opens it in the library itself',
     advice:
-      'Set Review in a company that works in copies of public projects. A yes holds for the session; for a project you contribute to, run node9 trust project add OWNER/NAME.',
+      'Keep Review. A yes holds for the session; for a project you contribute to, run node9 trust project add OWNER/NAME and it stops asking there. Set Log if you open pull requests in many projects every day.',
   },
   'actions.publish-github': {
     plain:

@@ -72,7 +72,7 @@ describe('the level table', () => {
     });
   });
 
-  it('a level never touches an app protection; of the action checks only Strict raises money and outside projects', () => {
+  it('a level never touches an app protection; of the action checks, Strict raises money and Soft lowers outside projects', () => {
     for (const level of LEVELS) {
       for (const id of Object.keys(levelChecks(level))) {
         expect(id.startsWith('packs.')).toBe(false);
@@ -100,11 +100,17 @@ describe('the level table', () => {
     expect(resolveCheck({ mode: 'standard' }, 'actions.publish')!.value).toBe('review');
   });
 
-  it('a pull request in an outside project: recorded up to Standard, asked at Strict', () => {
-    for (const level of ['audit', 'soft', 'standard'])
-      expect(resolveCheck({ mode: level }, 'actions.outside-project')!.value, level).toBe('log');
-    for (const level of ['strict', 'block-all'])
-      expect(resolveCheck({ mode: level }, 'actions.outside-project')!.value, level).toBe('review');
+  it('a pull request in an outside project: asked from Standard up, recorded at Soft', () => {
+    // Founder decision 2026-12-21. Audit stops nothing: it records the question.
+    const value = (config: Parameters<typeof resolveCheck>[0]) =>
+      resolveCheck(config, 'actions.outside-project')!.value;
+    expect(value({ mode: 'soft' })).toBe('log');
+    for (const level of ['audit', 'standard', 'strict', 'block-all'])
+      expect(value({ mode: level }), level).toBe('review');
+    // What the user chose wins at every level.
+    for (const level of LEVELS)
+      for (const own of ['off', 'log', 'review', 'block'] as const)
+        expect(value({ mode: level, checks: { 'actions.outside-project': own } })).toBe(own);
   });
 
   it('files made public on GitHub: a question at every level that asks', () => {

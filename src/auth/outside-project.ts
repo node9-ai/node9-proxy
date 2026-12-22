@@ -95,6 +95,8 @@ export function judgeOutsideProject(opts: {
   mcpServer?: string;
   sessionId?: string;
   value: Verdict;
+  /** The user set the check's value: it holds whatever node9 knows. */
+  chosen?: boolean;
   mode: string | undefined;
   /** The machine's lists are the workspace's: the local one counts for nothing. */
   workspacePolicy: boolean;
@@ -103,8 +105,8 @@ export function judgeOutsideProject(opts: {
   if (opts.value === 'off') return null;
   const creates = createsOf(opts.toolName, opts.args, opts.shellCommand, opts.mcpServer);
   if (creates.length === 0) return null;
-  // node9 cannot tell where it goes: a record at Standard and below, a
-  // question at Strict, never a block.
+  // node9 cannot tell where it goes, or who the user is: a record at Standard
+  // and below, a question at Strict, never a block.
   const strict = ['strict', 'block-all'].includes(levelOf(opts.mode));
   const texts: string[] = [];
   const keys: string[] = [];
@@ -113,7 +115,10 @@ export function judgeOutsideProject(opts: {
   for (const create of creates) {
     const place = publishPlace(create, opts.ctx);
     if (place.state === 'mine') continue;
-    if (place.state !== 'unknown') {
+    // Nothing shows who the user is: the GitHub MCP server keeps its own
+    // token. gh needs a login or a token to run at all, so gh is asked.
+    const unproven = place.unproven && !create.via.startsWith('gh ');
+    if (place.state !== 'unknown' && !(unproven && !strict && !opts.chosen)) {
       const to = place.repo as string;
       if (!opts.workspacePolicy && isTrustedProject(place.from, to, opts.ctx.home)) continue;
       const key = `outside-project:${place.from}>${to}`;

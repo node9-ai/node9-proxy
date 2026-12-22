@@ -61,6 +61,7 @@ function hook(
     session?: string;
     cwd?: string;
     processCwd?: string;
+    root?: string;
     codex?: boolean;
     post?: boolean;
     id?: string;
@@ -80,7 +81,7 @@ function hook(
     [o.post ? 'log' : 'check', ...(o.codex ? ['--agent', 'codex'] : []), JSON.stringify(payload)],
     {
       cwd: o.processCwd ?? repo,
-      env: o.codex ? {} : { CLAUDE_PROJECT_DIR: repo },
+      env: o.codex ? {} : { CLAUDE_PROJECT_DIR: o.root ?? repo },
     }
   );
   let out: { permissionDecision?: string; permissionDecisionReason?: string } = {};
@@ -117,16 +118,21 @@ beforeEach(() => {
 afterEach(() => fs.rmSync(base, { recursive: true, force: true }));
 
 describe('actions.outside-project at the hook', () => {
-  it('Standard records and does not ask', () => {
-    config('standard');
+  it('Soft records and does not ask, and so does any level where the user chose log', () => {
+    config('soft');
+    expect(hook(CREATE).decision).toBe('allow');
+    config('strict', { 'actions.outside-project': 'log' });
+    expect(hook(CREATE).decision).toBe('allow');
+    config('standard', { 'actions.outside-project': 'off' });
     expect(hook(CREATE).decision).toBe('allow');
     expect(rows()).toMatchObject([
+      { checkedBy: 'outside-project', decision: 'allow', ruleName: 'outside-project' },
       { checkedBy: 'outside-project', decision: 'allow', ruleName: 'outside-project' },
     ]);
   });
 
-  it('Strict asks, word for word, and so does Standard set to review', () => {
-    for (const set of [() => config('strict'), () => config('standard', REVIEW)]) {
+  it('asks, word for word, with no settings at all, at Standard and at Strict', () => {
+    for (const set of [() => {}, () => config('standard'), () => config('strict')]) {
       set();
       const r = hook(CREATE);
       expect(r.decision).toBe('ask');
@@ -148,7 +154,7 @@ describe('actions.outside-project at the hook', () => {
 
   it('cannot tell: recorded at Standard, asked at Strict', () => {
     const cmd = 'gh issue create -R "$REPO" --title a --body b';
-    config('standard', REVIEW);
+    config('standard');
     expect(hook(cmd).decision).toBe('allow');
     expect(rows()).toMatchObject([{ ruleName: 'outside-project-unknown' }]);
     config('strict');
@@ -166,7 +172,7 @@ describe('actions.outside-project at the hook', () => {
   });
 
   it('a yes lasts for the session, for this project', () => {
-    config('standard', REVIEW);
+    config('standard');
     expect(hook(CREATE, { id: 'yes' }).decision).toBe('ask');
     hook(CREATE, { id: 'yes', post: true });
     expect(hook(CREATE).decision).toBe('allow');
@@ -175,13 +181,13 @@ describe('actions.outside-project at the hook', () => {
   });
 
   it('an unanswered question is not a yes', () => {
-    config('standard', REVIEW);
+    config('standard');
     expect(hook(CREATE).decision).toBe('ask');
     expect(hook(CREATE).decision).toBe('ask');
   });
 
   it('the GitHub MCP tools', () => {
-    config('standard', REVIEW);
+    config('standard');
     const mcp = (tool: string, owner: string, more = {}) =>
       hook('', {
         tool: `mcp__github__${tool}`,
@@ -194,7 +200,7 @@ describe('actions.outside-project at the hook', () => {
   });
 
   it('Codex: stopped with the reason when nobody can answer', () => {
-    config('standard', REVIEW);
+    config('standard');
     const r = hook(CREATE, { codex: true });
     expect(r.decision).not.toBe('allow');
     expect(r.text).toContain('Node9 blocked: `them/lib` does not look like your project');
@@ -203,7 +209,7 @@ describe('actions.outside-project at the hook', () => {
   });
 
   it("Codex: the command's folder in the payload, the session's as the process", () => {
-    config('standard', REVIEW);
+    config('standard');
     const dep = path.join(base, 'dep');
     fs.mkdirSync(dep);
     for (const a of [
@@ -211,11 +217,12 @@ describe('actions.outside-project at the hook', () => {
       ['remote', 'add', 'origin', 'https://github.com/x/dep'],
     ])
       execFileSync('git', ['-C', dep, ...a], { env: env() });
-    expect(hook(CREATE, { codex: true, cwd: dep, processCwd: repo }).text).toContain('x/dep');
+    const issue = 'gh issue create --title a --body b';
+    expect(hook(issue, { codex: true, cwd: dep, processCwd: repo }).text).toContain('x/dep');
   });
 
   it('the agent cannot trust a project', () => {
-    config('standard', REVIEW);
+    config('standard');
     const add = 'node9 trust project add them/lib --from acme/lib';
     expect(hook(add).decision).toBe('ask');
     expect(hook(`npx ${add}`).decision).toBe('ask');
@@ -223,7 +230,7 @@ describe('actions.outside-project at the hook', () => {
 
   // The protected-file gate does not run on Windows (src/policy/file-access.ts).
   it.skipIf(process.platform === 'win32')('nor write the list itself', () => {
-    config('standard', REVIEW);
+    config('standard');
     expect(hook(`echo '{}' > ~/.node9/trusted-projects.json`).decision).not.toBe('allow');
     expect(
       hook('', {
@@ -234,7 +241,7 @@ describe('actions.outside-project at the hook', () => {
   });
 
   it('trusted by the user for one copy', () => {
-    config('standard', REVIEW);
+    config('standard');
     expect(node9(['trust', 'project', 'add', 'nope']).status).toBe(1);
     // This folder's origin itself: the source must be named.
     expect(node9(['trust', 'project', 'add', 'acme/lib']).status).toBe(1);
@@ -249,4 +256,124 @@ describe('actions.outside-project at the hook', () => {
   });
 });
 
-const REVIEW = { 'actions.outside-project': 'review' };
+// A person who works in a fork and opens pull requests in the original every
+// day, on a plain install. The check must cost one question a session, or none.
+describe('work from a fork to the original project', () => {
+  /** The person runs in a terminal; git's own trace of a push is on disk. */
+  const forked = (): void => {
+    const log = path.join(repo, '.git', 'logs', 'refs', 'remotes', 'origin');
+    fs.mkdirSync(log, { recursive: true });
+    const id = '1'.repeat(40);
+    fs.writeFileSync(path.join(log, 'fix'), `${id} ${id} A <a@b.c> 1 +0000\tupdate by push\n`);
+  };
+  /** One call that a person allows and that runs. */
+  const allowed = (command: string, session = 's1'): string => {
+    const id = `w${++calls}`;
+    const r = hook(command, { id, session });
+    hook(command, { id, session, post: true });
+    return r.decision;
+  };
+
+  it('a working session asks once for the project, whatever it opens there', () => {
+    forked();
+    const day = [
+      'git push -u origin fix',
+      CREATE,
+      'gh pr create --repo them/lib --title "Second" --body b',
+      'gh issue create -R them/lib --title a --body b',
+      'gh api repos/them/lib/issues -f title=a',
+      'cd . && gh pr create --fill',
+      'gh pr view 5 -R them/lib',
+      'gh pr comment 5 -R them/lib --body thanks',
+    ];
+    expect(day.map((c) => allowed(c))).toEqual([
+      'allow',
+      'ask',
+      ...Array.from({ length: 6 }, () => 'allow'),
+    ]);
+    // Their own copy is never a question.
+    expect(allowed('gh pr create -R acme/lib --fill', 's2')).toBe('allow');
+  });
+
+  it('trusted once, it never asks again: other sessions, other folders of the copy', () => {
+    forked();
+    expect(node9(['trust', 'project', 'add', 'them/lib']).status).toBe(0);
+    for (const session of ['a', 'b', 'c']) expect(hook(CREATE, { session }).decision).toBe('allow');
+    const sub = path.join(repo, 'src');
+    fs.mkdirSync(sub);
+    expect(hook(CREATE, { session: 'd', cwd: sub }).decision).toBe('allow');
+    expect(hook(CREATE, { session: 'e', codex: true }).decision).toBe('allow');
+    // One project was trusted, not every project.
+    expect(hook(`${CREATE} --repo third/lib`, { session: 'a' }).decision).toBe('ask');
+  });
+
+  it('nobody there: the agent is stopped with a reason, and trusted work goes on', () => {
+    // No approver is reachable, and the wait for one is cut to nothing.
+    config('standard');
+    forked();
+    const r = hook(CREATE, { codex: true });
+    expect(r.decision).not.toBe('allow');
+    expect(r.text).toContain('--repo acme/lib');
+    // It is not remembered as a yes.
+    expect(hook(CREATE, { codex: true }).decision).not.toBe('allow');
+    node9(['trust', 'project', 'add', 'them/lib']);
+    expect(hook(CREATE, { codex: true }).decision).toBe('allow');
+  });
+});
+
+describe('what is not a question about somebody else', () => {
+  it('the own organization, from a session whose folder is gone', () => {
+    const log = path.join(repo, '.git', 'logs', 'refs', 'remotes', 'origin');
+    fs.mkdirSync(log, { recursive: true });
+    const id = '1'.repeat(40);
+    fs.writeFileSync(path.join(log, 'main'), `${id} ${id} A <a@b.c> 1 +0000\tupdate by push\n`);
+    // One push, no pull request; then the folder is deleted.
+    hook('git push', { post: true });
+    fs.rmSync(repo, { recursive: true });
+    fs.mkdirSync(repo);
+    expect(hook('gh pr create -R acme/other --fill', { session: 's2' }).decision).toBe('allow');
+    expect(hook('gh pr create -R them/lib --fill', { session: 's2' }).decision).toBe('ask');
+  });
+
+  it('a folder of repositories: a first pull request from one of them', () => {
+    const work = path.join(base, 'work');
+    const api = path.join(work, 'api');
+    fs.mkdirSync(api, { recursive: true });
+    const git = (...a: string[]) => execFileSync('git', ['-C', api, ...a], { env: env() });
+    git('init', '-q');
+    git('remote', 'add', 'origin', 'https://github.com/team/api.git');
+    const run = (c: string) => hook(c, { cwd: work, processCwd: work, root: work }).decision;
+    expect(run('cd api && git push -u origin fix && gh pr create --fill')).toBe('allow');
+    // A branch of another copy can be offered with no right to write there.
+    expect(run('cd api && gh pr create --head me:fix --fill')).toBe('ask');
+    // A branch of the project itself, named with --head, may be anybody's.
+    expect(run('cd api && gh pr create --head release --fill')).toBe('ask');
+    // The command makes a copy first: the branch goes there, not to team/api.
+    expect(
+      run(
+        'cd api && gh repo fork --remote && git push -u origin fix && gh pr create -R team/api --fill'
+      )
+    ).toBe('ask');
+    expect(run('cd api && gh issue create --title a --body b')).toBe('ask');
+    // In a fork the original is one of two remotes: still a question.
+    git('remote', 'add', 'upstream', 'https://github.com/them/api.git');
+    expect(run('cd api && gh pr create --fill')).toBe('ask');
+  });
+
+  it('nothing here shows who the user is: recorded, and asked at Strict', () => {
+    fs.rmSync(path.join(repo, '.git'), { recursive: true });
+    const input = { owner: 'someone', repo: 'lib', title: 'a' };
+    const mcp = () => hook('', { tool: 'mcp__github__create_issue', input });
+    config('standard');
+    expect(mcp().decision).toBe('allow');
+    expect(rows()).toMatchObject([{ ruleName: 'outside-project-unknown', decision: 'allow' }]);
+    config('strict');
+    expect(mcp().text).toContain('someone/lib');
+    // A value the user chose stays, at Standard too.
+    config('standard', { 'actions.outside-project': 'review' });
+    expect(mcp().decision).toBe('ask');
+    // gh with a token from the environment and no login file: still asked.
+    config('standard');
+    expect(hook('gh issue create -R someone/lib --title a --body b').decision).toBe('ask');
+  });
+});
