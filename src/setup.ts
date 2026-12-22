@@ -45,6 +45,7 @@ import { codexTrustInstruction } from './codex-trust';
 import { establishCodexTrust } from './codex-app-server';
 import * as yaml from 'yaml';
 import { seedMcpPinsIfMissing } from './mcp-pin';
+import { settleWrap } from './mcp-choice';
 import { recordHookBaseline, clearUnwiredMarks, forgetHookReadds } from './daemon/hook-baseline';
 import { renderOpencodeShim } from './setup-opencode-shim';
 import { renderPiShim } from './setup-pi-shim';
@@ -1139,6 +1140,10 @@ export async function setupClaude(): Promise<void> {
         anythingChanged = true;
       }
     } else {
+      settleWrap(
+        mcpPath,
+        serversToWrap.map((w) => w.name)
+      );
       console.log(chalk.yellow('  Skipped MCP server wrapping.'));
     }
     console.log('');
@@ -1289,6 +1294,10 @@ export async function setupGemini(): Promise<void> {
       console.log(chalk.green(`\n  ✅ ${serversToWrap.length} MCP server(s) wrapped`));
       anythingChanged = true;
     } else {
+      settleWrap(
+        settingsPath,
+        serversToWrap.map((w) => w.name)
+      );
       console.log(chalk.yellow('  Skipped MCP server wrapping.'));
     }
     console.log('');
@@ -1511,6 +1520,10 @@ export async function setupAntigravity(): Promise<void> {
       console.log(chalk.green(`\n  ✅ ${serversToWrap.length} MCP server(s) wrapped`));
       anythingChanged = true;
     } else {
+      settleWrap(
+        mcpPath,
+        serversToWrap.map((w) => w.name)
+      );
       console.log(chalk.yellow('  Skipped MCP server wrapping.'));
     }
     console.log('');
@@ -1736,6 +1749,10 @@ export async function setupCopilot(): Promise<void> {
       console.log(chalk.green(`\n  ✅ ${serversToWrap.length} MCP server(s) wrapped`));
       anythingChanged = true;
     } else {
+      settleWrap(
+        mcpPath,
+        serversToWrap.map((w) => w.name)
+      );
       console.log(chalk.yellow('  Skipped MCP server wrapping.'));
     }
     console.log('');
@@ -2210,6 +2227,10 @@ export async function setupCursor(): Promise<void> {
       console.log(chalk.green(`\n  ✅ ${serversToWrap.length} MCP server(s) wrapped`));
       anythingChanged = true;
     } else {
+      settleWrap(
+        mcpPath,
+        serversToWrap.map((w) => w.name)
+      );
       console.log(chalk.yellow('  Skipped MCP server wrapping.'));
     }
     console.log('');
@@ -2523,6 +2544,10 @@ export async function setupCodex(): Promise<void> {
       console.log(chalk.green(`\n  ✅ ${serversToWrap.length} MCP server(s) wrapped`));
       anythingChanged = true;
     } else {
+      settleWrap(
+        configPath,
+        serversToWrap.map((w) => w.name)
+      );
       console.log(chalk.yellow('  Skipped MCP server wrapping.'));
     }
     console.log('');
@@ -2850,6 +2875,10 @@ export async function setupWindsurf(): Promise<void> {
       console.log(chalk.green(`\n  ✅ ${serversToWrap.length} MCP server(s) wrapped`));
       anythingChanged = true;
     } else {
+      settleWrap(
+        mcpPath,
+        serversToWrap.map((w) => w.name)
+      );
       console.log(chalk.yellow('  Skipped MCP server wrapping.'));
     }
     console.log('');
@@ -2985,6 +3014,10 @@ export async function setupVSCode(): Promise<void> {
       console.log(chalk.green(`\n  ✅ ${serversToWrap.length} MCP server(s) wrapped`));
       anythingChanged = true;
     } else {
+      settleWrap(
+        mcpPath,
+        serversToWrap.map((w) => w.name)
+      );
       console.log(chalk.yellow('  Skipped MCP server wrapping.'));
     }
     console.log('');
@@ -3112,6 +3145,10 @@ export async function setupClaudeDesktop(): Promise<void> {
       console.log(chalk.green(`\n  ✅ ${serversToWrap.length} MCP server(s) wrapped`));
       anythingChanged = true;
     } else {
+      settleWrap(
+        configPath,
+        serversToWrap.map((w) => w.name)
+      );
       console.log(chalk.yellow('  Skipped MCP server wrapping.'));
     }
     console.log('');

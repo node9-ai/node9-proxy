@@ -3,6 +3,15 @@
 // Records SHA-256 hashes of MCP server tool definitions on first use.
 // On subsequent connections, compares hashes and blocks if tools changed.
 //
+// Two pin forms live in the same file (node9Firewall#598):
+//   legacy  `toolsHash`: one hash over the list as the server served it. The
+//           order of the keys inside a tool is part of it.
+//   v2      `tools`: one hash per tool over its canonical JSON, so key order
+//           is not part of it; plus `instructionsHash` for the text of the
+//           `initialize` result. A v2 entry keeps `toolsHash`, so a node9
+//           from before v2 still reads the file.
+// A legacy entry that still matches is rewritten as v2 without a word.
+//
 // Storage: ~/.node9/mcp-pins.json (atomic writes, mode 0o600)
 // Pattern: follows shields.ts for file I/O conventions.
 
@@ -28,6 +37,13 @@ export interface PinEntry {
   pinnedAt: string;
   /** ISO 8601 timestamp of when the reconciler last saw this server in agent configs */
   lastSeen?: string;
+  /** Set on an entry that carries `tools`. Absent: a legacy entry. */
+  v?: 2;
+  /** Tool name -> SHA-256 hex of the tool's canonical JSON (`hashTools`). */
+  tools?: Record<string, string>;
+  /** SHA-256 hex of the server's `initialize` instructions; '' when it gave
+   *  none. Absent: no instructions were seen when the pin was made. */
+  instructionsHash?: string;
 }
 
 export interface PinsFile {
@@ -81,8 +97,10 @@ export function findPinsFilePath(cwd?: string): { path: string; source: 'repo' |
 // ---------------------------------------------------------------------------
 
 /**
- * Compute a SHA-256 hash of an array of MCP tool definitions.
- * Tools are sorted by name before hashing so order does not matter.
+ * The legacy hash: one SHA-256 over the list, tools sorted by name, each tool
+ * as the server served it. Kept unchanged so a pin made before v2 can still
+ * be checked, and written to `toolsHash` so an older node9 can check ours.
+ * Throws on a tool whose name is not a string.
  */
 export function hashToolDefinitions(tools: unknown[]): string {
   const sorted = [...tools].sort((a, b) => {
@@ -92,6 +110,87 @@ export function hashToolDefinitions(tools: unknown[]): string {
   });
   const canonical = JSON.stringify(sorted);
   return crypto.createHash('sha256').update(canonical).digest('hex');
+}
+
+/** Past this depth a value is serialized in served order (see canonicalJson). */
+const MAX_CANONICAL_DEPTH = 64;
+
+/**
+ * JSON with the keys of every object sorted by code unit and no whitespace.
+ * Built as a string, never as an object, so a `__proto__` key is a key like
+ * any other. The input is parsed JSON: objects, arrays and primitives.
+ *
+ * A value nested deeper than MAX_CANONICAL_DEPTH is serialized as served: a
+ * change in it still changes the output, only a reorder of its keys does too.
+ * That is what the legacy hash did for the whole definition.
+ */
+export function canonicalJson(value: unknown, depth = 0): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value) ?? 'null';
+  if (depth >= MAX_CANONICAL_DEPTH) return JSON.stringify(value);
+  if (Array.isArray(value)) {
+    return '[' + value.map((v) => canonicalJson(v, depth + 1)).join(',') + ']';
+  }
+  const obj = value as Record<string, unknown>;
+  const parts: string[] = [];
+  for (const key of Object.keys(obj).sort()) {
+    if (obj[key] === undefined) continue;
+    parts.push(JSON.stringify(key) + ':' + canonicalJson(obj[key], depth + 1));
+  }
+  return '{' + parts.join(',') + '}';
+}
+
+const sha256 = (text: string): string => crypto.createHash('sha256').update(text).digest('hex');
+
+/**
+ * One hash per tool name, over the tool's canonical JSON: every field of the
+ * definition, in no particular key order. A tool without a string name is
+ * filed under ''. Tools that share a name are hashed together, so adding,
+ * dropping or changing one of them changes the name's hash.
+ */
+export function hashTools(tools: unknown[]): Record<string, string> {
+  const byName = new Map<string, string[]>();
+  for (const tool of tools) {
+    const name = (tool as { name?: unknown } | null)?.name;
+    const key = typeof name === 'string' ? name : '';
+    const list = byName.get(key);
+    if (list) list.push(canonicalJson(tool));
+    else byName.set(key, [canonicalJson(tool)]);
+  }
+  // A canonical form holds no raw newline, so the join cannot be forged.
+  return Object.fromEntries(
+    [...byName.keys()].sort().map((key) => [key, sha256(byName.get(key)!.sort().join('\n'))])
+  );
+}
+
+/**
+ * What the server's `initialize` result says to the model, as one string:
+ * '' when it says nothing. Anything but a string is not valid MCP; it is
+ * kept in canonical form so a change in it is still a change.
+ */
+export function instructionsText(instructions: unknown): string {
+  if (instructions === undefined || instructions === null) return '';
+  return typeof instructions === 'string' ? instructions : canonicalJson(instructions);
+}
+
+/** The pinned form of `instructionsText`: '' for none, else SHA-256 hex. */
+export function hashInstructions(text: string): string {
+  return text ? sha256(text) : '';
+}
+
+/** The legacy hash, or '' for a catalog it cannot take (a non-string name). */
+function legacyHash(tools: unknown[]): string {
+  try {
+    return hashToolDefinitions(tools);
+  } catch {
+    return '';
+  }
+}
+
+function sameTools(a: Record<string, string>, b: Record<string, string>): boolean {
+  const keysA = Object.keys(a).sort();
+  const keysB = Object.keys(b).sort();
+  if (keysA.length !== keysB.length) return false;
+  return keysA.every((key, i) => key === keysB[i] && a[key] === b[key]);
 }
 
 /**
@@ -209,10 +308,20 @@ export function checkPin(
   currentHash: string,
   cwd?: string
 ): 'match' | 'mismatch' | 'new' | 'corrupt' {
+  const found = resolvePinEntry(serverKey, cwd);
+  if (found.state !== 'pinned') return found.state;
+  return found.entry.toolsHash === currentHash ? 'match' : 'mismatch';
+}
+
+type ResolvedPin =
+  { state: 'pinned'; entry: PinEntry; source: 'repo' | 'home' } | { state: 'new' | 'corrupt' };
+
+/** The entry that decides for `serverKey`: the repo file's when it has one,
+ *  else the home file's (#179). */
+function resolvePinEntry(serverKey: string, cwd?: string): ResolvedPin {
   const found = findPinsFilePath(cwd);
 
   // Repo entry (if a repo file is in play).
-  let repoEntry: PinEntry | undefined;
   if (found.source === 'repo') {
     const repoResult = readPinsFile(found.path);
     if (!repoResult.ok) {
@@ -222,26 +331,98 @@ export function checkPin(
       // refuse to evaluate rather than silently fall back to home
       // (which may be more permissive). Fail closed on both 'corrupt'
       // and 'missing'.
-      return 'corrupt';
+      return { state: 'corrupt' };
     }
-    repoEntry = repoResult.pins.servers[serverKey];
-  }
-  if (repoEntry) {
-    return repoEntry.toolsHash === currentHash ? 'match' : 'mismatch';
+    const repoEntry = repoResult.pins.servers[serverKey];
+    if (repoEntry) return { state: 'pinned', entry: repoEntry, source: 'repo' };
   }
 
   // Fall back to home for servers the repo file doesn't pin.
   const homeResult = readPinsFile(getHomePinsFilePath());
   if (!homeResult.ok) {
-    if (homeResult.reason === 'missing') return 'new';
-    return 'corrupt';
+    return { state: homeResult.reason === 'missing' ? 'new' : 'corrupt' };
   }
   const homeEntry = homeResult.pins.servers[serverKey];
-  if (!homeEntry) return 'new';
-  return homeEntry.toolsHash === currentHash ? 'match' : 'mismatch';
+  return homeEntry ? { state: 'pinned', entry: homeEntry, source: 'home' } : { state: 'new' };
 }
 
-/** Save or overwrite a pin for a server. */
+const isV2 = (entry: PinEntry): entry is PinEntry & { tools: Record<string, string> } =>
+  entry.v === 2 && !!entry.tools && typeof entry.tools === 'object' && !Array.isArray(entry.tools);
+
+/**
+ * Check a complete tool catalog against the server's pin.
+ *
+ * A v2 entry is compared tool by tool on canonical hashes. A legacy entry is
+ * compared with the legacy hash; when that matches and the entry is in the
+ * home file, it is rewritten as v2 on the spot, with nothing said: the fix
+ * for key order must not turn a good pin into a mismatch. A repo entry is
+ * never written here (the file is committed; `promote` writes it).
+ *
+ * `instructions` is the session's `instructionsText`, or undefined when the
+ * gateway saw no `initialize` result. A home entry without `instructionsHash`
+ * takes it on a match. A CHANGE of instructions is not judged here: it is
+ * known at the handshake, before any catalog (`checkPinnedInstructions`).
+ */
+export function checkPinnedCatalog(
+  serverKey: string,
+  tools: unknown[],
+  cwd?: string,
+  instructions?: string
+): 'match' | 'mismatch' | 'new' | 'corrupt' {
+  const found = resolvePinEntry(serverKey, cwd);
+  if (found.state !== 'pinned') return found.state;
+  const { entry, source } = found;
+  const current = hashTools(tools);
+  const v2 = isV2(entry);
+  // An empty hash is no hash: `legacyHash` gives '' for a catalog it cannot
+  // take, and '' must never equal the '' of a damaged entry.
+  const matches = v2
+    ? sameTools(entry.tools, current)
+    : typeof entry.toolsHash === 'string' &&
+      entry.toolsHash !== '' &&
+      entry.toolsHash === legacyHash(tools);
+  if (!matches) return 'mismatch';
+
+  const takeInstructions = instructions !== undefined && entry.instructionsHash === undefined;
+  if (source === 'home' && (!v2 || takeInstructions)) {
+    try {
+      // Re-read under the write: another gateway may have written since.
+      const pins = readMcpPins();
+      const fresh = pins.servers[serverKey];
+      if (fresh && fresh.toolsHash === entry.toolsHash) {
+        fresh.v = 2;
+        fresh.tools = current;
+        if (instructions !== undefined && fresh.instructionsHash === undefined)
+          fresh.instructionsHash = hashInstructions(instructions);
+        writeMcpPins(pins);
+      }
+    } catch {
+      // The pin matched; a failed rewrite only leaves it in the old form.
+    }
+  }
+  return 'match';
+}
+
+/**
+ * Check the server's instructions against its pin, at the handshake.
+ *   'unpinned'  no entry yet, or one made before instructions were pinned:
+ *               nothing to compare; the catalog check records them
+ *   'corrupt'   the pin file cannot be read; the catalog check refuses the
+ *               session for it
+ */
+export function checkPinnedInstructions(
+  serverKey: string,
+  instructions: string,
+  cwd?: string
+): 'match' | 'mismatch' | 'unpinned' | 'corrupt' {
+  const found = resolvePinEntry(serverKey, cwd);
+  if (found.state === 'corrupt') return 'corrupt';
+  if (found.state !== 'pinned' || typeof found.entry.instructionsHash !== 'string')
+    return 'unpinned';
+  return found.entry.instructionsHash === hashInstructions(instructions) ? 'match' : 'mismatch';
+}
+
+/** Save or overwrite a legacy pin for a server (one hash, no per-tool part). */
 export function updatePin(
   serverKey: string,
   label: string,
@@ -255,6 +436,34 @@ export function updatePin(
     toolNames,
     toolCount: toolNames.length,
     pinnedAt: new Date().toISOString(),
+  };
+  writeMcpPins(pins);
+}
+
+/**
+ * Pin a complete tool catalog (v2). `instructions` as in `checkPinnedCatalog`:
+ * undefined leaves the instructions unpinned.
+ */
+export function pinCatalog(
+  serverKey: string,
+  label: string,
+  tools: unknown[],
+  instructions?: string
+): void {
+  const toolNames = tools
+    .map((t) => (t as { name?: unknown } | null)?.name)
+    .map((name) => (typeof name === 'string' ? name : 'unknown'))
+    .sort();
+  const pins = readMcpPins();
+  pins.servers[serverKey] = {
+    label,
+    toolsHash: legacyHash(tools),
+    toolNames,
+    toolCount: toolNames.length,
+    pinnedAt: new Date().toISOString(),
+    v: 2,
+    tools: hashTools(tools),
+    ...(instructions !== undefined && { instructionsHash: hashInstructions(instructions) }),
   };
   writeMcpPins(pins);
 }

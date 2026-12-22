@@ -159,3 +159,12 @@ export function scanToolCatalog(tools: unknown): CatalogScan {
     scanned,
   };
 }
+
+/**
+ * Scan the instructions of a server's `initialize` result (node9Firewall#598):
+ * text the model reads before it has seen a single tool. Graded as one
+ * definition, by the same rules and bounds; `toolNames` means nothing here.
+ */
+export function scanServerInstructions(text: string): CatalogScan {
+  return scanToolCatalog([text]);
+}

@@ -9,6 +9,7 @@ import path from 'path';
 import os from 'os';
 import crypto from 'crypto';
 import {
+  entryUpstream,
   inventoryMcp,
   inventoryServerKeys,
   toGateway,
@@ -17,7 +18,11 @@ import {
   migrateMcpLaunchers,
   type McpEntry,
 } from '../mcp-wrap';
-import { sendDesktopNotification } from '../ui/native';
+import { tokenize } from '../mcp-cmd';
+import { parseNode9Launch } from '../mcp-entry';
+import { isWrapSettled, settleWrap } from '../mcp-choice';
+import { declinedIsReadable, loadDeclined } from './hook-baseline';
+import { canShowDesktopNotification, sendDesktopNotification } from '../ui/native';
 import { getConfig, getCredentials } from '../config';
 import { auditLocalAllow } from '../auth/cloud';
 import { appendToLog, HOOK_DEBUG_LOG } from '../audit/index.js';
@@ -78,6 +83,147 @@ function reportToCloud(
   } catch {
     /* cloud reporting must never affect the reconcile */
   }
+}
+
+// ── Follow pass ───────────────────────────────────────────────────────────────
+// fw#598 phase 3a. A server the user has wrapped under one agent and that sits
+// unwrapped in another agent's config: counted in real use, where it had been
+// added after setup and notified once. The person already chose to have this
+// server checked, so the other config follows that choice, `mcpAutoWrap` or
+// not. Once per entry, and never against the user: an entry they unwrapped or
+// declined (mcp-choice) and an agent they removed node9 from are left alone.
+// Nothing is rewritten where the user cannot be told, without a launcher that
+// is known to start, or in a TOML config (see runMcpReconcile).
+
+/** A config key that can be shown in a notification as it is. */
+const PLAIN_NAME = /^[A-Za-z0-9][A-Za-z0-9._@/-]{0,39}$/;
+
+/** What an entry starts, of the upstream for a wrap: argv and folder. */
+function entryProgram(e: McpEntry): { argv: string[]; cwd: string } | null {
+  const upstream = e.state === 'gatewayed' ? entryUpstream(e) : null;
+  const argv =
+    e.state !== 'gatewayed' ? [e.command, ...e.args] : upstream ? tokenize(upstream) : [];
+  if (!argv[0]) return null;
+  const cwd = (e.raw as { cwd?: unknown }).cwd;
+  return { argv, cwd: typeof cwd === 'string' ? cwd : '' };
+}
+
+/**
+ * The same program: one command line, or one that only adds flags to the other
+ * (`trail mcp` and `trail mcp --client cursor`). Not the Add-ons identity: that
+ * names the runner for `uv run ...` and `npx mcp-remote <url>`, which start a
+ * different server for each argument.
+ */
+function sameProgram(a: McpEntry, b: McpEntry): boolean {
+  const [x, y] = [entryProgram(a), entryProgram(b)];
+  if (!x || !y || x.cwd !== y.cwd) return false;
+  const [short, long] = x.argv.length <= y.argv.length ? [x.argv, y.argv] : [y.argv, x.argv];
+  if (!short.every((word, i) => word === long[i])) return false;
+  return short.length === long.length || long[short.length].startsWith('-');
+}
+
+/** A launcher that starts whatever PATH the agent has, or null. */
+function dependableLauncher(sibling: McpEntry): string[] | null {
+  const ready = readyLauncherArgv();
+  if (path.isAbsolute(ready[0])) return ready;
+  // The wrap the user already runs, when it names its Node and script in full.
+  const launch = parseNode9Launch(sibling.raw);
+  return launch?.form === 'runtime' &&
+    launch.launcher.every((p) => path.isAbsolute(p) && fs.existsSync(p))
+    ? launch.launcher
+    : null;
+}
+
+interface Follower {
+  entry: McpEntry;
+  /** The agent the server is already checked in. */
+  siblingLabel: string;
+}
+
+/** Returns whether the baseline changed. */
+function followWrappedSiblings(
+  inv: McpEntry[],
+  baseline: Set<string>,
+  creds: { apiKey: string; apiUrl: string } | null
+): boolean {
+  const governed = inv.filter((e) => e.state === 'gatewayed');
+  if (governed.length === 0) return false;
+  const declined = loadDeclined();
+
+  const wrapped: Follower[] = [];
+  const told: Follower[] = [];
+  for (const e of inv) {
+    if (e.state !== 'ungoverned' || declined.has(e.agent)) continue;
+    // Same config name and same program. The name alone is not enough: two
+    // agents may each call a different server `db`.
+    const sibling = governed.find(
+      (g) => g.agent !== e.agent && g.name === e.name && sameProgram(g, e)
+    );
+    if (!sibling || isWrapSettled(e.mcpFile, e.name)) continue;
+    // Not settled in these two cases: it is done once there is a way to tell
+    // the user, and once the list of removed agents can be read.
+    if (!canShowDesktopNotification() || !declinedIsReadable()) break;
+
+    // Settled whatever happens next: a config that cannot be written is told
+    // once, like every other notification of this pass. When that cannot be
+    // recorded nothing is done, or a later unwrap would be undone.
+    if (!settleWrap(e.mcpFile, [e.name])) continue;
+    const known = baseline.has(idKey(e));
+    baseline.add(idKey(e));
+    let ok = false;
+    const launcher = dependableLauncher(sibling);
+    if (e.format !== 'toml' && launcher) {
+      try {
+        writeMcpEntry(e.mcpFile, e.format, e.name, toGateway(e.raw, e.name, launcher));
+        ok = true;
+        appendToLog(HOOK_DEBUG_LOG, {
+          event: 'mcp-follow-wrapped',
+          agent: e.agent,
+          name: e.name,
+          checkedIn: sibling.agent,
+        });
+      } catch (err) {
+        appendToLog(HOOK_DEBUG_LOG, {
+          event: 'mcp-follow-wrap-failed',
+          agent: e.agent,
+          name: e.name,
+          error: (err as Error)?.message,
+        });
+      }
+    }
+    // An entry left unwrapped that the new-server pass reported long ago is
+    // not reported a second time.
+    if (ok || !known) reportToCloud(e, ok, creds);
+    (ok ? wrapped : told).push({ entry: e, siblingLabel: sibling.agentLabel });
+  }
+
+  const named = (list: Follower[]): Follower | null =>
+    list.length === 1 && PLAIN_NAME.test(list[0].entry.name) ? list[0] : null;
+
+  if (wrapped.length > 0) {
+    const one = named(wrapped);
+    const agents = [...new Set(wrapped.map((f) => f.entry.agentLabel))].join(', ');
+    sendDesktopNotification(
+      'node9: MCP server now checked',
+      one
+        ? `${one.entry.name} is now checked in ${one.entry.agentLabel} too, as it already is in ${one.siblingLabel}. ` +
+            `Restart ${one.entry.agentLabel} to activate. ` +
+            `Undo: node9 mcp ungateway ${one.entry.name} --agent ${one.entry.agent}`
+        : `${wrapped.length} MCP server(s) you already check in another agent are now checked in ${agents} too. ` +
+            `Restart ${agents} to activate. See: node9 mcp status`
+    );
+  }
+  if (told.length > 0) {
+    const one = named(told);
+    sendDesktopNotification(
+      '⚠️ node9: MCP server checked in one agent only',
+      one
+        ? `${one.entry.name} is checked in ${one.siblingLabel} but not in ${one.entry.agentLabel}. ` +
+            `Run: node9 mcp gateway ${one.entry.name} --agent ${one.entry.agent}`
+        : `${told.length} MCP server(s) are checked in one agent and not in another. See: node9 mcp status`
+    );
+  }
+  return wrapped.length + told.length > 0;
 }
 
 // ── Launcher pass ─────────────────────────────────────────────────────────────
@@ -252,6 +398,10 @@ export function runMcpReconcile(): void {
   // ── Orphan detection + stale removal (runs every tick, before early-return) ──
   reconcileStale(inv, creds);
 
+  // Before the new-server pass: an entry this wraps or names is not also
+  // counted there as "new ungoverned".
+  if (followWrappedSiblings(inv, baseline, creds)) saveBaseline(baseline);
+
   const fresh = inv.filter((e) => e.state === 'ungoverned' && !baseline.has(idKey(e)));
   if (fresh.length === 0) return;
 
@@ -260,7 +410,8 @@ export function runMcpReconcile(): void {
   let nudgedCount = 0;
   let failedCount = 0;
   for (const e of fresh) {
-    const doWrap = autoWrap && e.format !== 'toml';
+    // A server the user unwrapped is reported, never wrapped again.
+    const doWrap = autoWrap && e.format !== 'toml' && !isWrapSettled(e.mcpFile, e.name);
     let wrapped = false;
     if (doWrap) {
       try {

@@ -15,6 +15,7 @@ import {
 } from '../../mcp-wrap';
 import { resolveMcpStatus, type McpStatusEntry } from '../../mcp-status';
 import { mcpLauncherArgv } from '../../node9-shim';
+import { settleWrap } from '../../mcp-choice';
 
 // Plain state word, padded so the CONNECTED column lines up across colored rows
 // (chalk-wrapped strings can't be padEnd'd — pad first, colour after).
@@ -237,6 +238,8 @@ export function registerMcpGatewayCommand(mcp: Command): void {
         process.exitCode = 1;
         return;
       }
+      // Before the write: the daemon may look between the two.
+      settleWrap(e.mcpFile, [e.name]);
       try {
         writeMcpEntry(e.mcpFile, e.format, e.name, orig);
       } catch (err) {

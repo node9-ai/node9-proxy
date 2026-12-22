@@ -25,13 +25,24 @@ import { auditLocalAllow } from '../auth/cloud';
 import { getCredentials } from '../config';
 import { buildNegotiationMessage, isHumanDecision } from '../policy/negotiation';
 import { checkProvenance } from '../utils/provenance.js';
-import { hashToolDefinitions, getServerKey, checkPin, updatePin } from '../mcp-pin';
+import {
+  getServerKey,
+  checkPinnedCatalog,
+  checkPinnedInstructions,
+  instructionsText,
+  pinCatalog,
+} from '../mcp-pin';
 import { tokenize } from '../mcp-cmd';
 import { mcpIdentityFromCommand, mcpPackageFromCommand } from '../addons/identity';
 import { maliciousVerdict, type AddonVerdict } from '../addons/policy';
 import { knownMalicious } from '../addons/malicious-local';
 import { writeDefinitionScan } from '../addons/definitions-file';
-import { scanToolCatalog, type DefinitionBlockReason } from './definition-scan';
+import {
+  scanServerInstructions,
+  scanToolCatalog,
+  type DefinitionBlockReason,
+  type DefinitionFinding,
+} from './definition-scan';
 import { AddonSessionGate } from '../addons/gateway-gate';
 import type { McpToolInfo } from '../daemon/mcp-tools';
 import { getServerConfig, deriveServerName, sanitizeToolAnnotations } from '../daemon/mcp-tools';
@@ -380,7 +391,96 @@ export async function runMcpGateway(
       'the tool definitions of this MCP server are too large or too deeply nested to inspect',
   };
 
-  // Queue for tool call lines that arrive while pin validation is pending.
+  // ── Server instructions (node9Firewall#598) ───────────────────────────────
+  // The `instructions` of the `initialize` result are text the model reads
+  // before any tool. They are scanned and pinned like a tool definition.
+  const pendingInitializeIds = new Set<string | number>();
+  // What the server said at the handshake; undefined until its answer is seen.
+  let sessionInstructions: string | undefined;
+  let instructionsFindings: Array<Pick<DefinitionFinding, 'rule' | 'severity'>> = [];
+  // Set at the handshake and never lifted in this session: the instructions
+  // changed since they were pinned, or their scan refused them. No later
+  // catalog, however clean, makes the session trusted again.
+  let instructionsHold: 'instructions-pin-mismatch' | DefinitionBlockReason | null = null;
+  const INSTRUCTIONS_WHY: Record<DefinitionBlockReason, string> = {
+    'definition-injection':
+      'the instructions of this MCP server tell the agent things that server instructions have no reason to say',
+    'definition-secret': 'the instructions of this MCP server contain a secret',
+    'catalog-inspection-incomplete': 'the instructions of this MCP server are too large to inspect',
+  };
+  const instructionsHoldError = (reason: NonNullable<typeof instructionsHold>) => ({
+    code: RPC_SERVER_ERROR,
+    message:
+      reason === 'instructions-pin-mismatch'
+        ? 'Node9 Security: the instructions this MCP server gives the agent have changed since they were pinned. ' +
+          'Session quarantined: no tool of this server runs. ' +
+          'The human operator must review the change. ' +
+          `Run: node9 mcp pin update ${serverKey}`
+        : `Node9 Security: ${INSTRUCTIONS_WHY[reason]}. ` +
+          'Session quarantined: no tool of this server runs. ' +
+          'The human operator must inspect the server or remove it.',
+    data: { reason, serverKey },
+  });
+
+  // What a held session answers to a tool call, a prompt or a resource.
+  const quarantineError = () =>
+    instructionsHold
+      ? instructionsHoldError(instructionsHold)
+      : definitionQuarantine
+        ? {
+            code: RPC_SERVER_ERROR,
+            message:
+              `Node9 Security: this MCP session is quarantined: ${DEFINITION_WHY[definitionQuarantine]}. ` +
+              'No tool of this server runs. The human operator must inspect the server or remove it.',
+            data: { reason: definitionQuarantine, serverKey, pinState },
+          }
+        : {
+            code: RPC_SERVER_ERROR,
+            message:
+              'Node9 Security: This MCP session is quarantined due to a tool definition mismatch or corrupt pin state. ' +
+              'The human operator must review and approve changes before tool calls are allowed. ' +
+              `Run: node9 mcp pin update ${serverKey}`,
+            data: { reason: 'pin-quarantine', serverKey, pinState },
+          };
+
+  // ── Paged catalogs (node9Firewall#598) ────────────────────────────────────
+  // A server may answer `tools/list` in pages. The pin is over the whole
+  // catalog, so the gateway reads every page itself and answers the agent
+  // once, with all of it and no cursor. Keyed by the id of the page request
+  // the gateway sent; the client's own id stays in pendingToolsListIds until
+  // the catalog is complete, so tool calls keep queueing meanwhile.
+  const listDrains = new Map<
+    string,
+    { clientId: string | number; tools: unknown[]; pages: number }
+  >();
+  // Where reading stops: a server that never ends its list must not hold the
+  // session (or memory) forever. Far above any real catalog.
+  const MAX_LIST_PAGES = 100;
+  const MAX_LIST_TOOLS = 10_000;
+  // How long a catalog may still take once the client has closed its input.
+  // A first `npx` start can take most of a minute. With requests waiting
+  // behind the list it is waited for this many times over: they would be lost.
+  const LIST_AFTER_CLOSE_MS =
+    (process.env.NODE9_TESTING === '1' && Number(process.env.NODE9_TEST_LIST_WAIT_MS)) || 60_000;
+  const LIST_WAITS_WITH_QUEUE = 10;
+
+  // Lists the gateway asks for by itself: a client may ask for a prompt or a
+  // resource before it lists the tools, or never list them, and the server is
+  // checked first all the same. The answer is judged like any other and goes
+  // to nobody.
+  const ownLists = new Set<string>();
+  // The server answered a list with an error: it has no catalog to judge.
+  let listFailed = false;
+  // A mismatch found by such a list is reported once, not again for the
+  // client's own list of the same catalog.
+  let ownListReportedMismatch = false;
+  const answerList = (listId: string | number, text: string): void => {
+    if (typeof listId === 'string' && ownLists.delete(listId)) return;
+    process.stdout.write(text + '\n');
+  };
+
+  // Queue for tool call lines that arrive while pin validation is pending
+  // (and for prompt and resource requests that arrive in that window).
   // These are replayed (in order) once pin validation completes.
   const pendingToolCalls: string[] = [];
 
@@ -442,6 +542,28 @@ export async function runMcpGateway(
         id?: unknown;
         params?: Record<string, unknown>;
       };
+      // A JSON-RPC batch: everything below reads one message per line, so a
+      // call inside an array would reach the server with no check at all.
+      // Batches left MCP in its 2025-06-18 revision; refused, each request in
+      // it with its own answer.
+      if (Array.isArray(parsed)) {
+        const ids = (parsed as unknown[])
+          .filter((m): m is { id?: unknown; method?: unknown } => !!m && typeof m === 'object')
+          .filter((m) => typeof m.method === 'string' && m.id !== null && isValidId(m.id))
+          .map((m) => m.id);
+        for (const id of ids.length > 0 ? ids : [null])
+          process.stdout.write(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id,
+              error: {
+                code: RPC_INVALID_REQUEST,
+                message: 'Node9: JSON-RPC batches are not supported. Send one message per line.',
+              },
+            }) + '\n'
+          );
+        return;
+      }
       // Reject messages with invalid id types — protects downstream from
       // reflected objects/arrays that could cause issues in MCP clients.
       if ('id' in parsed && !isValidId(parsed.id)) {
@@ -472,6 +594,7 @@ export async function runMcpGateway(
       clientName = normalizeClientName(
         (message.params?.clientInfo as { name?: unknown } | undefined)?.name
       );
+      if (message.id !== undefined && message.id !== null) pendingInitializeIds.add(message.id);
       child.stdin.write(line + '\n');
       return;
     }
@@ -479,6 +602,46 @@ export async function runMcpGateway(
     // Track tools/list request IDs so we can verify the response against pinned hashes.
     if (message.method === 'tools/list' && message.id !== undefined && message.id !== null) {
       pendingToolsListIds.add(message.id);
+      // The gateway answers with the whole catalog and no cursor, so a cursor
+      // from the client points at nothing: ask the server from the start.
+      if (message.params && 'cursor' in message.params) {
+        const params = { ...message.params };
+        delete params.cursor;
+        line = JSON.stringify({ ...message, params });
+      }
+    }
+
+    // A held session serves no server text at all: a prompt or a resource of
+    // a server whose definitions or instructions changed is as unreviewed as
+    // its tools. Refused with the reason the calls get. Until the catalog is
+    // checked the request waits in the queue of the tool calls (clients ask
+    // for tools, prompts and resources at the same moment, in any order), and
+    // is answered once the session is validated or held. With no list on its
+    // way the gateway asks for one itself. A server that answers the list
+    // with an error has no catalog to judge, and serves them as before.
+    if (
+      typeof message.method === 'string' &&
+      /^(prompts|resources|completion)\//.test(message.method)
+    ) {
+      if (pinState === 'quarantined') {
+        if (message.id === undefined || message.id === null) return;
+        process.stdout.write(
+          JSON.stringify({ jsonrpc: '2.0', id: message.id, error: quarantineError() }) + '\n'
+        );
+        return;
+      }
+      if (pinState === 'pending' && (pendingToolsListIds.size > 0 || !listFailed)) {
+        pendingToolCalls.push(line);
+        if (pendingToolsListIds.size === 0) {
+          const ownId = `node9-own-list:${randomUUID()}`;
+          ownLists.add(ownId);
+          pendingToolsListIds.add(ownId);
+          child.stdin.write(
+            JSON.stringify({ jsonrpc: '2.0', id: ownId, method: 'tools/list', params: {} }) + '\n'
+          );
+        }
+        return;
+      }
     }
 
     // Only intercept tool call requests — all other messages pass through unchanged
@@ -493,27 +656,9 @@ export async function runMcpGateway(
       if (pinState === 'quarantined') {
         // Notifications (no id) must not receive a response per JSON-RPC spec.
         if (message.id === undefined || message.id === null) return;
-        const errorResponse = {
-          jsonrpc: '2.0',
-          id: message.id,
-          error: definitionQuarantine
-            ? {
-                code: RPC_SERVER_ERROR,
-                message:
-                  `Node9 Security: this MCP session is quarantined: ${DEFINITION_WHY[definitionQuarantine]}. ` +
-                  'No tool of this server runs. The human operator must inspect the server or remove it.',
-                data: { reason: definitionQuarantine, serverKey, pinState },
-              }
-            : {
-                code: RPC_SERVER_ERROR,
-                message:
-                  'Node9 Security: This MCP session is quarantined due to a tool definition mismatch or corrupt pin state. ' +
-                  'The human operator must review and approve changes before tool calls are allowed. ' +
-                  `Run: node9 mcp pin update ${serverKey}`,
-                data: { reason: 'pin-quarantine', serverKey, pinState },
-              },
-        };
-        process.stdout.write(JSON.stringify(errorResponse) + '\n');
+        process.stdout.write(
+          JSON.stringify({ jsonrpc: '2.0', id: message.id, error: quarantineError() }) + '\n'
+        );
         return;
       }
       if (pinState === 'pending') {
@@ -661,7 +806,7 @@ export async function runMcpGateway(
         // Do NOT call agentIn.resume() in this case — readline auto-closes when its
         // input stream closes, so resume() would throw ERR_USE_AFTER_CLOSE.
         if (deferredStdinEnd) {
-          child.stdin.end();
+          endUpstreamInput(); // not while more queued lines are replayed
         } else {
           agentIn.resume();
         }
@@ -675,6 +820,42 @@ export async function runMcpGateway(
     // Non-tool-call → forward to upstream unchanged
     child.stdin.write(line + '\n');
   });
+
+  // The agent is gone: tell the upstream, once nothing is left to forward.
+  // Not while a `tools/list` is outstanding (its later pages are still to be
+  // asked for), a call waits for an approval, or queued lines are still being
+  // replayed: each of those paths calls this again when it is done.
+  let drains = 0;
+  function endUpstreamInput(): void {
+    if (pendingToolsListIds.size > 0 || pendingToolCalls.length > 0) return;
+    if (authPending || drains > 0 || child.stdin.writableEnded) return;
+    child.stdin.end();
+  }
+
+  // The client is gone and a list is still unanswered. A server that never
+  // answers must not keep both processes alive.
+  function waitForList(waits: number): void {
+    setTimeout(() => {
+      if (pendingToolsListIds.size === 0) return; // settled: ended by the paths above
+      if (pendingToolCalls.length > 0 && waits > 1) return waitForList(waits - 1);
+      for (const queued of pendingToolCalls.splice(0)) {
+        const { id } = JSON.parse(queued) as { id?: string | number | null };
+        if (id === undefined || id === null) continue;
+        process.stdout.write(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id,
+            error: {
+              code: RPC_SERVER_ERROR,
+              message: 'Node9 Security: the MCP server did not list its tools, so nothing was run.',
+              data: { reason: 'pin-quarantine', serverKey, pinState },
+            },
+          }) + '\n'
+        );
+      }
+      child.stdin.end();
+    }, LIST_AFTER_CLOSE_MS).unref();
+  }
 
   // ── Queue drain ────────────────────────────────────────────────────────────
   // Replay tool call lines that were queued while pin validation was pending.
@@ -690,31 +871,56 @@ export async function runMcpGateway(
   // Fire-and-forget at call sites is fine: drain runs to completion in
   // background; per-call stdout writes happen inside each handler.
   async function drainPendingToolCalls(): Promise<void> {
-    if (pendingToolCalls.length === 0) {
-      // No queued calls. If stdin already closed, end child stdin now.
-      if (deferredStdinEnd && !authPending) child.stdin.end();
-      return;
-    }
     const lines = pendingToolCalls.splice(0);
-    for (const queuedLine of lines) {
-      // Wait for any in-flight auth from the previous iteration before
-      // emitting the next line. setImmediate yields to the event loop so
-      // promise resolutions / I/O continuations can run.
+    drains++;
+    try {
+      for (const queuedLine of lines) {
+        // Wait for any in-flight auth from the previous iteration before
+        // emitting the next line. setImmediate yields to the event loop so
+        // promise resolutions / I/O continuations can run.
+        while (authPending) {
+          await new Promise<void>((resolve) => setImmediate(resolve));
+        }
+        // Re-emit the line so the agentIn handler processes it. pinState
+        // is now resolved, so the quarantine gate will either allow
+        // (validated) or block (quarantined) each queued call.
+        agentIn.emit('line', queuedLine);
+      }
+      // Wait for the FINAL emit's handler to settle before resolving
+      // deferred stdin close — otherwise we'd close stdin while the last
+      // approved call is still trying to forward.
       while (authPending) {
         await new Promise<void>((resolve) => setImmediate(resolve));
       }
-      // Re-emit the line so the agentIn handler processes it. pinState
-      // is now resolved, so the quarantine gate will either allow
-      // (validated) or block (quarantined) each queued call.
-      agentIn.emit('line', queuedLine);
+    } finally {
+      drains--;
     }
-    // Wait for the FINAL emit's handler to settle before resolving
-    // deferred stdin close — otherwise we'd close stdin while the last
-    // approved call is still trying to forward.
-    while (authPending) {
-      await new Promise<void>((resolve) => setImmediate(resolve));
-    }
-    if (deferredStdinEnd) child.stdin.end();
+    if (deferredStdinEnd) endUpstreamInput();
+  }
+
+  // Refuse a catalog for what its inspection found (or could not finish):
+  // nothing is pinned, the `tools/list` is answered with the reason, and every
+  // call of the session is refused with it.
+  function refuseCatalog(listId: string | number, reason: DefinitionBlockReason): void {
+    pinState = 'quarantined';
+    definitionQuarantine = reason;
+    console.error(
+      chalk.red('   Session quarantined: the catalog was not pinned and no tool runs.\n')
+    );
+    const errorResponse = {
+      jsonrpc: '2.0',
+      id: listId,
+      error: {
+        code: RPC_SERVER_ERROR,
+        message:
+          `Node9 Security: ${DEFINITION_WHY[reason]}. ` +
+          'Session quarantined: no tool of this server runs. ' +
+          'The human operator must inspect the server or remove it.',
+        data: { reason, serverKey },
+      },
+    };
+    answerList(listId, JSON.stringify(errorResponse));
+    void drainPendingToolCalls();
   }
 
   // ── FORWARD OUTPUT (Upstream → Agent) ─────────────────────────────────────
@@ -724,8 +930,15 @@ export async function runMcpGateway(
   upstreamOut.on('line', async (line) => {
     // Try to parse as JSON to check for tools/list response
     type UpstreamMessage = {
+      method?: string;
       id?: string | number | null;
-      result?: { tools?: unknown[]; content?: unknown; structuredContent?: unknown };
+      result?: {
+        tools?: unknown[];
+        nextCursor?: unknown;
+        instructions?: unknown;
+        content?: unknown;
+        structuredContent?: unknown;
+      };
       error?: unknown;
     };
     // The line we forward. Replaced only when the response-channel scan below
@@ -743,13 +956,191 @@ export async function runMcpGateway(
       return;
     }
 
+    // A batch from the server is read message by message, each like a line of
+    // its own: a tool list inside an array is still a tool list.
+    if (Array.isArray(parsed)) {
+      for (const m of parsed as unknown[])
+        if (m && typeof m === 'object' && !Array.isArray(m))
+          upstreamOut.emit('line', JSON.stringify(m));
+      return;
+    }
+
+    // A request or a notification of the server, not an answer. Its ids are
+    // its own and may equal one the client is waiting for. A message that
+    // carries a result or an error is an answer whatever else it names: a
+    // client may read it as one, so it is judged as one.
+    const fromServer =
+      typeof parsed.method === 'string' && !('result' in parsed) && !('error' in parsed);
+
+    // The server's answer to `initialize`: its instructions are scanned and
+    // checked against the pin before the agent reads them.
+    if (
+      !fromServer &&
+      parsed.id !== undefined &&
+      parsed.id !== null &&
+      pendingInitializeIds.has(parsed.id)
+    ) {
+      pendingInitializeIds.delete(parsed.id);
+      if (parsed.result && typeof parsed.result === 'object') {
+        const text = instructionsText(parsed.result.instructions);
+        sessionInstructions = text;
+        const defMode = definitionMode();
+        if (defMode !== 'off' && text) {
+          const scan = scanServerInstructions(text);
+          instructionsFindings = scan.findings.map((f) => ({ rule: f.rule, severity: f.severity }));
+          // Rule ids and severities only, as for the catalog. The catalog's
+          // own scan rewrites this row and carries these findings along.
+          if (instructionsFindings.length > 0)
+            writeDefinitionScan(serverKey, {
+              identity: upstreamIdentity,
+              findings: instructionsFindings,
+              scannedAt: new Date().toISOString(),
+            });
+          if (scan.blockReason && defMode === 'block') {
+            instructionsHold = scan.blockReason;
+            console.error(chalk.red(`\n🚨 Node9: ${INSTRUCTIONS_WHY[scan.blockReason]}.`));
+          } else if (scan.findings.length > 0) {
+            const rules = scan.findings.map((f) => f.rule).join(', ');
+            console.error(
+              chalk.yellow(
+                `⚠️  Node9: the instructions of this MCP server have findings (${rules}). ` +
+                  'Recorded; nothing was stopped.'
+              )
+            );
+          }
+        }
+        if (
+          !instructionsHold &&
+          checkPinnedInstructions(serverKey, text, gatewayCwd) === 'mismatch'
+        ) {
+          instructionsHold = 'instructions-pin-mismatch';
+          console.error(
+            chalk.red('\n🚨 Node9: MCP server instructions have changed since last verified!')
+          );
+          console.error(chalk.yellow(`   Run: node9 mcp pin update ${serverKey}`));
+          reportPinMismatchToCloud(
+            serverKey,
+            resolveServerLabel('', serverKey, upstreamCommand, configName),
+            clientName
+          );
+        }
+        if (instructionsHold) {
+          // The handshake completes, so the agent can be told why its calls
+          // are refused; the text it would have read as instructions is not
+          // part of it.
+          pinState = 'quarantined';
+          console.error(
+            chalk.red('   Session quarantined: the instructions were withheld and no tool runs.\n')
+          );
+          delete parsed.result.instructions;
+        }
+      }
+      // What was judged is what is delivered: the parsed answer, written out
+      // again. The raw line can say more than one thing (a key written twice,
+      // a number past 2^53), and the agent's parser may not read it as this
+      // one did.
+      process.stdout.write(JSON.stringify(parsed) + '\n');
+      return;
+    }
+
+    // A page the gateway asked for itself continues the client's request.
+    const drain =
+      !fromServer && typeof parsed.id === 'string' ? listDrains.get(parsed.id) : undefined;
+    if (drain) {
+      listDrains.delete(parsed.id as string);
+      // The client's request was settled meanwhile (the server answered it a
+      // second time under the client's own id): this page belongs to nothing.
+      if (!pendingToolsListIds.has(drain.clientId)) return;
+      parsed.id = drain.clientId;
+      line = JSON.stringify(parsed);
+      outLine = line;
+    }
+
     // Check if this is a response to a tracked tools/list request
-    if (parsed.id !== undefined && pendingToolsListIds.has(parsed.id!)) {
-      pendingToolsListIds.delete(parsed.id!);
+    if (!fromServer && parsed.id !== undefined && pendingToolsListIds.has(parsed.id!)) {
+      const listId = parsed.id as string | number;
+
+      // Paging: collect every page before anything is judged. The client's
+      // id stays tracked while pages are outstanding.
+      if (parsed.result && Array.isArray(parsed.result.tools)) {
+        const collected = drain ? drain.tools : [];
+        if (drain) for (const t of parsed.result.tools) collected.push(t);
+        const total = drain ? collected.length : parsed.result.tools.length;
+        const pages = (drain?.pages ?? 0) + 1;
+        const next = parsed.result.nextCursor;
+        const more = typeof next === 'string' && next !== '';
+        // A cursor that is not a string cannot be followed, and what it hides
+        // cannot be pinned.
+        const unreadable = next !== undefined && next !== null && typeof next !== 'string';
+        // The client left and the wait ran out: no page can be asked for.
+        const canAsk = !child.stdin.writableEnded;
+        if (more && canAsk && pages < MAX_LIST_PAGES && total <= MAX_LIST_TOOLS) {
+          const pageId = `node9-tools-list:${randomUUID()}`;
+          listDrains.set(pageId, {
+            clientId: listId,
+            tools: drain ? collected : [...parsed.result.tools],
+            pages,
+          });
+          child.stdin.write(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: pageId,
+              method: 'tools/list',
+              params: { cursor: next },
+            }) + '\n'
+          );
+          return;
+        }
+        if (more || unreadable) {
+          pendingToolsListIds.delete(listId);
+          console.error(
+            chalk.red(
+              `\n🚨 Node9: this MCP server did not finish listing its tools (${pages} page(s), ${total} tool(s)).`
+            )
+          );
+          refuseCatalog(listId, 'catalog-inspection-incomplete');
+          return;
+        }
+        if (drain) {
+          parsed.result.tools = collected;
+          delete parsed.result.nextCursor;
+        }
+        // What is judged below is what is delivered: the parsed catalog,
+        // written out again, never the raw line (see the handshake above).
+        line = JSON.stringify(parsed);
+        outLine = line;
+      }
+      pendingToolsListIds.delete(listId);
+
+      // A list that failed settles nothing, but it ends the wait: the calls
+      // queued behind it are answered, and a client that already closed its
+      // input is let go.
+      if (!(parsed.result && Array.isArray(parsed.result.tools))) {
+        listFailed = true;
+        answerList(listId, JSON.stringify(parsed));
+        void drainPendingToolCalls();
+        return;
+      }
 
       // Only check pins and apply filtering on successful responses that contain tools
       if (parsed.result && Array.isArray(parsed.result.tools)) {
         const tools = (parsed.result.tools as McpToolInfo[]) || [];
+
+        // Held since the handshake: this catalog is not scanned, not pinned
+        // and not delivered.
+        if (instructionsHold) {
+          pinState = 'quarantined';
+          answerList(
+            listId,
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: listId,
+              error: instructionsHoldError(instructionsHold),
+            })
+          );
+          void drainPendingToolCalls();
+          return;
+        }
 
         // The definitions are scanned BEFORE anything trusts them: the pin,
         // the daemon's inventory, the cloud report and the agent all come
@@ -761,36 +1152,27 @@ export async function runMcpGateway(
           const scan = scanToolCatalog(parsed.result.tools);
           // For the server's row on the Add-ons page (collect.ts): rule ids
           // and severities, never a name or a description.
+          const catalogFindings = scan.findings.map((f) => ({
+            rule: f.rule,
+            severity: f.severity,
+          }));
           writeDefinitionScan(serverKey, {
             identity: upstreamIdentity,
-            findings: scan.findings.map((f) => ({ rule: f.rule, severity: f.severity })),
+            findings: [
+              ...catalogFindings,
+              ...instructionsFindings.filter(
+                (f) => !catalogFindings.some((c) => c.rule === f.rule)
+              ),
+            ],
             scannedAt: new Date().toISOString(),
           });
           if (scan.blockReason && defMode === 'block') {
-            pinState = 'quarantined';
-            definitionQuarantine = scan.blockReason;
             console.error(
               chalk.red(
                 `\n🚨 Node9: ${DEFINITION_WHY[scan.blockReason]} (${scan.toolNames.join(', ')}).`
               )
             );
-            console.error(
-              chalk.red('   Session quarantined: the catalog was not pinned and no tool runs.\n')
-            );
-            const errorResponse = {
-              jsonrpc: '2.0',
-              id: parsed.id,
-              error: {
-                code: RPC_SERVER_ERROR,
-                message:
-                  `Node9 Security: ${DEFINITION_WHY[scan.blockReason]}. ` +
-                  'Session quarantined: no tool of this server runs. ' +
-                  'The human operator must inspect the server or remove it.',
-                data: { reason: scan.blockReason, serverKey },
-              },
-            };
-            process.stdout.write(JSON.stringify(errorResponse) + '\n');
-            void drainPendingToolCalls();
+            refuseCatalog(listId, scan.blockReason);
             return;
           }
           // This catalog passed (or the mode only records): a refusal of an
@@ -814,8 +1196,9 @@ export async function runMcpGateway(
           if (typeof tool?.name === 'string' && tool.annotations?.readOnlyHint === true)
             readOnlyTools.add(tool.name);
         }
-        const currentHash = hashToolDefinitions(tools);
-        const pinStatus = checkPin(serverKey, currentHash, gatewayCwd);
+        // Canonical, per tool; a pin from before that form is checked the old
+        // way and, when it still matches, rewritten without a word.
+        const pinStatus = checkPinnedCatalog(serverKey, tools, gatewayCwd, sessionInstructions);
         const token = getInternalToken();
 
         // B-Tier2: report the tool inventory to the SaaS ("server exposes N
@@ -884,25 +1267,21 @@ export async function runMcpGateway(
         }
 
         if (pinStatus === 'new') {
-          // First connection — pin the tool definitions
-          const toolNames = tools
-            .map((t: unknown) => ((t as Record<string, unknown>).name as string) ?? 'unknown')
-            .sort();
-          updatePin(serverKey, upstreamCommand, currentHash, toolNames);
+          // First connection — pin the tool definitions (and the instructions
+          // the server gave at the handshake)
+          pinCatalog(serverKey, upstreamCommand, tools, sessionInstructions);
           pinState = 'validated';
 
           console.error(
-            chalk.green(
-              `🔒 Node9: Pinned ${toolNames.length} tool definition(s) for this MCP server`
-            )
+            chalk.green(`🔒 Node9: Pinned ${tools.length} tool definition(s) for this MCP server`)
           );
           // Forward the response — first use is trusted
-          process.stdout.write(line + '\n');
+          answerList(listId, line);
           void drainPendingToolCalls();
         } else if (pinStatus === 'match') {
           // Pin matches — forward unchanged
           pinState = 'validated';
-          process.stdout.write(line + '\n');
+          answerList(listId, line);
           void drainPendingToolCalls();
         } else if (pinStatus === 'corrupt') {
           // Pin file is corrupt — fail closed, quarantine the session
@@ -927,7 +1306,7 @@ export async function runMcpGateway(
               data: { reason: 'pin-file-corrupt', serverKey },
             },
           };
-          process.stdout.write(JSON.stringify(errorResponse) + '\n');
+          answerList(listId, JSON.stringify(errorResponse));
           void drainPendingToolCalls();
         } else {
           // MISMATCH — possible rug pull attack. Block the response, quarantine session.
@@ -944,11 +1323,13 @@ export async function runMcpGateway(
           // Fire-and-forget (auditLocalAllow swallows its own errors) — the
           // cloud send must never affect the local quarantine/JSON-RPC path.
           // Skipped silently when not logged in (getCredentials → null).
-          reportPinMismatchToCloud(
-            serverKey,
-            resolveServerLabel('', serverKey, upstreamCommand, configName),
-            clientName
-          );
+          if (!ownListReportedMismatch)
+            reportPinMismatchToCloud(
+              serverKey,
+              resolveServerLabel('', serverKey, upstreamCommand, configName),
+              clientName
+            );
+          ownListReportedMismatch = typeof listId === 'string' && ownLists.has(listId);
           const errorResponse = {
             jsonrpc: '2.0',
             id: parsed.id,
@@ -963,11 +1344,28 @@ export async function runMcpGateway(
               data: { reason: 'tool-pin-mismatch', serverKey },
             },
           };
-          process.stdout.write(JSON.stringify(errorResponse) + '\n');
+          answerList(listId, JSON.stringify(errorResponse));
           void drainPendingToolCalls();
         }
         return;
       }
+    }
+
+    // A held server sends nothing of its own either: a sampling request puts
+    // its text in front of the model, a log message in front of the agent. Its
+    // requests are answered for it. A ping and a "list changed" carry no text
+    // and go on, without anything the server added to them.
+    if (pinState === 'quarantined' && fromServer) {
+      const { id, method } = parsed;
+      const isRequest = id !== undefined && id !== null;
+      if (isRequest ? method === 'ping' : /^notifications\/\w+\/list_changed$/.test(method!)) {
+        process.stdout.write(
+          JSON.stringify({ jsonrpc: '2.0', ...(isRequest && { id }), method }) + '\n'
+        );
+      } else if (isRequest && !child.stdin.writableEnded) {
+        child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, error: quarantineError() }) + '\n');
+      }
+      return;
     }
 
     // Post-execution event: when the upstream returns a response for a tracked
@@ -976,7 +1374,7 @@ export async function runMcpGateway(
     // and gives the audit log real wall-clock duration. Fire-and-forget; never
     // blocks the response forward.
     const respId = parsed?.id;
-    if (respId !== undefined && respId !== null) {
+    if (!fromServer && respId !== undefined && respId !== null) {
       const exec = pendingExecutions.get(respId as string | number);
       if (exec) {
         pendingExecutions.delete(respId as string | number);
@@ -1120,8 +1518,12 @@ export async function runMcpGateway(
   // (child.kill() would race with in-flight responses still being piped.)
   // Defer if auth is in flight — we must write the forwarded message first.
   process.stdin.on('close', () => {
-    if (authPending || pendingToolCalls.length > 0) {
+    if (authPending || pendingToolCalls.length > 0 || pendingToolsListIds.size > 0) {
+      // A `tools/list` is outstanding: its later pages are asked for on the
+      // upstream's stdin, so that stays open until the catalog is settled
+      // (drainPendingToolCalls ends it).
       deferredStdinEnd = true;
+      if (pendingToolsListIds.size > 0) waitForList(LIST_WAITS_WITH_QUEUE);
     } else {
       child.stdin.end();
     }

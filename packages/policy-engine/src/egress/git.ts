@@ -450,15 +450,20 @@ export interface GitEgress {
  * A path git reads configuration from, by its name: a repository's
  * `.git/config` (a submodule's and a worktree's too), `config.worktree`,
  * `~/.gitconfig`, `$XDG_CONFIG_HOME/git/config`, `/etc/gitconfig`.
+ *
+ * Split on the last slash, not one pattern over the whole path: that pattern
+ * took quadratic time on `/.git/a/.git/a...` (CodeQL js/polynomial-redos), and
+ * the path comes from the command being checked.
  */
 export function isGitConfigPath(p: string): boolean {
   const s = p.replace(/\\/g, '/');
-  return (
-    /(^|\/)\.git\/(.+\/)?config(\.worktree)?$/.test(s) ||
-    /(^|\/)\.gitconfig$/.test(s) ||
-    /(^|\/)git\/config$/.test(s) ||
-    /(^|\/)gitconfig$/.test(s)
-  );
+  const cut = s.lastIndexOf('/') + 1;
+  const dir = s.slice(0, cut);
+  const name = s.slice(cut);
+  if (name === '.gitconfig' || name === 'gitconfig') return true;
+  if (name !== 'config' && name !== 'config.worktree') return false;
+  if (dir.startsWith('.git/') || dir.includes('/.git/')) return true;
+  return name === 'config' && (dir === 'git/' || dir.endsWith('/git/'));
 }
 
 /** What a written config text teaches git: remote URLs and insteadOf bases;

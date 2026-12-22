@@ -5,16 +5,35 @@
 # so merging it releases a patch and the new version reaches users. Dev
 # dependency and GitHub Actions bumps never change the published package, so
 # they are chore(deps-dev) and ci(deps), which release nothing.
+#
+# PRs target dev, so an update ships with the next dev-to-main release.
+# GitHub reads this file from main only: a change here takes effect after
+# that release.
+#
+# Majors held back (version updates only, security updates still open a PR):
+# - semantic-release 26 and its plugins need Node >=26.13, and the release job
+#   runs on Node 22. PR CI never runs a real release, so it passes regardless.
+#   Remove the rule when release.yml moves to Node 26.
+# - typescript 7 does not install: typescript-eslint supports <6.1.0.
+#   Remove the rule when typescript-eslint supports it.
 version: 2
 updates:
   - package-ecosystem: npm
     directory: /
+    target-branch: dev
     schedule:
       interval: weekly
       day: monday
     groups:
       minor-and-patch:
         update-types: [minor, patch]
+    ignore:
+      - dependency-name: semantic-release
+        update-types: [version-update:semver-major]
+      - dependency-name: '@semantic-release/*'
+        update-types: [version-update:semver-major]
+      - dependency-name: typescript
+        update-types: [version-update:semver-major]
     open-pull-requests-limit: 5
     commit-message:
       prefix: fix
@@ -23,12 +42,16 @@ updates:
 
   - package-ecosystem: npm
     directory: /packages/policy-engine
+    target-branch: dev
     schedule:
       interval: weekly
       day: monday
     groups:
       minor-and-patch:
         update-types: [minor, patch]
+    ignore:
+      - dependency-name: typescript
+        update-types: [version-update:semver-major]
     open-pull-requests-limit: 5
     commit-message:
       prefix: fix
@@ -37,6 +60,7 @@ updates:
 
   - package-ecosystem: github-actions
     directory: /
+    target-branch: dev
     schedule:
       interval: weekly
       day: monday
