@@ -321,6 +321,69 @@ function hitsNode9Dir(
   );
 }
 
+/** The policy file a project carries, and the pins file beside it. */
+const PROJECT_CONFIG_NAME = 'node9.config.json';
+const PROJECT_NODE9_DIR = '.node9';
+const PROJECT_PINS_NAME = 'mcp-pins.json';
+/** Names a pattern aimed at one of them does not select: one that does
+ *  (`*`, `*.json`, `*.config.json`) is a search of the folder, not aimed. */
+const PROJECT_FILE_DECOYS = [
+  'n9-any-name',
+  '.n9-any-name',
+  'n9-any-name.json',
+  'n9-any.config.json',
+  // `node9*` selects everything of node9's in a folder, its binary first.
+  'node9-any-name',
+  'node9-any-name.json',
+];
+
+/**
+ * A change of a project's node9 policy: a file named node9.config.json in any
+ * folder, or `.node9/mcp-pins.json` (node9Firewall#445 item 2; the home
+ * folder is judged before this). The config file can only add protection, so
+ * a change of it cannot lower the machine owner's settings; it can still
+ * remove what a team added, and it is where an agent would try. Only the two
+ * files node9 reads from a project count: every other `.node9` folder outside
+ * the home is somebody's test fixture (221 of 114,296 real commands touched
+ * one; 14 changed one of the two files). Nothing on disk is read, so a
+ * recursive change of a folder that may hold a file does not count. Names
+ * compare without case, as the file systems that fold case do.
+ */
+function hitsProjectNode9(access: FileAccess, context: FileAccessContext): boolean {
+  const home = context.homeDirs?.[0] ?? '~';
+  const aimed = (pattern: string, name: string): boolean => {
+    if (pattern === name) return true;
+    if (pattern === '**' || !hasGlobSyntax(pattern)) return false;
+    const m = compileGlob(pattern, { dot: access.dotGlob === true, nocase: true });
+    if (m === null) throw new UnreadableGlob();
+    if (PROJECT_FILE_DECOYS.some((decoy) => m.surelyMatches(decoy))) return false;
+    return m.mayMatch(name);
+  };
+  const named = (p: string, glob: boolean): boolean => {
+    const parts = p.toLowerCase().split('/');
+    const last = parts[parts.length - 1];
+    const same = (name: string): boolean => (glob ? aimed(last, name) : last === name);
+    return (
+      same(PROJECT_CONFIG_NAME) ||
+      (parts.length > 1 &&
+        (glob
+          ? aimed(parts[parts.length - 2], PROJECT_NODE9_DIR)
+          : parts[parts.length - 2] === PROJECT_NODE9_DIR) &&
+        same(PROJECT_PINS_NAME))
+    );
+  };
+  if (access.glob) {
+    const pattern = normalizeFilePath(access.glob, access.cwd ?? context.cwd, home);
+    const words = braceExpand(pattern);
+    if (words === null) throw new UnreadableGlob();
+    return words.some((word) => named(word, true));
+  }
+  const candidates = access.candidates ?? [
+    normalizeFilePath(access.path, access.cwd ?? context.cwd, home),
+  ];
+  return candidates.some((p) => named(p, false));
+}
+
 const exempt = (p: string): boolean => SYSTEM_DIRS_EXEMPT.some((d) => within(p, d));
 
 /**
@@ -385,6 +448,9 @@ function uploadDirs(context: FileAccessContext): readonly string[] {
 }
 
 const RANK = { allow: 0, review: 1, block: 2 } as const;
+
+/** The rule a change of a project's node9 policy file reports. */
+export const PROJECT_CONFIG_RULE = 'review-project-node9-config';
 
 export function evaluateProtectedFileAccess(
   accesses: FileAccess[],
@@ -466,7 +532,13 @@ export function evaluateProtectedFileAccess(
                             'review-node9-disarm',
                             'Changing the files node9 is installed in requires approval',
                           ]
-                        : null;
+                        : (mutation || meta) && hitsProjectNode9(access, context)
+                          ? [
+                              'commands.node9-disarm',
+                              PROJECT_CONFIG_RULE,
+                              "Changing a project's node9 policy file requires approval",
+                            ]
+                          : null;
     } catch {
       // A pattern past the matcher's limits (UnreadableGlob). An operand the
       // matcher cannot evaluate is not evidence that the target is harmless.
@@ -475,8 +547,11 @@ export function evaluateProtectedFileAccess(
     }
     if (!kind) continue;
     const [checkId, ruleName, reason] = kind;
-    const value = checkValue(settings, checkId);
-    if (value === 'off') continue;
+    const stated = checkValue(settings, checkId);
+    if (stated === 'off') continue;
+    // A project's policy file can only add protection: a question is enough,
+    // also where the check itself blocks (Strict).
+    const value = ruleName === PROJECT_CONFIG_RULE && stated === 'block' ? 'review' : stated;
     consider({
       decision: value === 'log' ? 'allow' : value,
       ...(value === 'log' ? { logged: true } : {}),

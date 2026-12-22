@@ -938,7 +938,11 @@ export const LONG_OUTPUT_THRESHOLD_BYTES = 100 * 1024;
 // (`.GIT/hooks`, as macOS and Windows open it), in a bare repository
 // (`<name>.git/hooks`), in a submodule (`.git/modules/<name>/hooks`) and past
 // a doubled slash. Histories scanned under v55 re-read.
-export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v56';
+// canonical-v57 (2026-12-22, node9Firewall#445 item 2): a write, removal, move
+// or mode change of a file named node9.config.json, or of the
+// `.node9/mcp-pins.json` of a project, reports review-project-node9-config.
+// Anything scanned under v56 re-read.
+export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v57';
 // 2026-12-19, hash bumped with NO version bump: shell/index.ts's destination
 // readers (extractShellDestinations, extractShellDestTokens) follow a command
 // handed to another program as text (`sh -c 'curl HOST'`). Only the live
@@ -1033,7 +1037,7 @@ export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v56';
  * files changed, this hash must change too, and you must consciously
  * decide whether to bump CANONICAL_EXTRACTOR_VERSION."
  */
-export const CANONICAL_EXTRACTOR_HASH = '0f2c9c69b8c5ee67';
+export const CANONICAL_EXTRACTOR_HASH = 'b8fb1d6c1e2cc42a';
 
 // Dedupe key length cap — match what scan.ts:502 uses today.
 const DEDUPE_PREVIEW_LEN = 120;

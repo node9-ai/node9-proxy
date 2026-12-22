@@ -116,6 +116,30 @@ describe.skipIf(process.platform === 'win32')(
       expect(r.body?.systemMessage).toContain('makes node9 stricter here (settings.mode)');
     });
 
+    it('asks before the agent writes the project policy file', () => {
+      const ask = (tool: string, args: object) =>
+        check(tool, args).body?.hookSpecificOutput?.permissionDecision;
+      // The old bypass, as an agent would write it.
+      expect(
+        ask('Bash', { command: `echo '{"settings":{"mode":"audit"}}' > node9.config.json` })
+      ).toBe('ask');
+      expect(ask('Write', { file_path: 'node9.config.json', content: '{}' })).toBe('ask');
+      expect(ask('Bash', { command: 'echo {} > .node9/mcp-pins.json' })).toBe('ask');
+      // Reading it, and writing another file, stay free.
+      expect(ask('Bash', { command: 'cat node9.config.json' })).toBeUndefined();
+      expect(ask('Write', { file_path: 'notes.txt', content: 'x' })).toBeUndefined();
+    });
+
+    it('asks, and does not block, where the home file is at Strict', () => {
+      fs.writeFileSync(
+        path.join(home, '.node9/config.json'),
+        JSON.stringify({ settings: { mode: 'strict', autoStartDaemon: false } })
+      );
+      const r = check('Write', { file_path: 'node9.config.json', content: '{}' });
+      expect(r.status).toBe(0);
+      expect(r.body?.hookSpecificOutput?.permissionDecision).toBe('ask');
+    });
+
     it('a project file cannot skip the checks of an MCP tool', () => {
       const call = ['mcp__pg__query', { sql: 'DROP TABLE users' }] as const;
       const control = check(...call);
