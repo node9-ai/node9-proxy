@@ -9,6 +9,7 @@ import path from 'path';
 import os from 'os';
 import crypto from 'crypto';
 import {
+  entryUpstream,
   inventoryMcp,
   inventoryServerKeys,
   toGateway,
@@ -17,6 +18,8 @@ import {
   migrateMcpLaunchers,
   type McpEntry,
 } from '../mcp-wrap';
+import { tokenize } from '../mcp-cmd';
+import { mcpIdentityFromCommand } from '../addons/identity';
 import { sendDesktopNotification } from '../ui/native';
 import { getConfig, getCredentials } from '../config';
 import { auditLocalAllow } from '../auth/cloud';
@@ -78,6 +81,120 @@ function reportToCloud(
   } catch {
     /* cloud reporting must never affect the reconcile */
   }
+}
+
+// ── Follow pass ───────────────────────────────────────────────────────────────
+// fw#598 phase 3a. A server the user has wrapped under one agent and that sits
+// unwrapped in another agent's config: counted in real use, where it had been
+// added after setup and notified once. The person already chose to have this
+// server checked, so the other config follows that choice, `mcpAutoWrap` or
+// not. Once per entry: the mark stays in the baseline, and a server the user
+// unwraps again (`node9 mcp ungateway`) is left alone. A TOML config is never
+// rewritten here (see runMcpReconcile); its user is told the command instead.
+
+const FOLLOW_MARK = 'follow:';
+/** A config key that can be shown in a notification as it is. */
+const PLAIN_NAME = /^[A-Za-z0-9][A-Za-z0-9._@/-]{0,39}$/;
+
+/** The identity the Add-ons page gives a server: of the upstream, for a wrap. */
+function entryIdentity(e: McpEntry): string {
+  if (e.state !== 'gatewayed') return mcpIdentityFromCommand(e.command, e.args);
+  const upstream = entryUpstream(e);
+  if (!upstream) return 'unknown';
+  const [command, ...args] = tokenize(upstream);
+  return mcpIdentityFromCommand(command ?? '', args);
+}
+
+interface Follower {
+  entry: McpEntry;
+  /** The agent the server is already checked in. */
+  siblingLabel: string;
+}
+
+/** Returns whether the baseline changed. */
+function followWrappedSiblings(
+  inv: McpEntry[],
+  baseline: Set<string>,
+  creds: { apiKey: string; apiUrl: string } | null
+): boolean {
+  const governed = inv
+    .filter((e) => e.state === 'gatewayed')
+    .map((e) => ({ e, identity: entryIdentity(e) }))
+    .filter((g) => g.identity !== 'unknown');
+  if (governed.length === 0) return false;
+
+  const wrapped: Follower[] = [];
+  const told: Follower[] = [];
+  for (const e of inv) {
+    if (e.state !== 'ungoverned') continue;
+    const mark = FOLLOW_MARK + idKey(e);
+    if (baseline.has(mark)) continue;
+    const identity = entryIdentity(e);
+    // Same config name and same program. The name alone is not enough: two
+    // agents may each call a different server `db`.
+    const sibling = governed.find(
+      (g) => g.e.agent !== e.agent && g.e.name === e.name && g.identity === identity
+    );
+    if (!sibling) continue;
+
+    // Marked whatever happens next: a config that cannot be written is told
+    // once, like every other notification of this pass.
+    const known = baseline.has(idKey(e));
+    baseline.add(mark);
+    baseline.add(idKey(e));
+    let ok = false;
+    if (e.format !== 'toml') {
+      try {
+        writeMcpEntry(e.mcpFile, e.format, e.name, toGateway(e.raw, e.name, readyLauncherArgv()));
+        ok = true;
+        appendToLog(HOOK_DEBUG_LOG, {
+          event: 'mcp-follow-wrapped',
+          agent: e.agent,
+          name: e.name,
+          checkedIn: sibling.e.agent,
+        });
+      } catch (err) {
+        appendToLog(HOOK_DEBUG_LOG, {
+          event: 'mcp-follow-wrap-failed',
+          agent: e.agent,
+          name: e.name,
+          error: (err as Error)?.message,
+        });
+      }
+    }
+    // An entry left unwrapped that the new-server pass reported long ago is
+    // not reported a second time.
+    if (ok || !known) reportToCloud(e, ok, creds);
+    (ok ? wrapped : told).push({ entry: e, siblingLabel: sibling.e.agentLabel });
+  }
+
+  const named = (list: Follower[]): Follower | null =>
+    list.length === 1 && PLAIN_NAME.test(list[0].entry.name) ? list[0] : null;
+
+  if (wrapped.length > 0) {
+    const one = named(wrapped);
+    const agents = [...new Set(wrapped.map((f) => f.entry.agentLabel))].join(', ');
+    sendDesktopNotification(
+      'node9: MCP server now checked',
+      one
+        ? `${one.entry.name} is now checked in ${one.entry.agentLabel} too, as it already is in ${one.siblingLabel}. ` +
+            `Restart ${one.entry.agentLabel} to activate. ` +
+            `Undo: node9 mcp ungateway ${one.entry.name} --agent ${one.entry.agent}`
+        : `${wrapped.length} MCP server(s) you already check in another agent are now checked in ${agents} too. ` +
+            `Restart ${agents} to activate. See: node9 mcp status`
+    );
+  }
+  if (told.length > 0) {
+    const one = named(told);
+    sendDesktopNotification(
+      '⚠️ node9: MCP server checked in one agent only',
+      one
+        ? `${one.entry.name} is checked in ${one.siblingLabel} but not in ${one.entry.agentLabel}. ` +
+            `Run: node9 mcp gateway ${one.entry.name} --agent ${one.entry.agent}`
+        : `${told.length} MCP server(s) are checked in one agent and not in another. See: node9 mcp status`
+    );
+  }
+  return wrapped.length + told.length > 0;
 }
 
 // ── Launcher pass ─────────────────────────────────────────────────────────────
@@ -251,6 +368,10 @@ export function runMcpReconcile(): void {
 
   // ── Orphan detection + stale removal (runs every tick, before early-return) ──
   reconcileStale(inv, creds);
+
+  // Before the new-server pass: an entry this wraps or names is not also
+  // counted there as "new ungoverned".
+  if (followWrappedSiblings(inv, baseline, creds)) saveBaseline(baseline);
 
   const fresh = inv.filter((e) => e.state === 'ungoverned' && !baseline.has(idKey(e)));
   if (fresh.length === 0) return;

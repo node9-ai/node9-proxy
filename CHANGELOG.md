@@ -15,6 +15,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ### Changed
 
 - **node9 asks before an agent opens a pull request or an issue in a project that is not yours.** The check `actions.outside-project`, new in 2.98.0, only recorded such a call at Standard; now it asks there, as it already did at Strict. Soft and Audit still record. A value you set for this check stays as you set it. A yes holds until the session ends, and `node9 trust project add OWNER/NAME` stops the question for a project you contribute to, for good. With nobody to answer, the call is stopped, and the agent is told how to open it in your own copy. When node9 cannot tell where the call goes, or a call of the GitHub MCP server comes from a machine that shows nothing of who you are on GitHub, it records at Standard and asks at Strict only, unless you set the check yourself. A `git push` that ran is remembered as a sign of which projects are yours, also after the folder is deleted.
+- **An MCP server you have wrapped under one agent is wrapped under your other agents too.** A server added to a second agent's config after setup stayed outside the gateway there, after one notification. The background check now wraps it in that config as well, once, and tells you which server, which agent, and the command that undoes it (`node9 mcp ungateway <name> --agent <id>`). It does this without `mcpAutoWrap`, because you already chose to have that server checked. A Codex config is never rewritten in the background: there you get the command to run instead.
 
 ### Added
 
