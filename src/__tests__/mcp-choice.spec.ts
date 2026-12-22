@@ -6,8 +6,12 @@ import os from 'os';
 import path from 'path';
 
 vi.mock('@inquirer/prompts', () => ({ confirm: vi.fn(async () => false) }));
-vi.mock('../codex-app-server', () => ({
-  establishCodexTrust: vi.fn(async () => ({ ok: false, reason: 'test' })),
+// No Codex on this machine, whatever machine runs the test: setup then asks
+// about nothing but the servers, and starts no app-server.
+vi.mock('../codex-app-server', async (original) => ({
+  ...(await original<typeof import('../codex-app-server.js')>()),
+  findCodexBinary: vi.fn(() => null),
+  establishCodexTrust: vi.fn(async () => ({ ok: false, reason: 'no-codex' })),
 }));
 
 type Setup = typeof import('../setup.js');
