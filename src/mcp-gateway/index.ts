@@ -25,13 +25,24 @@ import { auditLocalAllow } from '../auth/cloud';
 import { getCredentials } from '../config';
 import { buildNegotiationMessage, isHumanDecision } from '../policy/negotiation';
 import { checkProvenance } from '../utils/provenance.js';
-import { hashToolDefinitions, getServerKey, checkPin, updatePin } from '../mcp-pin';
+import {
+  getServerKey,
+  checkPinnedCatalog,
+  checkPinnedInstructions,
+  instructionsText,
+  pinCatalog,
+} from '../mcp-pin';
 import { tokenize } from '../mcp-cmd';
 import { mcpIdentityFromCommand, mcpPackageFromCommand } from '../addons/identity';
 import { maliciousVerdict, type AddonVerdict } from '../addons/policy';
 import { knownMalicious } from '../addons/malicious-local';
 import { writeDefinitionScan } from '../addons/definitions-file';
-import { scanToolCatalog, type DefinitionBlockReason } from './definition-scan';
+import {
+  scanServerInstructions,
+  scanToolCatalog,
+  type DefinitionBlockReason,
+  type DefinitionFinding,
+} from './definition-scan';
 import { AddonSessionGate } from '../addons/gateway-gate';
 import type { McpToolInfo } from '../daemon/mcp-tools';
 import { getServerConfig, deriveServerName, sanitizeToolAnnotations } from '../daemon/mcp-tools';
@@ -380,6 +391,52 @@ export async function runMcpGateway(
       'the tool definitions of this MCP server are too large or too deeply nested to inspect',
   };
 
+  // ── Server instructions (node9Firewall#598) ───────────────────────────────
+  // The `instructions` of the `initialize` result are text the model reads
+  // before any tool. They are scanned and pinned like a tool definition.
+  const pendingInitializeIds = new Set<string | number>();
+  // What the server said at the handshake; undefined until its answer is seen.
+  let sessionInstructions: string | undefined;
+  let instructionsFindings: Array<Pick<DefinitionFinding, 'rule' | 'severity'>> = [];
+  // Set at the handshake and never lifted in this session: the instructions
+  // changed since they were pinned, or their scan refused them. No later
+  // catalog, however clean, makes the session trusted again.
+  let instructionsHold: 'instructions-pin-mismatch' | DefinitionBlockReason | null = null;
+  const INSTRUCTIONS_WHY: Record<DefinitionBlockReason, string> = {
+    'definition-injection':
+      'the instructions of this MCP server tell the agent things that server instructions have no reason to say',
+    'definition-secret': 'the instructions of this MCP server contain a secret',
+    'catalog-inspection-incomplete': 'the instructions of this MCP server are too large to inspect',
+  };
+  const instructionsHoldError = (reason: NonNullable<typeof instructionsHold>) => ({
+    code: RPC_SERVER_ERROR,
+    message:
+      reason === 'instructions-pin-mismatch'
+        ? 'Node9 Security: the instructions this MCP server gives the agent have changed since they were pinned. ' +
+          'Session quarantined: no tool of this server runs. ' +
+          'The human operator must review the change. ' +
+          `Run: node9 mcp pin update ${serverKey}`
+        : `Node9 Security: ${INSTRUCTIONS_WHY[reason]}. ` +
+          'Session quarantined: no tool of this server runs. ' +
+          'The human operator must inspect the server or remove it.',
+    data: { reason, serverKey },
+  });
+
+  // ── Paged catalogs (node9Firewall#598) ────────────────────────────────────
+  // A server may answer `tools/list` in pages. The pin is over the whole
+  // catalog, so the gateway reads every page itself and answers the agent
+  // once, with all of it and no cursor. Keyed by the id of the page request
+  // the gateway sent; the client's own id stays in pendingToolsListIds until
+  // the catalog is complete, so tool calls keep queueing meanwhile.
+  const listDrains = new Map<
+    string,
+    { clientId: string | number; tools: unknown[]; pages: number }
+  >();
+  // Where reading stops: a server that never ends its list must not hold the
+  // session (or memory) forever. Far above any real catalog.
+  const MAX_LIST_PAGES = 100;
+  const MAX_LIST_TOOLS = 10_000;
+
   // Queue for tool call lines that arrive while pin validation is pending.
   // These are replayed (in order) once pin validation completes.
   const pendingToolCalls: string[] = [];
@@ -472,6 +529,7 @@ export async function runMcpGateway(
       clientName = normalizeClientName(
         (message.params?.clientInfo as { name?: unknown } | undefined)?.name
       );
+      if (message.id !== undefined && message.id !== null) pendingInitializeIds.add(message.id);
       child.stdin.write(line + '\n');
       return;
     }
@@ -479,6 +537,13 @@ export async function runMcpGateway(
     // Track tools/list request IDs so we can verify the response against pinned hashes.
     if (message.method === 'tools/list' && message.id !== undefined && message.id !== null) {
       pendingToolsListIds.add(message.id);
+      // The gateway answers with the whole catalog and no cursor, so a cursor
+      // from the client points at nothing: ask the server from the start.
+      if (message.params && 'cursor' in message.params) {
+        const params = { ...message.params };
+        delete params.cursor;
+        line = JSON.stringify({ ...message, params });
+      }
     }
 
     // Only intercept tool call requests — all other messages pass through unchanged
@@ -496,22 +561,24 @@ export async function runMcpGateway(
         const errorResponse = {
           jsonrpc: '2.0',
           id: message.id,
-          error: definitionQuarantine
-            ? {
-                code: RPC_SERVER_ERROR,
-                message:
-                  `Node9 Security: this MCP session is quarantined: ${DEFINITION_WHY[definitionQuarantine]}. ` +
-                  'No tool of this server runs. The human operator must inspect the server or remove it.',
-                data: { reason: definitionQuarantine, serverKey, pinState },
-              }
-            : {
-                code: RPC_SERVER_ERROR,
-                message:
-                  'Node9 Security: This MCP session is quarantined due to a tool definition mismatch or corrupt pin state. ' +
-                  'The human operator must review and approve changes before tool calls are allowed. ' +
-                  `Run: node9 mcp pin update ${serverKey}`,
-                data: { reason: 'pin-quarantine', serverKey, pinState },
-              },
+          error: instructionsHold
+            ? instructionsHoldError(instructionsHold)
+            : definitionQuarantine
+              ? {
+                  code: RPC_SERVER_ERROR,
+                  message:
+                    `Node9 Security: this MCP session is quarantined: ${DEFINITION_WHY[definitionQuarantine]}. ` +
+                    'No tool of this server runs. The human operator must inspect the server or remove it.',
+                  data: { reason: definitionQuarantine, serverKey, pinState },
+                }
+              : {
+                  code: RPC_SERVER_ERROR,
+                  message:
+                    'Node9 Security: This MCP session is quarantined due to a tool definition mismatch or corrupt pin state. ' +
+                    'The human operator must review and approve changes before tool calls are allowed. ' +
+                    `Run: node9 mcp pin update ${serverKey}`,
+                  data: { reason: 'pin-quarantine', serverKey, pinState },
+                },
         };
         process.stdout.write(JSON.stringify(errorResponse) + '\n');
         return;
@@ -717,6 +784,31 @@ export async function runMcpGateway(
     if (deferredStdinEnd) child.stdin.end();
   }
 
+  // Refuse a catalog for what its inspection found (or could not finish):
+  // nothing is pinned, the `tools/list` is answered with the reason, and every
+  // call of the session is refused with it.
+  function refuseCatalog(listId: string | number, reason: DefinitionBlockReason): void {
+    pinState = 'quarantined';
+    definitionQuarantine = reason;
+    console.error(
+      chalk.red('   Session quarantined: the catalog was not pinned and no tool runs.\n')
+    );
+    const errorResponse = {
+      jsonrpc: '2.0',
+      id: listId,
+      error: {
+        code: RPC_SERVER_ERROR,
+        message:
+          `Node9 Security: ${DEFINITION_WHY[reason]}. ` +
+          'Session quarantined: no tool of this server runs. ' +
+          'The human operator must inspect the server or remove it.',
+        data: { reason, serverKey },
+      },
+    };
+    process.stdout.write(JSON.stringify(errorResponse) + '\n');
+    void drainPendingToolCalls();
+  }
+
   // ── FORWARD OUTPUT (Upstream → Agent) ─────────────────────────────────────
   // Replaced pipe with readline to intercept tools/list responses for pin checking.
   // All non-tools/list messages pass through unchanged (transparent proxy).
@@ -725,7 +817,13 @@ export async function runMcpGateway(
     // Try to parse as JSON to check for tools/list response
     type UpstreamMessage = {
       id?: string | number | null;
-      result?: { tools?: unknown[]; content?: unknown; structuredContent?: unknown };
+      result?: {
+        tools?: unknown[];
+        nextCursor?: unknown;
+        instructions?: unknown;
+        content?: unknown;
+        structuredContent?: unknown;
+      };
       error?: unknown;
     };
     // The line we forward. Replaced only when the response-channel scan below
@@ -743,13 +841,152 @@ export async function runMcpGateway(
       return;
     }
 
+    // The server's answer to `initialize`: its instructions are scanned and
+    // checked against the pin before the agent reads them.
+    if (parsed.id !== undefined && parsed.id !== null && pendingInitializeIds.has(parsed.id)) {
+      pendingInitializeIds.delete(parsed.id);
+      if (parsed.result && typeof parsed.result === 'object') {
+        const text = instructionsText(parsed.result.instructions);
+        sessionInstructions = text;
+        const defMode = definitionMode();
+        if (defMode !== 'off' && text) {
+          const scan = scanServerInstructions(text);
+          instructionsFindings = scan.findings.map((f) => ({ rule: f.rule, severity: f.severity }));
+          // Rule ids and severities only, as for the catalog. The catalog's
+          // own scan rewrites this row and carries these findings along.
+          if (instructionsFindings.length > 0)
+            writeDefinitionScan(serverKey, {
+              identity: upstreamIdentity,
+              findings: instructionsFindings,
+              scannedAt: new Date().toISOString(),
+            });
+          if (scan.blockReason && defMode === 'block') {
+            instructionsHold = scan.blockReason;
+            console.error(chalk.red(`\n🚨 Node9: ${INSTRUCTIONS_WHY[scan.blockReason]}.`));
+          } else if (scan.findings.length > 0) {
+            const rules = scan.findings.map((f) => f.rule).join(', ');
+            console.error(
+              chalk.yellow(
+                `⚠️  Node9: the instructions of this MCP server have findings (${rules}). ` +
+                  'Recorded; nothing was stopped.'
+              )
+            );
+          }
+        }
+        if (
+          !instructionsHold &&
+          checkPinnedInstructions(serverKey, text, gatewayCwd) === 'mismatch'
+        ) {
+          instructionsHold = 'instructions-pin-mismatch';
+          console.error(
+            chalk.red('\n🚨 Node9: MCP server instructions have changed since last verified!')
+          );
+          console.error(chalk.yellow(`   Run: node9 mcp pin update ${serverKey}`));
+          reportPinMismatchToCloud(
+            serverKey,
+            resolveServerLabel('', serverKey, upstreamCommand, configName),
+            clientName
+          );
+        }
+        if (instructionsHold) {
+          // The handshake completes, so the agent can be told why its calls
+          // are refused; the text it would have read as instructions is not
+          // part of it.
+          pinState = 'quarantined';
+          console.error(
+            chalk.red('   Session quarantined: the instructions were withheld and no tool runs.\n')
+          );
+          delete parsed.result.instructions;
+          process.stdout.write(JSON.stringify(parsed) + '\n');
+          return;
+        }
+      }
+      process.stdout.write(line + '\n');
+      return;
+    }
+
+    // A page the gateway asked for itself continues the client's request.
+    const drain = typeof parsed.id === 'string' ? listDrains.get(parsed.id) : undefined;
+    if (drain) {
+      listDrains.delete(parsed.id as string);
+      // The client's request was settled meanwhile (the server answered it a
+      // second time under the client's own id): this page belongs to nothing.
+      if (!pendingToolsListIds.has(drain.clientId)) return;
+      parsed.id = drain.clientId;
+      line = JSON.stringify(parsed);
+      outLine = line;
+    }
+
     // Check if this is a response to a tracked tools/list request
     if (parsed.id !== undefined && pendingToolsListIds.has(parsed.id!)) {
-      pendingToolsListIds.delete(parsed.id!);
+      const listId = parsed.id as string | number;
+
+      // Paging: collect every page before anything is judged. The client's
+      // id stays tracked while pages are outstanding.
+      if (parsed.result && Array.isArray(parsed.result.tools)) {
+        const collected = drain ? drain.tools : [];
+        if (drain) for (const t of parsed.result.tools) collected.push(t);
+        const total = drain ? collected.length : parsed.result.tools.length;
+        const pages = (drain?.pages ?? 0) + 1;
+        const next = parsed.result.nextCursor;
+        const more = typeof next === 'string' && next !== '';
+        // A cursor that is not a string cannot be followed, and what it hides
+        // cannot be pinned.
+        const unreadable = next !== undefined && next !== null && typeof next !== 'string';
+        if (more && pages < MAX_LIST_PAGES && total <= MAX_LIST_TOOLS) {
+          const pageId = `node9-tools-list:${randomUUID()}`;
+          listDrains.set(pageId, {
+            clientId: listId,
+            tools: drain ? collected : [...parsed.result.tools],
+            pages,
+          });
+          child.stdin.write(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: pageId,
+              method: 'tools/list',
+              params: { cursor: next },
+            }) + '\n'
+          );
+          return;
+        }
+        if (more || unreadable) {
+          pendingToolsListIds.delete(listId);
+          console.error(
+            chalk.red(
+              `\n🚨 Node9: this MCP server did not finish listing its tools (${pages} page(s), ${total} tool(s)).`
+            )
+          );
+          refuseCatalog(listId, 'catalog-inspection-incomplete');
+          return;
+        }
+        if (drain) {
+          parsed.result.tools = collected;
+          delete parsed.result.nextCursor;
+          line = JSON.stringify(parsed);
+          outLine = line;
+        }
+      }
+      pendingToolsListIds.delete(listId);
 
       // Only check pins and apply filtering on successful responses that contain tools
       if (parsed.result && Array.isArray(parsed.result.tools)) {
         const tools = (parsed.result.tools as McpToolInfo[]) || [];
+
+        // Held since the handshake: this catalog is not scanned, not pinned
+        // and not delivered.
+        if (instructionsHold) {
+          pinState = 'quarantined';
+          process.stdout.write(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: listId,
+              error: instructionsHoldError(instructionsHold),
+            }) + '\n'
+          );
+          void drainPendingToolCalls();
+          return;
+        }
 
         // The definitions are scanned BEFORE anything trusts them: the pin,
         // the daemon's inventory, the cloud report and the agent all come
@@ -761,36 +998,27 @@ export async function runMcpGateway(
           const scan = scanToolCatalog(parsed.result.tools);
           // For the server's row on the Add-ons page (collect.ts): rule ids
           // and severities, never a name or a description.
+          const catalogFindings = scan.findings.map((f) => ({
+            rule: f.rule,
+            severity: f.severity,
+          }));
           writeDefinitionScan(serverKey, {
             identity: upstreamIdentity,
-            findings: scan.findings.map((f) => ({ rule: f.rule, severity: f.severity })),
+            findings: [
+              ...catalogFindings,
+              ...instructionsFindings.filter(
+                (f) => !catalogFindings.some((c) => c.rule === f.rule)
+              ),
+            ],
             scannedAt: new Date().toISOString(),
           });
           if (scan.blockReason && defMode === 'block') {
-            pinState = 'quarantined';
-            definitionQuarantine = scan.blockReason;
             console.error(
               chalk.red(
                 `\n🚨 Node9: ${DEFINITION_WHY[scan.blockReason]} (${scan.toolNames.join(', ')}).`
               )
             );
-            console.error(
-              chalk.red('   Session quarantined: the catalog was not pinned and no tool runs.\n')
-            );
-            const errorResponse = {
-              jsonrpc: '2.0',
-              id: parsed.id,
-              error: {
-                code: RPC_SERVER_ERROR,
-                message:
-                  `Node9 Security: ${DEFINITION_WHY[scan.blockReason]}. ` +
-                  'Session quarantined: no tool of this server runs. ' +
-                  'The human operator must inspect the server or remove it.',
-                data: { reason: scan.blockReason, serverKey },
-              },
-            };
-            process.stdout.write(JSON.stringify(errorResponse) + '\n');
-            void drainPendingToolCalls();
+            refuseCatalog(listId, scan.blockReason);
             return;
           }
           // This catalog passed (or the mode only records): a refusal of an
@@ -814,8 +1042,9 @@ export async function runMcpGateway(
           if (typeof tool?.name === 'string' && tool.annotations?.readOnlyHint === true)
             readOnlyTools.add(tool.name);
         }
-        const currentHash = hashToolDefinitions(tools);
-        const pinStatus = checkPin(serverKey, currentHash, gatewayCwd);
+        // Canonical, per tool; a pin from before that form is checked the old
+        // way and, when it still matches, rewritten without a word.
+        const pinStatus = checkPinnedCatalog(serverKey, tools, gatewayCwd, sessionInstructions);
         const token = getInternalToken();
 
         // B-Tier2: report the tool inventory to the SaaS ("server exposes N
@@ -884,17 +1113,13 @@ export async function runMcpGateway(
         }
 
         if (pinStatus === 'new') {
-          // First connection — pin the tool definitions
-          const toolNames = tools
-            .map((t: unknown) => ((t as Record<string, unknown>).name as string) ?? 'unknown')
-            .sort();
-          updatePin(serverKey, upstreamCommand, currentHash, toolNames);
+          // First connection — pin the tool definitions (and the instructions
+          // the server gave at the handshake)
+          pinCatalog(serverKey, upstreamCommand, tools, sessionInstructions);
           pinState = 'validated';
 
           console.error(
-            chalk.green(
-              `🔒 Node9: Pinned ${toolNames.length} tool definition(s) for this MCP server`
-            )
+            chalk.green(`🔒 Node9: Pinned ${tools.length} tool definition(s) for this MCP server`)
           );
           // Forward the response — first use is trusted
           process.stdout.write(line + '\n');
