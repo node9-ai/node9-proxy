@@ -26,6 +26,7 @@ import path from 'path';
 import os from 'os';
 import { spawn, type ChildProcessWithoutNullStreams } from 'child_process';
 import { parse as parseToml } from 'smol-toml';
+import { trimTrailingSlashes } from '@node9/policy-engine';
 
 /** How long the whole initialize → list → write → verify exchange may take. */
 const RPC_TIMEOUT_MS = 15_000;
@@ -112,7 +113,7 @@ export function codexCliPathFromConfig(home: string = os.homedir()): string | nu
 
 function samePath(a: string | undefined, b: string): boolean {
   if (!a) return false;
-  const norm = (s: string) => s.replace(/\\/g, '/').replace(/\/+$/, '');
+  const norm = (s: string) => trimTrailingSlashes(s.replace(/\\/g, '/'));
   const x = norm(a);
   const y = norm(b);
   return process.platform === 'win32' ? x.toLowerCase() === y.toLowerCase() : x === y;

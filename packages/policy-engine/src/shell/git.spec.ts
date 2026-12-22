@@ -739,6 +739,14 @@ describe('commands.git-hooks-bypass: the agent disarms the hooks', () => {
     'chmod -R -x .git/hooks',
     'sudo chmod -x .git/hooks/pre-commit',
     'chmod u-x,g-x /srv/repo/.git/hooks/commit-msg',
+    // the same hook on a disk that ignores case, and a bare repository's
+    'chmod -x .GIT/hooks/pre-commit',
+    'chmod -x .git/hooks/PRE-COMMIT',
+    'chmod -x repo.git/hooks/pre-receive',
+    'chmod -x .git//hooks/pre-commit',
+    'rm -f .git/hooks/PRE-COMMIT',
+    'mv repo.git/hooks/pre-receive /tmp/off',
+    'chmod -x .git/modules/vendor-lib/hooks/pre-commit',
     // node9Firewall#536 row 7: the override still counts on every subcommand
     // that makes or sends commits, and on a name that may be an alias
     'git -c core.hooksPath=/dev/null pull',

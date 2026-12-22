@@ -2003,24 +2003,45 @@ function configWritesHooksPath(args: (string | null)[]): boolean {
   return write;
 }
 
+/** What follows the hook directory in `word`, `/`-joined (empty for the
+ *  directory itself), or null when `word` is not under one. Read segment by
+ *  segment: names are compared without case, as macOS and Windows resolve
+ *  them (`.GIT/hooks` is `.git/hooks` there), a bare repository's
+ *  `<name>.git/hooks` counts like `.git/hooks`, a submodule's hooks are in
+ *  `.git/modules/<name>/hooks` (the name may hold slashes), and an empty or
+ *  `.` segment (`.git//hooks`, `.git/./hooks`) is skipped as the OS skips it. */
+function afterHookDir(word: string): string | null {
+  const parts = word.split(/[\\/]/).filter((p) => p !== '' && p !== '.');
+  for (let i = 0; i < parts.length; i++) {
+    const name = parts[i].toLowerCase();
+    if (name === '.husky' || name === '.githooks') return parts.slice(i + 1).join('/');
+    if (!name.endsWith('.git')) continue;
+    const next = parts[i + 1]?.toLowerCase();
+    if (next === 'hooks') return parts.slice(i + 2).join('/');
+    if (next !== 'modules') continue;
+    for (let j = i + 3; j < parts.length; j++)
+      if (parts[j].toLowerCase() === 'hooks') return parts.slice(j + 1).join('/');
+  }
+  return null;
+}
+
 /** A path under a hook directory, read off the word as written: git's own
- *  `.git/hooks`, husky's `.husky`, and the `.githooks` directory projects
- *  point `core.hooksPath` at (node9Firewall#385). */
+ *  `.git/hooks` (a bare repository's `<name>.git/hooks`), husky's `.husky`,
+ *  and the `.githooks` directory projects point `core.hooksPath` at
+ *  (node9Firewall#385). */
 export function isHookPath(word: string): boolean {
-  return /(^|[\\/])(\.git[\\/]hooks|\.husky|\.githooks)([\\/]|$)/.test(word);
+  return afterHookDir(word) !== null;
 }
 
 /** The file of a live hook: a hook directory itself (`rm -rf .husky`), or a
  *  bare hook name inside one (`pre-commit`, `.husky/_/pre-push`). A copy
  *  beside it (`pre-commit.bak`, `.sample`, `.new`) is not a hook git runs. */
 export function isLiveHookFile(word: string): boolean {
-  if (!isHookPath(word)) return false;
-  const m = /(^|[\\/])(\.git[\\/]hooks|\.husky|\.githooks)(?:[\\/](.*))?$/.exec(word);
-  if (!m) return false;
-  const rest = m[3] ?? '';
+  const rest = afterHookDir(word);
+  if (rest === null) return false;
   if (rest === '' || rest === '_') return true; // the directory itself
-  const leaf = rest.replace(/^_[\\/]/, '');
-  return /^[a-z-]+$/.test(leaf);
+  const leaf = rest.startsWith('_/') ? rest.slice(2) : rest;
+  return /^[a-z-]+$/i.test(leaf);
 }
 
 /** A hook body that checks nothing: empty, or only a shebang, blank lines,

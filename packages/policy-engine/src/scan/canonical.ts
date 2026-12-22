@@ -934,7 +934,11 @@ export const LONG_OUTPUT_THRESHOLD_BYTES = 100 * 1024;
 // and so are the ones a function hands on to another. A command a function runs
 // with its words is read by the rules as well. Anything scanned under v54
 // re-read.
-export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v55';
+// canonical-v56 (2026-12-22): a hook file is the same file under another case
+// (`.GIT/hooks`, as macOS and Windows open it), in a bare repository
+// (`<name>.git/hooks`), in a submodule (`.git/modules/<name>/hooks`) and past
+// a doubled slash. Histories scanned under v55 re-read.
+export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v56';
 // 2026-12-19, hash bumped with NO version bump: shell/index.ts's destination
 // readers (extractShellDestinations, extractShellDestTokens) follow a command
 // handed to another program as text (`sh -c 'curl HOST'`). Only the live
@@ -1029,7 +1033,7 @@ export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v55';
  * files changed, this hash must change too, and you must consciously
  * decide whether to bump CANONICAL_EXTRACTOR_VERSION."
  */
-export const CANONICAL_EXTRACTOR_HASH = '33ac4fc33a71e3fd';
+export const CANONICAL_EXTRACTOR_HASH = 'fcbd53de4a8a7db3';
 
 // Dedupe key length cap — match what scan.ts:502 uses today.
 const DEDUPE_PREVIEW_LEN = 120;

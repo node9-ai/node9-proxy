@@ -11,7 +11,7 @@
 // provenance after one that had it is the shape of a stolen token. Every
 // lookup fails soft ('unknown') and never throws past the caller.
 import { prerelease, rcompare, valid } from 'semver';
-import type { PackageEcosystem } from '@node9/policy-engine';
+import { trimTrailingSlashes, type PackageEcosystem } from '@node9/policy-engine';
 import { endpoints, fetchJson } from './net';
 
 const TIMEOUT_MS = 1500;
@@ -27,10 +27,7 @@ const MAX_BYTES = 256 * 1024;
 export function normalizeRepo(raw: string, host = 'github.com'): string | null {
   let s = raw.trim().toLowerCase();
   s = s.replace(/^git\+/, '').replace(/^[a-z]+:\/\//, '');
-  s = s
-    .replace(/@refs\/.*$/, '')
-    .replace(/\.git$/, '')
-    .replace(/\/+$/, '');
+  s = trimTrailingSlashes(s.replace(/@refs\/.*$/, '').replace(/\.git$/, ''));
   if (!s.includes('.') || !s.split('/')[0].includes('.')) s = `${host}/${s}`;
   return /^[a-z0-9.-]+\/[\w.-]+\/[\w.-]+/.test(s) ? s : null;
 }

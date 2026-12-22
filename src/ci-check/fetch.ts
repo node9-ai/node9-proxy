@@ -12,6 +12,7 @@ import { createGunzip } from 'node:zlib';
 import { Writable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { request } from 'undici';
+import { trimTrailingSlashes } from '@node9/policy-engine';
 import { TarReader, TarError } from './tar';
 import type { RepoTree, RepoFile, UnfollowedLink } from './types';
 import { routeOf, type Route, ISSUE_FORM_RE } from './route';
@@ -1034,11 +1035,27 @@ function walkDisk(
   return { kinds, sealed, complete };
 }
 
+/** The `path = <dir>` values of a `.gitmodules` text, without trailing slashes.
+ *  Read line by line with no pattern that can backtrack: the text is the
+ *  scanned repository's, and a long run of spaces or slashes in it must not
+ *  stall the scan. */
+export function gitmodulePathsIn(text: string): string[] {
+  const out: string[] = [];
+  for (const line of text.split('\n')) {
+    const entry = line.trim();
+    if (!entry.startsWith('path')) continue;
+    const rest = entry.slice(4).trimStart();
+    if (!rest.startsWith('=')) continue;
+    const value = rest.slice(1).trim();
+    if (value !== '') out.push(trimTrailingSlashes(value));
+  }
+  return out;
+}
+
 /** Submodule paths from the root `.gitmodules`, read as data (never through a link). */
 function gitmodulePaths(root: string): string[] {
   try {
-    const text = readLocalFile(path.join(root, '.gitmodules'), '.gitmodules');
-    return [...text.matchAll(/^\s*path\s*=\s*(.+?)\s*$/gm)].map((m) => m[1].replace(/\/+$/, ''));
+    return gitmodulePathsIn(readLocalFile(path.join(root, '.gitmodules'), '.gitmodules'));
   } catch {
     return [];
   }

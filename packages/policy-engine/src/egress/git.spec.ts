@@ -438,6 +438,25 @@ describe('gitEgress: a remote the same command writes (fix 1)', () => {
     expect(egress('cp /tmp/cfg .GIT/config && git push b').unknown).toHaveLength(1);
     // No git call that reads a remote: nothing to ask.
     expect(egress('cp /tmp/cfg .git/config').unknown).toEqual([]);
+  });
+
+  it('a config file named after a `cd` into the git directory is the same file', () => {
+    expect(egress('cd .git && cp /tmp/cfg config && git push b').unknown).toEqual([
+      'config in a git directory written with text node9 cannot read',
+    ]);
+    expect(egress('cd repo.git && cp /tmp/cfg config && git push b').unknown).toHaveLength(1);
+    expect(egress('cd /srv/app/.git; cp /tmp/cfg config; git push b').unknown).toHaveLength(1);
+    expect(
+      egress("cd .git && printf '[include]\\n\\tpath = /tmp/x\\n' >> config && git push b").unknown
+    ).toEqual(['an include written into config in a git directory']);
+    // Another directory, or a path that leaves the git directory again.
+    expect(egress('cd src && cp /tmp/cfg config && git push b').unknown).toEqual([]);
+    expect(egress('cd .git && cp /tmp/cfg ../config && git push b').unknown).toEqual([]);
+    expect(egress('cd .git && cp /tmp/cfg /tmp/config && git push b').unknown).toEqual([]);
+    expect(egress("cd .git && cp /tmp/cfg 'C:\\tmp\\config' && git push b").unknown).toEqual([]);
+  });
+
+  it('a URL operand meets the rules of a config file the command writes', () => {
     // A URL operand meets the `insteadOf` rules of the file just written.
     expect(
       egress('cp /tmp/cfg ~/.gitconfig && git push https://github.com/o/r.git').unknown
