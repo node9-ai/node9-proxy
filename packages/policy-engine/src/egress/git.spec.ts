@@ -458,13 +458,33 @@ describe('gitEgress: a remote the same command writes (fix 1)', () => {
       '.git/config.worktree',
       '.git/worktrees/x/config.worktree',
       '.git/modules/sub/config',
+      '.git//config',
       '~/.gitconfig',
       '/home/u/.config/git/config',
       '/etc/gitconfig',
     ])
       expect(isGitConfigPath(p), p).toBe(true);
-    for (const p of ['config', 'src/config.ts', '.github/config.yml', 'gitconfig.md'])
+    for (const p of [
+      'config',
+      'src/config.ts',
+      '.github/config.yml',
+      'gitconfig.md',
+      'x.git/config',
+      'my.gitconfig',
+      'git/config.worktree',
+      'legit/config',
+      '.git/config/x',
+    ])
       expect(isGitConfigPath(p), p).toBe(false);
+  });
+
+  it('names a git config file in linear time on a crafted path', () => {
+    // The old pattern took about 4 s here; string search takes under 1 ms.
+    const crafted = '/.git/a'.repeat(32_000);
+    const start = performance.now();
+    expect(isGitConfigPath(crafted)).toBe(false);
+    expect(performance.now() - start).toBeLessThan(500);
+    expect(isGitConfigPath(`${crafted}/config`)).toBe(true);
   });
 });
 
