@@ -7,6 +7,7 @@ import {
   levelOf,
   levelCheckValue,
   reviewsEveryAgentFileWrite,
+  holdsEveryMemoryWrite,
   levelChecks,
   levelPackageSignals,
   isRecordOnly,
@@ -162,6 +163,11 @@ describe('the level table', () => {
     expect(reviewsEveryAgentFileWrite('standard')).toBe(false);
     expect(reviewsEveryAgentFileWrite('strict')).toBe(true);
     expect(reviewsEveryAgentFileWrite('block-all')).toBe(true);
+    // node9Firewall#536: after outside content Strict and Block all hold every
+    // memory write; Standard judges what the write carries.
+    expect(holdsEveryMemoryWrite('standard')).toBe(false);
+    expect(holdsEveryMemoryWrite('strict')).toBe(true);
+    expect(holdsEveryMemoryWrite('block-all')).toBe(true);
     // Part 3 is a preference: off at every level (catalog default), never set by one.
     for (const level of ['audit', 'soft', 'standard', 'strict', 'block-all'])
       expect(levelCheckValue(level, 'commands.git-stage-all')).toBeUndefined();

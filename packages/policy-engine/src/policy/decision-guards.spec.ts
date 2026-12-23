@@ -3,7 +3,12 @@
 // off and running this file), so a refactor cannot drop the decision unseen.
 import { describe, it, expect } from 'vitest';
 import { evaluatePolicy, type PolicyConfig, type PolicyHostHooks } from './index';
+import { analyzeGit } from '../shell/git';
 import type { SmartRule } from '../types';
+
+// Reduced stand-ins for the two shipped git rules (the engine does not hold
+// the host's defaults). The shipped rules themselves meet the same commands in
+// src/__tests__/catalog-coverage.spec.ts.
 
 const FORCE_PUSH: SmartRule = {
   name: 'review-force-push',
@@ -73,6 +78,8 @@ describe('a destructive git command that does not parse', () => {
   it.each(['git push --force origin main )', 'git reset --hard HEAD~3 )'])(
     'the regex rule still speaks: %s',
     async (command) => {
+      // The case is only about the fallback while the AST tier reads nothing.
+      expect(analyzeGit(command).parsed).toBe(false);
       expect(await bash(command)).toMatchObject({
         decision: 'review',
         checkId: 'commands.git-destructive',
