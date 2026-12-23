@@ -11,6 +11,7 @@ import {
   clearAllPins,
   findPinsFilePath,
   promotePin,
+  canonicalJson,
   type PinEntry,
 } from '../../mcp-pin';
 import fs from 'fs';
@@ -19,12 +20,14 @@ import { inventoryMcp, inventoryServerKeys } from '../../mcp-wrap';
 import {
   approvePending,
   clearAllDefinitions,
+  OldPinError,
   pendingCount,
   readDefinitions,
+  recordReviewed,
   removeDefinitions,
   serversWithPending,
 } from '../../mcp-definitions';
-import { changeKinds, showText, showValue, valueChanges } from '../../mcp-definition-diff';
+import { changeKinds, showText, valueChanges } from '../../mcp-definition-diff';
 import { readMcpToolsConfig } from '../../daemon/mcp-tools';
 
 /** The display name the gateway recorded for a server, if any. */
@@ -75,31 +78,45 @@ function printApproved(
 }
 
 /**
- * The two sides of a changed value, safe to print. Two texts are shown from
- * shortly before the first place they differ, so that a change far into a
- * long text is not cut away; `full` prints everything.
+ * Print the two sides of a changed value, safe for a terminal. Both are shown
+ * from shortly before the first place they differ, so that a change far into
+ * a long value is not cut away. When the last place they differ is past the
+ * cut, that is said: what is on the screen is then not the whole change.
+ * `full` prints everything.
  */
-function showPair(
-  before: unknown,
-  after: unknown,
-  max: number,
-  full: boolean
-): { before?: string; after?: string; skipped: number } {
-  const limit = full ? Number.MAX_SAFE_INTEGER : max;
+function printPair(before: unknown, after: unknown, max: number, full: boolean): void {
+  const text = (value: unknown): string =>
+    typeof value === 'string' ? `"${value}"` : canonicalJson(value);
+  const a = before === undefined ? undefined : text(before);
+  const b = after === undefined ? undefined : text(after);
   let skipped = 0;
-  if (!full && typeof before === 'string' && typeof after === 'string') {
-    let same = 0;
-    while (same < before.length && same < after.length && before[same] === after[same]) same++;
-    if (same > 80) skipped = same - 60;
-  }
-  const side = (value: unknown): string | undefined => {
-    if (value === undefined) return undefined;
-    if (skipped > 0 && typeof value === 'string')
-      return `"... ${showText(value.slice(skipped), limit)}"`;
-    return showValue(value, limit);
-  };
-  return { before: side(before), after: side(after), skipped };
+  let goesOn = false;
+  if (full) max = Number.MAX_SAFE_INTEGER;
+  else if (a !== undefined && b !== undefined) {
+    const shorter = Math.min(a.length, b.length);
+    let start = 0;
+    while (start < shorter && a[start] === b[start]) start++;
+    let end = 0;
+    while (end < shorter - start && a[a.length - 1 - end] === b[b.length - 1 - end]) end++;
+    if (start > 80) skipped = start - 60;
+    goesOn = Math.max(a.length, b.length) - end - skipped > max;
+  } else goesOn = (a ?? b ?? '').length > max;
+  const side = (value: string): string =>
+    (skipped > 0 ? '... ' : '') + showText(value.slice(skipped), max);
+  if (skipped > 0)
+    console.log(chalk.gray(`        (the first ${skipped} characters are the same)`));
+  if (a !== undefined) console.log(chalk.red(`        - ${side(a)}`));
+  if (b !== undefined) console.log(chalk.green(`        + ${side(b)}`));
+  if (goesOn)
+    console.log(
+      chalk.yellow(
+        '        The change goes on past what is shown here. Use --full to read all of it.'
+      )
+    );
 }
+
+/** How many changed values of one tool `pin review` prints without --full. */
+const MAX_CHANGES_SHOWN = 40;
 
 /** Print what waits for a review on one server. */
 function printPending(serverKey: string, full = false): void {
@@ -115,15 +132,11 @@ function printPending(serverKey: string, full = false): void {
       )}`
     );
     console.log(chalk.gray('      The text the server gives the agent before any tool.'));
-    const pair = showPair(approved, text.text ?? undefined, 2000, full);
-    if (pair.skipped > 0)
-      console.log(chalk.gray(`        (the first ${pair.skipped} characters are the same)`));
-    if (pair.before !== undefined) console.log(chalk.red(`        - ${pair.before}`));
-    console.log(
-      pair.after === undefined
-        ? chalk.gray('        The new text is too large to keep; only its hash is on record.')
-        : chalk.green(`        + ${pair.after}`)
-    );
+    printPair(approved, text.text ?? undefined, 2000, full);
+    if (text.text === null)
+      console.log(
+        chalk.gray('        The new text is too large to keep; only its hash is on record.')
+      );
   }
   for (const tool of Object.keys(store.pending).sort()) {
     const waiting = store.pending[tool];
@@ -147,14 +160,18 @@ function printPending(serverKey: string, full = false): void {
       );
       continue;
     }
-    for (const change of valueChanges(approved, waiting.definitions)) {
+    const changes = valueChanges(approved, waiting.definitions);
+    const shown = full ? changes : changes.slice(0, MAX_CHANGES_SHOWN);
+    for (const change of shown) {
       console.log(chalk.gray(`      ${showText(change.path, 200)}`));
-      const pair = showPair(change.before, change.after, 600, full);
-      if (pair.skipped > 0)
-        console.log(chalk.gray(`        (the first ${pair.skipped} characters are the same)`));
-      if (pair.before !== undefined) console.log(chalk.red(`        - ${pair.before}`));
-      if (pair.after !== undefined) console.log(chalk.green(`        + ${pair.after}`));
+      printPair(change.before, change.after, 600, full);
     }
+    if (changes.length > shown.length)
+      console.log(
+        chalk.yellow(
+          `      ${changes.length - shown.length} more changed values are not shown here. Use --full to read all of them.`
+        )
+      );
   }
   console.log('');
   console.log(
@@ -168,6 +185,15 @@ function printPending(serverKey: string, full = false): void {
     console.log(chalk.cyan(`     node9 mcp pin review ${serverKey} --full`));
   }
   console.log('');
+  // What was just printed is what an approval may accept.
+  try {
+    recordReviewed(serverKey, store);
+  } catch (err) {
+    console.error(
+      chalk.red(`❌ The review could not be recorded: ${showText(String(err), 300)}\n`)
+    );
+    process.exitCode = 1;
+  }
 }
 
 export function registerMcpPinCommand(program: Command): void {
@@ -365,8 +391,15 @@ export function registerMcpPinCommand(program: Command): void {
           printApproved(serverKey, approvePending(serverKey, { cwd: process.cwd() }));
           console.log('');
           return;
-        } catch {
-          // A pin that cannot take a per-tool approval is removed instead.
+        } catch (err) {
+          // Only a pin that cannot take a per-tool approval is removed
+          // instead. Any other refusal keeps it: without a pin the next
+          // connection would trust whatever the server serves.
+          if (!(err instanceof OldPinError)) {
+            const msg = err instanceof Error ? err.message : String(err);
+            console.error(chalk.red(`\n❌ ${showText(msg, 400)}\n`));
+            process.exit(1);
+          }
         }
       }
 
@@ -374,7 +407,7 @@ export function registerMcpPinCommand(program: Command): void {
       removePin(serverKey);
       removeDefinitions(serverKey);
       console.log(chalk.green(`\n🔓 Pin removed for ${chalk.cyan(serverKey)}`));
-      console.log(chalk.gray(`   Server: ${label}`));
+      console.log(chalk.gray(`   Server: ${showText(`${label}`, 200)}`));
       console.log(chalk.gray('   Next connection will re-pin with current tool definitions.\n'));
     });
 
@@ -444,7 +477,7 @@ export function registerMcpPinCommand(program: Command): void {
       removePin(serverKey);
       removeDefinitions(serverKey);
       console.log(chalk.green(`\n✓ Forgot server ${chalk.cyan(serverKey)}`));
-      console.log(chalk.gray(`   Was: ${label}`));
+      console.log(chalk.gray(`   Was: ${showText(`${label}`, 200)}`));
       console.log(chalk.gray('   Pin removed — server will no longer appear in the dashboard.\n'));
     });
 }
@@ -491,7 +524,7 @@ export function forgetAllStale(): void {
   for (const [sk, pin] of stale) {
     delete pins.servers[sk];
     removeDefinitions(sk);
-    console.log(chalk.green(`  ✓ ${chalk.cyan(sk)}  ${chalk.gray(pin.label)}`));
+    console.log(chalk.green(`  ✓ ${chalk.cyan(sk)}  ${chalk.gray(showText(`${pin.label}`, 200))}`));
   }
   writeMcpPins(pins);
   console.log(chalk.green(`\nRemoved ${stale.length} stale server(s).\n`));

@@ -37,7 +37,7 @@ import {
 import {
   applyPinnedCatalog,
   applyPinnedInstructions,
-  approvePending,
+  approveSnapshot,
   readDefinitions,
   recordApprovedCatalog,
   type HeldTool,
@@ -553,9 +553,9 @@ export async function runMcpGateway(
   const declinedChanges = new Map<string, string>();
   // The server's instructions differ from the ones that were approved (pinned
   // on this machine): the agent was given the approved text, and the first
-  // tool call puts the change to a person. `hash` is what the server gives
-  // now, the snapshot an approval accepts.
-  let instructionsChange: { hash: string } | null = null;
+  // tool call puts the change to a person. `hash` and `text` are what the
+  // server gives now, the snapshot an approval accepts.
+  let instructionsChange: { hash: string; text: string } | null = null;
   // A person declined them: no tool of the server runs in this session.
   let instructionsDeclined = false;
   const instructionsHeldError = () => ({
@@ -594,6 +594,9 @@ export async function runMcpGateway(
           data: { reason: 'tool-not-approved', serverKey },
         };
 
+  // Read through a function: the state can change while a call waits for its
+  // approval, which the type checker does not see.
+  const sessionHeld = (): boolean => pinState === 'quarantined';
   const tellListChanged = (): void => {
     if (clientToldListChanges)
       process.stdout.write(
@@ -879,6 +882,9 @@ export async function runMcpGateway(
         // A blocked add-on is refused as one: its reason is the one to give.
         const changeAsked = askAboutChange && !!hold && addon.action !== 'block';
         const textAsked = askAboutInstructions && addon.action !== 'block';
+        // The text this card is about: a second handshake can bring another
+        // one while the card is open.
+        const askedText = textAsked ? instructionsChange : null;
         const sentences: string[] = [];
         if (textAsked)
           sentences.push(
@@ -935,6 +941,16 @@ export async function runMcpGateway(
         );
 
         addonGate.record(addon, result.approved);
+        // The server answered a list while the card was open, and its catalog
+        // was refused: the session is held, whoever approved this call, and a
+        // change of that server is not accepted either.
+        if (result.approved && sessionHeld()) {
+          if (message.id !== undefined && message.id !== null)
+            process.stdout.write(
+              JSON.stringify({ jsonrpc: '2.0', id: message.id, error: quarantineError() }) + '\n'
+            );
+          return; // 'finally' resumes the stream
+        }
         if (changeAsked || textAsked) {
           // Only an answer a person gave accepts a definition (decision D1):
           // the Audit level, a paused node9 or a missing approver return
@@ -945,14 +961,25 @@ export async function runMcpGateway(
           let refusal: ReturnType<typeof held> | null = null;
           if (result.approved && answered) {
             try {
-              // The snapshots the card was about, by their hashes: what
-              // changed again meanwhile is not what was approved.
-              if (textAsked && instructionsChange) {
-                approvePending(serverKey, {
-                  instructions: true,
-                  expectInstructionsHash: instructionsChange.hash,
-                  cwd: gatewayCwd,
-                });
+              // The snapshots the card was about, as this session judged them.
+              // What the server changed again while the card was open is not
+              // what was approved: the new hold stays, and refuses below.
+              const text =
+                askedText && instructionsChange?.hash === askedText.hash ? askedText : null;
+              const tool =
+                changeAsked && hold && heldTools.get(called)?.hash === hold.hash ? hold : null;
+              if (text || tool)
+                approveSnapshot(
+                  serverKey,
+                  {
+                    ...(text && { instructions: text }),
+                    ...(tool && {
+                      tool: { name: called, hash: tool.hash, definitions: tool.definitions },
+                    }),
+                  },
+                  gatewayCwd
+                );
+              if (text) {
                 instructionsChange = null;
                 console.error(
                   chalk.green(
@@ -960,8 +987,7 @@ export async function runMcpGateway(
                   )
                 );
               }
-              if (changeAsked && hold) {
-                approvePending(serverKey, { tool: called, expectHash: hold.hash, cwd: gatewayCwd });
+              if (tool) {
                 heldTools.delete(called);
                 console.error(
                   chalk.green(
@@ -978,6 +1004,9 @@ export async function runMcpGateway(
                 )
               );
               refusal = held();
+              // Asked once: the same card again would fail the same way.
+              if (changeAsked && hold) declinedChanges.set(called, hold.hash);
+              if (textAsked) instructionsDeclined = true;
             }
           } else {
             // Declined, or nobody answered in time: asked once a session.
@@ -1000,17 +1029,19 @@ export async function runMcpGateway(
           }
         }
         // Whatever was asked and whoever answered: a call whose tool is still
-        // held, or that comes while changed instructions still wait, is not
-        // sent to the server.
+        // held or no longer listed, or that comes while changed instructions
+        // still wait, is not sent to the server.
         if (result.approved) {
           const stillHeld = heldTools.get(called);
-          if (stillHeld || instructionsChange) {
+          const gone = !stillHeld && !!approvedNames && !approvedNames.has(called);
+          if (stillHeld || gone || instructionsChange) {
             if (message.id !== undefined && message.id !== null)
               process.stdout.write(
                 JSON.stringify({
                   jsonrpc: '2.0',
                   id: message.id,
-                  error: stillHeld ? heldToolError(called, stillHeld) : instructionsHeldError(),
+                  error:
+                    stillHeld || gone ? heldToolError(called, stillHeld) : instructionsHeldError(),
                 }) + '\n'
               );
             return; // 'finally' resumes the stream
@@ -1309,7 +1340,7 @@ export async function runMcpGateway(
             // Pinned on this machine: the agent reads the instructions that
             // were approved (or none, when no such text is on record), and
             // the first tool call puts the change to a person.
-            instructionsChange = { hash: judgedText.hash };
+            instructionsChange = { hash: judgedText.hash, text };
             // The approved text is scanned as the served one was: in block
             // mode a text the scan refuses is not given to the agent.
             const approvedText = judgedText.approved;

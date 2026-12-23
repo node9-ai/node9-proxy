@@ -138,11 +138,10 @@ export interface ValueChange {
   after?: unknown;
 }
 
-const MAX_CHANGES = 40;
 const MAX_DIFF_DEPTH = 12;
 
 function walk(path: string, a: unknown, b: unknown, depth: number, out: ValueChange[]): void {
-  if (out.length >= MAX_CHANGES || same(a, b)) return;
+  if (same(a, b)) return;
   if (isObj(a) && isObj(b) && depth < MAX_DIFF_DEPTH) {
     for (const key of [...new Set([...Object.keys(a), ...Object.keys(b)])].sort())
       walk(path ? `${path}.${key}` : key, own(a, key), own(b, key), depth + 1, out);
@@ -151,7 +150,8 @@ function walk(path: string, a: unknown, b: unknown, depth: number, out: ValueCha
   out.push({ path: path || '(definition)', before: a, after: b });
 }
 
-/** The values that differ, by their place in the definition. Bounded. */
+/** The values that differ, by their place in the definition. All of them: who
+ *  prints a part says how many are left. A stored definition is bounded. */
 export function valueChanges(before: unknown[] | null, after: unknown[] | null): ValueChange[] {
   const out: ValueChange[] = [];
   const one = (list: unknown[] | null): unknown =>

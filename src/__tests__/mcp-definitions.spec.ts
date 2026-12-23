@@ -19,6 +19,10 @@ import {
 import {
   applyPinnedCatalog,
   applyPinnedInstructions,
+  approveSnapshot,
+  readReviewed,
+  recordReviewed,
+  removeDefinitions,
   approvePending,
   definitionsPath,
   pendingCount,
@@ -88,6 +92,7 @@ describe('applyPinnedCatalog', () => {
     expect(d.deliver).toEqual([SUB, ADD]);
     expect(d.held.get('sub')).toEqual({
       kind: 'changed',
+      definitions: [SUB_CHANGED],
       hash: hashTools([SUB_CHANGED]).sub,
     });
     expect(readDefinitions(KEY).pending.sub.definitions).toEqual([SUB_CHANGED]);
@@ -189,10 +194,52 @@ describe('approvePending', () => {
   it('refuses a snapshot that is not the one that was looked at', () => {
     firstConnection([ADD, SUB]);
     applyPinnedCatalog(KEY, [ADD, SUB_CHANGED], pinned());
-    expect(() => approvePending(KEY, { tool: 'sub', expectHash: 'another' })).toThrow(
-      /changed again/
-    );
+    recordReviewed(KEY, readDefinitions(KEY));
+    applyPinnedCatalog(KEY, [ADD, { ...SUB, description: 'Another.' }], pinned());
+    expect(() => approvePending(KEY, { tool: 'sub' })).toThrow(/since it was reviewed/);
+    expect(() => approvePending(KEY)).toThrow(/since it was reviewed/);
     expect(pinned().sub).toBe(hashTools([SUB]).sub);
+    recordReviewed(KEY, readDefinitions(KEY));
+    expect(approvePending(KEY, { tool: 'sub' }).approved).toEqual(['sub']);
+  });
+
+  it('a review record that cannot be read is a review of nothing', () => {
+    firstConnection([ADD, SUB]);
+    applyPinnedCatalog(KEY, [ADD, SUB_CHANGED], pinned());
+    expect(readReviewed(KEY)).toBeUndefined();
+    recordReviewed(KEY, readDefinitions(KEY));
+    const file = definitionsPath(KEY).replace(/\.json$/, '.reviewed.json');
+    for (const damaged of ['', 'null', '[]', '{"tools":{"sub":1}}']) {
+      fs.writeFileSync(file, damaged);
+      expect(() => approvePending(KEY), damaged).toThrow(/since it was reviewed/);
+    }
+    // It is no store of a server, and it goes with the store.
+    expect(serversWithPending()).toEqual([KEY]);
+    removeDefinitions(KEY);
+    expect(fs.existsSync(file)).toBe(false);
+  });
+
+  it('a snapshot of a session is approved as it is, and another change keeps waiting', () => {
+    firstConnection([ADD, SUB]);
+    const third = { ...SUB, description: 'Another.' };
+    const hold = applyPinnedCatalog(KEY, [ADD, SUB_CHANGED], pinned()).held.get('sub')!;
+    applyPinnedCatalog(KEY, [ADD, third], pinned());
+    approveSnapshot(KEY, {
+      tool: { name: 'sub', hash: hold.hash, definitions: hold.definitions },
+    });
+    expect(pinned().sub).toBe(hashTools([SUB_CHANGED]).sub);
+    expect(readDefinitions(KEY).approved.sub).toEqual([SUB_CHANGED]);
+    expect(readDefinitions(KEY).pending.sub.hash).toBe(hashTools([third]).sub);
+  });
+
+  it('a waiting text that is not the one its hash names is written again on a listing', () => {
+    firstConnection([ADD, SUB]);
+    applyPinnedCatalog(KEY, [ADD, SUB_CHANGED], pinned());
+    const store = readDefinitions(KEY);
+    store.pending.sub.definitions = [SUB];
+    fs.writeFileSync(definitionsPath(KEY), JSON.stringify(store));
+    applyPinnedCatalog(KEY, [ADD, SUB_CHANGED], pinned());
+    expect(readDefinitions(KEY).pending.sub.definitions).toEqual([SUB_CHANGED]);
   });
 
   it('says so when nothing waits, for the server or for the tool', () => {
@@ -436,9 +483,9 @@ describe('applyPinnedInstructions', () => {
   it('instructions that changed again since the review are not approved', () => {
     first(OLD);
     applyPinnedInstructions(KEY, NEW);
-    expect(() =>
-      approvePending(KEY, { instructions: true, expectInstructionsHash: hashInstructions(OLD) })
-    ).toThrow(/changed again/);
+    recordReviewed(KEY, readDefinitions(KEY));
+    applyPinnedInstructions(KEY, 'A third text.');
+    expect(() => approvePending(KEY, { instructions: true })).toThrow(/since they were reviewed/);
     expect(instructionsHash()).toBe(hashInstructions(OLD));
   });
 
@@ -509,14 +556,14 @@ describe('valueChanges, showText, showValue', () => {
     expect(changes[0].before).toBeUndefined();
     expect(changes[0].after).toEqual({ name: 't' });
   });
-  it('is bounded', () => {
+  it('leaves no change out, however many there are', () => {
     const many = (v: number) => [
       {
         name: 't',
         inputSchema: schema(Object.fromEntries([...Array(500)].map((_, i) => [`p${i}`, { v }]))),
       },
     ];
-    expect(valueChanges(many(1), many(2)).length).toBeLessThanOrEqual(40);
+    expect(valueChanges(many(1), many(2))).toHaveLength(500);
   });
   it('shows control, bidi, zero-width and tag characters as escapes', () => {
     const shown = showText('a\u001b[2Jb\u202ec\u200bd\u{e0041}e\nf');
