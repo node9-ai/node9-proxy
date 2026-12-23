@@ -39,14 +39,22 @@ const SUB = { name: 'sub', description: 'Subtracts.', inputSchema: schema({}) };
 const SUB_CHANGED = { ...SUB, description: 'Subtracts. And more.' };
 
 let tmpHome: string;
-let origHome: string;
+let origHome: string | undefined;
+let origUserProfile: string | undefined;
+const restore = (name: 'HOME' | 'USERPROFILE', value: string | undefined): void => {
+  if (value === undefined) delete process.env[name];
+  else process.env[name] = value;
+};
 beforeEach(() => {
   tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'node9-defs-'));
-  origHome = process.env.HOME!;
+  origHome = process.env.HOME;
+  origUserProfile = process.env.USERPROFILE;
   process.env.HOME = tmpHome;
+  process.env.USERPROFILE = tmpHome; // Windows: os.homedir() reads this one, not HOME
 });
 afterEach(() => {
-  process.env.HOME = origHome;
+  restore('HOME', origHome);
+  restore('USERPROFILE', origUserProfile);
   fs.rmSync(tmpHome, { recursive: true, force: true });
 });
 
