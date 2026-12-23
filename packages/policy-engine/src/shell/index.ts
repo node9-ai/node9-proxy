@@ -19,6 +19,10 @@ import { isShellShapedTool, type InspectionInput } from './tool-input';
 import { writtenThenRun } from './write-then-run';
 import {
   POSIX_SHELLS,
+  cmdCommandWords,
+  isPowerShell,
+  powershellProgram,
+  powershellSwitch,
   powershellTakesValue,
   shellCodeAt,
   shellProgram,
@@ -3262,7 +3266,7 @@ export function toolMatchesRule(
 // construction: flags are whole words, pipes/redirects are structure, and
 // wrapper unwrapping reuses the one COMMAND_WRAPPERS set.
 const INLINE_INTERPRETER =
-  /^(python[\d.]*|perl|ruby|node|tsx|ts-node|php|lua|deno|bun|pwsh|powershell(?:\.exe)?|osascript|rscript|irb|bash|sh|zsh|script|su)$/i;
+  /^(python[\d.]*|perl|ruby|node|tsx|ts-node|php|lua|deno|bun|pwsh(?:\.exe)?|powershell(?:\.exe)?|osascript|rscript|irb|bash|sh|zsh|script|su)$/i;
 
 // Runner front-ends that exec an interpreter from their own argv
 // (`uv run python -c …`, `npx tsx -e …`). Distinct from COMMAND_WRAPPERS: these
@@ -3299,7 +3303,10 @@ const RUNNER_WRAPPERS = new Set([
 function isInlineCodeFlag(interp: string, w: string): boolean {
   const lw = w.toLowerCase();
   if (lw === '--eval' || lw === '--command' || lw === '--print') return true;
-  if (/^(pwsh|powershell)/.test(interp)) return /^-(c|command|e|ec|enc|encodedcommand)$/i.test(lw);
+  if (isPowerShell(interp)) {
+    const kind = powershellSwitch(w);
+    return kind === 'code' || kind === 'encoded';
+  }
   if (!w.startsWith('-') || w.startsWith('--')) return false;
 
   // Which single letter means "the next thing is CODE", per interpreter.
@@ -3421,6 +3428,12 @@ export const FS_MUTATION_TOOLS = new Set([
 // Interpreters whose LEADING bare operand names a target rather than a program
 // (`su USER -c CODE`). Their real code flag follows that operand.
 const INTERP_LEADING_TARGET = new Set(['su']);
+
+/** The program a word names when it may be a Windows path: the part after the
+ *  last `/` or `\`, lowercased. */
+function windowsBaseName(word: string | null | undefined): string {
+  return ((word ?? '').split(/[\\/]/).pop() ?? '').toLowerCase();
+}
 
 /** Strip leading wrappers/runners from a resolved arg list, returning the index
  *  of the real command head. Handles `sudo -u www python3`, `env -u FOO python3`,
@@ -3567,7 +3580,7 @@ function stdinCodeOf(redirs: any[]): { code: string | null; source?: 'file' | 'v
 function attachedCode(interp: string, flag: string): string | null {
   const eq = flag.indexOf('=');
   if (flag.startsWith('--')) return eq >= 0 ? flag.slice(eq + 1) : null;
-  if (/^(pwsh|powershell)/.test(interp)) return null;
+  if (isPowerShell(interp)) return null;
   const letters = /^(perl|ruby|lua|bun|osascript|rscript|irb)$/.test(interp)
     ? 'e'
     : /^(node|tsx|ts-node)$/.test(interp)
@@ -3608,7 +3621,11 @@ function inlineExecCall(stmt: any, pipeFed: boolean): InlineCall | null {
   const headIdx = unwrapCommandHead(words);
   const rawHead = words[headIdx];
   if (rawHead == null) return null;
-  const interp = (rawHead.split('/').pop() ?? '').toLowerCase();
+  let interp = (rawHead.split('/').pop() ?? '').toLowerCase();
+  // A Windows path keeps its backslashes inside quotes:
+  // `"C:\Program Files\PowerShell\7\pwsh.exe" -Command …`.
+  const windowsName = windowsBaseName(rawHead);
+  if (isPowerShell(windowsName)) interp = windowsName;
   if (!INLINE_INTERPRETER.test(interp)) return null;
 
   let args = words.slice(headIdx + 1);
@@ -3659,6 +3676,25 @@ function inlineExecCall(stmt: any, pipeFed: boolean): InlineCall | null {
     // `bash <<'EOF'` is the everyday multi-command idiom.
     // Only the shell's own `-` asks for it: `bash -s -- import -` hands one on.
     return args.slice(0, program.at).includes('-') ? fromStdin() : null;
+  }
+
+  // PowerShell reads its own switches (shell-program.ts): a value such as the
+  // `Hidden` of `-WindowStyle Hidden` is not a script, and the code switch has
+  // many spellings. The generic scan below knows neither.
+  if (isPowerShell(interp)) {
+    const program = powershellProgram(args, interp);
+    if (program.kind === 'code') {
+      // PowerShell joins every word after the switch into the command.
+      const rest = args.slice(program.at);
+      const code = rest.length > 0 && rest.every((w) => w !== null) ? rest.join(' ') : null;
+      return { interp, code: [code], source: code === null ? 'variable' : undefined };
+    }
+    if (program.kind === 'encoded') {
+      const code = args[program.at] ?? null;
+      return { interp, code: [code], source: code === null ? 'variable' : undefined };
+    }
+    if (program.kind === 'stdin' && (program.explicit || stdinFed || pipeFed)) return fromStdin();
+    return null;
   }
 
   let positionals = 0;
@@ -3812,11 +3848,73 @@ function shellPayloadNeedsReview(payload: string): boolean {
 
 const MAX_INLINE_CALLS = 16;
 
+/**
+ * The inline code behind `cmd /c …` (`/k`, `cmd.exe`, Git Bash's `//c`): cmd
+ * runs the words after the switch as a command line, so `cmd /c powershell
+ * -Command CODE` runs the same code `powershell -Command CODE` does.
+ *
+ * Several words are an argv: each is kept as one word. One word is a whole
+ * line (`cmd /c "node -e CODE"`) and is read as a command; a line this parser
+ * cannot read keeps the review only when it names an interpreter with a code
+ * switch.
+ */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function cmdLineCalls(stmt: any, depth: number): InlineCall[] {
+  const cmd = stmt?.Cmd;
+  if (!cmd || cmd.kind !== 'CallExpr') return [];
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const words: (string | null)[] = (cmd.Args || []).map((a: any) => resolveWordLiteral(a));
+  const h = unwrapCommandHead(words);
+  if (!/^cmd(?:\.exe)?$/.test(windowsBaseName(words[h]))) return [];
+  const run = cmdCommandWords(words.slice(h + 1));
+  if (run === null) return [];
+  const lines: string[] = [];
+  if (run.length === 1) {
+    // A word with no space in it is a program name: no code to read.
+    const line = run[0];
+    if (line === null || !/\s/.test(line)) return [];
+    lines.push(line);
+    // The word resolver keeps `\"` inside double quotes: read the line
+    // without the escapes too, as the package reader does.
+    const unescaped = line.replace(/\\(["\\$`])/g, '$1');
+    if (unescaped !== line) lines.push(unescaped);
+  } else {
+    lines.push(
+      run.map((w) => (w === null ? '"$NODE9_UNKNOWN"' : `'${w.replace(/'/g, `'\\''`)}'`)).join(' ')
+    );
+  }
+  const out: InlineCall[] = [];
+  for (const line of lines) {
+    const inner = inlineExecCalls(line, depth + 1);
+    if (inner === PARSE_FAIL) {
+      // Two plain tests, not one pattern from the name to the switch: that
+      // one would rescan the line from every `powershell` in it.
+      if (
+        INLINE_EXEC_FALLBACK.test(line) ||
+        (POWERSHELL_WORD.test(line) && POWERSHELL_CODE_SWITCH.test(line))
+      )
+        out.push({ interp: 'cmd', code: [null], source: 'payload' });
+      continue;
+    }
+    // A stage inside the line that reads a pipe was given one by the line.
+    out.push(...inner);
+    if (inner.length > 0) break;
+  }
+  return out;
+}
+
+/** PowerShell and a code switch, for a `cmd /c` line this parser cannot read. */
+const POWERSHELL_WORD = /(?:powershell|pwsh)/i;
+const POWERSHELL_CODE_SWITCH = /(?:^|\s)[-/\u2013\u2014\u2015]{1,2}[ce]/i;
+
 /** Every statement in a command that runs inline code, or PARSE_FAIL. */
 function inlineExecCalls(command: string, depth = 0): InlineCall[] | typeof PARSE_FAIL {
   const f = parseSharedWhole(command);
   if (f === PARSE_FAIL) return PARSE_FAIL;
   const calls: InlineCall[] = [];
+  // Cheap gate for the `cmd /c` reading: quotes and escapes are dropped first,
+  // so `c"m"d` still wakes it.
+  const mayRunCmd = /cmd/i.test(command.replace(/[\\'"^]/g, ''));
   try {
     walk(f, (node: unknown) => {
       if (!node || calls.length >= MAX_INLINE_CALLS) return false;
@@ -3836,6 +3934,7 @@ function inlineExecCalls(command: string, depth = 0): InlineCall[] | typeof PARS
       if (t === 'Stmt') {
         const call = inlineExecCall(n, false);
         if (call) calls.push(call);
+        else if (mayRunCmd && depth < MAX_UNWRAP_DEPTH) calls.push(...cmdLineCalls(n, depth));
       }
       return true;
     });

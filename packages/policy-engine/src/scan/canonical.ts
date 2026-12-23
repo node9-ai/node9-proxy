@@ -948,6 +948,13 @@ export const LONG_OUTPUT_THRESHOLD_BYTES = 100 * 1024;
 // reported like the same read in a command that parses. Histories scanned
 // under v57 re-read.
 export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v58';
+// 2026-12-23, hash bumped with NO version bump: shell-program.ts reads
+// PowerShell's own switches and shell/index.ts reads the code behind `cmd /c`
+// for the inline-code review, which the extractor does not run. The one feed
+// it shares is the code switch of a PowerShell payload, now also read in a
+// shortened or slash spelling (`pwsh -com CODE`, `pwsh /c CODE`). Measured on
+// every real command that names PowerShell or cmd plus a one-in-25 sample of
+// the rest: 0 of 8,582 commands changed a finding.
 // 2026-12-19, hash bumped with NO version bump: shell/index.ts's destination
 // readers (extractShellDestinations, extractShellDestTokens) follow a command
 // handed to another program as text (`sh -c 'curl HOST'`). Only the live
@@ -1042,7 +1049,7 @@ export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v58';
  * files changed, this hash must change too, and you must consciously
  * decide whether to bump CANONICAL_EXTRACTOR_VERSION."
  */
-export const CANONICAL_EXTRACTOR_HASH = '0bea120648027eb0';
+export const CANONICAL_EXTRACTOR_HASH = 'cbc2cff535e24932';
 
 // Dedupe key length cap — match what scan.ts:502 uses today.
 const DEDUPE_PREVIEW_LEN = 120;

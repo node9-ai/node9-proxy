@@ -18,7 +18,7 @@
 // marketplace (code, codium and their siblings, --install-extension).
 import { COMMAND_WRAPPERS, functionCommands, parseShared, resolveWordLiteral } from './index';
 import { walk } from './plain-tree';
-import { POSIX_SHELLS, POWERSHELL_VALUE_FLAGS, shellCodeAt } from './shell-program';
+import { POSIX_SHELLS, powershellTakesValue, shellCodeAt } from './shell-program';
 
 /**
  * The OSV ecosystem name, verbatim: it is the index directory, the bucket path
@@ -1411,7 +1411,7 @@ function stepOverLauncher(words: (string | null)[]): (string | null)[] | null {
         i++;
         break;
       }
-      if (POWERSHELL_VALUE_FLAGS.has(flag)) i++;
+      if (powershellTakesValue(head, w)) i++;
     }
     const rest = words.slice(i);
     if (rest.length === 0 || rest.some((w) => w === null)) return null;

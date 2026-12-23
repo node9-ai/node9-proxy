@@ -2401,3 +2401,79 @@ describe('removefrom command', () => {
     });
   }
 });
+
+// PowerShell is a language node9 does not read, so inline PowerShell code asks
+// whichever switches the command writes before the code.
+describe('inline PowerShell code asks whatever comes before the code switch', () => {
+  let tmpHome: string;
+  beforeEach(() => {
+    tmpHome = makeTempHome({
+      settings: {
+        mode: 'standard',
+        autoStartDaemon: false,
+        approvalTimeoutMs: 0,
+        approvers: { native: false, browser: false, cloud: false, terminal: false },
+      },
+    });
+  });
+  afterEach(() => cleanupHome(tmpHome));
+
+  function decide(command: string): { status: number | null; decision: string } {
+    const r = runCheck(
+      {
+        hook_event_name: 'PreToolUse',
+        tool_name: 'Bash',
+        tool_input: { command },
+        session_id: 'ps-inline',
+        tool_use_id: 'u1',
+      },
+      { HOME: tmpHome },
+      tmpHome
+    );
+    const out = r.stdout.trim();
+    const decision = out
+      ? ((JSON.parse(out) as { hookSpecificOutput?: { permissionDecision?: string } })
+          .hookSpecificOutput?.permissionDecision ?? 'allow')
+      : 'allow';
+    return { status: r.status, decision };
+  }
+
+  const CODE = '"Get-ChildItem C:/proj | Sort-Object Length"';
+
+  it.each([
+    `powershell -Command ${CODE}`,
+    `powershell -WindowStyle Hidden -Command ${CODE}`,
+    `powershell -NoProfile -NonInteractive -WindowStyle Hidden -Command ${CODE}`,
+    `powershell -ExecutionPolicy Bypass -Command ${CODE}`,
+    `powershell -ep bypass -c ${CODE}`,
+    `powershell -w hidden -c ${CODE}`,
+    'powershell -w hidden -enc RwBlAHQALQBDAGgAaQBsAGQASQB0AGUAbQA=',
+    'powershell -w hidden -e RwBlAHQALQBDAGgAaQBsAGQASQB0AGUAbQA=',
+    `powershell -OutputFormat Text -InputFormat XML -Command ${CODE}`,
+    `powershell -ConfigurationName x -WorkingDirectory C:/tmp -com ${CODE}`,
+    `pwsh.exe -WindowStyle Hidden -Command ${CODE}`,
+    `powershell ${CODE}`,
+    `cmd /c powershell -WindowStyle Hidden -Command ${CODE}`,
+    `cmd.exe /d /s /c powershell -c ${CODE}`,
+  ])('asks: %s', (command) => {
+    const r = decide(command);
+    expect(r.status, command).toBe(0);
+    expect(r.decision, command).toBe('ask');
+  });
+
+  it.each([
+    'powershell -WindowStyle Hidden -File build.ps1',
+    'powershell -ExecutionPolicy Bypass -File install.ps1 -c Release',
+    'pwsh -NoProfile -File tools/lint.ps1 -Scope src',
+    'pwsh ./build.ps1 -c Release',
+    'powershell ./build.ps1 -Configuration Release',
+    'pwsh --version',
+    'cmd /c dir',
+    'cmd /c powershell -File build.ps1',
+    'echo powershell -WindowStyle Hidden -Command x',
+  ])('a script run or no code at all is allowed: %s', (command) => {
+    const r = decide(command);
+    expect(r.status, command).toBe(0);
+    expect(r.decision, command).toBe('allow');
+  });
+});

@@ -124,6 +124,31 @@ describe('node9 check — package check before install', () => {
     expect(r.stdout).toContain('MAL-0000-0002');
   });
 
+  itCli('reads a PyPI version pinned with @, as uv and Poetry write it', () => {
+    writeIndex('PyPI', 'node9-canary-py', [{ id: 'MAL-0000-0002', versions: ['1.0.0'] }]);
+    for (const cmd of [
+      'uvx node9-canary-py@1.0.0 serve',
+      'uv tool run node9-canary-py@1.0.0',
+      'uvx --from node9-canary-py@1.0.0 canary',
+      'uv tool install node9-canary-py@1.0.0',
+      'poetry add node9-canary-py@1.0.0',
+      'uvx node9-canary-py==1.0.0',
+    ]) {
+      const r = check(cmd);
+      expect(r.status, cmd).toBe(2);
+      const out = JSON.parse(r.stdout);
+      expect(out.hookSpecificOutput.permissionDecision, cmd).toBe('deny');
+      expect(out.hookSpecificOutput.permissionDecisionReason, cmd).toContain('MAL-0000-0002');
+      expect(out.hookSpecificOutput.permissionDecisionReason, cmd).toContain(
+        'node9-canary-py@1.0.0'
+      );
+    }
+    // The pinned version is the one judged: one the record does not list runs.
+    const clean = check('uvx node9-canary-py@2.0.0 serve');
+    expect(clean.status).toBe(0);
+    expect(clean.stdout).not.toContain('MAL-0000-0002');
+  });
+
   itCli('allows a package the fresh index does not list', () => {
     writeIndex('npm', 'node9-canary-mal', [{ id: 'MAL-0000-0001', all: true }]);
     const r = check('npm install node9-canary-clean@1.0.0');
