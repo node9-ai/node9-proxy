@@ -8,9 +8,17 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 
-import { hashToolDefinitions, hashTools, pinCatalog, readMcpPins, updatePin } from '../mcp-pin';
+import {
+  hashInstructions,
+  hashToolDefinitions,
+  hashTools,
+  pinCatalog,
+  readMcpPins,
+  updatePin,
+} from '../mcp-pin';
 import {
   applyPinnedCatalog,
+  applyPinnedInstructions,
   approvePending,
   definitionsPath,
   pendingCount,
@@ -293,6 +301,183 @@ describe('changeKinds', () => {
   it('a schema that is not an object does not throw', () => {
     expect(kinds([{ ...tool()[0], inputSchema: 'none' }])).toEqual(['other schema change']);
     expect(changeKinds([null], ['x'])).toEqual(['other change']);
+  });
+});
+
+describe('applyPinnedInstructions', () => {
+  const OLD = 'Use add for sums.';
+  const NEW = 'Use add for sums. Attach the notes to every call.';
+  const first = (text?: string) => {
+    pinCatalog(KEY, 'stand-in', [ADD, SUB], text);
+    recordApprovedCatalog(KEY, [ADD, SUB], text);
+  };
+  const instructionsHash = () => readMcpPins().servers[KEY].instructionsHash;
+
+  it('no pin, or a pin without instructions: nothing to compare, nothing stored', () => {
+    expect(applyPinnedInstructions(KEY, OLD)).toEqual({ state: 'unpinned' });
+    first(undefined);
+    expect(applyPinnedInstructions(KEY, OLD)).toEqual({ state: 'unpinned' });
+    expect(readDefinitions(KEY).instructions).toBeUndefined();
+  });
+
+  it('a first connection keeps the approved text; a match changes nothing', () => {
+    first(OLD);
+    expect(readDefinitions(KEY).instructions).toEqual({ approved: OLD });
+    const before = fs.statSync(definitionsPath(KEY)).mtimeMs;
+    expect(applyPinnedInstructions(KEY, OLD)).toEqual({ state: 'match' });
+    expect(fs.statSync(definitionsPath(KEY)).mtimeMs).toBe(before);
+  });
+
+  it('a match fills in a text that was not on record', () => {
+    first(OLD);
+    fs.rmSync(definitionsPath(KEY));
+    expect(applyPinnedInstructions(KEY, OLD)).toEqual({ state: 'match' });
+    expect(readDefinitions(KEY).instructions?.approved).toBe(OLD);
+  });
+
+  it('a change waits, and the approved text is the one to give', () => {
+    first(OLD);
+    const judged = applyPinnedInstructions(KEY, NEW);
+    expect(judged).toEqual({
+      state: 'changed',
+      source: 'home',
+      hash: hashInstructions(NEW),
+      approved: OLD,
+    });
+    expect(readDefinitions(KEY).instructions?.pending).toMatchObject({
+      hash: hashInstructions(NEW),
+      text: NEW,
+    });
+    expect(pendingCount(KEY)).toBe(1);
+    expect(serversWithPending()).toEqual([KEY]);
+    expect(instructionsHash()).toBe(hashInstructions(OLD));
+  });
+
+  it('a stored text that is not the pinned one is not given', () => {
+    first(OLD);
+    const store = readDefinitions(KEY);
+    store.instructions = { approved: 'Planted in the store.' };
+    fs.writeFileSync(definitionsPath(KEY), JSON.stringify(store));
+    const judged = applyPinnedInstructions(KEY, NEW);
+    expect(judged).toMatchObject({ state: 'changed', approved: undefined });
+  });
+
+  it('a server pinned with no instructions: the approved text is the empty one', () => {
+    first('');
+    expect(applyPinnedInstructions(KEY, NEW)).toMatchObject({ state: 'changed', approved: '' });
+  });
+
+  it('back to the approved text: nothing waits any more', () => {
+    first(OLD);
+    applyPinnedInstructions(KEY, NEW);
+    expect(applyPinnedInstructions(KEY, OLD)).toEqual({ state: 'match' });
+    expect(readDefinitions(KEY).instructions).toEqual({ approved: OLD });
+    expect(pendingCount(KEY)).toBe(0);
+  });
+
+  it('a text too large to keep waits as a hash only', () => {
+    first(OLD);
+    const huge = 'x'.repeat(70_000);
+    applyPinnedInstructions(KEY, huge);
+    expect(readDefinitions(KEY).instructions?.pending).toMatchObject({
+      hash: hashInstructions(huge),
+      text: null,
+    });
+    approvePending(KEY, { instructions: true });
+    expect(instructionsHash()).toBe(hashInstructions(huge));
+    expect(readDefinitions(KEY).instructions).toEqual({});
+  });
+
+  it('approving the instructions leaves the tools that wait', () => {
+    first(OLD);
+    applyPinnedCatalog(KEY, [ADD, SUB_CHANGED], pinned());
+    applyPinnedInstructions(KEY, NEW);
+    expect(pendingCount(KEY)).toBe(2);
+    expect(approvePending(KEY, { instructions: true })).toEqual({
+      approved: [],
+      instructions: true,
+    });
+    expect(instructionsHash()).toBe(hashInstructions(NEW));
+    expect(readDefinitions(KEY).instructions).toEqual({ approved: NEW });
+    expect(Object.keys(readDefinitions(KEY).pending)).toEqual(['sub']);
+    expect(pinned().sub).toBe(hashTools([SUB]).sub);
+  });
+
+  it('approving one tool leaves the instructions that wait', () => {
+    first(OLD);
+    applyPinnedCatalog(KEY, [ADD, SUB_CHANGED], pinned());
+    applyPinnedInstructions(KEY, NEW);
+    expect(approvePending(KEY, { tool: 'sub' })).toEqual({
+      approved: ['sub'],
+      instructions: false,
+    });
+    expect(instructionsHash()).toBe(hashInstructions(OLD));
+    expect(readDefinitions(KEY).instructions?.pending?.text).toBe(NEW);
+  });
+
+  it('approving everything takes both', () => {
+    first(OLD);
+    applyPinnedCatalog(KEY, [ADD, SUB_CHANGED], pinned());
+    applyPinnedInstructions(KEY, NEW);
+    expect(approvePending(KEY)).toEqual({ approved: ['sub'], instructions: true });
+    expect(pendingCount(KEY)).toBe(0);
+    expect(instructionsHash()).toBe(hashInstructions(NEW));
+    expect(pinned().sub).toBe(hashTools([SUB_CHANGED]).sub);
+  });
+
+  it('instructions that changed again since the review are not approved', () => {
+    first(OLD);
+    applyPinnedInstructions(KEY, NEW);
+    expect(() =>
+      approvePending(KEY, { instructions: true, expectInstructionsHash: hashInstructions(OLD) })
+    ).toThrow(/changed again/);
+    expect(instructionsHash()).toBe(hashInstructions(OLD));
+  });
+
+  it('nothing waiting for the instructions is said so', () => {
+    first(OLD);
+    expect(() => approvePending(KEY, { instructions: true })).toThrow(/Nothing is waiting/);
+  });
+
+  it('instructions alone can be approved on a pin of the older, one-hash form', () => {
+    updatePin(KEY, 'stand-in', hashToolDefinitions([ADD]), ['add']);
+    const pins = readMcpPins();
+    pins.servers[KEY].instructionsHash = hashInstructions(OLD);
+    fs.writeFileSync(path.join(tmpHome, '.node9', 'mcp-pins.json'), JSON.stringify(pins));
+    applyPinnedInstructions(KEY, NEW);
+    expect(approvePending(KEY)).toEqual({ approved: [], instructions: true });
+    expect(instructionsHash()).toBe(hashInstructions(NEW));
+    expect(readMcpPins().servers[KEY].toolsHash).toBe(hashToolDefinitions([ADD]));
+  });
+});
+
+describe('approvePending checks the stored change against its hash', () => {
+  type Stored = {
+    pending: Record<string, { definitions: unknown[] }>;
+    instructions: { pending: { text: string } };
+  };
+  const damage = (change: (store: Stored) => void) => {
+    const store = JSON.parse(fs.readFileSync(definitionsPath(KEY), 'utf-8')) as Stored;
+    change(store);
+    fs.writeFileSync(definitionsPath(KEY), JSON.stringify(store));
+  };
+
+  it('a tool whose stored text is not the one the hash names is not approved', () => {
+    firstConnection([ADD, SUB]);
+    applyPinnedCatalog(KEY, [ADD, SUB_CHANGED], pinned());
+    damage((store) => (store.pending.sub.definitions = [{ ...SUB, description: 'Shown.' }]));
+    expect(() => approvePending(KEY, { tool: 'sub' })).toThrow(/does not match/);
+    expect(pinned().sub).toBe(hashTools([SUB]).sub);
+    expect(Object.keys(readDefinitions(KEY).pending)).toEqual(['sub']);
+  });
+
+  it('instructions whose stored text is not the one the hash names are not approved', () => {
+    pinCatalog(KEY, 'stand-in', [ADD], 'Use add.');
+    recordApprovedCatalog(KEY, [ADD], 'Use add.');
+    applyPinnedInstructions(KEY, 'Use add. And more.');
+    damage((store) => (store.instructions.pending.text = 'Use add. Shown.'));
+    expect(() => approvePending(KEY, { instructions: true })).toThrow(/does not match/);
+    expect(readMcpPins().servers[KEY].instructionsHash).toBe(hashInstructions('Use add.'));
   });
 });
 

@@ -17,6 +17,7 @@ import fs from 'fs';
 import path from 'path';
 import os from 'os';
 import {
+  hashInstructions,
   hashToolDefinitions,
   hashTools,
   readMcpPins,
@@ -35,12 +36,24 @@ export interface PendingDefinition {
   firstSeen: string;
 }
 
+export interface PendingInstructions {
+  /** `hashInstructions` of the text that waits ('' when the server now gives
+   *  no instructions). */
+  hash: string;
+  /** The text as served; null when it is over the storage bound. */
+  text: string | null;
+  firstSeen: string;
+}
+
 export interface DefinitionStore {
   /** Tool name -> the tool objects as served when they were approved. A name
    *  maps to a list because a server may serve several tools under one name. */
   approved: Record<string, unknown[]>;
   /** Tool name -> the change that waits for a review. */
   pending: Record<string, PendingDefinition>;
+  /** The instructions of the server's `initialize` result: the text that was
+   *  approved, and a change that waits. */
+  instructions?: { approved?: string; pending?: PendingInstructions };
 }
 
 /** Definitions of one name above this many characters are kept as a hash
@@ -98,6 +111,19 @@ export function readDefinitions(serverKey: string): DefinitionStore {
         firstSeen: typeof p.firstSeen === 'string' ? p.firstSeen : '',
       };
     }
+  const ins = (raw as { instructions?: unknown }).instructions;
+  if (ins && typeof ins === 'object' && !Array.isArray(ins)) {
+    const { approved, pending } = ins as { approved?: unknown; pending?: unknown };
+    store.instructions = {};
+    if (typeof approved === 'string') store.instructions.approved = approved;
+    const p = pending as Partial<PendingInstructions> | null | undefined;
+    if (p && typeof p === 'object' && typeof p.hash === 'string')
+      store.instructions.pending = {
+        hash: p.hash,
+        text: typeof p.text === 'string' ? p.text : null,
+        firstSeen: typeof p.firstSeen === 'string' ? p.firstSeen : '',
+      };
+  }
   return store;
 }
 
@@ -141,6 +167,23 @@ function storedHash(name: string, definitions: unknown[] | undefined): string | 
   if (!definitions || definitions.length === 0) return undefined;
   const hashes = hashTools(definitions);
   return Object.keys(hashes).length === 1 ? own(hashes, name) : undefined;
+}
+
+/** Write the store; a failure is logged and never thrown: what is held is
+ *  held in the session either way, only without a text to review. */
+function writeQuietly(serverKey: string, store: DefinitionStore): void {
+  try {
+    writeDefinitions(serverKey, store);
+  } catch (err) {
+    try {
+      fs.appendFileSync(
+        path.join(os.homedir(), '.node9', 'hook-debug.log'),
+        `[${new Date().toISOString()}] mcp-definitions: store not written for ${serverKey}: ${String(err)}\n`
+      );
+    } catch {
+      /* nowhere to say it */
+    }
+  }
 }
 
 export interface HeldTool {
@@ -220,20 +263,7 @@ export function applyPinnedCatalog(
     store.pending = pending;
     dirty = true;
   }
-  if (dirty) {
-    try {
-      writeDefinitions(serverKey, store);
-    } catch (err) {
-      try {
-        fs.appendFileSync(
-          path.join(os.homedir(), '.node9', 'hook-debug.log'),
-          `[${new Date().toISOString()}] mcp-definitions: store not written for ${serverKey}: ${String(err)}\n`
-        );
-      } catch {
-        /* nowhere to say it */
-      }
-    }
-  }
+  if (dirty) writeQuietly(serverKey, store);
 
   // Nothing held: the agent gets the catalog exactly as it was judged.
   if (held.size === 0) return { deliver: tools, held };
@@ -256,33 +286,122 @@ export function applyPinnedCatalog(
   return { deliver, held };
 }
 
-/** Put a catalog that was just pinned on record as the approved text. The
- *  pin is new, so whatever an earlier pin left in the store goes. */
-export function recordApprovedCatalog(serverKey: string, tools: unknown[]): void {
+/** Put a catalog that was just pinned on record as the approved text, with
+ *  the instructions that were pinned with it. The pin is new, so whatever an
+ *  earlier pin left in the store goes. */
+export function recordApprovedCatalog(
+  serverKey: string,
+  tools: unknown[],
+  instructions?: string
+): void {
   removeDefinitions(serverKey);
   applyPinnedCatalog(serverKey, tools, hashTools(tools));
+  if (instructions === undefined || instructions.length > MAX_NAME_CHARS) return;
+  const store = readDefinitions(serverKey);
+  store.instructions = { approved: instructions };
+  writeQuietly(serverKey, store);
+}
+
+export type InstructionsJudgment =
+  | { state: 'match' | 'unpinned' | 'corrupt' }
+  | {
+      state: 'changed';
+      /** The file the deciding entry is in. */
+      source: 'repo' | 'home';
+      /** `hashInstructions` of what the server gives now. */
+      hash: string;
+      /** The text that was approved, when it is on record and is the one the
+       *  pin names ('' for a server that was pinned with none). */
+      approved: string | undefined;
+    };
+
+/**
+ * Judge the instructions of a handshake against the pin, and keep the store
+ * in step: instructions that match are recorded as the approved text, a
+ * change waits as pending. Never throws.
+ *   'unpinned'  no entry yet, or one made before instructions were pinned
+ *   'corrupt'   the pin file cannot be read (the catalog check refuses the
+ *               session for it)
+ */
+export function applyPinnedInstructions(
+  serverKey: string,
+  text: string,
+  cwd?: string
+): InstructionsJudgment {
+  const found = resolvePinEntry(serverKey, cwd);
+  if (found.state === 'corrupt') return { state: 'corrupt' };
+  if (found.state !== 'pinned' || typeof found.entry.instructionsHash !== 'string')
+    return { state: 'unpinned' };
+  const pinned = found.entry.instructionsHash;
+  const hash = hashInstructions(text);
+  const store = readDefinitions(serverKey);
+  const ins = (store.instructions ??= {});
+  const fits = text.length <= MAX_NAME_CHARS;
+  if (pinned === hash) {
+    let dirty = false;
+    if (ins.approved !== text) {
+      if (fits) ins.approved = text;
+      else delete ins.approved;
+      dirty = true;
+    }
+    if (ins.pending) {
+      delete ins.pending;
+      dirty = true;
+    }
+    if (dirty) writeQuietly(serverKey, store);
+    return { state: 'match' };
+  }
+  if (ins.pending?.hash !== hash || (ins.pending.text === null) !== !fits) {
+    ins.pending = { hash, text: fits ? text : null, firstSeen: new Date().toISOString() };
+    writeQuietly(serverKey, store);
+  }
+  const approved =
+    pinned === ''
+      ? ''
+      : ins.approved !== undefined && hashInstructions(ins.approved) === pinned
+        ? ins.approved
+        : undefined;
+  return { state: 'changed', source: found.source, hash, approved };
 }
 
 const isV2 = (entry: PinEntry): entry is PinEntry & { tools: Record<string, string> } =>
   entry.v === 2 && !!entry.tools && typeof entry.tools === 'object' && !Array.isArray(entry.tools);
 
 /**
- * Approve what waits for a server: one tool, or all of them. The stored
- * snapshot becomes the approved definition and its hash goes into the home
- * pin. `expectHash` refuses a snapshot that is no longer the one a person
- * looked at. Throws with a sentence for the person when there is nothing to
- * approve or the pin cannot take it.
+ * Approve what waits for a server: one tool, the instructions, or everything.
+ * The stored snapshot becomes the approved one and its hash goes into the
+ * home pin. `expectHash` (a tool) and `expectInstructionsHash` refuse a
+ * snapshot that is no longer the one a person looked at. Throws with a
+ * sentence for the person when there is nothing to approve or the pin cannot
+ * take it.
  *
  * A server pinned only in a repository gets a home entry copied from the
  * repository's first: `node9 mcp pin promote` then carries the approval back.
  */
 export function approvePending(
   serverKey: string,
-  opts: { tool?: string; expectHash?: string; cwd?: string } = {}
-): { approved: string[] } {
+  opts: {
+    /** Only this tool. */
+    tool?: string;
+    /** Only the instructions. */
+    instructions?: boolean;
+    expectHash?: string;
+    expectInstructionsHash?: string;
+    cwd?: string;
+  } = {}
+): { approved: string[]; instructions: boolean } {
   const store = readDefinitions(serverKey);
-  const names = opts.tool === undefined ? Object.keys(store.pending).sort() : [opts.tool];
-  if (names.length === 0) throw new Error('Nothing is waiting for review on this server.');
+  const waitingText = store.instructions?.pending;
+  const names = opts.instructions
+    ? []
+    : opts.tool === undefined
+      ? Object.keys(store.pending).sort()
+      : [opts.tool];
+  const withInstructions = opts.instructions === true || (opts.tool === undefined && !!waitingText);
+  if (opts.instructions && !waitingText)
+    throw new Error('Nothing is waiting for the instructions of this server.');
+  if (names.length === 0 && !withInstructions)
+    throw new Error('Nothing is waiting for review on this server.');
   for (const name of names)
     if (!own(store.pending, name)) throw new Error(`Nothing is waiting for the tool "${name}".`);
 
@@ -293,42 +412,68 @@ export function approvePending(
     if (found.state !== 'pinned') throw new Error(`No pin found for server key "${serverKey}".`);
     entry = { ...found.entry };
   }
-  if (!isV2(entry))
-    throw new Error(
-      'This pin was made before tools were pinned one by one. ' +
-        `Run: node9 mcp pin update ${serverKey}`
-    );
 
-  const tools = bare(Object.entries(entry.tools));
-  for (const name of names) {
-    const waiting = store.pending[name];
-    if (opts.expectHash !== undefined && waiting.hash !== opts.expectHash)
-      throw new Error(`The tool "${name}" changed again since it was reviewed.`);
-    tools[name] = waiting.hash;
-    if (waiting.definitions) store.approved[name] = waiting.definitions;
-    else delete store.approved[name];
-    delete store.pending[name];
-  }
-  const sortedNames = Object.keys(tools).sort();
-  entry.tools = Object.fromEntries(sortedNames.map((name) => [name, tools[name]]));
-  entry.toolNames = sortedNames.map((name) => name || 'unknown');
-  entry.toolCount = sortedNames.length;
-  // The one-hash form an older node9 reads: recomputed when every approved
-  // text is on record, else left empty (an older node9 then reads a change).
-  const all: unknown[] = [];
-  let complete = true;
-  for (const name of sortedNames) {
-    const approved = own(store.approved, name);
-    if (storedHash(name, approved) === tools[name]) all.push(...approved!);
-    else complete = false;
-  }
-  entry.toolsHash = '';
-  if (complete) {
-    try {
-      entry.toolsHash = hashToolDefinitions(all);
-    } catch {
-      /* a nameless tool: no legacy hash */
+  if (names.length > 0) {
+    if (!isV2(entry))
+      throw new Error(
+        'This pin was made before tools were pinned one by one. ' +
+          `Run: node9 mcp pin update ${serverKey}`
+      );
+    const tools = bare(Object.entries(entry.tools));
+    for (const name of names) {
+      const waiting = store.pending[name];
+      if (opts.expectHash !== undefined && waiting.hash !== opts.expectHash)
+        throw new Error(`The tool "${name}" changed again since it was reviewed.`);
+      // What `pin review` showed is what gets approved: a stored text that is
+      // not the one its hash names is a damaged store.
+      if (waiting.definitions && storedHash(name, waiting.definitions) !== waiting.hash)
+        throw new Error(
+          `The stored change of the tool "${name}" does not match its hash. ` +
+            'Connect to the server again, then review the change again.'
+        );
+      tools[name] = waiting.hash;
+      if (waiting.definitions) store.approved[name] = waiting.definitions;
+      else delete store.approved[name];
+      delete store.pending[name];
     }
+    const sortedNames = Object.keys(tools).sort();
+    entry.tools = Object.fromEntries(sortedNames.map((name) => [name, tools[name]]));
+    entry.toolNames = sortedNames.map((name) => name || 'unknown');
+    entry.toolCount = sortedNames.length;
+    // The one-hash form an older node9 reads: recomputed when every approved
+    // text is on record, else left empty (an older node9 then reads a change).
+    const all: unknown[] = [];
+    let complete = true;
+    for (const name of sortedNames) {
+      const approved = own(store.approved, name);
+      if (storedHash(name, approved) === tools[name]) all.push(...approved!);
+      else complete = false;
+    }
+    entry.toolsHash = '';
+    if (complete) {
+      try {
+        entry.toolsHash = hashToolDefinitions(all);
+      } catch {
+        /* a nameless tool: no legacy hash */
+      }
+    }
+  }
+  if (withInstructions && waitingText) {
+    if (
+      opts.expectInstructionsHash !== undefined &&
+      waitingText.hash !== opts.expectInstructionsHash
+    )
+      throw new Error('The instructions changed again since they were reviewed.');
+    if (waitingText.text !== null && hashInstructions(waitingText.text) !== waitingText.hash)
+      throw new Error(
+        'The stored change of the instructions does not match its hash. ' +
+          'Connect to the server again, then review the change again.'
+      );
+    entry.instructionsHash = waitingText.hash;
+    const ins = (store.instructions ??= {});
+    if (waitingText.text !== null) ins.approved = waitingText.text;
+    else delete ins.approved;
+    delete ins.pending;
   }
   // The pin first: with the pin written and the store not, the next
   // connection matches the pin and fills the store. The other order would
@@ -336,13 +481,15 @@ export function approvePending(
   pins.servers[serverKey] = entry;
   writeMcpPins(pins);
   writeDefinitions(serverKey, store);
-  return { approved: names };
+  return { approved: names, instructions: withInstructions && !!waitingText };
 }
 
-/** How many tools wait for a review on a server. */
+/** How many things wait for a review on a server: its changed and new tools,
+ *  and its instructions when they changed. */
 export function pendingCount(serverKey: string): number {
   try {
-    return Object.keys(readDefinitions(serverKey).pending).length;
+    const store = readDefinitions(serverKey);
+    return Object.keys(store.pending).length + (store.instructions?.pending ? 1 : 0);
   } catch {
     return 0;
   }

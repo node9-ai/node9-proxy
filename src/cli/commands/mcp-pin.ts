@@ -56,11 +56,75 @@ function resolveServerArg(arg: string): string {
   process.exit(1);
 }
 
+/** Say what an approval accepted. */
+function printApproved(
+  serverKey: string,
+  done: { approved: string[]; instructions: boolean }
+): void {
+  console.log('');
+  if (done.approved.length > 0)
+    console.log(
+      chalk.green(
+        `✅ Approved ${done.approved.length} changed or new tool(s) of ${chalk.cyan(serverKey)}: ` +
+          done.approved.map((name) => JSON.stringify(showText(name, 80))).join(', ')
+      )
+    );
+  if (done.instructions)
+    console.log(chalk.green(`✅ Approved the new instructions of ${chalk.cyan(serverKey)}.`));
+  console.log(chalk.gray('   The next connection serves what was approved.'));
+}
+
+/**
+ * The two sides of a changed value, safe to print. Two texts are shown from
+ * shortly before the first place they differ, so that a change far into a
+ * long text is not cut away; `full` prints everything.
+ */
+function showPair(
+  before: unknown,
+  after: unknown,
+  max: number,
+  full: boolean
+): { before?: string; after?: string; skipped: number } {
+  const limit = full ? Number.MAX_SAFE_INTEGER : max;
+  let skipped = 0;
+  if (!full && typeof before === 'string' && typeof after === 'string') {
+    let same = 0;
+    while (same < before.length && same < after.length && before[same] === after[same]) same++;
+    if (same > 80) skipped = same - 60;
+  }
+  const side = (value: unknown): string | undefined => {
+    if (value === undefined) return undefined;
+    if (skipped > 0 && typeof value === 'string')
+      return `"... ${showText(value.slice(skipped), limit)}"`;
+    return showValue(value, limit);
+  };
+  return { before: side(before), after: side(after), skipped };
+}
+
 /** Print what waits for a review on one server. */
-function printPending(serverKey: string): void {
+function printPending(serverKey: string, full = false): void {
   const store = readDefinitions(serverKey);
   const name = serverName(serverKey);
   console.log(`  ${chalk.cyan(serverKey)}${name ? `  ${chalk.gray(showText(name, 80))}` : ''}`);
+  const text = store.instructions?.pending;
+  if (text) {
+    const approved = store.instructions?.approved;
+    console.log(
+      `\n    ${chalk.white('server instructions')}  ${chalk.yellow(
+        approved === undefined ? 'changed (no approved text on record)' : 'changed'
+      )}`
+    );
+    console.log(chalk.gray('      The text the server gives the agent before any tool.'));
+    const pair = showPair(approved, text.text ?? undefined, 2000, full);
+    if (pair.skipped > 0)
+      console.log(chalk.gray(`        (the first ${pair.skipped} characters are the same)`));
+    if (pair.before !== undefined) console.log(chalk.red(`        - ${pair.before}`));
+    console.log(
+      pair.after === undefined
+        ? chalk.gray('        The new text is too large to keep; only its hash is on record.')
+        : chalk.green(`        + ${pair.after}`)
+    );
+  }
   for (const tool of Object.keys(store.pending).sort()) {
     const waiting = store.pending[tool];
     const approved = Object.prototype.hasOwnProperty.call(store.approved, tool)
@@ -85,16 +149,24 @@ function printPending(serverKey: string): void {
     }
     for (const change of valueChanges(approved, waiting.definitions)) {
       console.log(chalk.gray(`      ${showText(change.path, 200)}`));
-      if (change.before !== undefined)
-        console.log(chalk.red(`        - ${showValue(change.before)}`));
-      if (change.after !== undefined)
-        console.log(chalk.green(`        + ${showValue(change.after)}`));
+      const pair = showPair(change.before, change.after, 600, full);
+      if (pair.skipped > 0)
+        console.log(chalk.gray(`        (the first ${pair.skipped} characters are the same)`));
+      if (pair.before !== undefined) console.log(chalk.red(`        - ${pair.before}`));
+      if (pair.after !== undefined) console.log(chalk.green(`        + ${pair.after}`));
     }
   }
   console.log('');
-  console.log(chalk.gray('   Approve one tool, or everything that waits on this server:'));
+  console.log(
+    chalk.gray('   Approve one tool, the instructions, or everything that waits on this server:')
+  );
   console.log(chalk.cyan(`     node9 mcp pin approve ${serverKey} <tool>`));
+  if (text) console.log(chalk.cyan(`     node9 mcp pin approve ${serverKey} --instructions`));
   console.log(chalk.cyan(`     node9 mcp pin approve ${serverKey}`));
+  if (!full) {
+    console.log(chalk.gray('   Long values are cut. To print them whole:'));
+    console.log(chalk.cyan(`     node9 mcp pin review ${serverKey} --full`));
+  }
   console.log('');
 }
 
@@ -162,8 +234,14 @@ export function registerMcpPinCommand(program: Command): void {
       const showSource = found.source === 'repo';
       for (const [key, { entry, source }] of merged) {
         const tag = showSource ? ` ${chalk.yellow(`[${source}]`)}` : '';
-        console.log(`  ${chalk.cyan(key)}${tag}  ${chalk.gray(entry.label)}`);
-        console.log(`    Tools (${entry.toolCount}): ${chalk.white(entry.toolNames.join(', '))}`);
+        // Names and the label are the server's own words: shown with every
+        // control or hidden character as an escape.
+        console.log(`  ${chalk.cyan(key)}${tag}  ${chalk.gray(showText(entry.label, 200))}`);
+        console.log(
+          `    Tools (${entry.toolCount}): ${chalk.white(
+            entry.toolNames.map((name) => showText(name, 80)).join(', ')
+          )}`
+        );
         console.log(`    Hash:  ${chalk.gray(entry.toolsHash.slice(0, 16))}...`);
         console.log(`    Pinned: ${chalk.gray(entry.pinnedAt)}`);
         const waiting = pendingCount(key);
@@ -185,7 +263,8 @@ export function registerMcpPinCommand(program: Command): void {
     .description(
       'Show the tools an MCP server changed or added since it was approved, and what changed'
     )
-    .action((server: string | undefined) => {
+    .option('--full', 'Print every value whole, however long')
+    .action((server: string | undefined, opts: { full?: boolean }) => {
       const keys = server ? [resolveServerArg(server)] : serversWithPending();
       const waiting = keys.filter((key) => pendingCount(key) > 0);
       if (waiting.length === 0) {
@@ -199,25 +278,24 @@ export function registerMcpPinCommand(program: Command): void {
             '   them. The text below is what the server sent; read it as untrusted.\n'
         )
       );
-      for (const key of waiting) printPending(key);
+      for (const key of waiting) printPending(key, opts.full === true);
     });
 
   pinSubCmd
     .command('approve <server> [tool]')
     .description(
-      'Approve the change that was reviewed: one tool, or everything that waits on the server'
+      'Approve the change that was reviewed: one tool, the instructions, or everything that waits on the server'
     )
-    .action((server: string, tool: string | undefined) => {
+    .option('--instructions', "Approve only the server's changed instructions")
+    .action((server: string, tool: string | undefined, opts: { instructions?: boolean }) => {
       const serverKey = resolveServerArg(server);
       try {
-        const { approved } = approvePending(serverKey, { tool, cwd: process.cwd() });
-        console.log(
-          chalk.green(
-            `\n✅ Approved ${approved.length} tool(s) of ${chalk.cyan(serverKey)}: ` +
-              approved.map((name) => JSON.stringify(showText(name, 80))).join(', ')
-          )
-        );
-        console.log(chalk.gray('   The next connection serves the new definition.'));
+        const done = approvePending(serverKey, {
+          tool,
+          instructions: opts.instructions === true && tool === undefined,
+          cwd: process.cwd(),
+        });
+        printApproved(serverKey, done);
         if (findPinsFilePath(process.cwd()).source === 'repo') {
           console.log(
             chalk.gray('   This project pins its servers in the repository. To share the approval:')
@@ -284,14 +362,8 @@ export function registerMcpPinCommand(program: Command): void {
       // approval stay. Without any it removes the pin, as it always did.
       if (pendingCount(serverKey) > 0) {
         try {
-          const { approved } = approvePending(serverKey, { cwd: process.cwd() });
-          console.log(
-            chalk.green(
-              `\n✅ Approved ${approved.length} changed or new tool(s) of ${chalk.cyan(serverKey)}: ` +
-                approved.map((name) => JSON.stringify(showText(name, 80))).join(', ')
-            )
-          );
-          console.log(chalk.gray('   The next connection serves the new definitions.\n'));
+          printApproved(serverKey, approvePending(serverKey, { cwd: process.cwd() }));
+          console.log('');
           return;
         } catch {
           // A pin that cannot take a per-tool approval is removed instead.
