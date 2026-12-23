@@ -359,6 +359,18 @@ const PRODUCT_CHECKS: readonly CheckDef[] = [
     legacy: ['review-unanalysable-nesting', 'block-analysis-budget'],
   },
   {
+    id: 'commands.unreadable',
+    group: 'commands',
+    owasp: 'ASI02',
+    title: 'Command node9 could not read',
+    catches:
+      'a command the shell parser rejects: the part that parses is checked as usual, and the call is asked about because the rest was not read',
+    values: ['review', 'block'],
+    defaultValue: 'review',
+    floor: 'review',
+    legacy: ['review-unreadable-syntax'],
+  },
+  {
     id: 'commands.unknown',
     group: 'commands',
     owasp: 'ASI02',

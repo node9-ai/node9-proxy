@@ -82,6 +82,8 @@ export {
   jailedGlobTarget,
   analysisBudgetSpent,
   onUnreadText,
+  parseableCommand,
+  unreadSyntaxOf,
   beginAnalysisBudget,
   endAnalysisBudget,
   MAX_UNWRAP_DEPTH,

@@ -5,7 +5,13 @@
 // content rule already scanned. `cp X F`, `mv X F`, `install`, `rsync`,
 // `dd of=F`, a download into F, and `tee F < X` bring bytes from elsewhere:
 // those are the writes whose content cannot be seen (node9Firewall#413 part 4).
-import { baseWord, parseShared, resolveWordLiteral, unwrapCommandHead } from './index';
+import {
+  baseWord,
+  parseShared,
+  parseSharedWhole,
+  resolveWordLiteral,
+  unwrapCommandHead,
+} from './index';
 import { lazy } from './mvdan';
 import { walk } from './plain-tree';
 
@@ -51,7 +57,9 @@ const LITERAL_VERBS = new Set(['echo', 'printf', ':', 'true', 'touch', 'sed']);
  * target no statement is seen to write, all count as unseen.
  */
 export function shellWriteUnseen(command: string, target: string): boolean {
-  const f = parseShared(command);
+  // Read only in part counts as not parsed: the part that is not read may
+  // be the one that writes the target.
+  const f = parseSharedWhole(command);
   if (typeof f === 'symbol') return true;
   let unseen = false;
   let seen = false;

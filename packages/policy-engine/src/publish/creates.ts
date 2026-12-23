@@ -33,6 +33,7 @@ import {
   resolveWordLiteral,
   unwrapCommandHead,
   withCommandScope,
+  parseSharedWhole,
 } from '../shell';
 import { lazy } from '../shell/mvdan';
 import {
@@ -373,11 +374,17 @@ class CreateWalk {
   run(command: string, depth: number, dirs: Dirs): boolean {
     if (depth > MAX_DEPTH) return true;
     const read = (text: string): boolean =>
-      withCommandScope(text, (file, enter) => {
-        const since = this.bodies.length;
-        this.list(file.Stmts, dirs, depth, enter);
-        this.uncalled(since, depth, enter);
-      }) === 'ok';
+      // Whole text or nothing: the reading below for a text that does not
+      // parse covers all of it, where a recovered part would drop the call.
+      withCommandScope(
+        text,
+        (file, enter) => {
+          const since = this.bodies.length;
+          this.list(file.Stmts, dirs, depth, enter);
+          this.uncalled(since, depth, enter);
+        },
+        true
+      ) === 'ok';
     if (read(command)) return true;
     const plain = maskUnreadableSubstitutions(command);
     return plain !== null && read(plain);
@@ -926,7 +933,7 @@ function maskUnreadableSubstitutions(command: string): string | null {
     // Each one costs the parser about half a millisecond. Past the first
     // ones a long text is Markdown, and a plain `x` stands for each.
     if (masked >= MAX_MASKED && !inner.includes('gh')) out += 'x';
-    else if (typeof parseShared(inner) === 'symbol') {
+    else if (typeof parseSharedWhole(inner) === 'symbol') {
       out += '$_'; // a value nobody can read
       masked++;
     } else out += command.slice(i, end + 1);

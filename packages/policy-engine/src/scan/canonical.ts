@@ -942,7 +942,12 @@ export const LONG_OUTPUT_THRESHOLD_BYTES = 100 * 1024;
 // or mode change of a file named node9.config.json, or of the
 // `.node9/mcp-pins.json` of a project, reports review-project-node9-config.
 // Anything scanned under v56 re-read.
-export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v57';
+// canonical-v58 (2026-12-23, node9Firewall#518): a command the shell parser
+// rejects is read as far as it parses (an unclosed heredoc is closed first), so
+// a credential read written before or after the rejected construct is
+// reported like the same read in a command that parses. Histories scanned
+// under v57 re-read.
+export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v58';
 // 2026-12-19, hash bumped with NO version bump: shell/index.ts's destination
 // readers (extractShellDestinations, extractShellDestTokens) follow a command
 // handed to another program as text (`sh -c 'curl HOST'`). Only the live
@@ -1037,7 +1042,7 @@ export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v57';
  * files changed, this hash must change too, and you must consciously
  * decide whether to bump CANONICAL_EXTRACTOR_VERSION."
  */
-export const CANONICAL_EXTRACTOR_HASH = 'b8fb1d6c1e2cc42a';
+export const CANONICAL_EXTRACTOR_HASH = 'a74ad178031cf0fa';
 
 // Dedupe key length cap — match what scan.ts:502 uses today.
 const DEDUPE_PREVIEW_LEN = 120;

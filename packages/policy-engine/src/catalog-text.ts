@@ -215,6 +215,13 @@ export const CHECK_TEXT: Readonly<Record<string, CheckText>> = {
     advice:
       'Fixed at Review for now: a command node9 cannot read is asked about, never allowed silently.',
   },
+  'commands.unreadable': {
+    plain:
+      'Part of the command is not valid shell syntax for the parser, so node9 could not read that part. The shell may still run it, or the lines around it. The part node9 could read is checked as usual.',
+    example: 'cat notes.txt; echo ${ x}',
+    advice:
+      'Leave at Review: the question names the syntax problem, and a corrected command is not asked about. Choose Block to stop such commands without a question.',
+  },
   'commands.unknown': {
     plain: 'Any command that no other check recognised. Only active in Strict mode.',
     advice:

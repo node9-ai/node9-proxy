@@ -36,6 +36,7 @@ import {
   recordedExpansion,
   unwrapCommandHead,
   walkCommandScope,
+  unreadSyntaxOf,
 } from './index';
 import { trimTrailingSlashes } from './slashes';
 import { shellProgram } from './shell-program';
@@ -90,7 +91,8 @@ export interface GitFinding {
 }
 
 export interface GitAnalysis {
-  /** False when mvdan-sh could not parse the command: nothing was judged. */
+  /** False when mvdan-sh could not parse the command (nothing was judged), or
+   *  could read it only in part (the findings are those of that part). */
   parsed: boolean;
   findings: GitFinding[];
 }
@@ -226,7 +228,10 @@ function analyzeGitImpl(command: string): GitAnalysis {
     findings.push(f);
   };
   const walk = new GitWalk((inv) => classify(inv).forEach(found), found);
-  const parsed = walk.run(command, 0);
+  // A command read only in part (node9Firewall#518) keeps what the walk
+  // found in the part that parses, and is not reported as parsed: the text
+  // rules stay the readers of the rest, as for a command that does not parse.
+  const parsed = walk.run(command, 0) && unreadSyntaxOf(command) === null;
   return { parsed, findings };
 }
 

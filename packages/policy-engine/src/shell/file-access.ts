@@ -1,7 +1,7 @@
 // mvdan-sh exposes untyped AST nodes. Only this adapter knows their shape.
 /* eslint-disable @typescript-eslint/no-explicit-any */
-import { getSyntax, lazy } from './mvdan';
-import { toPlainTree, walk } from './plain-tree';
+import { lazy } from './mvdan';
+import { walk } from './plain-tree';
 import {
   parseShared,
   parseableCommand,
@@ -90,27 +90,6 @@ const clone = (s: State): State => ({
   ...(s.callDepth ? { callDepth: s.callDepth } : {}),
   ...(s.globItems ? { globItems: s.globItems } : {}),
 });
-
-/**
- * bash executes the complete statements before a syntax error and stops at
- * it. Parse the longest prefix that ends before the reported error line, so a
- * heredoc body or multi-line string is never read as separate commands.
- */
-function runnablePrefix(command: string): any | null {
-  let text = command;
-  for (let attempt = 0; attempt < 32; attempt++) {
-    try {
-      return toPlainTree(getSyntax().NewParser().Parse(text, ''));
-    } catch (error: any) {
-      const message = String(typeof error?.Error === 'function' ? error.Error() : error?.message);
-      const line = Number(/^(\d+):/.exec(message)?.[1]);
-      const lines = text.split('\n');
-      if (!line || line <= 1 || line > lines.length) return null;
-      text = lines.slice(0, line - 1).join('\n');
-    }
-  }
-  return null;
-}
 
 /** Tools whose standard input goes to the network. */
 const SENDING_STDIN = new Set(['nc', 'ncat', 'netcat', 'socat', 'telnet', 'curl', 'wget']);
@@ -1965,7 +1944,9 @@ export function collectShellFileAccesses(
     for (const stmt of stmts ?? []) statement(stmt, state, depth);
   }
   const parsed = parseShared(command);
-  const program = typeof parsed !== 'symbol' ? parsed : runnablePrefix(command);
+  // A command the parser rejects comes back as its readable part
+  // (parseShared, node9Firewall#518).
+  const program = typeof parsed !== 'symbol' ? parsed : null;
   if (program) {
     for (const [name, bodies] of functionBodies(program)) functions.set(name, bodies);
     statements(program.Stmts ?? [], initial, 0);

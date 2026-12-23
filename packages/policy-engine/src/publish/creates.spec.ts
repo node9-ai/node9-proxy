@@ -245,13 +245,19 @@ describe('shellPublishCreates: a command the parser rejects', () => {
   });
 
   it('another syntax the parser rejects: read from the text', () => {
-    const broken = 'cat <<EOF';
+    const broken = 'echo ${ x}';
     expect(one(`gh pr create -R acme/widget --fill\n${broken}`).repo).toBe(REPO);
     const moved = one(`cd /x && gh pr create --fill\n${broken}`);
     expect(moved.dirs).toBeNull();
     expect(moved.repo).toBeUndefined();
     expect(one(`gh pr create --fill --repo "$X"\n${broken}`).repo).toBeNull();
     expect(shellPublishCreates(`echo "gh pr create --fill"\n${broken}`)).toEqual([]);
+  });
+
+  it('an unclosed heredoc is closed as bash closes it, and the command is read', () => {
+    // node9Firewall#518: no longer a command the parser rejects.
+    const moved = one('cd /x && gh pr create --fill\ncat <<EOF');
+    expect(moved.dirs).toEqual(['/x']);
   });
 
   it('stays quick on a long body', () => {

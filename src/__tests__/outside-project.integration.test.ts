@@ -7,7 +7,10 @@ import path from 'path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 const CLI = path.resolve(__dirname, '../../dist/cli.js');
-const CREATE = 'gh pr create --title "Fix" --body "Calls `split()` twice"';
+const CREATE = 'gh pr create --title "Fix" --body "Calls `split` twice"';
+// Backticks inside double quotes are a command for bash, and `split()` is not
+// one it can parse: a second question, about the syntax (node9Firewall#518).
+const CREATE_UNREADABLE = 'gh pr create --title "Fix" --body "Calls `split()` twice"';
 const TEXT =
   'The agent is about to open a pull request in them/lib. This project does not look like yours. ' +
   'The command named no repository, and gh picks this one here. ' +
@@ -129,6 +132,18 @@ describe('actions.outside-project at the hook', () => {
       { checkedBy: 'outside-project', decision: 'allow', ruleName: 'outside-project' },
       { checkedBy: 'outside-project', decision: 'allow', ruleName: 'outside-project' },
     ]);
+  });
+
+  it('a body bash cannot read: the project is still named, and the syntax is asked about too', () => {
+    const r = hook(CREATE_UNREADABLE);
+    expect(r.decision).toBe('ask');
+    expect(r.text).toContain('open a pull request in them/lib');
+    expect(r.text).toContain('not shell syntax node9 can read');
+    // In the user's own copy only the syntax question is left.
+    const own = hook(`${CREATE_UNREADABLE} --repo acme/lib`);
+    expect(own.decision).toBe('ask');
+    expect(own.text).not.toContain('them/lib');
+    expect(own.text).toContain('not shell syntax node9 can read');
   });
 
   it('asks, word for word, with no settings at all, at Standard and at Strict', () => {
