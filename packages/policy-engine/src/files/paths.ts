@@ -62,13 +62,19 @@ export const AGENT_INSTRUCTION_DIRS = [
   '.husky',
 ] as const;
 
-/** Is `absPath` one of the agent-instruction files of the project at `root`? */
+const INSTRUCTION_FILES_LOWER = AGENT_INSTRUCTION_FILES.map((f) => f.toLowerCase());
+const INSTRUCTION_DIRS_LOWER = AGENT_INSTRUCTION_DIRS.map((d) => d.toLowerCase());
+
+/** Is `absPath` one of the agent-instruction files of the project at `root`?
+ *  The part below the root is compared without case: `.CLAUDE/settings.json`
+ *  and `claude.md` are the same files as `.claude/settings.json` and
+ *  `CLAUDE.md` on a disk that ignores case (macOS, Windows). */
 export function isAgentInstructionPath(absPath: string, root: string): boolean {
   const r = root.replace(/\/$/, '');
   if (!(absPath === r || absPath.startsWith(r + '/'))) return false;
-  const rel = absPath.slice(r.length + 1);
-  if ((AGENT_INSTRUCTION_FILES as readonly string[]).includes(rel)) return true;
-  return AGENT_INSTRUCTION_DIRS.some((d) => rel === d || rel.startsWith(d + '/'));
+  const rel = absPath.slice(r.length + 1).toLowerCase();
+  if (INSTRUCTION_FILES_LOWER.includes(rel)) return true;
+  return INSTRUCTION_DIRS_LOWER.some((d) => rel === d || rel.startsWith(d + '/'));
 }
 
 /**

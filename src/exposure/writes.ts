@@ -209,7 +209,9 @@ function instructionRootUnder(p: string, sessionRoot: string): string | null {
   let dir = base;
   for (let i = 0; i < parts.length; i++) {
     const inWorktree =
-      parts[i] === '.claude' && parts[i + 1] === 'worktrees' && parts.length - i >= 3;
+      parts[i].toLowerCase() === '.claude' &&
+      parts[i + 1]?.toLowerCase() === 'worktrees' &&
+      parts.length - i >= 3;
     if (!inWorktree && isAgentInstructionPath(p, dir)) return dir;
     dir = `${dir}/${parts[i]}`;
   }
@@ -606,7 +608,7 @@ export function judgeWritesAfterExposure(opts: {
     if (root !== null && isInside(root, p)) {
       if (
         isAgentInstructionPath(p, root) &&
-        (path.basename(p) !== 'package.json' ||
+        (path.basename(p).toLowerCase() !== 'package.json' ||
           packageScriptsTouched(opts.args, p, opts.shellCommand))
       )
         holds.push({ path: p, why: 'agent-instruction' });
@@ -619,7 +621,7 @@ export function judgeWritesAfterExposure(opts: {
       // one of them, with no read of the disk.
       if (
         instructionRootUnder(p, sessionRoot) !== null &&
-        (path.basename(p) !== 'package.json' ||
+        (path.basename(p).toLowerCase() !== 'package.json' ||
           packageScriptsTouched(opts.args, p, opts.shellCommand))
       )
         holds.push({ path: p, why: 'agent-instruction' });

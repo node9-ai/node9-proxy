@@ -55,6 +55,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ### Security
 
 - **A git hook is recognised under every name the disk gives it.** `rm .git/hooks/pre-commit` asked and the same file reached another way did not: `.GIT/hooks` on macOS and Windows, where case is ignored, a bare repository's `repo.git/hooks`, a submodule's `.git/modules/<name>/hooks`, and a doubled slash. All of them ask now.
+- **An agent-instruction file is recognised in any letter case.** After a session read outside content, node9 asks before a write to the files that instruct the agent or run code (`CLAUDE.md`, `.claude/`, `.github/workflows/` and others). On macOS and Windows `.CLAUDE/settings.json` is the same file as `.claude/settings.json`, and a write under that name was not asked about. It is now.
 - **A git config file written after `cd .git` is seen.** With the egress policy on, `cp /tmp/cfg .git/config && git push b` asked, because node9 cannot read the remote that was copied in, and `cd .git && cp /tmp/cfg config && git push b` did not. It asks now.
 - **A crafted `.gitmodules` cannot stall a scan** (scan-repo). A long run of spaces or slashes in a submodule path took time that grew with the square of its length: 13 seconds for 40,000 spaces. The file is now read line by line in linear time, and so is the repository name in a package's provenance record.
 
