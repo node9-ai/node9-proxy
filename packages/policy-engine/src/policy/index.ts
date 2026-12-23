@@ -1165,8 +1165,8 @@ async function evaluatePolicyCore(
       if (bashCommand === null || !rule.name || !AST_FS_REGEX_RULES.has(rule.name)) return false;
       // A command read only in part (node9Firewall#518): the AST tier judged
       // the part that parses, and the rule's pattern is the only reader of the
-      // rest. It keeps speaking, so a credential read written inside the
-      // unread part is blocked as the plain read is, not merely asked about.
+      // rest. It keeps speaking, so a rule that blocks the plain command (a
+      // shield's read rule, a git rule set to block) blocks it there as well.
       if (unreadOf(bashCommand) !== null) return false;
       const isGitRule = rule.name === 'review-force-push' || rule.name === 'review-git-destructive';
       const knob =

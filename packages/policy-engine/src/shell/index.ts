@@ -808,21 +808,29 @@ const MAX_UNREAD_SCAN = 256;
 export function unreadShellSyntax(command: string): string | null {
   const seen = new Set<string>([command]);
   let level = [command];
-  for (let depth = 0; depth <= MAX_UNWRAP_DEPTH && level.length > 0; depth++) {
-    const next: string[] = [];
-    for (const text of level) {
-      const message = unreadSyntaxOf(parseableCommand(text));
-      if (message !== null) return message;
-      for (const payload of literalPayloadsOf(text, 0, MAX_UNREAD_SCAN, true)) {
-        if (seen.has(payload)) continue;
-        if (seen.size > MAX_UNREAD_SCAN) return 'more shell texts than node9 reads in one command';
-        seen.add(payload);
-        next.push(payload);
+  // Each nested text is read in a scope of its own, which sets the expansion
+  // limit by that text's length: the readers after this one keep theirs.
+  const limit = expansionLimit;
+  try {
+    for (let depth = 0; depth <= MAX_UNWRAP_DEPTH && level.length > 0; depth++) {
+      const next: string[] = [];
+      for (const text of level) {
+        const message = unreadSyntaxOf(parseableCommand(text));
+        if (message !== null) return message;
+        for (const payload of literalPayloadsOf(text, 0, MAX_UNREAD_SCAN, true)) {
+          if (seen.has(payload)) continue;
+          if (seen.size > MAX_UNREAD_SCAN)
+            return 'more shell texts than node9 reads in one command';
+          seen.add(payload);
+          next.push(payload);
+        }
       }
+      level = next;
     }
-    level = next;
+    return null;
+  } finally {
+    expansionLimit = limit;
   }
-  return null;
 }
 
 /** The text of each pipeline a command runs, in what it hands a shell too: a
