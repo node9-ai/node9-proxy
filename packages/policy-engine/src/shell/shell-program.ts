@@ -231,8 +231,9 @@ export interface PowerShellProgram {
   explicit?: boolean;
 }
 
-/** A first word that names a script file, for Windows PowerShell's default. */
-const POWERSHELL_SCRIPT_WORD = /^\S+\.ps1$/i;
+/** A first word that names a script file, for Windows PowerShell's default.
+ *  Path characters only: `iex(x);a.ps1` ends the same way and is code. */
+const POWERSHELL_SCRIPT_WORD = /^[\w.\-/\\:~]+\.ps1$/i;
 
 /**
  * Reads PowerShell's own arguments, the words after `powershell` / `pwsh`.
@@ -247,8 +248,9 @@ const POWERSHELL_SCRIPT_WORD = /^\S+\.ps1$/i;
  *   a command. `pwsh` takes it for a file name and fails, so the reading goes
  *   on, and a code switch after it still counts: a switch added in a later
  *   version must not hide the code that follows it.
- * - A word built at run time (null) where the program may stand is the
- *   script; as the value of a switch it is only that value.
+ * - A word built at run time (null) where the program may stand is what
+ *   that host runs there: a file for `pwsh`, a command for `powershell`. As
+ *   the value of a switch it is only that value.
  */
 export function powershellProgram(
   args: ReadonlyArray<string | null>,
@@ -259,9 +261,10 @@ export function powershellProgram(
   let info = false;
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
-    // A word built at run time where the program may stand is taken for the
-    // script, as every other interpreter's is (`pwsh "$SCRIPT" -c Release`).
-    if (arg === null) return { kind: 'script', at: i };
+    // A word built at run time where the program may stand. `pwsh` runs it as
+    // a file, as every other interpreter does (`pwsh "$SCRIPT" -c Release`).
+    // `powershell` runs it as a command: code nobody can read here.
+    if (arg === null) return { kind: windows ? 'code' : 'script', at: i };
     if (arg.trim() === '') continue;
     const kind = powershellSwitch(arg);
     if (kind === null) {
@@ -318,22 +321,38 @@ export function powershellTakesValue(shell: string, arg: string): boolean {
 
 // ── cmd ─────────────────────────────────────────────────────────────────────
 
-/** One of cmd's own switches: `/d`, `/s`, `/e:on`. Git Bash rewrites a word
- *  that starts with one slash as a path, so the slash is doubled there. */
-const CMD_SWITCH = /^\/{1,2}[a-z](?::\S*)?$/i;
+/** One switch of a cmd switch word: `/d`, `/e:on`. A word may hold several
+ *  (`/d/s/c`), and Git Bash rewrites a word that starts with one slash as a
+ *  path, so the slash is doubled there (`//c`). */
+const CMD_SWITCH = /(\/{1,2}[a-z])(?::[^/\s]*)?/giy;
 /** `/c` and `/k` run the rest of the line; `/r` is `/c` under an older name. */
-const CMD_RUN_SWITCH = /^\/{1,2}[ckr]$/i;
+const CMD_RUN_LETTER = /[ckr]$/i;
 
 /**
- * The words `cmd [/d] [/s] /c WORD…` runs, the words after `cmd`. Null when
- * no run switch is given, when a word before it is not one of cmd's switches,
- * or when nothing follows it.
+ * The words `cmd [/d] [/s] /c WORD…` runs, the words after `cmd`. cmd takes
+ * everything after the run switch as the command, also when it is written
+ * onto the switch (`/cdir`). Null when no run switch is given, when a word
+ * before it is not made of cmd's switches, or when nothing follows it.
  */
 export function cmdCommandWords(args: ReadonlyArray<string | null>): (string | null)[] | null {
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
-    if (arg === null || !CMD_SWITCH.test(arg)) return null;
-    if (CMD_RUN_SWITCH.test(arg)) return i + 1 < args.length ? args.slice(i + 1) : null;
+    if (arg === null || arg === '') return null;
+    // One pass over the word by position: no slice per switch.
+    CMD_SWITCH.lastIndex = 0;
+    let at = 0;
+    while (at < arg.length) {
+      CMD_SWITCH.lastIndex = at;
+      const m = CMD_SWITCH.exec(arg);
+      if (m === null) return null;
+      if (CMD_RUN_LETTER.test(m[1])) {
+        const glued = arg.slice(at + m[1].length);
+        const rest = args.slice(i + 1);
+        if (glued !== '') return [glued, ...rest];
+        return rest.length > 0 ? rest : null;
+      }
+      at = CMD_SWITCH.lastIndex;
+    }
   }
   return null;
 }

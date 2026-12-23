@@ -3848,15 +3848,97 @@ function shellPayloadNeedsReview(payload: string): boolean {
 
 const MAX_INLINE_CALLS = 16;
 
+/** One word, quoted so the shell parser reads it as that word. */
+function quotedWord(w: string): string {
+  return `'${w.replace(/'/g, `'\\''`)}'`;
+}
+
+/**
+ * The words cmd is handed, as one line this parser reads the way cmd does.
+ * cmd gets its words joined into a line and splits that line again at `&`,
+ * `&&`, `|` and `||`: a word that is only `&` separates two commands. A word
+ * with a space in it arrives inside quotes, where an operator is text, and
+ * `^` takes the meaning from the character after it.
+ */
+function cmdArgvLine(words: ReadonlyArray<string | null>): string {
+  const out: string[] = [];
+  for (const w of words) {
+    if (w === null) {
+      out.push('"$NODE9_UNKNOWN"');
+      continue;
+    }
+    if (w === '' || /\s/.test(w) || !/[&|]/.test(w)) {
+      out.push(quotedWord(w));
+      continue;
+    }
+    let text = '';
+    const flush = (): void => {
+      if (text !== '') out.push(quotedWord(text));
+      text = '';
+    };
+    for (let j = 0; j < w.length; j++) {
+      const c = w[j];
+      if (c === '^' && j + 1 < w.length) {
+        text += w[++j];
+      } else if (c === '&' || c === '|') {
+        flush();
+        const doubled = w[j + 1] === c;
+        out.push(doubled ? c + c : c);
+        if (doubled) j++;
+      } else {
+        text += c;
+      }
+    }
+    flush();
+  }
+  return out.join(' ');
+}
+
+/** The calls of each line, once each. A line this parser cannot read keeps
+ *  the review only when it names an interpreter with a code switch. */
+function cmdLinesCalls(
+  lines: ReadonlyArray<string>,
+  depth: number,
+  firstThatReads: boolean
+): InlineCall[] {
+  const out: InlineCall[] = [];
+  const seen = new Set<string>();
+  for (const line of lines) {
+    const inner = inlineExecCalls(line, depth + 1, true);
+    const found: InlineCall[] =
+      inner !== PARSE_FAIL
+        ? inner
+        : INLINE_EXEC_FALLBACK.test(line) || namesPowerShellCode(line)
+          ? [{ interp: 'cmd', code: [null], source: 'payload' }]
+          : [];
+    for (const call of found) {
+      const key = JSON.stringify(call);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(call);
+    }
+    if (firstThatReads && inner !== PARSE_FAIL && inner.length > 0) break;
+  }
+  return out;
+}
+
+/** PowerShell with a code switch among its words, for a `cmd /c` line this
+ *  parser cannot read. Word by word: `-Configuration` is not `-c`. */
+function namesPowerShellCode(line: string): boolean {
+  if (!/(?:powershell|pwsh)/i.test(line)) return false;
+  return line.split(/\s+/).some((w) => {
+    const kind = powershellSwitch(w.replace(/^["'(]+/, ''));
+    return kind === 'code' || kind === 'encoded';
+  });
+}
+
 /**
  * The inline code behind `cmd /c …` (`/k`, `cmd.exe`, Git Bash's `//c`): cmd
  * runs the words after the switch as a command line, so `cmd /c powershell
  * -Command CODE` runs the same code `powershell -Command CODE` does.
  *
- * Several words are an argv: each is kept as one word. One word is a whole
- * line (`cmd /c "node -e CODE"`) and is read as a command; a line this parser
- * cannot read keeps the review only when it names an interpreter with a code
- * switch.
+ * Several words are an argv, read as cmd reads it (cmdArgvLine). One word is
+ * a whole line (`cmd /c "node -e CODE"`) and is read as a command.
  */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function cmdLineCalls(stmt: any, depth: number): InlineCall[] {
@@ -3868,53 +3950,70 @@ function cmdLineCalls(stmt: any, depth: number): InlineCall[] {
   if (!/^cmd(?:\.exe)?$/.test(windowsBaseName(words[h]))) return [];
   const run = cmdCommandWords(words.slice(h + 1));
   if (run === null) return [];
-  const lines: string[] = [];
   if (run.length === 1) {
     // A word with no space in it is a program name: no code to read.
     const line = run[0];
     if (line === null || !/\s/.test(line)) return [];
-    lines.push(line);
-    // The word resolver keeps `\"` inside double quotes: read the line
-    // without the escapes too, as the package reader does.
+    // The word resolver keeps `\"` inside double quotes: the line without
+    // the escapes is the other way to read it, as the package reader does.
     const unescaped = line.replace(/\\(["\\$`])/g, '$1');
-    if (unescaped !== line) lines.push(unescaped);
-  } else {
-    lines.push(
-      run.map((w) => (w === null ? '"$NODE9_UNKNOWN"' : `'${w.replace(/'/g, `'\\''`)}'`)).join(' ')
-    );
+    return cmdLinesCalls(unescaped !== line ? [line, unescaped] : [line], depth, true);
   }
-  const out: InlineCall[] = [];
-  for (const line of lines) {
-    const inner = inlineExecCalls(line, depth + 1);
-    if (inner === PARSE_FAIL) {
-      // Two plain tests, not one pattern from the name to the switch: that
-      // one would rescan the line from every `powershell` in it.
-      if (
-        INLINE_EXEC_FALLBACK.test(line) ||
-        (POWERSHELL_WORD.test(line) && POWERSHELL_CODE_SWITCH.test(line))
-      )
-        out.push({ interp: 'cmd', code: [null], source: 'payload' });
-      continue;
-    }
-    // A stage inside the line that reads a pipe was given one by the line.
-    out.push(...inner);
-    if (inner.length > 0) break;
-  }
-  return out;
+  const lines = [cmdArgvLine(run)];
+  // A first word with a space in it starts with a quote on cmd's line: cmd
+  // then drops that quote and the last one, and runs what is left as a line.
+  const first = run[0];
+  if (first !== null && /\s/.test(first) && run.every((w) => w !== null)) lines.push(run.join(' '));
+  return cmdLinesCalls(lines, depth, false);
 }
 
-/** PowerShell and a code switch, for a `cmd /c` line this parser cannot read. */
-const POWERSHELL_WORD = /(?:powershell|pwsh)/i;
-const POWERSHELL_CODE_SWITCH = /(?:^|\s)[-/\u2013\u2014\u2015]{1,2}[ce]/i;
+/**
+ * Inside a cmd line, `call PROGRAM …` and `start ["title"] [/switches]
+ * PROGRAM …` run the program after them. The title cannot be told from the
+ * program once the quotes are read, so both readings are taken.
+ */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function cmdBuiltinCalls(stmt: any, depth: number): InlineCall[] {
+  const cmd = stmt?.Cmd;
+  if (!cmd || cmd.kind !== 'CallExpr') return [];
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const words: (string | null)[] = (cmd.Args || []).map((a: any) => resolveWordLiteral(a));
+  const head = (words[0] ?? '').toLowerCase();
+  const rests: (string | null)[][] = [];
+  if (head === 'call') {
+    rests.push(words.slice(1));
+  } else if (head === 'start') {
+    // Past `start`'s own switches; `/d` takes the folder after it.
+    const pastSwitches = (from: number): number => {
+      let i = from;
+      for (; i < words.length; i++) {
+        const w = words[i];
+        if (w === null || !w.startsWith('/')) break;
+        if (/^\/d$/i.test(w)) i++;
+      }
+      return i;
+    };
+    const program = pastSwitches(1);
+    rests.push(words.slice(program));
+    if (program < words.length) rests.push(words.slice(pastSwitches(program + 1)));
+  }
+  const lines = rests.filter((r) => r.length > 0).map((r) => cmdArgvLine(r));
+  return lines.length > 0 ? cmdLinesCalls(lines, depth, false) : [];
+}
 
 /** Every statement in a command that runs inline code, or PARSE_FAIL. */
-function inlineExecCalls(command: string, depth = 0): InlineCall[] | typeof PARSE_FAIL {
+function inlineExecCalls(
+  command: string,
+  depth = 0,
+  /** The text is a line cmd runs: `call` and `start` run a program too. */
+  inCmd = false
+): InlineCall[] | typeof PARSE_FAIL {
   const f = parseSharedWhole(command);
   if (f === PARSE_FAIL) return PARSE_FAIL;
   const calls: InlineCall[] = [];
   // Cheap gate for the `cmd /c` reading: quotes and escapes are dropped first,
-  // so `c"m"d` still wakes it.
-  const mayRunCmd = /cmd/i.test(command.replace(/[\\'"^]/g, ''));
+  // so `c"m"d` still wakes it, and `$'…'` can spell any letter by its code.
+  const mayRunCmd = command.includes("$'") || /cmd/i.test(command.replace(/[\\'"^]/g, ''));
   try {
     walk(f, (node: unknown) => {
       if (!node || calls.length >= MAX_INLINE_CALLS) return false;
@@ -3934,7 +4033,10 @@ function inlineExecCalls(command: string, depth = 0): InlineCall[] | typeof PARS
       if (t === 'Stmt') {
         const call = inlineExecCall(n, false);
         if (call) calls.push(call);
-        else if (mayRunCmd && depth < MAX_UNWRAP_DEPTH) calls.push(...cmdLineCalls(n, depth));
+        else if (depth < MAX_UNWRAP_DEPTH) {
+          if (mayRunCmd) calls.push(...cmdLineCalls(n, depth));
+          if (inCmd) calls.push(...cmdBuiltinCalls(n, depth));
+        }
       }
       return true;
     });

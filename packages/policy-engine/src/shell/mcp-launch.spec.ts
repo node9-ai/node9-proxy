@@ -233,6 +233,28 @@ describe('extractMcpLaunchInstalls: one entry, as argv', () => {
     expect(of('cmd', ['/c'])).toEqual([]);
   });
 
+  it('reads a launcher switch by any spelling the launcher takes', () => {
+    // PowerShell's code switch, shortened or with a slash.
+    for (const flag of ['-c', '-com', '-Command', '/c', '--command']) {
+      expect(of('powershell', ['-NoProfile', flag, 'npx -y left-pad']), flag).toEqual([
+        'npm:left-pad',
+      ]);
+    }
+    expect(
+      of('pwsh', ['-WorkingDirectory', 'C:/srv', '-OutputFormat', 'Text', '-c', 'npx -y left-pad'])
+    ).toEqual(['npm:left-pad']);
+    // An encoded command or a script file is not a command line we can read.
+    for (const flag of ['-e', '-enc', '-EncodedCommand', '-f', '-File']) {
+      expect(of('powershell', ['-NoProfile', flag, 'bnB4AA==']), flag).toEqual([]);
+    }
+    // cmd's switches with a value, written onto each other, or doubled.
+    expect(of('cmd', ['/e:on', '/v:on', '/c', 'npx', '-y', 'left-pad'])).toEqual(['npm:left-pad']);
+    expect(of('cmd', ['/d/s/c', 'npx', '-y', 'left-pad'])).toEqual(['npm:left-pad']);
+    expect(of('cmd', ['//c', 'npx', '-y', 'left-pad'])).toEqual(['npm:left-pad']);
+    expect(of('cmd', ['/k', 'npx', '-y', 'left-pad'])).toEqual(['npm:left-pad']);
+    expect(of('cmd', ['/d'])).toEqual([]);
+  });
+
   it('reads a command line in the command even when args follow', () => {
     expect(of('npx -y left-pad@1.3.0', ['/data'])).toEqual(['npm:left-pad@1.3.0']);
   });

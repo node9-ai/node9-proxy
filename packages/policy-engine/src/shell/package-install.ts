@@ -18,7 +18,13 @@
 // marketplace (code, codium and their siblings, --install-extension).
 import { COMMAND_WRAPPERS, functionCommands, parseShared, resolveWordLiteral } from './index';
 import { walk } from './plain-tree';
-import { POSIX_SHELLS, powershellTakesValue, shellCodeAt } from './shell-program';
+import {
+  POSIX_SHELLS,
+  cmdCommandWords,
+  powershellSwitch,
+  powershellTakesValue,
+  shellCodeAt,
+} from './shell-program';
 
 /**
  * The OSV ecosystem name, verbatim: it is the index directory, the bucket path
@@ -1383,14 +1389,7 @@ const WSL_VALUE_FLAGS = new Set(['-d', '--distribution', '-u', '--user', '--cd']
  */
 function stepOverLauncher(words: (string | null)[]): (string | null)[] | null {
   const head = basename(words[0]);
-  if (head === 'cmd') {
-    for (let i = 1; i < words.length; i++) {
-      const w = words[i];
-      if (w === null || !/^\/[a-z]$/i.test(w)) return null;
-      if (/^\/[ck]$/i.test(w)) return words.slice(i + 1);
-    }
-    return null;
-  }
+  if (head === 'cmd') return cmdCommandWords(words.slice(1));
   if (head === 'wsl') {
     let i = 1;
     for (; i < words.length; i++) {
@@ -1404,14 +1403,16 @@ function stepOverLauncher(words: (string | null)[]): (string | null)[] | null {
     let i = 1;
     for (; i < words.length; i++) {
       const w = words[i];
-      if (w === null || !w.startsWith('-')) break;
-      const flag = w.slice(1).toLowerCase();
-      if (flag === 'file' || flag === 'f' || flag === 'encodedcommand' || flag === 'e') return null;
-      if (flag === 'command' || flag === 'c') {
+      // PowerShell's own reading of the word (shell-program.ts): `-c`, `-com`
+      // and `/c` are one switch, and so are `-e` and `-enc`.
+      const kind = w === null ? null : powershellSwitch(w);
+      if (kind === null) break;
+      if (kind === 'file' || kind === 'encoded') return null;
+      if (kind === 'code') {
         i++;
         break;
       }
-      if (powershellTakesValue(head, w)) i++;
+      if (powershellTakesValue(head, w as string)) i++;
     }
     const rest = words.slice(i);
     if (rest.length === 0 || rest.some((w) => w === null)) return null;
