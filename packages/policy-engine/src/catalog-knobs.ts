@@ -409,6 +409,8 @@ export const MAP_GOVERNED: ReadonlySet<string> = new Set([
   'commands.dangerous-word',
   'commands.node9-disarm',
   'commands.reverse-shell',
+  // node9Firewall#518: the detector reads the map; the row's floor keeps it at review or above.
+  'commands.unreadable',
   'data.pipe-chain',
   'data.env-exfil',
   'data.credential-files-unknown',
