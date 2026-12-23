@@ -324,7 +324,8 @@ else
   fail "Global config: ignoredTools broken (got: '$out')"
 fi
 
-# Project config must take precedence over global config
+# A project config may add protection and never remove it: its dangerousWords
+# list is added to the user's list and does not replace it.
 cat > "$NOPROJECT/node9.config.json" << 'EOF'
 {
   "settings": {
@@ -332,16 +333,23 @@ cat > "$NOPROJECT/node9.config.json" << 'EOF'
     "approvalTimeoutMs": 0,
     "approvers": { "native": false, "browser": false, "cloud": false, "terminal": false }
   },
-  "policy": { "dangerousWords": [], "ignoredTools": [] },
+  "policy": { "dangerousWords": ["zap"], "ignoredTools": [] },
   "environments": {}
 }
 EOF
 
 out=$(cd "$NOPROJECT" && echo '{"tool_name":"nuke_everything","tool_input":{}}' | HOME="$GLOBAL_HOME" $NODE9 check 2>/dev/null) || true
-if [ -z "$out" ]; then
-  pass "Project config takes precedence over global config"
+if echo "$out" | grep -q '"permissionDecision":"ask"'; then
+  pass "Project config cannot remove the user's dangerous word"
 else
-  fail "Project config did not override global config (got: '$out')"
+  fail "Project config removed the user's dangerous word (got: '$out')"
+fi
+
+out=$(cd "$NOPROJECT" && echo '{"tool_name":"zap_everything","tool_input":{}}' | HOME="$GLOBAL_HOME" $NODE9 check 2>/dev/null) || true
+if echo "$out" | grep -q '"permissionDecision":"ask"'; then
+  pass "Project config adds its own dangerous word"
+else
+  fail "Project config's own dangerous word not applied (got: '$out')"
 fi
 
 rm -rf "$GLOBAL_HOME" "$NOPROJECT"

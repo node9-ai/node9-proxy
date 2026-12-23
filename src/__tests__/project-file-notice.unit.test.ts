@@ -126,6 +126,9 @@ describe('claimProjectFileLines', () => {
     const dir = path.join(home, '.node9', 'project-file-notices');
     const [name] = fs.readdirSync(dir);
     expect(name).toMatch(/^[0-9a-f]{32}$/);
-    expect(fs.statSync(path.join(dir, name)).mode & 0o077).toBe(0);
+    // Windows has no owner-only mode bits to read back.
+    if (process.platform !== 'win32') {
+      expect(fs.statSync(path.join(dir, name)).mode & 0o077).toBe(0);
+    }
   });
 });
