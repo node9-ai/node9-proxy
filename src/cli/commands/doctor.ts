@@ -233,7 +233,15 @@ export function registerDoctorCommand(program: Command, version: string): void {
       if (fs.existsSync(projectConfigPath)) {
         try {
           JSON.parse(fs.readFileSync(projectConfigPath, 'utf-8'));
-          pass('node9.config.json found and valid (project)');
+          pass('node9.config.json found and valid (project, adds protection only)');
+          // node9Firewall#445 item 2: settings in it that node9 does not take.
+          const projectFile = getConfig().projectFile;
+          if (projectFile && !projectFile.workspace && projectFile.ignored.length > 0) {
+            warn(
+              `node9.config.json has settings node9 does not take from a project file: ${projectFile.ignored.join(', ')}`,
+              'A project file can only add protection. Move them to ~/.node9/config.json'
+            );
+          }
         } catch {
           fail(
             'node9.config.json is invalid JSON',

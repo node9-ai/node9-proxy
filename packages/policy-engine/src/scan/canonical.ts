@@ -934,7 +934,20 @@ export const LONG_OUTPUT_THRESHOLD_BYTES = 100 * 1024;
 // and so are the ones a function hands on to another. A command a function runs
 // with its words is read by the rules as well. Anything scanned under v54
 // re-read.
-export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v55';
+// canonical-v56 (2026-12-22): a hook file is the same file under another case
+// (`.GIT/hooks`, as macOS and Windows open it), in a bare repository
+// (`<name>.git/hooks`), in a submodule (`.git/modules/<name>/hooks`) and past
+// a doubled slash. Histories scanned under v55 re-read.
+// canonical-v57 (2026-12-22, node9Firewall#445 item 2): a write, removal, move
+// or mode change of a file named node9.config.json, or of the
+// `.node9/mcp-pins.json` of a project, reports review-project-node9-config.
+// Anything scanned under v56 re-read.
+// canonical-v58 (2026-12-23, node9Firewall#518): a command the shell parser
+// rejects is read as far as it parses (an unclosed heredoc is closed first), so
+// a credential read written before or after the rejected construct is
+// reported like the same read in a command that parses. Histories scanned
+// under v57 re-read.
+export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v58';
 // 2026-12-19, hash bumped with NO version bump: shell/index.ts's destination
 // readers (extractShellDestinations, extractShellDestTokens) follow a command
 // handed to another program as text (`sh -c 'curl HOST'`). Only the live
@@ -1029,7 +1042,7 @@ export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v55';
  * files changed, this hash must change too, and you must consciously
  * decide whether to bump CANONICAL_EXTRACTOR_VERSION."
  */
-export const CANONICAL_EXTRACTOR_HASH = 'c2a6147e9110b1d5';
+export const CANONICAL_EXTRACTOR_HASH = '0bea120648027eb0';
 
 // Dedupe key length cap — match what scan.ts:502 uses today.
 const DEDUPE_PREVIEW_LEN = 120;

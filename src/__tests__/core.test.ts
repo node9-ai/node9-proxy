@@ -85,6 +85,13 @@ function mockProjectConfig(config: object) {
   readSpy.mockImplementation((p) => (String(p) === projectPath ? JSON.stringify(config) : ''));
 }
 
+// The machine owner's config. Most tests here are about what a config says,
+// not about which file says it, and a project file may only add protection
+// (node9Firewall#445 item 2), so they state it in the home file.
+function mockUserConfig(config: object) {
+  mockGlobalConfig(config);
+}
+
 function mockGlobalConfig(config: object) {
   const globalPath = path.join('/mock/home', '.node9', 'config.json');
   existsSpy.mockImplementation((p) => String(p) === globalPath);
@@ -433,7 +440,7 @@ describe('false-positive regression — rm substring', () => {
 
 describe('strict mode', () => {
   beforeEach(() => {
-    mockProjectConfig({
+    mockUserConfig({
       settings: { mode: 'strict' },
       policy: { dangerousWords: [], ignoredTools: ['list_*'] },
       environments: {},
@@ -454,7 +461,7 @@ describe('strict mode', () => {
 describe('environment config', () => {
   it('strict mode blocks all non-dangerous tools by default', async () => {
     process.env.NODE_ENV = 'development';
-    mockProjectConfig({
+    mockUserConfig({
       settings: { mode: 'strict' },
       policy: { dangerousWords: [], ignoredTools: [] },
       environments: {},
@@ -465,7 +472,7 @@ describe('environment config', () => {
 
   it('standard mode allows non-dangerous tools regardless of environment', async () => {
     process.env.NODE_ENV = 'production';
-    mockProjectConfig({
+    mockUserConfig({
       settings: { mode: 'standard' },
       policy: { dangerousWords: ['delete'], ignoredTools: [] },
       environments: {},
@@ -481,7 +488,7 @@ describe('environment config', () => {
 
 describe('custom policy', () => {
   it('respects user-defined dangerousWords', async () => {
-    mockProjectConfig({
+    mockUserConfig({
       settings: { mode: 'standard' },
       policy: { dangerousWords: ['deploy'], ignoredTools: [] },
       environments: {},
@@ -491,7 +498,7 @@ describe('custom policy', () => {
 
   it('respects user-defined ignoredTools', async () => {
     // Test that an ignoredTool allows even a 'nuke' word like drop
-    mockProjectConfig({
+    mockUserConfig({
       settings: { mode: 'standard' },
       policy: { dangerousWords: ['drop'], ignoredTools: ['drop_temp_*'] },
       environments: {},
@@ -512,7 +519,7 @@ describe('global config (~/.node9/config.json)', () => {
     expect((await evaluatePolicy('nuke_everything')).decision).toBe('review');
   });
 
-  it('project config settings take precedence over global config settings', async () => {
+  it('a project config cannot lower the level of the global config', async () => {
     mockBothConfigs(
       {
         settings: { mode: 'standard' },
@@ -520,12 +527,24 @@ describe('global config (~/.node9/config.json)', () => {
         environments: {},
       },
       {
-        settings: { mode: 'strict' },
+        settings: { mode: 'block-all' },
         policy: { dangerousWords: [], ignoredTools: [] },
         environments: {},
       }
     );
-    expect((await evaluatePolicy('create_note')).decision).toBe('allow');
+    expect((await evaluatePolicy('create_note')).decision).toBe('review');
+  });
+
+  it('a project config can raise the level of the global config', async () => {
+    mockBothConfigs(
+      { settings: { mode: 'block-all' } },
+      {
+        settings: { mode: 'standard' },
+        policy: { dangerousWords: [], ignoredTools: [] },
+        environments: {},
+      }
+    );
+    expect((await evaluatePolicy('create_note')).decision).toBe('review');
   });
 });
 
@@ -697,7 +716,7 @@ describe('evaluatePolicy — project config', () => {
   });
 
   it('respects project-level dangerousWords override', async () => {
-    mockProjectConfig({
+    mockUserConfig({
       settings: { mode: 'standard' },
       policy: { dangerousWords: ['deploy'], ignoredTools: [] },
       environments: {},
@@ -1296,7 +1315,7 @@ describe('evaluatePolicy — smart rules', () => {
   it('custom smart rule verdict:block returns block decision', async () => {
     // Use a pattern not covered by DEFAULT_CONFIG rules so we can assert the
     // custom rule's reason without it being shadowed by a default rule.
-    mockProjectConfig({
+    mockUserConfig({
       policy: {
         smartRules: [
           {
@@ -1317,7 +1336,7 @@ describe('evaluatePolicy — smart rules', () => {
   });
 
   it('custom smart rule verdict:allow short-circuits all further checks', async () => {
-    mockProjectConfig({
+    mockUserConfig({
       policy: {
         dangerousWords: ['drop'],
         smartRules: [
@@ -1335,7 +1354,7 @@ describe('evaluatePolicy — smart rules', () => {
   });
 
   it('smart rule with glob tool pattern matches correctly', async () => {
-    mockProjectConfig({
+    mockUserConfig({
       policy: {
         smartRules: [
           {
@@ -1351,7 +1370,7 @@ describe('evaluatePolicy — smart rules', () => {
   });
 
   it('smart rule does not match a different (non-shell) tool', async () => {
-    mockProjectConfig({
+    mockUserConfig({
       policy: {
         smartRules: [
           {
@@ -1377,7 +1396,7 @@ describe('evaluatePolicy — smart rules', () => {
   });
 
   it('user smartRules are appended to defaults (both active)', async () => {
-    mockProjectConfig({
+    mockUserConfig({
       policy: {
         smartRules: [
           {
@@ -1539,7 +1558,7 @@ describe('authorizeHeadless — smart rule hard block', () => {
     // Use a custom rule on a command the AST tier doesn't fire on, so the
     // smart-rule block path is what's actually exercised here. (rm -rf / is
     // now caught by AST first, with its own reason text.)
-    mockProjectConfig({
+    mockUserConfig({
       settings: { mode: 'standard', approvalTimeoutMs: 0 },
       policy: {
         smartRules: [
@@ -1937,7 +1956,7 @@ describe('analyzeFsOperation', () => {
 describe('Layer 1 security invariant — built-in blocks cannot be bypassed', () => {
   it('block-rm-rf-home fires before a user allow rule on the same command', async () => {
     // User adds an allow rule that would match rm -rf ~ if evaluated first.
-    mockProjectConfig({
+    mockUserConfig({
       policy: {
         smartRules: [
           {
@@ -1969,7 +1988,7 @@ describe('Layer 1 security invariant — built-in blocks cannot be bypassed', ()
 
 describe('evaluateSmartConditions — matchesGlob operator', () => {
   it('matches a glob pattern against a file_path field', async () => {
-    mockProjectConfig({
+    mockUserConfig({
       policy: {
         smartRules: [
           {
@@ -1990,7 +2009,7 @@ describe('evaluateSmartConditions — matchesGlob operator', () => {
   });
 
   it('does NOT match a file outside the glob pattern', async () => {
-    mockProjectConfig({
+    mockUserConfig({
       policy: {
         smartRules: [
           {
@@ -2015,7 +2034,7 @@ describe('evaluateSmartConditions — matchesGlob operator', () => {
     // Uses 'delete_file' (contains dangerous word 'delete') so the tool is normally
     // blocked. The allow rule only fires when the condition passes — absent field must NOT
     // be enough to trigger it.
-    mockProjectConfig({
+    mockUserConfig({
       policy: {
         dangerousWords: ['delete'],
         smartRules: [
@@ -2035,7 +2054,7 @@ describe('evaluateSmartConditions — matchesGlob operator', () => {
   });
 
   it('notMatchesGlob allows when the path does NOT match the glob', async () => {
-    mockProjectConfig({
+    mockUserConfig({
       policy: {
         smartRules: [
           {
@@ -2062,7 +2081,7 @@ describe('evaluateSmartConditions — matchesGlob operator', () => {
     // Two rules: allow non-prod via notMatchesGlob, block prod via matchesGlob.
     // When the notMatchesGlob condition fails (command IS prod), the allow rule is
     // skipped and evaluation falls through to the explicit block rule.
-    mockProjectConfig({
+    mockUserConfig({
       policy: {
         smartRules: [
           {
@@ -2100,7 +2119,7 @@ describe('evaluateSmartConditions — matchesGlob operator', () => {
 
 describe('evaluateSmartConditions — notMatches with no flags field', () => {
   it('does not throw when flags is omitted on a notMatches condition', async () => {
-    mockProjectConfig({
+    mockUserConfig({
       policy: {
         smartRules: [
           {
@@ -2125,7 +2144,7 @@ describe('evaluateSmartConditions — notMatches with no flags field', () => {
   });
 
   it('correctly blocks when notMatches (no flags) matches the pattern', async () => {
-    mockProjectConfig({
+    mockUserConfig({
       policy: {
         smartRules: [
           {
@@ -2684,7 +2703,7 @@ describe('resolveNode9SaaS — decidedBy field when local racer wins', () => {
 
 describe('observe mode — always allow, track wouldBlock', () => {
   it('observe mode allows a tool that would normally be hard-blocked', async () => {
-    mockProjectConfig({
+    mockUserConfig({
       settings: { mode: 'observe', approvalTimeoutMs: 0 },
       policy: {
         smartRules: [
@@ -2709,7 +2728,7 @@ describe('observe mode — always allow, track wouldBlock', () => {
   });
 
   it('observe mode allows a DLP-flagged tool call and sets observeWouldBlock', async () => {
-    mockProjectConfig({
+    mockUserConfig({
       settings: { mode: 'observe', approvalTimeoutMs: 0 },
       policy: { dlp: { enabled: true, scanIgnoredTools: false } },
     });
@@ -2723,7 +2742,7 @@ describe('observe mode — always allow, track wouldBlock', () => {
   });
 
   it('observe mode allows a normally-allowed tool and does NOT set observeWouldBlock', async () => {
-    mockProjectConfig({
+    mockUserConfig({
       settings: { mode: 'observe', approvalTimeoutMs: 0 },
       policy: {},
     });
@@ -2773,7 +2792,7 @@ describe('stateful smart rules — dependsOnState', () => {
   }
 
   it('block rule without dependsOnState always hard-blocks', async () => {
-    mockProjectConfig({
+    mockUserConfig({
       settings: { mode: 'standard', approvalTimeoutMs: 100 },
       policy: {
         smartRules: [
@@ -2803,7 +2822,7 @@ describe('stateful smart rules — dependsOnState', () => {
     // In this test all interactive channels are disabled, so the timeout racer fires.
     // In production with `node9 tail` running, the STATE GUARD card would appear instead.
     stubStateCheck({ no_test_passed_since_last_edit: true });
-    mockProjectConfig({
+    mockUserConfig({
       settings: { mode: 'standard', approvalTimeoutMs: 500 },
       policy: { smartRules: [STATEFUL_RULE] },
     });
@@ -2815,7 +2834,7 @@ describe('stateful smart rules — dependsOnState', () => {
 
   it('block rule with dependsOnState is skipped when predicate is false', async () => {
     stubStateCheck({ no_test_passed_since_last_edit: false });
-    mockProjectConfig({
+    mockUserConfig({
       settings: { mode: 'standard', approvalTimeoutMs: 100, approvers: { native: false } },
       policy: { smartRules: [STATEFUL_RULE] },
     });
@@ -2829,7 +2848,7 @@ describe('stateful smart rules — dependsOnState', () => {
 
   it('block rule with dependsOnState is skipped when daemon is unreachable', async () => {
     stubStateCheck(null); // simulate ECONNREFUSED
-    mockProjectConfig({
+    mockUserConfig({
       settings: { mode: 'standard', approvalTimeoutMs: 100, approvers: { native: false } },
       policy: { smartRules: [STATEFUL_RULE] },
     });
@@ -2848,7 +2867,7 @@ describe('stateful smart rules — dependsOnState', () => {
     // Daemon returns {} — predicate key absent.
     // Missing key should be treated as predicate=false (fail-open), not throw.
     stubStateCheck({}); // key 'no_test_passed_since_last_edit' is absent
-    mockProjectConfig({
+    mockUserConfig({
       settings: { mode: 'standard', approvalTimeoutMs: 100, approvers: { native: false } },
       policy: { smartRules: [STATEFUL_RULE] },
     });
@@ -2882,7 +2901,7 @@ describe('stateful smart rules — dependsOnState', () => {
         return Promise.resolve({ ok: false, status: 404, json: async () => ({}) });
       })
     );
-    mockProjectConfig({
+    mockUserConfig({
       settings: { mode: 'standard', approvalTimeoutMs: 500, approvers: { native: false } },
       policy: { smartRules: [STATEFUL_RULE] },
     });
@@ -2893,7 +2912,7 @@ describe('stateful smart rules — dependsOnState', () => {
   });
 
   it('evaluatePolicy returns dependsOnStatePredicates for a stateful block rule', async () => {
-    mockProjectConfig({
+    mockUserConfig({
       settings: { mode: 'standard' },
       policy: { smartRules: [STATEFUL_RULE] },
     });
@@ -2903,7 +2922,7 @@ describe('stateful smart rules — dependsOnState', () => {
   });
 
   it('evaluatePolicy does NOT return dependsOnStatePredicates for a plain block rule', async () => {
-    mockProjectConfig({
+    mockUserConfig({
       settings: { mode: 'standard' },
       policy: {
         smartRules: [
@@ -2927,7 +2946,7 @@ describe('stateful smart rules — dependsOnState', () => {
     // key, which would silently disable ALL smart rules including unrelated ones.
     // Result: the rule survives with an empty dependsOnState array → treated as a
     // plain block rule (no state check) → hard-blocks immediately.
-    mockProjectConfig({
+    mockUserConfig({
       settings: { mode: 'standard', approvalTimeoutMs: 100 },
       policy: {
         smartRules: [
@@ -2975,7 +2994,7 @@ describe('stateful smart rules — dependsOnState', () => {
   });
 
   it('recoveryCommand is included in AuthResult for a plain block rule', async () => {
-    mockProjectConfig({
+    mockUserConfig({
       settings: { mode: 'standard', approvalTimeoutMs: 100 },
       policy: {
         smartRules: [
@@ -2996,7 +3015,7 @@ describe('stateful smart rules — dependsOnState', () => {
   });
 
   it('recoveryCommand is undefined when not set on the rule', async () => {
-    mockProjectConfig({
+    mockUserConfig({
       settings: { mode: 'standard', approvalTimeoutMs: 100 },
       policy: {
         smartRules: [
@@ -3015,7 +3034,7 @@ describe('stateful smart rules — dependsOnState', () => {
   });
 
   it('evaluatePolicy returns recoveryCommand for a block rule', async () => {
-    mockProjectConfig({
+    mockUserConfig({
       settings: { mode: 'standard' },
       policy: {
         smartRules: [
@@ -3038,7 +3057,7 @@ describe('stateful smart rules — dependsOnState', () => {
     // In test mode (NODE9_TESTING=1) all interactive racers are disabled, so
     // the approvalTimeoutMs racer fires → approved: false, blockedBy: 'timeout'.
     stubStateCheck({ no_test_passed_since_last_edit: true });
-    mockProjectConfig({
+    mockUserConfig({
       settings: { mode: 'standard', approvalTimeoutMs: 500 },
       policy: {
         smartRules: [
@@ -3057,7 +3076,7 @@ describe('stateful smart rules — dependsOnState', () => {
 
   it('stateful block without recoveryCommand also falls through to race engine', async () => {
     stubStateCheck({ no_test_passed_since_last_edit: true });
-    mockProjectConfig({
+    mockUserConfig({
       settings: { mode: 'standard', approvalTimeoutMs: 500 },
       policy: {
         smartRules: [STATEFUL_RULE],
@@ -3070,7 +3089,7 @@ describe('stateful smart rules — dependsOnState', () => {
 
   it('plain (non-stateful) block rule with recoveryCommand still hard-blocks immediately', async () => {
     // Non-stateful block rules do NOT go through the race engine — they auto-block.
-    mockProjectConfig({
+    mockUserConfig({
       settings: { mode: 'standard', approvalTimeoutMs: 100 },
       policy: {
         smartRules: [
@@ -3099,7 +3118,7 @@ describe('stateful smart rules — dependsOnState', () => {
 
     // Predicate key present and true → predicates met → race engine fires
     stubStateCheck({ no_test_passed_since_last_edit: true });
-    mockProjectConfig({
+    mockUserConfig({
       settings: { mode: 'standard', approvalTimeoutMs: 100, approvers: { native: false } },
       policy: { smartRules: [STATEFUL_RULE] },
     });
@@ -3109,7 +3128,7 @@ describe('stateful smart rules — dependsOnState', () => {
     // Predicate key present but false → AND fails → fail-open (race engine, no recovery card)
     _resetConfigCache();
     stubStateCheck({ no_test_passed_since_last_edit: false });
-    mockProjectConfig({
+    mockUserConfig({
       settings: { mode: 'standard', approvalTimeoutMs: 100, approvers: { native: false } },
       policy: { smartRules: [STATEFUL_RULE] },
     });
@@ -3120,7 +3139,7 @@ describe('stateful smart rules — dependsOnState', () => {
     // Predicate key absent (undefined !== true) → AND fails → same fail-open behaviour
     _resetConfigCache();
     stubStateCheck({}); // key missing entirely
-    mockProjectConfig({
+    mockUserConfig({
       settings: { mode: 'standard', approvalTimeoutMs: 100, approvers: { native: false } },
       policy: { smartRules: [STATEFUL_RULE] },
     });

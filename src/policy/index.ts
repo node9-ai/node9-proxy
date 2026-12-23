@@ -38,6 +38,7 @@ import { prepareFileAccesses, type PreparedFileAccess } from './file-access';
 import { runPackageCheck } from '../supply-chain/check';
 import { configuredRegistryHosts } from '../supply-chain/registries';
 import { getConfig, getActiveEnvironment } from '../config';
+import { projectFileStatus } from '../notices/project-file-notice';
 import { checkProvenance } from '../utils/provenance.js';
 import { matchesTrustedHost, isTrustedHost } from '../auth/trusted-hosts.js';
 import {
@@ -626,7 +627,9 @@ function explainWaterfall(config: ReturnType<typeof getConfig>): WaterfallTier[]
       path: projectPath,
       ...(wsGoverned && fs.existsSync(projectPath)
         ? { note: 'present — ignored (workspace config governs policy)' }
-        : {}),
+        : projectFileStatus(config.projectFile).length > 0
+          ? { note: projectFileStatus(config.projectFile).join('; ') }
+          : {}),
     },
     {
       tier: 4,

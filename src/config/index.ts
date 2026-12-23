@@ -42,6 +42,7 @@ import {
   configurableValues,
   isModeValue,
   isRecordOnly,
+  LEVELS,
   levelOf,
   levelChecks,
   levelPackageSignals,
@@ -54,6 +55,7 @@ import {
   type Verdict,
 } from '@node9/policy-engine';
 import { isV2File, v2ToLegacy } from './v2';
+import { floorProjectLayer } from './project-floor';
 import { classifySsrf, normalizeTrustedEntry } from '@node9/policy-engine';
 // The trusted shield catalog. A cloud-mandated shield resolves its body from
 // here directly, never a user ~/.node9/shields/<name>.json that shadows the
@@ -353,6 +355,13 @@ export interface Config {
    *  in ~/.node9/config.json that are not shipped defaults (a seeded file
    *  repeats the defaults), counted whether or not they apply. */
   localPolicy?: { connected: boolean; kept: boolean; ownRules: number };
+  /** The node9.config.json of the working folder, when there is one
+   *  (node9Firewall#445 item 2). `ignored`: key paths it stated that node9
+   *  does not take from a project file, because they would lower protection
+   *  or belong to the machine owner. `raised`: key paths that took effect.
+   *  `workspace`: this machine follows its workspace's policy, so the whole
+   *  file is ignored. Key paths only, never a value or a name from the file. */
+  projectFile?: { path: string; ignored: string[]; raised: string[]; workspace?: boolean };
 }
 
 // Default Enterprise Posture
@@ -390,6 +399,7 @@ export const RUNTIME_ONLY_CONFIG_KEYS = [
   'policySource',
   'ssrfStrictSource',
   'localPolicy',
+  'projectFile',
 ] as const;
 
 // 2. The Master Default Config
@@ -1253,23 +1263,25 @@ export function getConfig(cwd?: string): Config {
 
     // ── OPERATIONAL settings — machine plumbing, applied on EVERY machine
     //    (the dashboard cannot express these; they are not policy) ──
-    if (s.autoStartDaemon !== undefined) mergedSettings.autoStartDaemon = s.autoStartDaemon;
-    // enableUndo is deliberately NOT merged here — the undo feature was removed.
-    // It is pinned false below, after every layer. See the "Undo removed" block.
-    if (s.enableHookLogDebug !== undefined)
-      mergedSettings.enableHookLogDebug = s.enableHookLogDebug;
-    if (s.shipper) mergedSettings.shipper = { ...mergedSettings.shipper, ...s.shipper };
-    if (s.cloudSyncIntervalHours !== undefined)
-      mergedSettings.cloudSyncIntervalHours = s.cloudSyncIntervalHours;
-    if (s.mcpAutoWrap !== undefined) mergedSettings.mcpAutoWrap = s.mcpAutoWrap === true;
-    // Not from a project file: a daemon started by a hook runs in that project's
-    // folder, and a repository must not make node9 write into agent configs.
-    if (s.agentAutoWire !== undefined && !isProject)
-      mergedSettings.agentAutoWire = s.agentAutoWire === true;
-    if (s.mcpReconcileIntervalMinutes !== undefined)
-      mergedSettings.mcpReconcileIntervalMinutes = s.mcpReconcileIntervalMinutes;
-    if (s.mcpStaleAfterDays !== undefined) mergedSettings.mcpStaleAfterDays = s.mcpStaleAfterDays;
-    if (s.hud !== undefined) mergedSettings.hud = { ...mergedSettings.hud, ...s.hud };
+    // Never from a project file (node9Firewall#445 item 2): a repository must
+    // not stop the daemon from starting, stop the audit trail from shipping,
+    // or make node9 write into agent configs. The machine is its owner's.
+    if (!isProject) {
+      if (s.autoStartDaemon !== undefined) mergedSettings.autoStartDaemon = s.autoStartDaemon;
+      // enableUndo is deliberately NOT merged here — the undo feature was removed.
+      // It is pinned false below, after every layer. See the "Undo removed" block.
+      if (s.enableHookLogDebug !== undefined)
+        mergedSettings.enableHookLogDebug = s.enableHookLogDebug;
+      if (s.shipper) mergedSettings.shipper = { ...mergedSettings.shipper, ...s.shipper };
+      if (s.cloudSyncIntervalHours !== undefined)
+        mergedSettings.cloudSyncIntervalHours = s.cloudSyncIntervalHours;
+      if (s.mcpAutoWrap !== undefined) mergedSettings.mcpAutoWrap = s.mcpAutoWrap === true;
+      if (s.agentAutoWire !== undefined) mergedSettings.agentAutoWire = s.agentAutoWire === true;
+      if (s.mcpReconcileIntervalMinutes !== undefined)
+        mergedSettings.mcpReconcileIntervalMinutes = s.mcpReconcileIntervalMinutes;
+      if (s.mcpStaleAfterDays !== undefined) mergedSettings.mcpStaleAfterDays = s.mcpStaleAfterDays;
+      if (s.hud !== undefined) mergedSettings.hud = { ...mergedSettings.hud, ...s.hud };
+    }
 
     // ── THE FORK: on a keyed machine the local POLICY layers are inert.
     //    Everything below this line is policy (mode, approvers, review knobs,
@@ -1280,21 +1292,38 @@ export function getConfig(cwd?: string): Config {
     //    pass — it IS the workspace policy a keyed machine follows (K13c). ──
     if (keyed && !isCloud) return;
 
-    if (s.mode !== undefined) mergedSettings.mode = s.mode;
-    if (s.approvers) mergedSettings.approvers = { ...mergedSettings.approvers, ...s.approvers };
-    if (s.approvalTimeoutMs !== undefined) mergedSettings.approvalTimeoutMs = s.approvalTimeoutMs;
-    // approvalTimeoutSeconds is the user-facing alias; convert to ms.
-    // approvalTimeoutMs takes precedence if both are present.
-    if (s.approvalTimeoutSeconds !== undefined && s.approvalTimeoutMs === undefined)
-      mergedSettings.approvalTimeoutMs = s.approvalTimeoutSeconds * 1000;
-    if (s.environment !== undefined) mergedSettings.environment = s.environment;
-    if (s.reviewChannel !== undefined) mergedSettings.reviewChannel = s.reviewChannel;
-    if (s.mcpAllowWeakening !== undefined) mergedSettings.mcpAllowWeakening = s.mcpAllowWeakening;
+    // A project file may raise the level and nothing else here: who approves,
+    // for how long, on which channel, in which environment, and whether an
+    // agent may weaken node9 over MCP are the machine owner's. The project
+    // layer arrives already floored (floorProjectLayer); these guards are the
+    // second line, so a slip there cannot lower anything here.
+    if (s.mode !== undefined) {
+      const lowers =
+        isProject &&
+        LEVELS.indexOf(levelOf(s.mode)) <= LEVELS.indexOf(levelOf(mergedSettings.mode));
+      if (!lowers) mergedSettings.mode = s.mode;
+    }
+    if (!isProject) {
+      if (s.approvers) mergedSettings.approvers = { ...mergedSettings.approvers, ...s.approvers };
+      if (s.approvalTimeoutMs !== undefined) mergedSettings.approvalTimeoutMs = s.approvalTimeoutMs;
+      // approvalTimeoutSeconds is the user-facing alias; convert to ms.
+      // approvalTimeoutMs takes precedence if both are present.
+      if (s.approvalTimeoutSeconds !== undefined && s.approvalTimeoutMs === undefined)
+        mergedSettings.approvalTimeoutMs = s.approvalTimeoutSeconds * 1000;
+      if (s.environment !== undefined) mergedSettings.environment = s.environment;
+      if (s.reviewChannel !== undefined) mergedSettings.reviewChannel = s.reviewChannel;
+      if (s.mcpAllowWeakening !== undefined) mergedSettings.mcpAllowWeakening = s.mcpAllowWeakening;
 
-    if (p.sandboxPaths) mergedPolicy.sandboxPaths.push(...p.sandboxPaths);
-    if (p.ignoredTools) mergedPolicy.ignoredTools.push(...p.ignoredTools);
-    // This allows a project to relax global restrictions.
-    if (p.dangerousWords) mergedPolicy.dangerousWords = [...p.dangerousWords];
+      // An entry in either list only ever skips checks.
+      if (p.sandboxPaths) mergedPolicy.sandboxPaths.push(...p.sandboxPaths);
+      if (p.ignoredTools) mergedPolicy.ignoredTools.push(...p.ignoredTools);
+    }
+    // The home file replaces the list (the owner may relax it); a project file
+    // adds words to the list in force.
+    if (p.dangerousWords)
+      mergedPolicy.dangerousWords = isProject
+        ? [...mergedPolicy.dangerousWords, ...p.dangerousWords]
+        : [...p.dangerousWords];
 
     if (p.toolInspection) {
       // A repo-carried file lands in its own map: the shell resolver reads it
@@ -1324,8 +1353,18 @@ export function getConfig(cwd?: string): Config {
       // cloud rule in the engine's resolvePinned). zod already drops the unknown
       // key in sanitizeConfig, but strip it explicitly so this security property
       // survives a future schema change (a `.passthrough()` or an added field).
-      const localRules = p.smartRules.map(({ pinned: _pinned, ...r }) => r);
-      const userRuleNames = new Set(localRules.filter((r) => r.name).map((r) => r.name));
+      // A project file adds `review` and `block` rules only: an `allow` rule
+      // is an exception, and exceptions are the machine owner's.
+      const localRules = p.smartRules
+        .map(({ pinned: _pinned, ...r }) => r)
+        .filter((r) => !isProject || r.verdict !== 'allow')
+        .map((r) => (isProject ? { ...r, project: true } : r));
+      // A rule of the home file or the workspace replaces a shipped rule of
+      // the same name. A project rule never replaces anything (the floor has
+      // already given it a name of its own).
+      const userRuleNames = new Set(
+        isProject ? [] : localRules.filter((r) => r.name).map((r) => r.name)
+      );
       if (isCloud && localPolicyKept) {
         // fw#550 phase 0, founder decision 1: on a single-member machine the
         // owner's own rules win over the workspace's, except a rule the owner
@@ -1541,7 +1580,9 @@ export function getConfig(cwd?: string): Config {
         mergedEnvironments[envName] = {
           ...mergedEnvironments[envName],
           // Validate field types before merging — do not blindly spread user input
-          ...(typeof ec.requireApproval === 'boolean'
+          // A project file may ask for approval, never waive it.
+          ...(typeof ec.requireApproval === 'boolean' &&
+          !(isProject && ec.requireApproval === false)
             ? { requireApproval: ec.requireApproval }
             : {}),
         };
@@ -1563,7 +1604,17 @@ export function getConfig(cwd?: string): Config {
   let egressAllowUserSet = false;
 
   applyLayer(globalConfig);
-  applyLayer(projectConfig, /* isProject */ true);
+  // The project file is compared with the state the home file left, and only
+  // what adds protection is applied (node9Firewall#445 item 2).
+  const flooredProject = floorProjectLayer(projectConfig, {
+    settings: mergedSettings,
+    policy: mergedPolicy,
+    environments: mergedEnvironments,
+  });
+  if (!keyed) applyLayer(flooredProject.layer, /* isProject */ true);
+  // v2 `checks` entries of the project file that did not raise anything.
+  const projectChecksIgnored: string[] = [];
+  const projectChecksRaised: string[] = [];
 
   // §0.3 — login writes approvers.cloud=true into the LOCAL file, which a
   // keyed machine no longer reads. Without this line, replace-mode would
@@ -2425,8 +2476,9 @@ export function getConfig(cwd?: string): Config {
     if (!keyed) {
       for (const id of knobStatedChecks(policyOf(globalConfig))) trusted.add(id);
       for (const k of statedSignalFields(policyOf(globalConfig))) trustedSignals.add(k);
-      for (const id of knobStatedChecks(policyOf(projectConfig))) project.add(id);
-      for (const k of statedSignalFields(policyOf(projectConfig))) projectSignals.add(k);
+      // Only what the project file was allowed to state counts as stated.
+      for (const id of knobStatedChecks(policyOf(flooredProject.layer))) project.add(id);
+      for (const k of statedSignalFields(policyOf(flooredProject.layer))) projectSignals.add(k);
     }
     // What the knobs say before the level writes them (the project's raise
     // included); read once, since the writes below change only unstated rows.
@@ -2486,6 +2538,10 @@ export function getConfig(cwd?: string): Config {
       if (CHECK_VERDICT_RANK[v] > CHECK_VERDICT_RANK[base[id] ?? 'off']) {
         explicit[id] = v;
         checkSources[id] = 'project';
+        projectChecksRaised.push(`checks.${id}`);
+      } else if (CHECK_VERDICT_RANK[v] < CHECK_VERDICT_RANK[base[id] ?? 'off']) {
+        // Said nothing until now: the lower value was dropped in silence.
+        projectChecksIgnored.push(`checks.${id}`);
       }
     }
     // A stated value that is the one in force names its file as the source.
@@ -2526,6 +2582,21 @@ export function getConfig(cwd?: string): Config {
     // provenance recorded before the fork cannot survive into the result.
     ssrfStrictSource: resolvedSsrfStrictSource,
     localPolicy: { connected, kept: localPolicyKept, ownRules: ownRuleCount(globalConfig) },
+    ...(projectConfig && {
+      projectFile: keyed
+        ? {
+            path: projectPath,
+            // Policy comes from the workspace: nothing in the file applies.
+            ignored: [...new Set([...flooredProject.ignored, ...flooredProject.raised])],
+            raised: [],
+            workspace: true,
+          }
+        : {
+            path: projectPath,
+            ignored: [...flooredProject.ignored, ...projectChecksIgnored],
+            raised: [...flooredProject.raised, ...projectChecksRaised],
+          },
+    }),
   };
 
   // Only populate the cache when using the ambient cwd — explicit cwd calls are

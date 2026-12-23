@@ -28,6 +28,7 @@
 import { gitInvocations, parseOptions, type GitInvocation } from '../shell/git';
 import { authorityHost, parseDestHost, tokenAuthority } from '../shell';
 import { collectShellFileAccesses } from '../shell/file-access';
+import { normalizeFilePath, type FileAccess } from '../files/paths';
 import type { Destination } from './index';
 import { parseGitConfig } from './git-config';
 
@@ -448,21 +449,26 @@ export interface GitEgress {
 
 /**
  * A path git reads configuration from, by its name: a repository's
- * `.git/config` (a submodule's and a worktree's too), `config.worktree`,
- * `~/.gitconfig`, `$XDG_CONFIG_HOME/git/config`, `/etc/gitconfig`.
+ * `.git/config` (a submodule's and a worktree's too), `config.worktree`, the
+ * same files in a bare repository's `<name>.git/`, `~/.gitconfig`,
+ * `$XDG_CONFIG_HOME/git/config`, `/etc/gitconfig`.
+ *
+ * Case is ignored, as in the jail's path rules: on macOS and Windows
+ * `.GIT/config` is the same file.
  *
  * Split on the last slash, not one pattern over the whole path: that pattern
  * took quadratic time on `/.git/a/.git/a...` (CodeQL js/polynomial-redos), and
  * the path comes from the command being checked.
  */
 export function isGitConfigPath(p: string): boolean {
-  const s = p.replace(/\\/g, '/');
+  const s = p.replace(/\\/g, '/').toLowerCase();
   const cut = s.lastIndexOf('/') + 1;
   const dir = s.slice(0, cut);
   const name = s.slice(cut);
   if (name === '.gitconfig' || name === 'gitconfig') return true;
   if (name !== 'config' && name !== 'config.worktree') return false;
-  if (dir.startsWith('.git/') || dir.includes('/.git/')) return true;
+  // Under a directory named `.git`, or one that ends in `.git` (a bare repository).
+  if (dir.includes('.git/')) return true;
   return name === 'config' && (dir === 'git/' || dir.endsWith('/git/'));
 }
 
@@ -497,6 +503,19 @@ function keysBeforeHeader(text: string): boolean {
 }
 
 /**
+ * The git config file an access names, as the person is shown it, or null: its
+ * path as written, or a relative path under the directory the command entered
+ * first (`cd .git && cp x config`), which the walk records beside the path.
+ * The directory is not shown: after a relative `cd` the walk knows it only
+ * from an unknown starting point.
+ */
+function gitConfigFileOf(a: FileAccess): string | null {
+  if (isGitConfigPath(a.path)) return a.path;
+  if (!a.cwd || /^(?:[/~\\]|[A-Za-z]:)/.test(a.path)) return null;
+  return isGitConfigPath(normalizeFilePath(a.path, a.cwd)) ? `${a.path} in a git directory` : null;
+}
+
+/**
  * Configuration this command writes with something other than git
  * (fix 1 of the git egress review): `printf '[remote "b"]\n\turl = <U>' >>
  * .git/config && git push b --all`. The host reads the disk before the
@@ -528,7 +547,8 @@ function configWrites(
   }
   for (const a of accesses) {
     if (a.operation !== 'write' && a.operation !== 'create') continue;
-    const named = isGitConfigPath(a.path);
+    const file = gitConfigFileOf(a);
+    const named = file !== null;
     const whole = typeof a.literal === 'string' && !a.edits;
     if (whole) {
       if (!named && !readsRemote) continue;
@@ -538,12 +558,12 @@ function configWrites(
       // file already ends with (`\tpushurl = <U>` after `[remote "origin"]`),
       // which only the disk knows: a remote node9 cannot read.
       if (named && a.append && readsRemote && keysBeforeHeader(a.literal as string))
-        unknown.push(`${a.path} appended to under a section node9 cannot see`);
+        unknown.push(`${file} appended to under a section node9 cannot see`);
       // An include written into a config file points git at a file whose
       // remotes the host never reads for this call.
-      if (named && t.includes && readsRemote) unknown.push(`an include written into ${a.path}`);
+      if (named && t.includes && readsRemote) unknown.push(`an include written into ${file}`);
     } else if (named && readsRemote) {
-      unknown.push(`${a.path} written with text node9 cannot read`);
+      unknown.push(`${file} written with text node9 cannot read`);
     }
   }
   return { taught, unknown };

@@ -94,7 +94,8 @@ const LOCAL_PROJECT = {
   version: '1.0',
   policy: {
     // repo-carried config may only TIGHTEN — pinned by existing suites; here
-    // it contributes one extra sandbox path so the merge itself is witnessed.
+    // it states one sandbox path, which skips checks and so is not taken
+    // (node9Firewall#445 item 2).
     sandboxPaths: ['/proj/tmp/**'],
   },
 };
@@ -166,7 +167,10 @@ describe('U0 — unkeyed golden: the local stack resolves EXACTLY as today', () 
   it('U0.6 the cloud-inexpressible families come from local: sandbox/ignored/dangerous/toolInspection/environments', () => {
     const c = getConfig(PROJ);
     expect(c.policy.sandboxPaths).toContain('/custom/sandbox/**');
-    expect(c.policy.sandboxPaths).toContain('/proj/tmp/**'); // project layer merged
+    // A project file only adds protection (node9Firewall#445 item 2): a
+    // sandbox path skips checks, so the project's entry is not taken.
+    expect(c.policy.sandboxPaths).not.toContain('/proj/tmp/**');
+    expect(c.projectFile?.ignored).toContain('policy.sandboxPaths');
     expect(c.policy.ignoredTools).toContain('my_custom_readonly');
     expect(c.policy.dangerousWords).toContain('frobnicate');
     expect(c.policy.toolInspection['my_db:query']).toBe('sql');

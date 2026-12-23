@@ -15,6 +15,8 @@
 // Not covered: `docker compose run/exec app env`, which prints a container's
 // environment, a runtime question rather than a file read.
 
+import { trimTrailingSlashes } from './slashes';
+
 const base = (w: string | null | undefined): string =>
   (w ?? '').split(/[\\/]/).pop()?.toLowerCase() ?? '';
 
@@ -147,5 +149,5 @@ export function readComposeConfig(
           ? null
           : dirOf(firstFile)
         : null;
-  return [dir === null ? '.env' : `${dir.replace(/\/+$/, '')}/.env`];
+  return [dir === null ? '.env' : `${trimTrailingSlashes(dir)}/.env`];
 }

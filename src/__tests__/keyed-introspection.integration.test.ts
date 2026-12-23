@@ -123,7 +123,7 @@ describe('I1/I2 — node9 status', () => {
   it('unkeyed: byte-parity — Active file labels, no Policy: line, no ignored markers', () => {
     const { status, out } = runCli(unkeyedHome, ['status']);
     expect(status).toBe(0);
-    expect(out).toContain('Local:   Active (node9.config.json)');
+    expect(out).toContain('Local:   Active, adds protection only (node9.config.json)');
     expect(out).toContain('Global:  Active (~/.node9/config.json)');
     expect(out).not.toContain('Workspace config (app.node9.ai)');
     expect(out).not.toContain('ignored (workspace');

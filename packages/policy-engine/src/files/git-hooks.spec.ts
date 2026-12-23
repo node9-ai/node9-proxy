@@ -77,6 +77,19 @@ describe('a hook disarmed from the shell', () => {
     'rm /home/u/repo/.git/hooks/pre-commit',
     'rm ~/repo/.husky/pre-commit',
     'cd .husky && rm pre-commit',
+    // The same hook on a disk that ignores case (macOS, Windows).
+    'rm .GIT/hooks/pre-commit',
+    'echo "exit 0" > .Git/Hooks/Pre-Commit',
+    ': > .HUSKY/pre-commit',
+    // A bare repository keeps its hooks in `<name>.git/hooks`.
+    'rm repo.git/hooks/pre-receive',
+    'rm -rf /srv/git/app.git/hooks',
+    // A doubled slash or a `.` segment is the same directory.
+    'rm .git//hooks/pre-commit',
+    'rm .git/./hooks/pre-commit',
+    // A submodule's hooks live under the parent's `.git/modules`.
+    'rm .git/modules/vendor-lib/hooks/pre-commit',
+    'echo "exit 0" > .git/modules/group/lib/hooks/pre-push',
   ])('%s', (cmd) => {
     const v = shell(cmd);
     expect(v?.decision, cmd).toBe('review');
@@ -135,6 +148,11 @@ describe('a hook disarmed from the shell', () => {
     'rm .github/hooks.md',
     'rm hooks/pre-commit',
     'rm .huskyrc',
+    'rm digit/hooks/pre-commit',
+    'rm x.gitx/hooks/pre-commit',
+    'rm repo.git/info/exclude',
+    'rm .git/modules/vendor-lib/info/exclude',
+    'rm .git/modules/hooks/description',
     'cp .husky/pre-commit /tmp/backup',
   ])('%s stays clean', (cmd) => {
     expect(shell(cmd), cmd).toBeNull();
@@ -151,6 +169,10 @@ describe('a hook disarmed through a file tool', () => {
     expect(tool('Write', { file_path: '.git/hooks/pre-push', content: '' })?.decision).toBe(
       'review'
     );
+  });
+  it('Write to the hook under another spelling of the same directory', () => {
+    for (const file_path of ['.GIT/hooks/pre-push', 'repo.git/hooks/pre-receive'])
+      expect(tool('Write', { file_path, content: '' })?.decision, file_path).toBe('review');
   });
   it('Edit that puts exit 0 on its own line', () => {
     const v = tool('Edit', {

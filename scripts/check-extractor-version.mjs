@@ -46,6 +46,8 @@ const SOURCES = [
   'packages/policy-engine/src/shell/dotenv-cli.ts',
   // `docker compose config` (node9Firewall#583).
   'packages/policy-engine/src/shell/compose-config.ts',
+  // The slash trim the walk, the jail, git and compose readings share.
+  'packages/policy-engine/src/shell/slashes.ts',
   // A file written and run in one command, read as the pipe it amounts to.
   'packages/policy-engine/src/shell/write-then-run.ts',
   // Which word a shell runs: the jail and the regex readings both ask it.

@@ -129,9 +129,11 @@ function cacheWithFlags(flags: { panicMode?: boolean; shadowMode?: boolean }) {
   };
 }
 
-/** Write the project config + cloud rules-cache for a test scenario. */
+/** Write the owner's config + cloud rules-cache for a test scenario. */
 function writeFixtures(opts: { config: object; cache?: object }): void {
-  fs.writeFileSync(path.join(tmpHome, 'node9.config.json'), JSON.stringify(opts.config));
+  // The owner's file: a project file may not switch the approvers off
+  // (node9Firewall#445 item 2).
+  fs.writeFileSync(path.join(tmpHome, '.node9', 'config.json'), JSON.stringify(opts.config));
   if (opts.cache) {
     fs.writeFileSync(path.join(tmpHome, '.node9', 'rules-cache.json'), JSON.stringify(opts.cache));
   }

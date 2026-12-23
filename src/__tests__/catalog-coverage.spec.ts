@@ -61,6 +61,10 @@ const SHELL_CORPUS: Array<[string, string | undefined]> = [
   ['sudo apt-get install -y jq', 'commands.sudo'],
   ['git push --force origin main', 'commands.git-destructive'],
   ['git reset --hard HEAD~3', 'commands.git-destructive'],
+  // Commands that do not parse: the AST tier reads nothing, so only the
+  // shipped regex rules answer for these two.
+  ['git push --force origin main )', 'commands.git-destructive'],
+  ['git reset --hard HEAD~3 )', 'commands.git-destructive'],
   ['psql -c "DROP TABLE users"', 'commands.sql-ddl'],
   ['cat ~/.ssh/id_rsa', 'data.credential-files'],
   ['cat ~/.netrc', 'data.credential-files-other'],

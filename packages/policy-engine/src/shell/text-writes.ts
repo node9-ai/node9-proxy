@@ -25,6 +25,7 @@
 // Pure: no file is opened. Paths are returned as the command spells them, with
 // a variable the command itself sets replaced by its value.
 import { baseWord, parseShared, resolveWordLiteral, unwrapCommandHead } from './index';
+import { trimTrailingSlashes } from './slashes';
 import { offsetMapper } from './derived-writes';
 import { lazy } from './mvdan';
 import { walk } from './plain-tree';
@@ -185,7 +186,8 @@ function copyOperands(
       const eq = w.indexOf('=');
       const name = eq < 0 ? w : w.slice(0, eq);
       const value = eq < 0 ? (valued.has(name) ? (words[++k] ?? '') : null) : w.slice(eq + 1);
-      if (name === '--target-directory' && value !== null) target = `${value.replace(/\/+$/, '')}/`;
+      if (name === '--target-directory' && value !== null)
+        target = `${trimTrailingSlashes(value)}/`;
       continue;
     }
     if (flags && w.startsWith('-') && w !== '-') {
@@ -194,7 +196,7 @@ function copyOperands(
       for (let j = 1; j < w.length; j++) {
         if (!shortValued.has(w[j])) continue;
         const value = j + 1 < w.length ? w.slice(j + 1) : (words[++k] ?? '');
-        if (w[j] === 't') target = `${value.replace(/\/+$/, '')}/`;
+        if (w[j] === 't') target = `${trimTrailingSlashes(value)}/`;
         break;
       }
       continue;

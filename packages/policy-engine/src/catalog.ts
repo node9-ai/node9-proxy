@@ -278,10 +278,10 @@ const PRODUCT_CHECKS: readonly CheckDef[] = [
     owasp: 'ASI10',
     title: 'node9 disarmed from the shell',
     catches:
-      'the agent stopping or killing the node9 daemon, stopping its service, uninstalling node9 (also through npm, pnpm, yarn, bun or Homebrew), removing the Node it runs on, replacing it with an older or unofficial copy, changing files in ~/.node9 or the files node9 is installed in (their mode and owner too), or running a node9 command that clears a session flag, trusts a destination, pauses the gate or weakens a shield',
+      'the agent stopping or killing the node9 daemon, stopping its service, uninstalling node9 (also through npm, pnpm, yarn, bun or Homebrew), removing the Node it runs on, replacing it with an older or unofficial copy, changing files in ~/.node9 or the files node9 is installed in (their mode and owner too), changing the node9.config.json or .node9/mcp-pins.json of a project (always a question, never a block), or running a node9 command that clears a session flag, trusts a destination, pauses the gate or weakens a shield',
     values: ALL,
     defaultValue: 'review',
-    legacy: ['review-node9-disarm'],
+    legacy: ['review-node9-disarm', 'review-project-node9-config'],
   },
   {
     id: 'commands.sql-ddl',
@@ -357,6 +357,18 @@ const PRODUCT_CHECKS: readonly CheckDef[] = [
     values: ALL,
     defaultValue: 'review',
     legacy: ['review-unanalysable-nesting', 'block-analysis-budget'],
+  },
+  {
+    id: 'commands.unreadable',
+    group: 'commands',
+    owasp: 'ASI02',
+    title: 'Command node9 could not read',
+    catches:
+      'a command the shell parser rejects: the part that parses is checked as usual, and the call is asked about because the rest was not read',
+    values: ['review', 'block'],
+    defaultValue: 'review',
+    floor: 'review',
+    legacy: ['review-unreadable-syntax'],
   },
   {
     id: 'commands.unknown',

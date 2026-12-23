@@ -119,6 +119,7 @@ const B: Array<[string, string, string | null, boolean, string]> = [
   ['B26', '10.0.0.5', 'private', true, 'address'],
   ['B27', '192.168.1.1', 'private', true, 'address'],
   ['B28', '172.16.0.1', 'private', true, 'address'],
+  ['B28b', '172.31.255.255', 'private', true, 'address'],
   ['B29', '172.15.255.255', null, false, 'address'],
   ['B30', '172.32.0.0', null, false, 'address'],
   ['B31', 'fd00::1', null, false, 'address'],

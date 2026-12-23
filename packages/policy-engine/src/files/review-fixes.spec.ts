@@ -188,7 +188,9 @@ describe('second review round', () => {
   it('inspects only the statements before a syntax error', () => {
     expect(verdict("cat > notes.md <<'EOF'\nrm -rf /etc/pam.d\nEOF\nfoo() {")).toBeNull();
     expect(verdict('echo x >> /etc/sudoers\n}')).toBe('block');
-    expect(verdict('echo x >> /etc/sudoers; }')).toBeNull();
+    // bash drops this whole line; the part that parses is judged all the
+    // same (node9Firewall#518): caution on a command that is already broken.
+    expect(verdict('echo x >> /etc/sudoers; }')).toBe('block');
   });
   it('needs a literal prefix before matching a dynamic operand', () => {
     expect(verdict('rm -rf $BUILD_DIR', { cwd: '/', homeDirs: ['/home/u'] })).toBeNull();

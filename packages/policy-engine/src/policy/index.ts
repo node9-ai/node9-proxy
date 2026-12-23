@@ -36,6 +36,7 @@ import {
   toolMatchesRule,
   AST_FS_REGEX_RULES,
   type ShellCommandAnalysis,
+  unreadShellSyntax,
 } from '../shell';
 import { analyzeGit } from '../shell/git';
 import { writtenThenRun } from '../shell/write-then-run';
@@ -508,10 +509,48 @@ export async function evaluatePolicy(
   context: PolicyContext = {},
   hostHooks: PolicyHostHooks = {}
 ): Promise<PolicyVerdict> {
-  const v = await evaluatePolicyVerdict(config, toolName, args, context, hostHooks);
+  const v = await evaluateWithProjectRules(config, toolName, args, context, hostHooks);
   return v.decision === 'block' && v.checkId !== undefined && NOT_OVERRIDABLE_CHECKS.has(v.checkId)
     ? { ...v, overridable: false }
     : v;
+}
+
+const DECISION_RANK: Readonly<Record<PolicyVerdict['decision'], number>> = {
+  allow: 0,
+  review: 1,
+  block: 2,
+};
+
+/**
+ * Rules a project's node9.config.json added may only raise a verdict
+ * (node9Firewall#445 item 2). Smart rules are first match wins, and a matching
+ * rule ends the evaluation ahead of the later checks, so a project rule that
+ * asks about everything would otherwise turn a later block into a question.
+ * Their place in the list cannot prevent that. So the call is judged without
+ * them, then with them, and the stricter answer stands. The second evaluation
+ * runs only where a project file carries rules.
+ */
+async function evaluateWithProjectRules(
+  config: PolicyConfig,
+  toolName: string,
+  args: unknown,
+  context: PolicyContext,
+  hostHooks: PolicyHostHooks
+): Promise<PolicyVerdict> {
+  const rules = config.policy.smartRules;
+  if (!rules.some((r) => r.project)) {
+    return evaluatePolicyVerdict(config, toolName, args, context, hostHooks);
+  }
+  const base = await evaluatePolicyVerdict(
+    { ...config, policy: { ...config.policy, smartRules: rules.filter((r) => !r.project) } },
+    toolName,
+    args,
+    context,
+    hostHooks
+  );
+  if (base.decision === 'block') return base;
+  const withProject = await evaluatePolicyVerdict(config, toolName, args, context, hostHooks);
+  return DECISION_RANK[withProject.decision] > DECISION_RANK[base.decision] ? withProject : base;
 }
 
 async function evaluatePolicyVerdict(
@@ -767,6 +806,10 @@ async function evaluatePolicyCore(
   // AST/regex interference. Mirrors the CLI scan's per-agent gates
   // (scan.ts:1037, 1319, 1614).
   const bashCommand = agent !== 'Terminal' ? shellShapedCommand : null;
+  // Whether the command was read only in part, worked out once per call.
+  let unreadMemo: string | null | undefined;
+  const unreadOf = (command: string): string | null =>
+    unreadMemo !== undefined ? unreadMemo : (unreadMemo = unreadShellSyntax(command));
   // A tier-2 REVIEW (a credential copy) carried past the smart-rules tier so a
   // stricter rule can still win. See the analyzeFsOperation site below.
   let pendingAstReview: PolicyVerdict | undefined;
@@ -888,6 +931,32 @@ async function evaluatePolicyCore(
           'This command nests more wrapped shell payloads than the policy engine will unwrap, so some of what it runs was not read.',
         checkId: 'commands.unanalysable',
       };
+    }
+
+    // node9Firewall#518: the parser rejected the command and read only the
+    // part of it that parses. That part was judged above like any command;
+    // the rest may still run (bash goes on after a bad expansion), so the
+    // call is at least asked about. The same holds for a text the command
+    // hands a shell to run (`sh -c`, `eval`, a script on stdin). A block found
+    // in the readable part has already returned, and a stricter rule below
+    // still wins.
+    const unreadableAction = cv('commands.unreadable');
+    const unreadSyntax = unreadableAction === 'off' ? null : unreadOf(bashCommand);
+    if (unreadSyntax !== null) {
+      const text = `node9 could not read part of this command (shell syntax: ${unreadSyntax}), so it cannot tell what that part runs. Fix the syntax and run it again.`;
+      const v = applyCheckValue(unreadableAction, {
+        decision: 'review',
+        blockedByLabel: 'Node9 (AST): review-unreadable-syntax',
+        reason: text,
+        tier: 2,
+        ruleName: 'review-unreadable-syntax',
+        // The line a person is shown on the question: it names the problem.
+        ruleDescription: `Part of this command is not shell syntax node9 can read (${unreadSyntax}), so node9 cannot tell what that part runs.`,
+        checkId: 'commands.unreadable',
+      });
+      if (v?.logged) noteLogged(v);
+      else if (v?.decision === 'block') return v;
+      else if (v && !pendingAstReview) pendingAstReview = v;
     }
 
     // Names a listing produces at run time (jail-indirect-reads decision b1):
@@ -1094,6 +1163,11 @@ async function evaluatePolicyCore(
     // pinned rule is the only remaining guard and must speak.
     const astSuppressed = (rule: SmartRule): boolean => {
       if (bashCommand === null || !rule.name || !AST_FS_REGEX_RULES.has(rule.name)) return false;
+      // A command read only in part (node9Firewall#518): the AST tier judged
+      // the part that parses, and the rule's pattern is the only reader of the
+      // rest. It keeps speaking, so a rule that blocks the plain command (a
+      // shield's read rule, a git rule set to block) blocks it there as well.
+      if (unreadOf(bashCommand) !== null) return false;
       const isGitRule = rule.name === 'review-force-push' || rule.name === 'review-git-destructive';
       const knob =
         rule.name === 'review-drop-truncate-shell'

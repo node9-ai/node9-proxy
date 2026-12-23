@@ -29,6 +29,25 @@ describe('normalizeRepo', () => {
   it('a value that is not a repository is null', () => {
     expect(normalizeRepo('tool')).toBeNull();
   });
+  it('trailing slashes are dropped', () => {
+    expect(normalizeRepo('https://github.com/acme/tool///')).toBe('github.com/acme/tool');
+  });
+  // The value comes from a registry document: `/\/+$/` took quadratic time on
+  // a long run of slashes that does not end it (0.44 s at 40,000).
+  it('a long run of slashes is read in linear time', () => {
+    const time = (n: number): number => {
+      const raw = `acme/tool${'/'.repeat(n)}x`;
+      let best = Infinity;
+      for (let i = 0; i < 3; i++) {
+        const start = performance.now();
+        normalizeRepo(raw);
+        best = Math.min(best, performance.now() - start);
+      }
+      return best;
+    };
+    const big = time(40_000);
+    if (big >= 150) expect(big / Math.max(time(10_000), 1)).toBeLessThan(8);
+  });
 });
 
 describe('npmRepoOf', () => {

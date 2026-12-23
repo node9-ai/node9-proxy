@@ -6,6 +6,7 @@ import fs from 'fs';
 import path from 'path';
 import os from 'os';
 import { getCredentials, getConfig, checkPause } from '../../core';
+import { projectFileStatus } from '../../notices/project-file-notice';
 import { localRulesInertLine } from '../../local-policy-notice';
 import { isDaemonRunning, probeDaemonHealth, DAEMON_PORT } from '../../auth/daemon';
 import { CURRENT_BUILD, describeBuildDrift } from '../../daemon/build-id';
@@ -195,10 +196,15 @@ export function registerStatusCommand(program: Command): void {
           fs.existsSync(projectConfig)
             ? wsGoverned
               ? ignoredLabel
-              : chalk.green('Active (node9.config.json)')
+              : chalk.green('Active, adds protection only (node9.config.json)')
             : chalk.gray('Not present')
         }`
       );
+      // node9Firewall#445 item 2: what the project file did, by key path.
+      if (!wsGoverned) {
+        for (const line of projectFileStatus(getConfig().projectFile).slice(1))
+          console.log(`           ${chalk.gray(line)}`);
+      }
       console.log(
         `  Global:  ${
           fs.existsSync(globalConfig)

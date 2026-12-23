@@ -2950,7 +2950,9 @@ export async function _authorizeHeadlessCore(
     // The approved list of add-ons rides this path too: name it on the card.
     const reviewWord = appPermRuleName?.startsWith('addon:')
       ? 'Add-on (Review)'
-      : 'App Permission (Review)';
+      : appPermRuleName?.startsWith('mcp-definition:')
+        ? 'MCP Tool Changed (Review)'
+        : 'App Permission (Review)';
     if (dlpReviewFlagged) {
       explainableLabel = `🚨 Node9 DLP (Credential Review) + 🔒 ${reviewWord}`;
       riskMetadata = computeRiskMetadata(
@@ -3623,7 +3625,11 @@ export async function _authorizeHeadlessCore(
         toolName,
         args,
         'deny',
-        appPermRuleName?.startsWith('addon:') ? 'addon-review' : 'app-permission-review',
+        appPermRuleName?.startsWith('addon:')
+          ? 'addon-review'
+          : appPermRuleName?.startsWith('mcp-definition:')
+            ? 'mcp-definition-review'
+            : 'app-permission-review',
         { ...ownRowMeta(false), ruleName: appPermRuleName ?? 'app-permission' },
         hashAuditArgs
       );
