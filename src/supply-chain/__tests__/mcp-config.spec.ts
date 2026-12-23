@@ -128,6 +128,23 @@ describe('mcpConfigInstalls: whole writes', () => {
     ).toEqual(['PyPI:httpx@0.27.0']);
   });
 
+  it('reads a uvx server pinned with @', () => {
+    expect(
+      names('Write', {
+        file_path: path.join(dir, '.mcp.json'),
+        content:
+          '{ "mcpServers": { "s": { "command": "uvx", "args": ["httpx@0.27.0", "serve"] } } }',
+      })
+    ).toEqual(['PyPI:httpx@0.27.0']);
+    expect(
+      names('Write', {
+        file_path: path.join(dir, '.mcp.json'),
+        content:
+          '{ "mcpServers": { "s": { "command": "uv", "args": ["tool", "run", "--from", "httpx@0.27.0", "httpx"] } } }',
+      })
+    ).toEqual(['PyPI:httpx@0.27.0']);
+  });
+
   it('falls back to the written text when the document does not parse', () => {
     const broken = '{ "mcpServers": { "s": { "command": "npx", "args": ["-y", "a@1.0.0"] } '; // unclosed
     expect(names('Write', { file_path: path.join(dir, '.mcp.json'), content: broken })).toEqual([

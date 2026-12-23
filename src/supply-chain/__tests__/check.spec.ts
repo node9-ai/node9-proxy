@@ -120,6 +120,40 @@ describe('runPackageCheck — malicious', () => {
     });
     expect(r.verdict).toBe('allow');
   });
+  it.each([
+    'uvx node9-canary-py@1.0.0 serve',
+    'uvx node9-canary-py==1.0.0 serve',
+    'uv tool run node9-canary-py@1.0.0',
+    'uv tool install node9-canary-py@1.0.0',
+    'uvx --from node9-canary-py@1.0.0 canary serve',
+    'poetry add node9-canary-py@1.0.0',
+    'pip install node9-canary-py==1.0.0',
+  ])('blocks a PyPI version however the command pins it: %s', async (command) => {
+    indexWith('PyPI', 'node9-canary-py', [{ id: 'MAL-0000-0002', versions: ['1.0.0'] }]);
+    // The release document of the pinned version; the latest release is clean
+    // and is never what the command installs.
+    routes['http://pypi.test/pypi/node9-canary-py/1.0.0/json'] = () =>
+      json({ info: { version: '1.0.0' }, urls: [{ upload_time_iso_8601: OLD }] });
+    const r = await runPackageCheck(...bash(command), CFG);
+    expect(r.verdict).toBe('block');
+    expect(r.reason).toContain('MAL-0000-0002');
+    expect(r.reason).toContain('node9-canary-py@1.0.0');
+    expect(calls).not.toContain('http://pypi.test/pypi/node9-canary-py/json');
+  });
+  it('a PyPI version pinned with @ outside the record is clean', async () => {
+    indexWith('PyPI', 'node9-canary-py', [{ id: 'MAL-0000-0002', versions: ['1.0.0'] }]);
+    routes['http://pypi.test/pypi/node9-canary-py/1.0.1/json'] = () =>
+      json({ info: { version: '1.0.1' }, urls: [{ upload_time_iso_8601: OLD }] });
+    const r = await runPackageCheck(...bash('uvx node9-canary-py@1.0.1 serve'), CFG);
+    expect(r.verdict).toBe('allow');
+  });
+  it('uvx name@latest still resolves through the registry', async () => {
+    indexWith('PyPI', 'node9-canary-py', [{ id: 'MAL-0000-0002', versions: ['2.0.0'] }]);
+    routes['http://pypi.test/pypi/node9-canary-py/json'] = () =>
+      json({ info: { version: '2.0.0' }, urls: [{ upload_time_iso_8601: OLD }] });
+    const r = await runPackageCheck(...bash('uvx node9-canary-py@latest'), CFG);
+    expect(r.verdict).toBe('block');
+  });
   it('onMalicious: review downgrades the block', async () => {
     indexWith('PyPI', 'node9-canary-py', [{ id: 'MAL-0000-0002', all: true }]);
     const r = await runPackageCheck(...bash('pip install node9_canary.py==1.0'), {

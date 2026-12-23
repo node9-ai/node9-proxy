@@ -386,6 +386,11 @@ const LINE_BREAK_RE = /[\n\r\u2028\u2029]/;
 // digit: `\d+(?:\.\d+)*[...]*` matched the same words and backtracked
 // quadratically on a long pin that fails at its last character.
 const PY_EXACT_RE = /^===?\s*v?(\d[a-zA-Z0-9.+!-]*)$/;
+// `name@1.2.3`: the pin uv (`uvx`, `uv tool run`, `uv tool install`) and
+// Poetry (`poetry add`) write with `@`. Only a version counts: `@latest`, a
+// Poetry range (`@^2.0`) and a URL are resolved by the registry or are not
+// registry packages at all. Same one-class shape as PY_EXACT_RE.
+const PY_AT_EXACT_RE = /^@\s*v?(\d[a-zA-Z0-9.+!-]*)$/;
 /** PEP 503 normalisation: lowercase, runs of `-_.` collapse to `-`. */
 export function normalizePyPiName(name: string): string {
   return name.toLowerCase().replace(/[-_.]+/g, '-');
@@ -398,7 +403,8 @@ function parsePySpec(raw: string): { name: string; version?: string } | null {
   const spec = splitPySpec(raw.trim());
   if (!spec) return null;
   const name = normalizePyPiName(spec.name);
-  const exact = PY_EXACT_RE.exec(spec.rest.trim());
+  const rest = spec.rest.trim();
+  const exact = PY_EXACT_RE.exec(rest) ?? PY_AT_EXACT_RE.exec(rest);
   return { name, version: exact ? exact[1] : undefined };
 }
 
