@@ -3905,10 +3905,15 @@ function cmdLinesCalls(
   const seen = new Set<string>();
   for (const line of lines) {
     const inner = inlineExecCalls(line, depth + 1, true);
+    // A line built from an argv has each word in quotes: the fallback reads
+    // the words without them.
+    const plain = inner === PARSE_FAIL ? line.replace(/['"]/g, '') : '';
     const found: InlineCall[] =
       inner !== PARSE_FAIL
         ? inner
-        : INLINE_EXEC_FALLBACK.test(line) || namesPowerShellCode(line)
+        : INLINE_EXEC_FALLBACK.test(line) ||
+            INLINE_EXEC_FALLBACK.test(plain) ||
+            namesPowerShellCode(plain)
           ? [{ interp: 'cmd', code: [null], source: 'payload' }]
           : [];
     for (const call of found) {
@@ -3922,12 +3927,15 @@ function cmdLinesCalls(
   return out;
 }
 
+/** A word on a cmd line that runs the words after it. */
+const CMD_LINE_RUNNER = /^(?:cmd(?:\.exe)?|call|start|%comspec%)$/;
+
 /** PowerShell with a code switch among its words, for a `cmd /c` line this
  *  parser cannot read. Word by word: `-Configuration` is not `-c`. */
 function namesPowerShellCode(line: string): boolean {
   if (!/(?:powershell|pwsh)/i.test(line)) return false;
   return line.split(/\s+/).some((w) => {
-    const kind = powershellSwitch(w.replace(/^["'(]+/, ''));
+    const kind = powershellSwitch(w.replace(/^[(@]+/, ''));
     return kind === 'code' || kind === 'encoded';
   });
 }
@@ -3970,7 +3978,10 @@ function cmdLineCalls(stmt: any, depth: number): InlineCall[] {
 /**
  * Inside a cmd line, `call PROGRAM …` and `start ["title"] [/switches]
  * PROGRAM …` run the program after them. The title cannot be told from the
- * program once the quotes are read, so both readings are taken.
+ * program once the quotes are read, so both readings are taken. `@PROGRAM`
+ * is the program with its echo off, `%COMSPEC%` is cmd, and `if …` and
+ * `for … do` run the command at their end: read from each word there that
+ * names a program this reading knows.
  */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function cmdBuiltinCalls(stmt: any, depth: number): InlineCall[] {
@@ -3978,8 +3989,25 @@ function cmdBuiltinCalls(stmt: any, depth: number): InlineCall[] {
   if (!cmd || cmd.kind !== 'CallExpr') return [];
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const words: (string | null)[] = (cmd.Args || []).map((a: any) => resolveWordLiteral(a));
-  const head = (words[0] ?? '').toLowerCase();
+  const first = words[0];
+  if (first === null || first === undefined) return [];
+  const bare = first.replace(/^@+/, '');
+  const head = bare.toLowerCase();
   const rests: (string | null)[][] = [];
+  if (head === 'if' || head === 'for') {
+    for (let k = 1; k < words.length && rests.length < 4; k++) {
+      const w = words[k];
+      if (w === null) continue;
+      const program = w.replace(/^[(@]+/, '');
+      const name = windowsBaseName(program);
+      if (INLINE_INTERPRETER.test(name) || CMD_LINE_RUNNER.test(name))
+        rests.push([program, ...words.slice(k + 1)]);
+    }
+  } else if (head === '%comspec%') {
+    rests.push(['cmd', ...words.slice(1)]);
+  } else if (bare !== first && head !== 'call' && head !== 'start') {
+    rests.push([bare, ...words.slice(1)]);
+  }
   if (head === 'call') {
     rests.push(words.slice(1));
   } else if (head === 'start') {

@@ -174,6 +174,16 @@ describe('`cmd /c` hands a command line on', () => {
     `cmd /c start /min /d C:/tmp powershell -w hidden -c ${CODE}`,
     'cmd /c "start /b powershell -c Get-ChildItem"',
     'cmd /c "echo hi & call pwsh -c Get-ChildItem"',
+    // cmd's `@` prefix, `%COMSPEC%`, and the command at the end of `if`/`for`.
+    `cmd /c @powershell -w hidden -c ${CODE}`,
+    'cmd /c "@start powershell -c Get-ChildItem"',
+    `cmd /c if exist x powershell -c ${CODE}`,
+    `cmd /c if exist x "(powershell" -c "Get-ChildItem)"`,
+    `cmd /c for %i in "(1)" do @powershell -c ${CODE}`,
+    'cmd /c "%COMSPEC% /c powershell -c Get-ChildItem"',
+    `cmd /c %COMSPEC% /c powershell -c ${CODE}`,
+    // An argv this parser cannot read as a line.
+    `cmd /c echo hi "&&&" powershell -c ${CODE}`,
     // `cmd` spelt by character code.
     `$'\\x63md' /c powershell -c ${CODE}`,
   ])('PowerShell code: %s', (command) => {
@@ -222,6 +232,10 @@ describe('`cmd /c` hands a command line on', () => {
     'cmd /c start /min pwsh -File build.ps1 -c Release',
     'cmd /q/c dir',
     'cmd /cdir',
+    'cmd /c @echo off',
+    'cmd /c if exist build.ps1 pwsh -File build.ps1 -c Release',
+    'cmd /c for %i in "(*.py)" do python %i -c config.ini',
+    'cmd /c %COMSPEC% /c dir',
     // Outside a cmd line `start` and `call` are not read.
     'start powershell -File build.ps1',
   ])('no inline code: %s', (command) => {
