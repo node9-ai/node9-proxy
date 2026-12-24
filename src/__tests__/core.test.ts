@@ -2343,8 +2343,15 @@ describe('validateRegex', () => {
     expect(validateRegex('(a|b|c)*')).toBeNull();
     expect(validateRegex('(GET|POST|PUT)+')).toBeNull();
     expect(validateRegex('(https?|ftp)://')).toBeNull();
-    expect(validateRegex('(x|xx)*')).toBeNull(); // safe-regex2 verified safe
     expect(validateRegex('(ba|z|da|fi|c|k)?sh')).toBeNull();
+  });
+
+  it('rejects a repeated group whose alternatives overlap', () => {
+    // safe-regex2 passes (x|xx)*, and this test once asserted it was safe.
+    // "xx" is one alternative or two, so ^(x|xx)*$ on 40 x and a "!" takes
+    // every split: measured past 1500 ms.
+    expect(validateRegex('(x|xx)*')).not.toBeNull();
+    expect(validateRegex('^(a|a)*$')).not.toBeNull();
   });
 
   it('allows bounded quantifiers with ? (safe — zero-or-one cannot backtrack)', () => {

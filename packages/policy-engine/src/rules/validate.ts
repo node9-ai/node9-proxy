@@ -145,7 +145,12 @@ export function validateSmartRule(input: unknown): SmartRuleValidation {
         problems.push(`${at}: value exceeds ${SMART_RULE_LIMITS.value} characters`);
         ok = false;
       } else if (REGEX_OPS.has(o) && typeof value === 'string') {
-        const problem = validateRegex(value);
+        // The flags change what a set matches (`i`, `s`, `u`), so the check for
+        // an ambiguous group needs them. Malformed flags are reported below.
+        const problem = validateRegex(
+          value,
+          typeof flags === 'string' && FLAGS.test(flags) ? flags : ''
+        );
         if (problem) {
           problems.push(`${at}: ${problem}`);
           ok = false;

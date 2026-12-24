@@ -1,6 +1,7 @@
 // ReDoS-safe regex validation and LRU-cached compilation.
 // Pure utility — no fs/process/os imports. Errors return null silently.
 import safeRegex from 'safe-regex2';
+import { repetitionAmbiguity } from './regex-ambiguity';
 
 // 256, not 100: the length cap is a crude ReDoS proxy — the real analysis is
 // safe-regex2 below. At 100 it silently killed LEGITIMATE shield rules: a
@@ -12,13 +13,14 @@ import safeRegex from 'safe-regex2';
 // cannot backtrack; 256 keeps a hard ceiling while fitting real paths.
 const MAX_REGEX_LENGTH = 256;
 const REGEX_CACHE_MAX = 500;
-const regexCache = new Map<string, RegExp>();
+// A refused pattern is cached as null: its analysis is not repeated per call.
+const regexCache = new Map<string, RegExp | null>();
 
 /**
  * Validates a user-supplied regex pattern against known ReDoS vectors.
  * Returns null if valid, or an error string describing the problem.
  */
-export function validateRegex(pattern: string): string | null {
+export function validateRegex(pattern: string, flags = ''): string | null {
   if (!pattern) return 'Pattern is required';
   if (pattern.length > MAX_REGEX_LENGTH) return `Pattern exceeds max length of ${MAX_REGEX_LENGTH}`;
 
@@ -35,10 +37,25 @@ export function validateRegex(pattern: string): string | null {
   // \d+ matches multi-digit group numbers (\10, \11, …) correctly.
   if (/\\\d+[*+{]/.test(pattern)) return 'Quantified backreferences are forbidden (ReDoS risk)';
 
-  // ReDoS check via safe-regex2 — proper NFA analysis, replaces the previous
-  // hand-rolled heuristics which had false positives ((GET|POST)+) and false
-  // negatives ((x|xx)*). safe-regex2 correctly handles both cases.
+  // ReDoS check via safe-regex2: it rejects a repetition inside a repetition
+  // and more than 25 repetitions. It replaced hand-rolled heuristics that had
+  // false positives ((GET|POST)+). It does NOT catch overlapping alternatives
+  // such as (x|xx)*; the next check does.
   if (!safeRegex(pattern)) return 'Pattern rejected: potential ReDoS vulnerability detected';
+
+  // safe-regex2 only looks for a repetition inside a repetition. A repeated
+  // group whose alternatives overlap, such as (a|a)* or (\w|\d)+, passes it
+  // and still backtracks exponentially: see regex-ambiguity.ts.
+  const ambiguity = repetitionAmbiguity(pattern, flags);
+  if (ambiguity === 'ambiguous') {
+    return 'Pattern rejected: a repeated group can match the same text in more than one way (ReDoS risk)';
+  }
+  if (ambiguity === 'too-complex') {
+    return 'Pattern rejected: a repeated group has too many alternatives to check for ReDoS';
+  }
+  if (ambiguity === 'too-many-branches') {
+    return 'Pattern rejected: too many groups whose alternatives overlap (ReDoS risk)';
+  }
 
   return null;
 }
@@ -52,24 +69,25 @@ export function getCompiledRegex(pattern: string, flags = ''): RegExp | null {
   // inside new RegExp(); reject explicitly.
   if (flags && !/^[gimsuy]+$/.test(flags)) return null;
   const key = `${pattern}\0${flags}`;
-  if (regexCache.has(key)) {
-    const cached = regexCache.get(key)!;
+  const cached = regexCache.get(key);
+  if (cached !== undefined) {
     regexCache.delete(key);
     regexCache.set(key, cached);
     return cached;
   }
 
-  if (validateRegex(pattern) !== null) return null;
-
-  try {
-    const re = new RegExp(pattern, flags);
-    if (regexCache.size >= REGEX_CACHE_MAX) {
-      const oldest = regexCache.keys().next().value;
-      if (oldest) regexCache.delete(oldest);
+  let re: RegExp | null = null;
+  if (validateRegex(pattern, flags) === null) {
+    try {
+      re = new RegExp(pattern, flags);
+    } catch {
+      re = null;
     }
-    regexCache.set(key, re);
-    return re;
-  } catch {
-    return null;
   }
+  if (regexCache.size >= REGEX_CACHE_MAX) {
+    const oldest = regexCache.keys().next().value;
+    if (oldest !== undefined) regexCache.delete(oldest);
+  }
+  regexCache.set(key, re);
+  return re;
 }
