@@ -23,13 +23,14 @@ import {
 import {
   type ServiceTarget,
   isDaemonServiceEnabled,
+  mayOwnLoginService,
+  mayUseServiceManager,
   repointDaemonService,
   resolveNode9Binary,
   restartDaemonService,
   serviceTarget,
   unloadDaemonService,
 } from './service';
-import { isLastingInstall, isTemporaryPath } from '../install-method';
 import { DAEMON_STARTUP_LOG, openStartupLogFd, recordStartupState } from './startup-log';
 
 /** How the daemon is replaced.
@@ -59,7 +60,7 @@ export function refreshPlan(opts: {
   platform: NodeJS.Platform;
   serviceEnabled: boolean;
   target: ServiceTarget;
-  /** This node9 and the Node it runs on are both installed to stay. */
+  /** mayOwnLoginService of this node9. */
   lasting: boolean;
 }): RefreshPlan {
   if (opts.platform !== 'linux' && opts.platform !== 'darwin') return 'spawn';
@@ -219,11 +220,7 @@ async function refreshUnderLock(): Promise<RefreshResult> {
     return { outcome: 'deferred', openCards: holder.openCards };
   }
 
-  // Never through a real service manager under test: HOME is a temp dir there,
-  // but systemctl and launchctl answer for the real user.
-  // NODE9_TEST_SERVICE_MANAGER=1: the test put a stand-in for them on PATH.
-  const useService =
-    process.env.NODE9_TESTING !== '1' || process.env.NODE9_TEST_SERVICE_MANAGER === '1';
+  const useService = mayUseServiceManager();
   const binary = resolveNode9Binary();
   const target = useService && binary !== null ? serviceTarget(binary) : 'none';
   // `systemctl is-enabled` blocks for up to 3 s: asked once, and not at all
@@ -238,7 +235,7 @@ async function refreshUnderLock(): Promise<RefreshResult> {
     platform: process.platform,
     serviceEnabled,
     target,
-    lasting: binary !== null && isLastingInstall(binary) && !isTemporaryPath(process.execPath),
+    lasting: binary !== null && mayOwnLoginService(binary),
   });
   if (plan === 'leave') {
     return fail(

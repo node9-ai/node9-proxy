@@ -13,6 +13,7 @@ import { DAEMON_STARTUP_LOG, capStartupLog } from './startup-log';
 import { HOST_ALLOW_ENV } from '../auth/api-url';
 import { isCI } from '../cli/interactive';
 import { atomicWriteSync } from '../utils/atomic-write';
+import { isLastingInstall, isTemporaryPath } from '../install-method';
 
 // ── Paths ──────────────────────────────────────────────────────────────────
 
@@ -957,6 +958,20 @@ function launchdJobLoaded(): boolean | null {
   return r.status === null ? null : r.status === 0;
 }
 
+/** Never through a real service manager under test: HOME is a temp dir there,
+ *  but systemctl and launchctl answer for the real user.
+ *  NODE9_TEST_SERVICE_MANAGER=1: the test put a stand-in for them on PATH. */
+export function mayUseServiceManager(): boolean {
+  return process.env.NODE9_TESTING !== '1' || process.env.NODE9_TEST_SERVICE_MANAGER === '1';
+}
+
+/** The pid of the daemon launchd runs for the job; null when it runs none. */
+export function launchdJobPid(): number | null {
+  const r = spawnSync('launchctl', ['list', LAUNCHD_LABEL], { encoding: 'utf8', timeout: 3000 });
+  const m = r.status === 0 ? /"PID"\s*=\s*(\d+)/.exec(r.stdout) : null;
+  return m ? Number(m[1]) : null;
+}
+
 /** Take the job out of launchd, which stops its daemon. launchctl's own exit
  *  code is 0 for some failures, so the answer is what launchd lists. */
 function unloadLaunchdJob(): boolean {
@@ -981,13 +996,23 @@ function loadLaunchdJob(): boolean {
   return false;
 }
 
-/** macOS: take out a job whose daemon does not come up, so a plain daemon can
- *  run without launchd starting its own next to it every 10 s. The plist
- *  stays for the next login. False when the job may still be there. */
+/** macOS: take the job out, so a daemon can be stopped or a plain one run
+ *  without launchd starting its own. The plist stays for the next login.
+ *  False when the job may still be there. */
 export function unloadDaemonService(): boolean {
   if (process.platform !== 'darwin') return false;
   try {
     return unloadLaunchdJob();
+  } catch {
+    return false;
+  }
+}
+
+/** macOS: load the job from its plist, which starts its daemon. */
+export function loadDaemonService(): boolean {
+  if (process.platform !== 'darwin') return false;
+  try {
+    return loadLaunchdJob();
   } catch {
     return false;
   }
@@ -1003,6 +1028,73 @@ function installStarts(command: { node: string; script: string }, version: strin
     cwd: os.homedir(),
   });
   return r.status === 0 && r.stdout.trim() === version;
+}
+
+/** May the login service be pointed at `binary` without the user asking: this
+ *  node9 and the Node it runs on are both installed to stay. */
+export function mayOwnLoginService(binary: string): boolean {
+  return isLastingInstall(binary) && !isTemporaryPath(process.execPath);
+}
+
+/**
+ * Write this install into a `stale` unit file. Nothing is reloaded. Throws
+ * when the file cannot be read or written, with the old file still in place.
+ * `restore` puts the old text back.
+ */
+function repointUnitFile(
+  binary: string,
+  version: string
+): { ok: true; restore: () => void } | { ok: false; reason: string } {
+  const platform = process.platform;
+  const named = serviceFile(platform, SERVICE_FILES);
+  if (named === null) return { ok: false, reason: 'no login service on this platform' };
+  const command = {
+    node: stableServicePath(process.execPath),
+    script: stableServicePath(binary),
+  };
+  if (!installStarts(command, version)) {
+    return {
+      ok: false,
+      reason: 'this node9 install does not start yet (an upgrade may still be running)',
+    };
+  }
+  // Asked again after the probe: another node9 may have repaired the unit,
+  // or the install it names may be back (npm replaces a folder in two steps).
+  if (serviceTarget(binary) !== 'stale') {
+    return { ok: false, reason: 'the login service changed meanwhile; it was left as it is' };
+  }
+  const file = fs.realpathSync(named); // a dotfiles manager may link it
+  const mode = fs.statSync(file).mode & 0o777;
+  const before = fs.readFileSync(file, 'utf-8');
+  const after = withServiceCommand(before, platform, command);
+  if (after === null) return { ok: false, reason: 'the login service file is not one node9 wrote' };
+  atomicWriteSync(file, after, { mode });
+  return { ok: true, restore: () => atomicWriteSync(file, before, { mode }) };
+}
+
+/** For `node9 daemon restart`: the unit file repaired when it is stale and
+ *  this install may own it, with a way back; null when nothing was changed.
+ *  Never throws, nor does `restore`. */
+export function repairStaleUnit(version: string): { restore: () => void } | null {
+  try {
+    const binary = resolveNode9Binary();
+    if (binary === null || serviceTarget(binary) !== 'stale' || !mayOwnLoginService(binary)) {
+      return null;
+    }
+    const r = repointUnitFile(binary, version);
+    if (!r.ok) return null;
+    return {
+      restore: () => {
+        try {
+          r.restore();
+        } catch {
+          /* the new text stays, which is right for the next login */
+        }
+      },
+    };
+  } catch {
+    return null;
+  }
 }
 
 export type RepointResult =
@@ -1034,29 +1126,11 @@ export function repointDaemonService(binary: string, version: string): RepointRe
     serviceStopped,
   });
   try {
-    const platform = process.platform;
-    const named = serviceFile(platform, SERVICE_FILES);
-    if (named === null) return failed('no login service on this platform');
-    const command = {
-      node: stableServicePath(process.execPath),
-      script: stableServicePath(binary),
-    };
-    if (!installStarts(command, version)) {
-      return failed('this node9 install does not start yet (an upgrade may still be running)');
-    }
-    // Asked again after the probe: another node9 may have repaired the unit,
-    // or the install it names may be back (npm replaces a folder in two steps).
-    if (serviceTarget(binary) !== 'stale') {
-      return failed('the login service changed meanwhile; it was left as it is');
-    }
-    const file = fs.realpathSync(named); // a dotfiles manager may link it
-    const before = fs.readFileSync(file, 'utf-8');
-    const after = withServiceCommand(before, platform, command);
-    if (after === null) return failed('the login service file is not one node9 wrote');
-    atomicWriteSync(file, after, { mode: fs.statSync(file).mode & 0o777 });
-    if (platform === 'darwin') {
+    const unit = repointUnitFile(binary, version);
+    if (!unit.ok) return failed(unit.reason);
+    if (process.platform === 'darwin') {
       if (!unloadLaunchdJob()) {
-        atomicWriteSync(file, before, { mode: fs.statSync(file).mode & 0o777 });
+        unit.restore();
         return failed('launchctl did not unload the old login service');
       }
       return loadLaunchdJob()
