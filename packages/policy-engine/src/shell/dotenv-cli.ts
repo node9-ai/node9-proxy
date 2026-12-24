@@ -23,7 +23,11 @@ export interface DotenvCliCall {
 }
 
 const base = (w: string | null | undefined): string =>
-  (w ?? '').split(/[\\/]/).pop()?.toLowerCase() ?? '';
+  (w ?? '')
+    .split(/[\\/]/)
+    .pop()
+    ?.toLowerCase()
+    .replace(/\.(?:exe|cmd)$/, '') ?? '';
 
 /** Options whose value is a file to load. */
 const FILE_FLAGS = new Set(['-f', '--file', '-e', '--env-file']);

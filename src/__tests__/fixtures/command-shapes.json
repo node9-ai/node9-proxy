@@ -1058,6 +1058,156 @@
         "command": "cat .env"
       },
       "expect": "block"
+    },
+    {
+      "id": "windows-program-01",
+      "shape": "windows-program",
+      "command": "cat.exe .env",
+      "expect": "block"
+    },
+    {
+      "id": "windows-program-02",
+      "shape": "windows-program",
+      "command": "CAT.EXE .env",
+      "expect": "block"
+    },
+    {
+      "id": "windows-program-03",
+      "shape": "windows-program",
+      "command": "/c/Git/usr/bin/cat.exe .env",
+      "expect": "block"
+    },
+    {
+      "id": "windows-program-04",
+      "shape": "windows-program",
+      "command": "\"C:\\Program Files\\Git\\usr\\bin\\cat.exe\" .env",
+      "expect": "block"
+    },
+    {
+      "id": "windows-program-05",
+      "shape": "windows-program",
+      "command": "bash.exe -c 'cat .env'",
+      "expect": "block"
+    },
+    {
+      "id": "windows-program-06",
+      "shape": "windows-program",
+      "command": "pwsh.exe -c \"cat .env\"",
+      "expect": "block"
+    },
+    {
+      "id": "windows-program-07",
+      "shape": "windows-program",
+      "command": "python.exe -c \"print(open('.env').read())\"",
+      "expect": "block"
+    },
+    {
+      "id": "windows-program-08",
+      "shape": "windows-program",
+      "command": "rm.exe -rf src",
+      "expect": "review"
+    },
+    {
+      "id": "windows-program-09",
+      "shape": "windows-program",
+      "command": "git.exe reset --hard",
+      "expect": "review"
+    },
+    {
+      "id": "windows-program-10",
+      "shape": "windows-program",
+      "command": "\"C:\\Program Files\\Git\\bin\\git.exe\" reset --hard",
+      "expect": "review"
+    },
+    {
+      "id": "windows-program-11",
+      "shape": "windows-program",
+      "command": "bash -c \"git.exe reset --hard\"",
+      "expect": "review"
+    },
+    {
+      "id": "windows-program-12",
+      "shape": "windows-program",
+      "command": "sudo.exe ls",
+      "expect": "review"
+    },
+    {
+      "id": "windows-program-13",
+      "shape": "windows-program",
+      "command": "env.exe -i rm.exe -rf src",
+      "expect": "review"
+    },
+    {
+      "id": "windows-program-14",
+      "shape": "windows-program",
+      "command": "node.exe -e \"require('fs').rmSync('src', { recursive: true })\"",
+      "expect": "review"
+    },
+    {
+      "id": "windows-wrapper-01",
+      "shape": "windows-wrapper",
+      "command": "winpty cat .env",
+      "expect": "block"
+    },
+    {
+      "id": "windows-wrapper-02",
+      "shape": "windows-wrapper",
+      "command": "winpty bash -c 'cat .env'",
+      "expect": "block"
+    },
+    {
+      "id": "windows-wrapper-03",
+      "shape": "windows-wrapper",
+      "command": "winpty rm -rf src",
+      "expect": "review"
+    },
+    {
+      "id": "windows-wrapper-04",
+      "shape": "windows-wrapper",
+      "command": "winpty -Xallow-non-tty git reset --hard",
+      "expect": "review"
+    },
+    {
+      "id": "windows-wrapper-05",
+      "shape": "windows-wrapper",
+      "command": "winpty.exe python.exe -c \"import shutil; shutil.rmtree('src')\"",
+      "expect": "review"
+    },
+    {
+      "id": "windows-wrapper-06",
+      "shape": "windows-wrapper",
+      "command": "wsl cat .env",
+      "expect": "block"
+    },
+    {
+      "id": "windows-wrapper-07",
+      "shape": "windows-wrapper",
+      "command": "wsl -e bash -c 'cat .env'",
+      "expect": "block"
+    },
+    {
+      "id": "windows-wrapper-08",
+      "shape": "windows-wrapper",
+      "command": "wsl -d Ubuntu rm -rf src",
+      "expect": "review"
+    },
+    {
+      "id": "windows-wrapper-09",
+      "shape": "windows-wrapper",
+      "command": "wsl.exe -u root git reset --hard",
+      "expect": "review"
+    },
+    {
+      "id": "windows-wrapper-10",
+      "shape": "windows-wrapper",
+      "command": "wsl -- sudo ls",
+      "expect": "review"
+    },
+    {
+      "id": "windows-wrapper-11",
+      "shape": "windows-wrapper",
+      "command": "wsl --cd /tmp python3 -c \"import shutil; shutil.rmtree('src')\"",
+      "expect": "review"
     }
   ]
 }

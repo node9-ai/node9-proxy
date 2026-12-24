@@ -1014,6 +1014,15 @@ function foldCommandWords(reading: string): string {
 const SYSTEM_PROGRAM =
   /^(?:(?:\/usr(?:\/local)?|\/opt\/homebrew|\/home\/linuxbrew\/\.linuxbrew)?\/s?bin|\/snap\/bin)\/([^/]+)$/;
 
+/** The ending of a program word in its Windows spelling (`git.exe`, `npm.cmd`). */
+export const WINDOWS_PROGRAM_SUFFIX = /\.(?:exe|cmd)$/i;
+
+// A program in its Windows spelling: `git.exe`, or one under a drive
+// (`C:\Git\bin\git.exe`, Git Bash's `/c/Git/bin/git.exe`). It is the program
+// of that name; `./tools/rm.exe` is left as written, as a relative path is.
+const WINDOWS_PROGRAM =
+  /^(?:(?:[A-Za-z]:[\\/]|\/[A-Za-z]\/)(?:[^\\/]+[\\/])*)?([^\\/]+)\.(?:exe|cmd)$/i;
+
 // Front-ends whose first operand is their OWN subcommand (`pnpm rm lodash`
 // removes a package). The word after them is a command that runs only behind
 // `exec` or `dlx`, and for the Python front-ends behind `run` (`uv run CMD`).
@@ -1067,7 +1076,7 @@ function commandWordEdit(
   const head = unwrapCommandHead(words);
   if (head >= args.length) return null;
   for (let k = 0; k < head; k++) {
-    const wrapper = (words[k] ?? '').toLowerCase().split('/').pop() ?? '';
+    const wrapper = baseWord(words[k]);
     if (!SUBCOMMAND_RUNNERS.has(wrapper)) continue;
     const scriptRunner = wrapper === 'pnpm' || wrapper === 'yarn';
     const runs = words
@@ -1084,10 +1093,37 @@ function commandWordEdit(
   const s = at(args[head].pos);
   const e = at(args[head].end);
   if (s < 0 || e < 0) return null;
-  const name = SYSTEM_PROGRAM.exec(word)?.[1] ?? word;
+  const system = SYSTEM_PROGRAM.exec(word)?.[1] ?? word;
+  const name = WINDOWS_PROGRAM.exec(system)?.[1].toLowerCase() ?? system;
   const needsBoundary = !atRuleBoundary(command, s);
   if (!needsBoundary && name === command.slice(s, e)) return null;
   return [s, e, (needsBoundary ? '; ' : '') + name];
+}
+
+/**
+ * The boundary reading's edits for the wrappers before a command word that
+ * are written the Windows way: `sudo.exe rm X` reads `sudo rm X`, as the
+ * command word itself does in commandWordEdit.
+ */
+function windowsWrapperEdits(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  args: any[],
+  at: (byteOffset: number) => number
+): Array<[number, number, string]> {
+  const words = args.map((a) => resolveWordLiteral(a));
+  if (!words.some((w) => w !== null && WINDOWS_PROGRAM_SUFFIX.test(w))) return [];
+  const head = unwrapCommandHead(words);
+  const edits: Array<[number, number, string]> = [];
+  for (let k = 0; k < head && k < args.length; k++) {
+    const word = words[k] ?? '';
+    // A word with a space in it is left as written, as commandWordEdit leaves it.
+    const name = /\s/.test(word) ? undefined : WINDOWS_PROGRAM.exec(word)?.[1];
+    if (name === undefined) continue;
+    const s = at(args[k].pos);
+    const e = at(args[k].end);
+    if (s >= 0 && e >= 0) edits.push([s, e, name.toLowerCase()]);
+  }
+  return edits;
 }
 
 function commandReadingsImpl(command: string, codeBodies = false): CommandReadings {
@@ -1189,7 +1225,7 @@ function interpreterHeredocSpans(f: any, at: (byte: number) => number): Array<[n
       unsafe = true; // a dynamic command word could be anything
       return false;
     }
-    const name = raw.split('/').pop()?.toLowerCase() ?? '';
+    const name = baseWord(raw);
     if (raw.includes('/') && !STDIN_CODE_INTERPRETERS.test(name)) unsafe = true;
     if (RUNS_TEXT_ELSEWHERE.has(name)) unsafe = true;
     return !unsafe;
@@ -1351,6 +1387,8 @@ function normalizeCommandForPolicyImpl(command: string, codeBodies: boolean): Co
       // ── 3. Where this command starts, for the boundary reading ──────────
       const head = commandWordEdit(command, args, at, nonAscii);
       if (head && !msgSpans.has(`${head[0]}:${head[1]}`)) headEdits.push(head);
+      for (const edit of windowsWrapperEdits(args, at))
+        if (!msgSpans.has(`${edit[0]}:${edit[1]}`)) headEdits.push(edit);
       return true;
     });
 
@@ -1489,7 +1527,7 @@ function dangerousShellExecOf(command: string): 'block' | 'review' | null {
           // eslint-disable-next-line @typescript-eslint/no-explicit-any
           const producerWords = (producer?.Args ?? []).map((a: any) => resolveWordLiteral(a));
           const directDownload = DOWNLOAD_CMDS.has(
-            (producerWords[unwrapCommandHead(producerWords)] ?? '').split('/').pop()
+            baseWord(producerWords[unwrapCommandHead(producerWords)])
           );
           if (!directDownload && shellReadsStdin(words, head)) result = 'review';
         }
@@ -2888,7 +2926,9 @@ const FS_OP_PRESCREEN_RE = new RegExp(
   // reader right after `"` / `'`, and without these two characters the
   // prescreen rejected every string-wrapped read before the parser ran.
   // Found 2026-09-11 by instrumenting the walk -- no CallExpr was ever visited.
-  `(?:^|[\\s|;&("'\`\\n/])(?:rm|${[...FS_READ_TOOLS, ...COPY_VERB_HEADS]
+  // A backslash too: a quoted Windows path puts the reader after one
+  // (`"C:\Git\usr\bin\cat.exe" X`).
+  `(?:^|[\\s|;&("'\`\\n/\\\\])(?:rm|${[...FS_READ_TOOLS, ...COPY_VERB_HEADS]
     // Escape defensively: every current name is bare word characters, but a
     // future addition with a `.` or `+` would otherwise become a wildcard and
     // silently widen the prescreen.
@@ -3175,6 +3215,10 @@ export const COMMAND_WRAPPERS = new Set([
   // (`busybox cat X` is `cat X`).
   'busybox',
   'toybox',
+  // Windows front-ends that run the command after them: `winpty` gives it a
+  // console, `wsl` runs it inside the Linux subsystem (`wsl -d Ubuntu CMD`).
+  'winpty',
+  'wsl',
 ]);
 
 /**
@@ -3266,7 +3310,7 @@ export function toolMatchesRule(
 // construction: flags are whole words, pipes/redirects are structure, and
 // wrapper unwrapping reuses the one COMMAND_WRAPPERS set.
 const INLINE_INTERPRETER =
-  /^(python[\d.]*|perl|ruby|node|tsx|ts-node|php|lua|deno|bun|pwsh(?:\.exe)?|powershell(?:\.exe)?|osascript|rscript|irb|bash|sh|zsh|script|su)$/i;
+  /^(python[\d.]*|perl|ruby|node|tsx|ts-node|php|lua|deno|bun|pwsh|powershell|osascript|rscript|irb|bash|sh|zsh|script|su)$/i;
 
 // Runner front-ends that exec an interpreter from their own argv
 // (`uv run python -c …`, `npx tsx -e …`). Distinct from COMMAND_WRAPPERS: these
@@ -3446,7 +3490,7 @@ export function unwrapCommandHead(
 ): number {
   let i = 0;
   while (i < words.length) {
-    const head = (words[i] ?? '').toLowerCase().split('/').pop() ?? '';
+    const head = baseWord(words[i]);
     // `find … -exec CMD …` / `-execdir` run CMD per match — the real command
     // head sits after the flag, and mvdan parses it as ordinary find operands.
     if (head === 'find') {
@@ -3487,18 +3531,18 @@ export function unwrapCommandHead(
         if (
           nxt != null &&
           !nxt.startsWith('-') &&
-          !INLINE_INTERPRETER.test(nxt.split('/').pop() ?? '') &&
-          !COMMAND_WRAPPERS.has(nxt.toLowerCase()) &&
-          !RUNNER_WRAPPERS.has(nxt.toLowerCase()) &&
+          !INLINE_INTERPRETER.test(baseWord(nxt)) &&
+          !COMMAND_WRAPPERS.has(baseWord(nxt)) &&
+          !RUNNER_WRAPPERS.has(baseWord(nxt)) &&
           // Nor is `gh`: `sudo -n gh gist create X`, `xargs -I{} gh ...`.
-          nxt.split('/').pop() !== 'gh' &&
+          baseWord(nxt) !== 'gh' &&
           // A reader is a command, never a flag's operand: `env - cat X`,
           // `stdbuf -o0 cat X`, `ionice -c3 cat X`. Without this the head was
           // swallowed and the jail needed a looser fallback whose cost was a
           // false positive on `sudo echo cat X`. The same holds for the
           // mutation verbs: `sudo -n rm X`, `env -i tee X`, `sudo -- rm X`.
-          !FS_READ_TOOLS.has(nxt.split('/').pop()?.toLowerCase() ?? '') &&
-          !FS_MUTATION_TOOLS.has(nxt.split('/').pop()?.toLowerCase() ?? '')
+          !FS_READ_TOOLS.has(baseWord(nxt)) &&
+          !FS_MUTATION_TOOLS.has(baseWord(nxt))
         )
           i++;
         continue;
@@ -3621,11 +3665,13 @@ function inlineExecCall(stmt: any, pipeFed: boolean): InlineCall | null {
   const headIdx = unwrapCommandHead(words);
   const rawHead = words[headIdx];
   if (rawHead == null) return null;
-  let interp = (rawHead.split('/').pop() ?? '').toLowerCase();
-  // A Windows path keeps its backslashes inside quotes:
-  // `"C:\Program Files\PowerShell\7\pwsh.exe" -Command …`.
+  // `python.exe` and `"C:\Python312\python.exe"` run the program of that
+  // name (baseWord).
+  let interp = baseWord(rawHead);
+  // PowerShell by a quoted Windows path with no `.exe`:
+  // `"C:\Program Files\PowerShell\7\pwsh" -Command …`.
   const windowsName = windowsBaseName(rawHead);
-  if (isPowerShell(windowsName)) interp = windowsName;
+  if (isPowerShell(windowsName)) interp = baseWord(windowsName);
   if (!INLINE_INTERPRETER.test(interp)) return null;
 
   let args = words.slice(headIdx + 1);
@@ -3820,7 +3866,7 @@ function shellPayloadNeedsReview(payload: string): boolean {
         review = true; // a positional or a variable in command position
         return false;
       }
-      const name = head.split('/').pop()?.toLowerCase() ?? '';
+      const name = baseWord(head);
       if (name === 'eval' || name === 'source' || name === '.') {
         review = true;
         return false;
@@ -4000,7 +4046,7 @@ function cmdBuiltinCalls(stmt: any, depth: number): InlineCall[] {
       if (w === null) continue;
       const program = w.replace(/^[(@]+/, '');
       const name = windowsBaseName(program);
-      if (INLINE_INTERPRETER.test(name) || CMD_LINE_RUNNER.test(name))
+      if (INLINE_INTERPRETER.test(baseWord(name)) || CMD_LINE_RUNNER.test(name))
         rests.push([program, ...words.slice(k + 1)]);
     }
   } else if (head === '%comspec%') {
@@ -5719,7 +5765,7 @@ export function extractShellDestinations(command: string): ShellDestination[] {
         // the head after the wrappers (fw#318 P1.1), as everywhere else.
         const words = callArgs.flatMap((a) => argumentWords(a));
         const at = unwrapCommandHead(words);
-        const name = (words[at] || '').toLowerCase().split('/').pop() ?? '';
+        const name = baseWord(words[at]);
         if (!NET_BINARIES.has(name)) return true;
         const rest = words.slice(at + 1);
         for (const raw of destTokensForBinary(name, rest)) {
@@ -5792,7 +5838,7 @@ export function extractShellDestTokens(command: string): ShellDestToken[] {
         if (callArgs.length === 0) return true;
         const words = callArgs.flatMap((a) => argumentWords(a));
         const head = unwrapCommandHead(words);
-        const name = (words[head] || '').toLowerCase().split('/').pop() ?? '';
+        const name = baseWord(words[head]);
         if (!NET_BINARIES.has(name)) return true;
         const rest = words.slice(head + 1);
         for (const raw of destTokensForBinary(name, rest)) {
@@ -8166,7 +8212,13 @@ function readsUnknownEnvFile(command: string): boolean {
 // `env /bin/cat KEY` unwrapped to `/bin/cat` and then failed the reader test.
 /** The command name of a word: basename, lowercased; '' for a dynamic word. */
 export function baseWord(w: string | null | undefined): string {
-  return (w ?? '').split('/').pop()?.toLowerCase() ?? '';
+  const word = w ?? '';
+  // Windows spells a program with `.exe` (or `.cmd`, as npm's are), and its
+  // path with `\` when quoted: `python.exe`, `"C:\Python312\python.exe"` and
+  // `npm.cmd` run `python` and `npm`.
+  if (WINDOWS_PROGRAM_SUFFIX.test(word))
+    return (word.slice(0, -4).split(/[\\/]/).pop() ?? '').toLowerCase();
+  return word.split('/').pop()?.toLowerCase() ?? '';
 }
 const isReaderWord = (w: string | null) => w !== null && FS_READ_TOOLS.has(baseWord(w));
 // Stage 3: one builder for the direct and the wrapped path, so `sudo cp KEY X`

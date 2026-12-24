@@ -128,6 +128,13 @@ describe('runPackageCheck — malicious', () => {
     'uvx --from node9-canary-py@1.0.0 canary serve',
     'poetry add node9-canary-py@1.0.0',
     'pip install node9-canary-py==1.0.0',
+    // A Windows spelling of the program, and a command behind winpty or wsl.
+    'pip.exe install node9-canary-py==1.0.0',
+    'python.exe -m pip install node9-canary-py==1.0.0',
+    'uvx.exe node9-canary-py@1.0.0 serve',
+    'winpty pip install node9-canary-py==1.0.0',
+    'wsl pip install node9-canary-py==1.0.0',
+    'wsl -d Ubuntu uvx node9-canary-py@1.0.0 serve',
   ])('blocks a PyPI version however the command pins it: %s', async (command) => {
     indexWith('PyPI', 'node9-canary-py', [{ id: 'MAL-0000-0002', versions: ['1.0.0'] }]);
     // The release document of the pinned version; the latest release is clean

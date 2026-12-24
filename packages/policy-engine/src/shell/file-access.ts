@@ -3,6 +3,8 @@
 import { lazy } from './mvdan';
 import { walk } from './plain-tree';
 import {
+  WINDOWS_PROGRAM_SUFFIX,
+  baseWord,
   parseShared,
   parseableCommand,
   resolveWordLiteral,
@@ -180,6 +182,9 @@ const base = (s: string | null): string =>
   trimTrailingSlashes(s ?? '')
     .split('/')
     .pop() ?? '';
+/** The program a command word names: `cat.exe` and `"C:\bin\cat.exe"` run `cat`. */
+const programName = (s: string | null): string =>
+  WINDOWS_PROGRAM_SUFFIX.test(s ?? '') ? baseWord(s) : base(s);
 const quoteGlob = (s: string): string => s.replace(/[\\*?\[\]{}()!+@]/g, '\\$&');
 const asWord = (p: Piece): Word => ({ value: p.value, ...(p.glob ? { pattern: p.pattern } : {}) });
 
@@ -372,7 +377,7 @@ const UNKNOWN_VALUE_FLAGS: Record<string, string[]> = {
 /** The directory `env -C DIR` / `env --chdir[=]DIR` runs its command in: the
  *  option among the wrapper words before the command head, or null. */
 function envChdir(tokens: Array<Word | null>, head: number): Word | null {
-  const at = tokens.findIndex((t, i) => i < head && base(t?.value ?? '') === 'env');
+  const at = tokens.findIndex((t, i) => i < head && programName(t?.value ?? '') === 'env');
   if (at < 0) return null;
   for (let i = at + 1; i < head; i++) {
     const t = tokens[i];
@@ -778,8 +783,12 @@ export function collectShellFileAccesses(
     let head = unwrapCommandHead(words, true);
     // `builtin cd DIR` is `cd DIR`: the directory change must be followed, or
     // the reads after it are recorded with no directory.
-    if (base(words[head]) === 'builtin' && ['cd', 'pushd'].includes(base(words[head + 1]))) head++;
-    const name = base(words[head]);
+    if (
+      programName(words[head]) === 'builtin' &&
+      ['cd', 'pushd'].includes(programName(words[head + 1]))
+    )
+      head++;
+    const name = programName(words[head]);
     // `env -C DIR CMD` runs CMD in DIR, as `cd DIR && CMD` does, for this
     // command only.
     if (jail) {
@@ -857,7 +866,7 @@ export function collectShellFileAccesses(
     const patterns = new Map(
       jail ? tokens.flatMap((w) => (w?.pattern ? [[w.value, w.pattern] as const] : [])) : []
     );
-    for (const payload of shellPayloads(given, base(given[0]), words))
+    for (const payload of shellPayloads(given, programName(given[0]), words))
       handedPayload(payload, nested, depth, patterns);
     const locate = (p: string): Word => tokens.find((w) => w?.value === p) ?? { value: p };
     if (name === 'sed') {
@@ -954,7 +963,7 @@ export function collectShellFileAccesses(
         for (const p of readerPaths(marked, head))
           if (p.startsWith(MARK)) addUnknownRead(tokens[Number(p.slice(1))], state);
         // `ls | xargs cat`: names from input that is not literal.
-        if (currentFed === null && words.slice(0, head).some((w) => base(w) === 'xargs'))
+        if (currentFed === null && words.slice(0, head).some((w) => programName(w) === 'xargs'))
           addUnknownRead(null, state);
       }
     }
@@ -1527,7 +1536,7 @@ export function collectShellFileAccesses(
     // xargs is found among the words before the command it runs.
     const head = words
       .slice(0, unwrapCommandHead(words) + 1)
-      .findIndex((w: string | null) => base(w) === 'xargs');
+      .findIndex((w: string | null) => programName(w) === 'xargs');
     if (head < 0) return null;
     let sep: string | null = null;
     let replace: string | null = null;
@@ -1627,7 +1636,7 @@ export function collectShellFileAccesses(
     const words: (string | null)[] = (cmd.Args ?? []).map((a: any) => wordGlobText(a));
     if (words.some((w) => w === null)) return null;
     const head = unwrapCommandHead(words);
-    const name = base(words[head]);
+    const name = programName(words[head]);
     const rest = words.slice(head + 1) as string[];
     if (name === 'cat' && rest.length === 0) return stdinText(stmt);
     if (name === 'echo') return rest.filter((w) => !/^-[neE]+$/.test(w)).join(' ');
@@ -1653,7 +1662,7 @@ export function collectShellFileAccesses(
     const words: (string | null)[] = (cmd.Args ?? []).map((a: any) => resolveWordLiteral(a));
     if (words.some((w) => w === null)) return null;
     const head = unwrapCommandHead(words);
-    if (base(words[head]) !== 'printf') return null;
+    if (programName(words[head]) !== 'printf') return null;
     const rest = words.slice(head + 1) as string[];
     if (rest[0] === '--') rest.shift();
     // `printf -v NAME ...` assigns a variable and prints nothing.
@@ -1699,7 +1708,7 @@ export function collectShellFileAccesses(
     if (!cmd || cmd.kind !== 'CallExpr') return false;
     const words: (string | null)[] = (cmd.Args ?? []).map((a: any) => resolveWordLiteral(a));
     const head = unwrapCommandHead(words);
-    const name = base(words[head]);
+    const name = programName(words[head]);
     const rest = words.slice(head + 1);
     if (name === 'tee') return true;
     return name === 'cat' && rest.every((w) => w === '-' || (w !== null && /^-[A-Za-z]+$/.test(w)));
@@ -1733,7 +1742,7 @@ export function collectShellFileAccesses(
     }
     if (cmd.kind !== 'CallExpr') return [];
     const words: (string | null)[] = (cmd.Args ?? []).map((w: any) => resolveWordLiteral(w));
-    if (words.length === 1 && base(words[0]) === 'cat') {
+    if (words.length === 1 && programName(words[0]) === 'cat') {
       const redir = stdinRedirect(stmt);
       return redir ? [redirectedScript(redir)] : [];
     }
@@ -1755,7 +1764,9 @@ export function collectShellFileAccesses(
     if (stmt.Background) state = clone(state);
     // `nc host 9000 < F`: a network tool's standard input leaves the machine.
     const headWord =
-      stmt.Cmd && stmt.Cmd.kind === 'CallExpr' ? base(resolveWordLiteral(stmt.Cmd.Args?.[0])) : '';
+      stmt.Cmd && stmt.Cmd.kind === 'CallExpr'
+        ? programName(resolveWordLiteral(stmt.Cmd.Args?.[0]))
+        : '';
     const sends = SENDING_STDIN.has(headWord);
     // What a `>` redirect puts in the file, when every word of it is literal
     // (`cat <<EOF`, `echo`, `printf`): the hook-file check judges the text

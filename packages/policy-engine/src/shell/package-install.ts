@@ -16,7 +16,13 @@
 // dotnet tool install, nuget install), Maven (mvn dependency:get), Packagist
 // (composer require / create-project) and VS Code extensions from either
 // marketplace (code, codium and their siblings, --install-extension).
-import { COMMAND_WRAPPERS, functionCommands, parseShared, resolveWordLiteral } from './index';
+import {
+  COMMAND_WRAPPERS,
+  baseWord,
+  functionCommands,
+  parseShared,
+  resolveWordLiteral,
+} from './index';
 import { walk } from './plain-tree';
 import {
   POSIX_SHELLS,
@@ -842,7 +848,7 @@ function editorExtensions(
 // ── Command walk ────────────────────────────────────────────────────────────
 
 function basename(w: string | null): string {
-  return (w ?? '').toLowerCase().split('/').pop() ?? '';
+  return baseWord(w);
 }
 
 const MANAGER_HEADS = new Set([

@@ -2484,3 +2484,79 @@ describe('inline PowerShell code asks whatever comes before the code switch', ()
     expect(r.decision, command).toBe('allow');
   });
 });
+
+// A program in its Windows spelling (`python.exe`, `git.exe`, a drive path) and
+// a command behind `winpty` or `wsl` get the decision the plain command gets.
+describe("a Windows spelling gets the plain command's decision", () => {
+  let tmpHome: string;
+  beforeEach(() => {
+    tmpHome = makeTempHome({
+      settings: {
+        mode: 'standard',
+        autoStartDaemon: false,
+        approvalTimeoutMs: 0,
+        approvers: { native: false, browser: false, cloud: false, terminal: false },
+      },
+    });
+  });
+  afterEach(() => cleanupHome(tmpHome));
+
+  function decide(command: string): { status: number | null; decision: string } {
+    const r = runCheck(
+      {
+        hook_event_name: 'PreToolUse',
+        tool_name: 'Bash',
+        tool_input: { command },
+        session_id: 'windows-spelling',
+        tool_use_id: 'u1',
+      },
+      { HOME: tmpHome },
+      tmpHome
+    );
+    const out = r.stdout.trim();
+    const decision = out
+      ? ((JSON.parse(out) as { hookSpecificOutput?: { permissionDecision?: string } })
+          .hookSpecificOutput?.permissionDecision ?? 'allow')
+      : 'allow';
+    return { status: r.status, decision };
+  }
+
+  const CODE = `"import shutil; shutil.rmtree('build')"`;
+
+  it.each([
+    [`python -c ${CODE}`, `python.exe -c ${CODE}`],
+    [`python -c ${CODE}`, `"C:\\Python312\\python.exe" -c ${CODE}`],
+    [`python -c ${CODE}`, `winpty python -c ${CODE}`],
+    [`python3 -c ${CODE}`, `wsl python3 -c ${CODE}`],
+    [`python3 -c ${CODE}`, `wsl -d Ubuntu python3 -c ${CODE}`],
+    ['cat ~/.ssh/id_rsa', 'cat.exe ~/.ssh/id_rsa'],
+    ['cat ~/.ssh/id_rsa', '"C:\\Git\\usr\\bin\\cat.exe" ~/.ssh/id_rsa'],
+    ['cat ~/.ssh/id_rsa', 'winpty cat ~/.ssh/id_rsa'],
+    ['cat ~/.ssh/id_rsa', 'wsl cat ~/.ssh/id_rsa'],
+    ['bash -c "cat ~/.ssh/id_rsa"', 'wsl -e bash.exe -c "cat ~/.ssh/id_rsa"'],
+    ['pwsh -c "cat ~/.ssh/id_rsa"', 'pwsh.exe -c "cat ~/.ssh/id_rsa"'],
+    ['git push --force origin main', 'git.exe push --force origin main'],
+    ['git push --force origin main', 'winpty git push --force origin main'],
+    ['sudo ls', 'sudo.exe ls'],
+  ])('%s  =  %s', (plain, windows) => {
+    const want = decide(plain);
+    // The plain command is stopped: asked about, or blocked (exit 2).
+    expect(want.status !== 0 || want.decision !== 'allow', plain).toBe(true);
+    expect(decide(windows), windows).toEqual(want);
+  });
+
+  it.each([
+    'python.exe manage.py runserver -c settings.cfg',
+    'git.exe status',
+    'npm.cmd run build',
+    'winpty docker run -it ubuntu bash',
+    'wsl ls -la',
+    'wsl --install -d Ubuntu',
+    'ls dist/app.exe',
+    './dist/app.exe --version',
+  ])('an ordinary command stays allowed: %s', (command) => {
+    const r = decide(command);
+    expect(r.status, command).toBe(0);
+    expect(r.decision, command).toBe('allow');
+  });
+});
