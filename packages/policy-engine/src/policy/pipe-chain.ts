@@ -1,4 +1,10 @@
-import { unwrapCommandHead, FS_READ_TOOLS, isWindowsProgramWord, baseWord } from '../shell/index';
+import {
+  unwrapCommandHead,
+  FS_READ_TOOLS,
+  isWindowsProgramWord,
+  baseWord,
+  readerPaths,
+} from '../shell/index';
 import { isPasswordHashPath, isPublicSshMaterial } from '../files/paths';
 
 // Pipe-chain exfiltration detector.
@@ -179,8 +185,10 @@ export function analyzePipeChain(command: string): PipeChainAnalysis {
     const args = positionalTokens(tokens.slice(head));
 
     if (SOURCE_COMMANDS.has(binary)) {
-      sourceFiles.push(...args);
-      if (args.some(isSensitivePath)) hasSensitiveSource = true;
+      // sqlite3's words after the database are SQL, not files.
+      const files = binary === 'sqlite3' ? readerPaths(tokens, head) : args;
+      sourceFiles.push(...files);
+      if (files.some(isSensitivePath)) hasSensitiveSource = true;
     }
 
     if (OBFUSCATORS.has(binary)) hasObfuscation = true;

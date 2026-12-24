@@ -77,15 +77,12 @@ describe('one list of credential files', () => {
     for (const c of homeCredentialFiles('/h')) expect(c.full.startsWith(root)).toBe(true);
   });
 
-  it('the DLP gate recognises a read of every credential entry but ~/.netrc', () => {
-    // ~/.netrc is covered by the project-jail shield, not by the DLP path list
-    // (whose four synced copies jail-both-doors.test.ts holds together). Widening
-    // the live gate is its own change; this pins the gap so it cannot grow.
+  it('the DLP gate recognises a read of every credential entry', () => {
     const uncovered = homeCredentialFiles(home())
       .filter((c) => c.kind === 'credential')
       .filter((c) => scanFilePath(c.full) === null)
       .map((c) => c.label);
-    expect(uncovered).toEqual(['~/.netrc']);
+    expect(uncovered).toEqual([]);
   });
 
   it('posture reports the files blast reports (both gcloud files, .npmrc)', () => {

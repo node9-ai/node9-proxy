@@ -1291,6 +1291,7 @@ const SENSITIVE_PATH_PATTERNS: RegExp[] = [
   // bypass: `cp .env .env.sample`, then read the copy.
   /[/\\]\.env(?![\w-])(?:[\w.-]*\.local$|(?!\.(?:example|sample|template)\b)(?!\.test$)[\w.-]*$)/i, // .env + any suffix chain; fixtures exempt unless .local
   /[/\\]\.git-credentials$/i,
+  /[/\\]\.netrc$/i,
   /[/\\]\.npmrc$/i,
   /[/\\]\.docker[/\\]config\.json$/i,
   /[/\\][^/\\]+\.pem$/i,

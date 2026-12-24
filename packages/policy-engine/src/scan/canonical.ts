@@ -948,6 +948,13 @@ export const LONG_OUTPUT_THRESHOLD_BYTES = 100 * 1024;
 // reported like the same read in a command that parses. Histories scanned
 // under v57 re-read.
 export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v58';
+// 2026-12-24, hash bumped with NO version bump: the shell path rule reads
+// gcloud's `credentials.db` as the credential file it is, `sqlite3` is a reader
+// of the database it is given, and the file-tool path list gained `.netrc`
+// (which the extractor does not read). Measured on the real commands that name
+// netrc, gcloud, credentials or sqlite3: 0 of 2,450 changed a jail verdict, and
+// 0 of the 355 distinct ones naming netrc, gcloud or sqlite3 changed a finding,
+// so histories are not read again for it.
 // 2026-12-24, hash bumped with NO version bump: a program in its Windows
 // spelling (`cat.exe`, a drive path, `npm.cmd`) is read by its plain name, and
 // `winpty` and `wsl` are stepped over as the wrappers they are. The extractor
@@ -1058,7 +1065,7 @@ export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v58';
  * files changed, this hash must change too, and you must consciously
  * decide whether to bump CANONICAL_EXTRACTOR_VERSION."
  */
-export const CANONICAL_EXTRACTOR_HASH = 'c2fb1d03c7c71d17';
+export const CANONICAL_EXTRACTOR_HASH = '3ac9fdcb15330956';
 
 // Dedupe key length cap — match what scan.ts:502 uses today.
 const DEDUPE_PREVIEW_LEN = 120;

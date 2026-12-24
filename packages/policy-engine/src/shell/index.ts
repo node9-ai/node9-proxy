@@ -2167,6 +2167,9 @@ export const FS_READ_TOOLS = new Set([
   'comm',
   'paste',
   'join',
+  // Prints the rows of the database file it is given (gcloud keeps its logins
+  // in one). Its other operands are SQL: see sqliteFiles.
+  'sqlite3',
   // — PowerShell, absent until 2026-09-22 —
   // Same membership test, "does it emit file contents": Get-Content/gc print
   // the file (cat), Select-String/sls print matching lines (grep), Format-Hex
@@ -3120,7 +3123,9 @@ const SENSITIVE_PATH_RULES: Array<{
       // above mentioned .kube but the regex didn't include it — a
       // textbook code-comment vs code drift). The JSON shield's
       // review-read-credentials-any-tool already had it. Now aligned.
-      /(?:credentials\.json|\.netrc|\.npmrc|\.docker[\\/]config\.json|gcloud[\\/]credentials|\.kube[\\/]config)$/i.test(
+      // gcloud keeps its logins in `credentials.db`, an SQLite store: the
+      // file and SQLite's own side files (`-wal`, `-shm`, `-journal`).
+      /(?:credentials\.json|\.netrc|\.npmrc|\.docker[\\/]config\.json|gcloud[\\/]credentials(?:\.db(?:-\w+)?)?|\.kube[\\/]config)$/i.test(
         p
       ),
   },
@@ -8459,6 +8464,7 @@ export function readerPaths(words: (string | null)[], h: number): string[] {
   if (loop) return loop;
   const head = baseWord(words[h]);
   const from = h + 1;
+  if (head === 'sqlite3') return sqliteFiles(words, from);
   const flags = words.slice(from).filter((w): w is string => w !== null && w.startsWith('-'));
   return [
     ...readTargets(head, positionedArgs(words, from), flags, words, from),
@@ -8472,6 +8478,51 @@ export function readerPaths(words: (string | null)[], h: number): string[] {
           .map((w) => w.slice(3))
       : []),
   ];
+}
+
+/** sqlite3's options that take words of their own, and how many (its -help). */
+const SQLITE_VALUE_OPTIONS: Record<string, number> = {
+  cmd: 1,
+  escape: 1,
+  heap: 1,
+  init: 1,
+  lookaside: 2,
+  maxsize: 1,
+  mmap: 1,
+  newline: 1,
+  nonce: 1,
+  nullvalue: 1,
+  pagecache: 2,
+  separator: 1,
+  vfs: 1,
+};
+
+/**
+ * The files `sqlite3 [OPTIONS] FILE [SQL...]` opens: the first operand, and the
+ * script `-init` names. The words after FILE are SQL and dot commands, which
+ * can name a path without opening it (`... where path = '/x/.ssh/id_rsa'`).
+ */
+function sqliteFiles(words: (string | null)[], from: number): string[] {
+  const out: string[] = [];
+  let ended = false;
+  for (let i = from; i < words.length; i++) {
+    const w = words[i];
+    if (w === null) break; // the database is not known until the command runs
+    if (!ended && w === '--') {
+      ended = true;
+      continue;
+    }
+    if (!ended && w.startsWith('-') && w !== '-') {
+      const option = w.replace(/^--?/, '');
+      const script = words[i + 1];
+      if (option === 'init' && typeof script === 'string') out.push(script);
+      i += Object.hasOwn(SQLITE_VALUE_OPTIONS, option) ? SQLITE_VALUE_OPTIONS[option] : 0;
+      continue;
+    }
+    out.push(w);
+    break;
+  }
+  return out;
 }
 
 /** True when the command at `words[h]` prints file content: a reader verb, or
