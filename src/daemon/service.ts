@@ -12,6 +12,7 @@ import { spawnSync, execFileSync } from 'child_process';
 import { DAEMON_STARTUP_LOG, capStartupLog } from './startup-log';
 import { HOST_ALLOW_ENV } from '../auth/api-url';
 import { isCI } from '../cli/interactive';
+import { atomicWriteSync } from '../utils/atomic-write';
 
 // ── Paths ──────────────────────────────────────────────────────────────────
 
@@ -51,6 +52,39 @@ export function resolveNode9Binary(): string | null {
   return null;
 }
 
+/** `p` resolved, or null when it cannot be. */
+function realOrNull(p: string): string | null {
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return null;
+  }
+}
+
+/** Homebrew's fixed name for a path inside one version's folder:
+ *  <prefix>/Cellar/node9/2.101.0/libexec/x -> <prefix>/opt/node9/libexec/x.
+ *  Null for any other path. */
+function homebrewOptPath(p: string): string | null {
+  const m = /^(.*)\/Cellar\/([^/]+)\/[^/]+\/(.+)$/.exec(p);
+  return m ? `${m[1]}/opt/${m[2]}/${m[3]}` : null;
+}
+
+/**
+ * The path to write into a service unit for `p`. Homebrew installs each
+ * version in a folder of its own and deletes the old one on upgrade, so a unit
+ * that names the folder starts nothing at the next login; `opt/<formula>`
+ * always leads to the current version. Used only when it leads to `p` now.
+ * It matters for the node binary as much as for node9: `process.execPath` is
+ * the resolved Cellar path, and `brew upgrade node` deletes it while node9
+ * itself has not changed.
+ */
+export function stableServicePath(p: string): string {
+  const viaOpt = homebrewOptPath(p);
+  if (viaOpt === null) return p;
+  const target = realOrNull(viaOpt);
+  return target !== null && target === realOrNull(p) ? viaOpt : p;
+}
+
 // ── macOS launchd ──────────────────────────────────────────────────────────
 
 /** Escape characters that are special in XML string content. */
@@ -60,6 +94,16 @@ function xmlEscape(s: string): string {
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;');
+}
+
+/** Inverse of xmlEscape. `&amp;` last, or `&amp;lt;` would decode twice. */
+function xmlUnescape(s: string): string {
+  return s
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&amp;/g, '&');
 }
 
 /**
@@ -90,8 +134,8 @@ export function launchdPlist(binaryPath: string): string {
   // Use the Node.js runtime + script path form so the plist works correctly
   // when node9 is installed via nvm, volta, or any version manager that doesn't
   // put the binary on a system-wide PATH available to launchd at boot.
-  const nodePath = xmlEscape(process.execPath);
-  const scriptPath = xmlEscape(binaryPath);
+  const nodePath = xmlEscape(stableServicePath(process.execPath));
+  const scriptPath = xmlEscape(stableServicePath(binaryPath));
   const outLog = xmlEscape(path.join(logDir, 'daemon.log'));
   const errLog = xmlEscape(path.join(logDir, 'daemon-error.log'));
   const envEntries = Object.entries(daemonServiceEnv())
@@ -178,7 +222,7 @@ After=network.target
 
 [Service]
 Type=simple
-ExecStart=${process.execPath} ${binaryPath} daemon
+ExecStart=${stableServicePath(process.execPath)} ${stableServicePath(binaryPath)} daemon
 Restart=on-failure
 RestartSec=10s
 ${envLines}
@@ -772,34 +816,264 @@ export function scheduleAutostartSelfHeal(
   setTimeout(run, 60_000).unref();
 }
 
+interface ServiceFiles {
+  systemd: string;
+  launchd: string;
+}
+const SERVICE_FILES: ServiceFiles = { systemd: SYSTEMD_UNIT, launchd: LAUNCHD_PLIST };
+
+/** The file that holds this platform's unit; null where no service manager
+ *  can restart it (the Windows startup entry). */
+function serviceFile(platform: NodeJS.Platform, files: ServiceFiles): string | null {
+  return platform === 'linux' ? files.systemd : platform === 'darwin' ? files.launchd : null;
+}
+
+/** The start command as `systemdUnit` / `launchdPlist` write it, in three
+ *  parts: before the node path, between it and the script, after the script. */
+const SYSTEMD_COMMAND = /^(ExecStart=)(\/\S+)( )(\/.+)( daemon)$/m;
+const LAUNCHD_COMMAND =
+  /(<key>ProgramArguments<\/key>\s*<array>\s*<string>)([^<]*)(<\/string>\s*<string>)([^<]*)(<\/string>\s*<string>daemon<\/string>\s*<\/array>)/;
+
+/** What a unit starts, or null for a unit node9 did not write in this form
+ *  (edited by hand, a binary plist): it is not ours to judge or rewrite. */
+export function readServiceCommand(
+  text: string,
+  platform: NodeJS.Platform
+): { node: string; script: string } | null {
+  const m = (platform === 'darwin' ? LAUNCHD_COMMAND : SYSTEMD_COMMAND).exec(text);
+  if (!m) return null;
+  return platform === 'darwin'
+    ? { node: xmlUnescape(m[2]), script: xmlUnescape(m[4]) }
+    : { node: m[2], script: m[4] };
+}
+
+/** The same unit with another node and script, every other byte kept. The
+ *  unit is never rendered again here: the rest of it was captured from the
+ *  shell that ran `node9 daemon install` (daemonServiceEnv), and the hook that
+ *  got us here may not have that environment. Null: see readServiceCommand. */
+export function withServiceCommand(
+  text: string,
+  platform: NodeJS.Platform,
+  command: { node: string; script: string }
+): string | null {
+  if (!readServiceCommand(text, platform)) return null;
+  const darwin = platform === 'darwin';
+  const enc = darwin ? xmlEscape : (s: string) => s;
+  return text.replace(
+    darwin ? LAUNCHD_COMMAND : SYSTEMD_COMMAND,
+    (_all, before: string, _node, between: string, _script, after: string) =>
+      `${before}${enc(command.node)}${between}${enc(command.script)}${after}`
+  );
+}
+
+/** Only "there is no such file". Any other error (a directory this process
+ *  may not read) says nothing about the install. */
+function isGone(p: string): boolean {
+  try {
+    fs.statSync(p);
+    return false;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    return code === 'ENOENT' || code === 'ENOTDIR';
+  }
+}
+
 /**
- * Does the installed login service start `binary` (this install's cli.js)?
- * Read from the unit or plist text, exactly as `systemdUnit` / `launchdPlist`
- * write it. False when there is no unit, on Windows (its startup entry cannot
- * be restarted through a service manager), or when the unit starts another
- * install: a global node9 under another Node after an nvm switch. Never throws.
+ * What the installed login service starts, seen from the install at `binary`:
+ *
+ * none:  there is no unit (or no service manager: Windows).
+ * this:  this install (also in a unit edited by hand).
+ * stale: nothing that can stay: a node9 that is no longer on disk (Homebrew
+ *        removed the old version's folder, an nvm version was uninstalled), an
+ *        older version of this same Homebrew formula that is waiting for its
+ *        clean-up, or this install on a node that is gone.
+ * other: another install that is still there, or a hand-edited unit that does
+ *        not name this one.
+ */
+export type ServiceTarget = 'none' | 'this' | 'stale' | 'other';
+
+/** Never throws. */
+export function serviceTarget(
+  binary: string,
+  platform: NodeJS.Platform = process.platform,
+  files: ServiceFiles = SERVICE_FILES
+): ServiceTarget {
+  const file = serviceFile(platform, files);
+  if (file === null) return 'none';
+  let text: string;
+  try {
+    text = fs.readFileSync(file, 'utf-8');
+  } catch {
+    return 'none';
+  }
+  const mine = realOrNull(binary);
+  const command = readServiceCommand(text, platform);
+  if (!command) {
+    // Edited by hand: only whether it names this install can be told.
+    const names = [binary, mine, stableServicePath(binary)].filter((p) => p !== null);
+    const named = names.some((p) =>
+      platform === 'darwin'
+        ? text.includes(`<string>${xmlEscape(p)}</string>`)
+        : text.split('\n').some((l) => l.startsWith('ExecStart=') && l.split(/\s+/).includes(p))
+    );
+    return named ? 'this' : 'other';
+  }
+  const leadsHere = (p: string | null): boolean =>
+    p !== null && (p === binary || (mine !== null && realOrNull(p) === mine));
+  if (leadsHere(command.script)) return isGone(command.node) ? 'stale' : 'this';
+  if (isGone(command.script) || leadsHere(homebrewOptPath(command.script))) return 'stale';
+  return 'other';
+}
+
+/**
+ * Does the installed login service name `binary` (this install's cli.js), by
+ * any path that leads to it? False when there is no unit, on Windows (its
+ * startup entry cannot be restarted through a service manager), or when the
+ * unit names another install: a global node9 under another Node after an nvm
+ * switch. Never throws.
  */
 export function serviceUnitNamesBinary(
   binary: string,
   platform: NodeJS.Platform = process.platform,
-  files: { systemd: string; launchd: string } = { systemd: SYSTEMD_UNIT, launchd: LAUNCHD_PLIST }
+  files: ServiceFiles = SERVICE_FILES
 ): boolean {
-  try {
-    if (platform === 'linux') {
-      return fs
-        .readFileSync(files.systemd, 'utf-8')
-        .split('\n')
-        .some((line) => line.startsWith('ExecStart=') && line.endsWith(` ${binary} daemon`));
-    }
-    if (platform === 'darwin') {
-      return fs
-        .readFileSync(files.launchd, 'utf-8')
-        .includes(`<string>${xmlEscape(binary)}</string>`);
-    }
-  } catch {
-    /* no unit */
+  return serviceTarget(binary, platform, files) === 'this';
+}
+
+/** Blocking wait: this runs in the refresh helper, which does nothing else. */
+function waitUntil(pred: () => boolean, ms: number): boolean {
+  const sleeper = new Int32Array(new SharedArrayBuffer(4));
+  const deadline = Date.now() + ms;
+  for (;;) {
+    if (pred()) return true;
+    if (Date.now() >= deadline) return false;
+    Atomics.wait(sleeper, 0, 0, 250);
+  }
+}
+
+/** Null when launchctl did not answer: neither loaded nor not loaded. */
+function launchdJobLoaded(): boolean | null {
+  const r = spawnSync('launchctl', ['list', LAUNCHD_LABEL], { encoding: 'utf8', timeout: 3000 });
+  return r.status === null ? null : r.status === 0;
+}
+
+/** Take the job out of launchd, which stops its daemon. launchctl's own exit
+ *  code is 0 for some failures, so the answer is what launchd lists. */
+function unloadLaunchdJob(): boolean {
+  const r = spawnSync('launchctl', ['unload', LAUNCHD_PLIST], {
+    encoding: 'utf8',
+    timeout: 10_000,
+  });
+  // launchd gives a job 20 s to exit before it kills it. An unload that was
+  // accepted must not be read as refused before that: the caller would put the
+  // old plist back for a job that is about to be gone.
+  const refused = r.status !== null && !!r.stderr.trim();
+  return waitUntil(() => launchdJobLoaded() === false, refused ? 2000 : 22_000);
+}
+
+/** Without `-w`: a job the user disabled stays disabled. */
+function loadLaunchdJob(): boolean {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    // launchd refuses a load while the old job is still being taken down.
+    spawnSync('launchctl', ['load', LAUNCHD_PLIST], { encoding: 'utf8', timeout: 5000 });
+    if (waitUntil(() => launchdJobLoaded() === true, 1000)) return true;
   }
   return false;
+}
+
+/** macOS: take out a job whose daemon does not come up, so a plain daemon can
+ *  run without launchd starting its own next to it every 10 s. The plist
+ *  stays for the next login. False when the job may still be there. */
+export function unloadDaemonService(): boolean {
+  if (process.platform !== 'darwin') return false;
+  try {
+    return unloadLaunchdJob();
+  } catch {
+    return false;
+  }
+}
+
+/** Does this node9 start with this node and report `version`? The proof that
+ *  what goes into the unit is complete: an upgrade may still be unpacking it,
+ *  or may just have deleted the node this process runs on. */
+function installStarts(command: { node: string; script: string }, version: string): boolean {
+  const r = spawnSync(command.node, [command.script, '--version'], {
+    encoding: 'utf8',
+    timeout: 15_000,
+    cwd: os.homedir(),
+  });
+  return r.status === 0 && r.stdout.trim() === version;
+}
+
+export type RepointResult =
+  | { ok: true }
+  /** `serviceStopped` (macOS): the old job is out of launchd, and with it any
+   *  daemon it ran. False there means that file and job are as they were. On
+   *  Linux the unit may already be rewritten; it is right for the next login. */
+  | { ok: false; reason: string; serviceStopped: boolean };
+
+/**
+ * Point a `stale` login service at this install and restart the daemon through
+ * it. `kickstart` / `restart` alone cannot do it: launchd keeps the definition
+ * it loaded at login and would start the deleted path.
+ *
+ * The order keeps the machine from ending up worse than it was:
+ *  1. this install must start, from the exact paths that will be written;
+ *  2. the file is replaced whole. A disk that refuses the write stops here,
+ *     with the old daemon still running;
+ *  3. the old job is unloaded. If launchd keeps it, the old file goes back, so
+ *     that file and job agree and no later restart starts from a mismatch;
+ *  4. the new job is loaded. If launchd refuses, the new file stays: launchd
+ *     reads it at the next login, and the caller starts a daemon now.
+ * Never throws.
+ */
+export function repointDaemonService(binary: string, version: string): RepointResult {
+  const failed = (reason: string, serviceStopped = false): RepointResult => ({
+    ok: false,
+    reason,
+    serviceStopped,
+  });
+  try {
+    const platform = process.platform;
+    const named = serviceFile(platform, SERVICE_FILES);
+    if (named === null) return failed('no login service on this platform');
+    const command = {
+      node: stableServicePath(process.execPath),
+      script: stableServicePath(binary),
+    };
+    if (!installStarts(command, version)) {
+      return failed('this node9 install does not start yet (an upgrade may still be running)');
+    }
+    // Asked again after the probe: another node9 may have repaired the unit,
+    // or the install it names may be back (npm replaces a folder in two steps).
+    if (serviceTarget(binary) !== 'stale') {
+      return failed('the login service changed meanwhile; it was left as it is');
+    }
+    const file = fs.realpathSync(named); // a dotfiles manager may link it
+    const before = fs.readFileSync(file, 'utf-8');
+    const after = withServiceCommand(before, platform, command);
+    if (after === null) return failed('the login service file is not one node9 wrote');
+    atomicWriteSync(file, after, { mode: fs.statSync(file).mode & 0o777 });
+    if (platform === 'darwin') {
+      if (!unloadLaunchdJob()) {
+        atomicWriteSync(file, before, { mode: fs.statSync(file).mode & 0o777 });
+        return failed('launchctl did not unload the old login service');
+      }
+      return loadLaunchdJob()
+        ? { ok: true }
+        : failed('launchctl did not load the updated login service', true);
+    }
+    const reload = spawnSync('systemctl', ['--user', 'daemon-reload'], {
+      encoding: 'utf8',
+      timeout: 5000,
+    });
+    if (reload.status !== 0 || !restartDaemonService(true)) {
+      return failed('systemctl did not restart the updated login service');
+    }
+    return { ok: true };
+  } catch (err) {
+    return failed(err instanceof Error ? err.message : String(err));
+  }
 }
 
 /**

@@ -23,6 +23,7 @@ import { buildPolicySnapshot, snapshotApps } from '../policy-snapshot/build.js';
 import { readMcpToolsConfig } from './mcp-tools.js';
 import { readTrustedRecipients } from '../auth/trusted-recipients.js';
 import { atomicWriteSync } from './state.js';
+import { CURRENT_BUILD } from './build-id';
 import { resolveMcpStatus } from '../mcp-status.js';
 import {
   shipPolicySnapshot,
@@ -551,39 +552,18 @@ export function isPolicyStale(nowMs: number = Date.now(), health?: SyncHealth): 
 }
 
 /**
- * This machine's CLI version, for the X-Node9-Version header.
+ * The version of the code this process RUNS, for the heartbeat, the
+ * X-Node9-Version header and the cache's `writtenBy`.
  *
- * Deliberately reads package.json here rather than importing node9Version()
- * from setup.ts: setup.ts already imports from daemon/, so pulling it in from
- * this direction would close an import cycle. Never throws -- an unresolved
- * version returns undefined and the header is simply dropped, because a
- * telemetry field must not be able to stop a policy pull.
+ * Captured at start (CURRENT_BUILD), never read again: a daemon outlives the
+ * upgrade that replaced it. Homebrew deletes the old folder, and a read at
+ * that point found nothing (the machine showed as 0.0.0); npm upgrades in
+ * place, and a read there found the NEW version while the old code was still
+ * running. Never throws. An unresolved version is undefined and the header is
+ * dropped, because a telemetry field must not be able to stop a policy pull.
  */
 export function safeNode9Version(): string | undefined {
-  // Walk up looking for OUR package.json, instead of guessing a fixed depth.
-  // The depth genuinely differs: from source this file sits in src/daemon/,
-  // but tsup bundles everything into dist/, so a hardcoded '..' or '../..'
-  // is correct in one layout and silently wrong in the other. Getting it
-  // wrong ships an empty header to every user while unit tests that inject
-  // the version stay green.
-  let dir = __dirname;
-  for (let up = 0; up < 5; up++) {
-    try {
-      const pkg = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf-8')) as {
-        name?: string;
-        version?: string;
-      };
-      if (pkg.name === '@node9/proxy' || pkg.name === 'node9-ai') {
-        return pkg.version;
-      }
-    } catch {
-      // Not here, or unreadable. Keep walking.
-    }
-    const parent = path.dirname(dir);
-    if (parent === dir) break;
-    dir = parent;
-  }
-  return undefined;
+  return CURRENT_BUILD.version === '0.0.0' ? undefined : CURRENT_BUILD.version;
 }
 
 /**

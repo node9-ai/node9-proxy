@@ -104,6 +104,36 @@ export function removalCommand(paths: Array<string | null | undefined>): string 
   return `npm uninstall -g ${name}`;
 }
 
+/** Where programs put copies they expect to lose. macOS reaches the last two
+ *  through /private as well; `script` is a resolved path. */
+const TEMP_ROOTS = ['/tmp', '/var/tmp', '/var/folders'];
+
+/** Is `p` (resolved) in a place that is cleaned away: the cache of `npx`,
+ *  `pnpm dlx` or `bunx`, or a temporary directory? */
+export function isTemporaryPath(p: string, tmpDir: string = os.tmpdir()): boolean {
+  const s = p.replace(/\\/g, '/');
+  if (/\/(?:_npx|dlx|dlx-[^/]*|bunx-[^/]*)\//.test(s)) return true;
+  let tmp = tmpDir;
+  try {
+    tmp = fs.realpathSync(tmpDir);
+  } catch {
+    /* no such directory: compare the name as given */
+  }
+  return [tmpDir, tmp, ...TEMP_ROOTS, ...TEMP_ROOTS.map((r) => `/private${r}`)].some((root) =>
+    s.startsWith(`${root.replace(/\\/g, '/').replace(/\/+$/, '')}/`)
+  );
+}
+
+/**
+ * Is `script` (resolved) a node9 a package manager installed to stay? False
+ * for a one-off copy and for a working checkout. Only a copy that stays may
+ * become the login service's target without the user asking: the service would
+ * lose a one-off copy at the next cache clean.
+ */
+export function isLastingInstall(script: string, tmpDir: string = os.tmpdir()): boolean {
+  return script.replace(/\\/g, '/').includes('/node_modules/') && !isTemporaryPath(script, tmpDir);
+}
+
 /** The launcher files the installer writes. */
 export function launcherPaths(
   home: string = os.homedir(),
