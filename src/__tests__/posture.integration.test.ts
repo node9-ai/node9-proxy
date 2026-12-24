@@ -33,6 +33,11 @@ function runPosture(args: string[], home: string, cwd = home): RunResult {
       NODE9_TESTING: '1',
       HOME: home,
       USERPROFILE: home,
+      // Windows reads the Claude Desktop config under APPDATA, not under the
+      // home folder. Left as the runner's own, a test file running beside this
+      // one that wires the app there makes this bare home look wired.
+      APPDATA: path.join(home, 'AppData', 'Roaming'),
+      LOCALAPPDATA: path.join(home, 'AppData', 'Local'),
     },
   });
   if (result.status === null) {
