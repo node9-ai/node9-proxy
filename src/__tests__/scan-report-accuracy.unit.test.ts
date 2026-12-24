@@ -171,3 +171,84 @@ describe('cost: a model with no price is "not priced", never $0', () => {
     expect(after.unpricedTokens).toBeUndefined();
   });
 });
+
+describe('loops: a repeat is the same call again, not another edit of one file', () => {
+  const FILE = '/tmp/proj/proposal.md';
+  const edit = (i: number, offsetSec: number): Row => ({
+    name: 'Edit',
+    input: { file_path: FILE, old_string: `para ${i}`, new_string: `new text ${i}` },
+    offsetSec,
+  });
+
+  it('38 different edits of one file inside three minutes are not a loop', async () => {
+    writeSession(Array.from({ length: 38 }, (_, i) => edit(i, i * 4)));
+    const r = await scanClaudeHistory(null);
+    expect(r.loopFindings.filter((l) => l.kind !== 'long-iteration')).toEqual([]);
+    // The file is still known as one that took sustained work.
+    expect(r.loopFindings).toHaveLength(1);
+    expect(r.loopFindings[0]).toMatchObject({ kind: 'long-iteration', count: 38 });
+    const out = await scorecard(inputFor(r));
+    expect(out).not.toContain('AGENT LOOPS');
+    expect(out).not.toContain('loop');
+    expect(out).not.toContain('Top stuck');
+  });
+
+  it('the same edits spread over hours are not a loop in the default view either', async () => {
+    writeSession(Array.from({ length: 38 }, (_, i) => edit(i, i * 60)));
+    const out = await scorecard(inputFor(await scanClaudeHistory(null)));
+    expect(out).not.toContain('AGENT LOOPS');
+    expect(out).not.toMatch(/\d+ loop/);
+  });
+
+  it('the same content written four times in a minute is a loop of four', async () => {
+    const write = (offsetSec: number): Row => ({
+      name: 'Write',
+      input: { file_path: '/tmp/proj/out.json', content: '{"a":1}' },
+      offsetSec,
+    });
+    writeSession([write(0), write(15), write(30), write(45), edit(1, 50), edit(2, 55)]);
+    const r = await scanClaudeHistory(null);
+    const loops = r.loopFindings.filter((l) => l.kind !== 'long-iteration');
+    expect(loops).toHaveLength(1);
+    expect(loops[0]).toMatchObject({ toolName: 'Write', count: 4, kind: 'loop' });
+    const out = await scorecard(inputFor(r));
+    expect(out).toContain('1 loop · 3 repeat calls');
+    expect(out).toContain('AGENT LOOPS');
+    expect(out).toMatch(/×4\s+\/tmp\/proj\/out\.json/);
+  });
+
+  it('identical edits among different ones: only the identical ones are the loop', async () => {
+    const same: Row = {
+      name: 'Edit',
+      input: { file_path: FILE, old_string: 'x', new_string: 'y' },
+    };
+    writeSession([
+      edit(1, 0),
+      { ...same, offsetSec: 5 },
+      edit(2, 10),
+      { ...same, offsetSec: 15 },
+      edit(3, 20),
+      { ...same, offsetSec: 25 },
+    ]);
+    const r = await scanClaudeHistory(null);
+    const loops = r.loopFindings.filter((l) => l.kind !== 'long-iteration');
+    expect(loops).toHaveLength(1);
+    expect(loops[0].count).toBe(3);
+    // The three different edits are the file's sustained work, counted apart.
+    const iteration = r.loopFindings.filter((l) => l.kind === 'long-iteration');
+    expect(iteration).toHaveLength(1);
+    expect(iteration[0].count).toBe(3);
+  });
+
+  it('a shell command run three times in a minute is still a loop', async () => {
+    const run = (offsetSec: number): Row => ({
+      name: 'Bash',
+      input: { command: 'npm run lint', description: `try ${offsetSec}` },
+      offsetSec,
+    });
+    writeSession([run(0), run(20), run(40)]);
+    const r = await scanClaudeHistory(null);
+    expect(r.loopFindings).toHaveLength(1);
+    expect(r.loopFindings[0]).toMatchObject({ toolName: 'Bash', count: 3, kind: 'loop' });
+  });
+});

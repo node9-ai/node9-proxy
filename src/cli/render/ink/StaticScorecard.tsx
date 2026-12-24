@@ -152,19 +152,17 @@ export function StaticScorecard({ input, rangeLabel, now }: Props): React.ReactE
 
       {(() => {
         const reviewCount = input.reviewCount;
-        const loopCount = input.scan.loopFindings.length;
+        // Sustained work on one file (kind: long-iteration) is not a loop: the
+        // band and the panel count repeats only, like every other view.
+        const loops = input.scan.loopFindings.filter((l) => l.kind !== 'long-iteration');
+        const loopCount = loops.length;
         if (reviewCount === 0 && loopCount === 0) return null;
-        const { wastePct, wastedCalls } = computeLoopWaste(
-          input.scan.loopFindings,
-          input.scan.totalToolCalls
-        );
+        const { wastePct, wastedCalls } = computeLoopWaste(loops, input.scan.totalToolCalls);
         const parts: string[] = [];
         if (reviewCount > 0) parts.push(`${reviewCount} op${reviewCount !== 1 ? 's' : ''} flagged`);
         if (loopCount > 0)
-          // loops = repeated PATTERNS; repeat calls = the repeats inside them,
-          // NOT a waste claim: this list is unfiltered, so sustained work on one
-          // file (kind: long-iteration) is counted here too. The
-          // % is a share of ALL TOOL CALLS — never render it as a cost share.
+          // loops = repeated PATTERNS; repeat calls = the repeats inside them.
+          // The % is a share of ALL TOOL CALLS: never render it as a cost share.
           parts.push(
             `${loopCount} loop${loopCount !== 1 ? 's' : ''}${
               wastedCalls > 0 ? ` · ${wastedCalls} repeat calls (${wastePct}% of all calls)` : ''
@@ -179,7 +177,7 @@ export function StaticScorecard({ input, rangeLabel, now }: Props): React.ReactE
                 width={halfWidth}
                 enabledShields={input.enabledShields}
               />
-              <AgentLoopsPanel loopFindings={input.scan.loopFindings} width={halfWidth} />
+              <AgentLoopsPanel loopFindings={loops} width={halfWidth} />
             </Box>
           </>
         );

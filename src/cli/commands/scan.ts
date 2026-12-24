@@ -16,6 +16,7 @@ import chalk from 'chalk';
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
+import { createHash } from 'crypto';
 import { SHIELDS } from '../../shields';
 import { DEFAULT_CONFIG, getConfig } from '../../config';
 
@@ -158,9 +159,14 @@ export interface LoopFinding {
    * Distinguishes a true cyclic agent loop (`'loop'`) from sustained iteration
    * on the same target across a session (`'long-iteration'`).
    *
-   * Heuristic: time span between the first and last call in the group.
+   * A repeat is the same call again: the same command, or the same content
+   * written to the same file. Heuristic for a group of repeats, by the time
+   * span between its first and last call:
    *   - < LOOP_TIMESPAN_THRESHOLD_MS  → 'loop' (bursty, agent stuck)
    *   - ≥ LOOP_TIMESPAN_THRESHOLD_MS  → 'long-iteration' (deep work, not waste)
+   *
+   * Different edits to one file are 'long-iteration' whatever their span:
+   * that is how a file gets written, not an agent going round in circles.
    *
    * Only `'loop'` findings count toward the wasted-spend total. Long iteration
    * shows up in a separate "high-iteration files" bucket so deep work isn't
@@ -542,6 +548,8 @@ const LOOP_TOOLS = new Set([
   'edit',
   'multiedit',
 ]);
+/** Tools whose call writes file content: a repeat is the same content again. */
+const EDIT_LOOP_TOOLS = new Set(['write', 'edit', 'multiedit']);
 const LOOP_THRESHOLD = 3;
 // Time span between first and last call in a group above which we classify as
 // "long iteration" (sustained deep work) rather than "agent loop" (bursty stuck
@@ -839,61 +847,90 @@ export function sortDlpFindingsByPriority<
   return indexed.map(({ f }) => f);
 }
 
+interface LoopGroup {
+  count: number;
+  timestamp: string;
+  firstTs: number | null;
+  lastTs: number | null;
+  input: Record<string, unknown>;
+  toolName: string;
+  /** Set on a group of identical edits: the file-level group it belongs to. */
+  fileKey?: string;
+}
+
+function countInto(
+  groups: Map<string, LoopGroup>,
+  key: string,
+  call: { toolName: string; input: Record<string, unknown>; timestamp: string },
+  fileKey?: string
+): void {
+  const entry = groups.get(key) ?? {
+    count: 0,
+    timestamp: call.timestamp,
+    firstTs: null,
+    lastTs: null,
+    input: call.input,
+    toolName: call.toolName,
+    ...(fileKey !== undefined && { fileKey }),
+  };
+  entry.count++;
+  const t = call.timestamp ? Date.parse(call.timestamp) : NaN;
+  if (!Number.isNaN(t)) {
+    if (entry.firstTs === null || t < entry.firstTs) entry.firstTs = t;
+    if (entry.lastTs === null || t > entry.lastTs) entry.lastTs = t;
+  }
+  groups.set(key, entry);
+}
+
 export function detectLoops(
   calls: Array<{ toolName: string; input: Record<string, unknown>; timestamp: string }>,
   project: string,
   sessionId: string,
   agent: 'claude' | 'gemini' | 'codex' | 'antigravity' | 'copilot'
 ): LoopFinding[] {
-  const counts = new Map<
-    string,
-    {
-      count: number;
-      timestamp: string;
-      firstTs: number | null;
-      lastTs: number | null;
-      input: Record<string, unknown>;
-      toolName: string;
-    }
-  >();
+  // Repeats: the same command, or the same content to the same file.
+  const repeats = new Map<string, LoopGroup>();
+  // Every edit of one file, whatever it wrote.
+  const fileEdits = new Map<string, LoopGroup>();
   for (const call of calls) {
     const tl = call.toolName.toLowerCase();
     if (!LOOP_TOOLS.has(tl)) continue;
-    const key = tl + '\0' + preview(call.input, 200);
-    const entry = counts.get(key) ?? {
-      count: 0,
-      timestamp: call.timestamp,
-      firstTs: null,
-      lastTs: null,
-      input: call.input,
-      toolName: call.toolName,
-    };
-    entry.count++;
-    const t = call.timestamp ? Date.parse(call.timestamp) : NaN;
-    if (!Number.isNaN(t)) {
-      if (entry.firstTs === null || t < entry.firstTs) entry.firstTs = t;
-      if (entry.lastTs === null || t > entry.lastTs) entry.lastTs = t;
+    const target = tl + '\0' + preview(call.input, 200);
+    if (!EDIT_LOOP_TOOLS.has(tl)) {
+      countInto(repeats, target, call);
+      continue;
     }
-    counts.set(key, entry);
+    // `preview` reduces an edit to its file path, so on its own it called 38
+    // different edits of one file a loop of 38. The whole input tells one
+    // edit from another; hashed, because a Write carries the file's content.
+    const content = createHash('sha256').update(JSON.stringify(call.input)).digest('hex');
+    countInto(repeats, target + '\0' + content, call, target);
+    countInto(fileEdits, target, call);
   }
   const findings: LoopFinding[] = [];
-  for (const [, entry] of counts) {
-    if (entry.count >= LOOP_THRESHOLD) {
-      const span =
-        entry.firstTs !== null && entry.lastTs !== null ? entry.lastTs - entry.firstTs : 0;
-      const kind: 'loop' | 'long-iteration' =
-        span >= LOOP_TIMESPAN_THRESHOLD_MS ? 'long-iteration' : 'loop';
-      findings.push({
-        toolName: entry.toolName,
-        commandPreview: preview(entry.input, 80),
-        count: entry.count,
-        timestamp: entry.timestamp,
-        project,
-        sessionId,
-        agent,
-        kind,
-      });
-    }
+  const finding = (entry: LoopGroup, count: number, kind: 'loop' | 'long-iteration') =>
+    findings.push({
+      toolName: entry.toolName,
+      commandPreview: preview(entry.input, 80),
+      count,
+      timestamp: entry.timestamp,
+      project,
+      sessionId,
+      agent,
+      kind,
+    });
+  // Calls already reported as identical repeats, per file.
+  const repeated = new Map<string, number>();
+  for (const [, entry] of repeats) {
+    if (entry.count < LOOP_THRESHOLD) continue;
+    const span = entry.firstTs !== null && entry.lastTs !== null ? entry.lastTs - entry.firstTs : 0;
+    finding(entry, entry.count, span >= LOOP_TIMESPAN_THRESHOLD_MS ? 'long-iteration' : 'loop');
+    if (entry.fileKey !== undefined)
+      repeated.set(entry.fileKey, (repeated.get(entry.fileKey) ?? 0) + entry.count);
+  }
+  for (const [fileKey, entry] of fileEdits) {
+    const distinct = entry.count - (repeated.get(fileKey) ?? 0);
+    if (distinct >= LOOP_THRESHOLD) finding(entry, distinct, 'long-iteration');
   }
   return findings.sort((a, b) => b.count - a.count);
 }
