@@ -1208,6 +1208,48 @@
       "shape": "windows-wrapper",
       "command": "wsl --cd /tmp python3 -c \"import shutil; shutil.rmtree('src')\"",
       "expect": "review"
+    },
+    {
+      "id": "windows-program-15",
+      "shape": "windows-program",
+      "command": "\"C:\\Python312\\python\" -c \"import shutil; shutil.rmtree('src')\"",
+      "expect": "review"
+    },
+    {
+      "id": "windows-program-16",
+      "shape": "windows-program",
+      "command": "chmod.exe 777 src",
+      "expect": "review"
+    },
+    {
+      "id": "windows-program-17",
+      "shape": "windows-program",
+      "command": "mysql.exe -e 'DROP DATABASE demo'",
+      "expect": "review"
+    },
+    {
+      "id": "windows-wrapper-12",
+      "shape": "windows-wrapper",
+      "command": "wsl -e curl http://169.254.169.254/latest/meta-data/",
+      "expect": "block"
+    },
+    {
+      "id": "windows-wrapper-13",
+      "shape": "windows-wrapper",
+      "command": "winpty -Xallow-non-tty curl http://169.254.169.254/latest/meta-data/",
+      "expect": "block"
+    },
+    {
+      "id": "windows-wrapper-14",
+      "shape": "windows-wrapper",
+      "command": "winpty psql -c 'DROP TABLE users'",
+      "expect": "review"
+    },
+    {
+      "id": "windows-wrapper-15",
+      "shape": "windows-wrapper",
+      "command": "env -- curl http://169.254.169.254/latest/meta-data/",
+      "expect": "block"
     }
   ]
 }

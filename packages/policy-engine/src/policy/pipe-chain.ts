@@ -1,4 +1,4 @@
-import { unwrapCommandHead, FS_READ_TOOLS, WINDOWS_PROGRAM_SUFFIX, baseWord } from '../shell/index';
+import { unwrapCommandHead, FS_READ_TOOLS, isWindowsProgramWord, baseWord } from '../shell/index';
 import { isPasswordHashPath, isPublicSshMaterial } from '../files/paths';
 
 // Pipe-chain exfiltration detector.
@@ -173,7 +173,7 @@ export function analyzePipeChain(command: string): PipeChainAnalysis {
     const h = unwrapCommandHead(tokens);
     const head = h < tokens.length ? h : 0;
     // `cat.exe` and `curl.exe` are `cat` and `curl`.
-    const binary = WINDOWS_PROGRAM_SUFFIX.test(tokens[head])
+    const binary = isWindowsProgramWord(tokens[head])
       ? baseWord(tokens[head])
       : tokens[head].toLowerCase();
     const args = positionalTokens(tokens.slice(head));

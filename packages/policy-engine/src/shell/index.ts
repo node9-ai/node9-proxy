@@ -1014,14 +1014,36 @@ function foldCommandWords(reading: string): string {
 const SYSTEM_PROGRAM =
   /^(?:(?:\/usr(?:\/local)?|\/opt\/homebrew|\/home\/linuxbrew\/\.linuxbrew)?\/s?bin|\/snap\/bin)\/([^/]+)$/;
 
-/** The ending of a program word in its Windows spelling (`git.exe`, `npm.cmd`). */
-export const WINDOWS_PROGRAM_SUFFIX = /\.(?:exe|cmd)$/i;
-
 // A program in its Windows spelling: `git.exe`, or one under a drive
 // (`C:\Git\bin\git.exe`, Git Bash's `/c/Git/bin/git.exe`). It is the program
 // of that name; `./tools/rm.exe` is left as written, as a relative path is.
 const WINDOWS_PROGRAM =
   /^(?:(?:[A-Za-z]:[\\/]|\/[A-Za-z]\/)(?:[^\\/]+[\\/])*)?([^\\/]+)\.(?:exe|cmd)$/i;
+// The same program by its drive path with no ending: Windows runs
+// `"C:\Python312\python"` as `python.exe`.
+const WINDOWS_DRIVE_PROGRAM = /^[A-Za-z]:[\\/](?:[^\\/]+[\\/])*([^\\/]+)$/;
+// A word that can only be a Windows spelling: the ending, a drive path, or a
+// share (`\\host\tools\git`).
+const WINDOWS_PROGRAM_WORD = /\.(?:exe|cmd)$|^[A-Za-z]:[\\/]|^\\\\/i;
+
+/** Is this word a program in its Windows spelling (`git.exe`, `npm.cmd`,
+ *  `C:\Git\bin\git`)? baseWord names the program it runs. */
+export function isWindowsProgramWord(word: string | null | undefined): boolean {
+  return WINDOWS_PROGRAM_WORD.test(word ?? '');
+}
+
+/** The plain name a Windows-spelled program word reads as in the boundary
+ *  reading, or undefined when the word is not one. A word with a space in it
+ *  (`"C:\Program Files\Git\bin\git.exe"`) counts only when the name itself
+ *  is a plain word, so quoted text is never turned into command text. */
+function windowsProgramName(word: string): string | undefined {
+  const name = (WINDOWS_PROGRAM.exec(word)?.[1] ?? WINDOWS_DRIVE_PROGRAM.exec(word)?.[1])
+    ?.toLowerCase()
+    .replace(/\.(?:exe|cmd)$/, '');
+  if (name === undefined) return undefined;
+  if (/\s/.test(word) && !/^[\w.+-]+$/.test(name)) return undefined;
+  return name;
+}
 
 // Front-ends whose first operand is their OWN subcommand (`pnpm rm lodash`
 // removes a package). The word after them is a command that runs only behind
@@ -1089,12 +1111,17 @@ function commandWordEdit(
   if (plain === null || folded === null || folded === undefined) return null;
   // The folded spelling only when it is a plain command word (foldCommandWords' law).
   const word = folded !== plain && /^[A-Za-z0-9._/-]+$/.test(folded) ? folded : plain;
-  if (word === '' || /\s/.test(word) || /^[;&|()<>]+$/.test(word)) return null;
+  if (word === '' || /^[;&|()<>]+$/.test(word)) return null;
+  // `/usr/bin/git.exe` is `git.exe`, which is `git`.
+  const system = SYSTEM_PROGRAM.exec(word)?.[1] ?? word;
+  const windows = windowsProgramName(system);
+  // Quoted text with a space is not a plain word, unless it is a program's
+  // Windows path (`"C:\Program Files\Git\bin\git.exe"`).
+  if (/\s/.test(word) && windows === undefined) return null;
   const s = at(args[head].pos);
   const e = at(args[head].end);
   if (s < 0 || e < 0) return null;
-  const system = SYSTEM_PROGRAM.exec(word)?.[1] ?? word;
-  const name = WINDOWS_PROGRAM.exec(system)?.[1].toLowerCase() ?? system;
+  const name = windows ?? system;
   const needsBoundary = !atRuleBoundary(command, s);
   if (!needsBoundary && name === command.slice(s, e)) return null;
   return [s, e, (needsBoundary ? '; ' : '') + name];
@@ -1111,17 +1138,18 @@ function windowsWrapperEdits(
   at: (byteOffset: number) => number
 ): Array<[number, number, string]> {
   const words = args.map((a) => resolveWordLiteral(a));
-  if (!words.some((w) => w !== null && WINDOWS_PROGRAM_SUFFIX.test(w))) return [];
+  if (!words.some((w) => isWindowsProgramWord(w))) return [];
   const head = unwrapCommandHead(words);
   const edits: Array<[number, number, string]> = [];
   for (let k = 0; k < head && k < args.length; k++) {
-    const word = words[k] ?? '';
-    // A word with a space in it is left as written, as commandWordEdit leaves it.
-    const name = /\s/.test(word) ? undefined : WINDOWS_PROGRAM.exec(word)?.[1];
-    if (name === undefined) continue;
+    const name = windowsProgramName(words[k] ?? '');
+    // Only a word that names a wrapper is one. Any other word before the
+    // command is that wrapper's data (`sudo -u bob.exe`, `find -name '*.exe'`)
+    // and stays as written.
+    if (name === undefined || !isWrapperName(name)) continue;
     const s = at(args[k].pos);
     const e = at(args[k].end);
-    if (s >= 0 && e >= 0) edits.push([s, e, name.toLowerCase()]);
+    if (s >= 0 && e >= 0) edits.push([s, e, name]);
   }
   return edits;
 }
@@ -3164,13 +3192,35 @@ const SQL_DDL_RE = /\b(DROP|TRUNCATE)\s+(TABLE|DATABASE|SCHEMA|INDEX)\b/i;
  * Returns a 'review' verdict (DDL via a DB shell is human-approval-worthy but
  * not auto-block) or null. Pure.
  */
+/** Does any simple command in the text run one of these programs, read past
+ *  its wrappers and by its plain name? False for a command that does not parse. */
+function runsProgram(command: string, programs: ReadonlySet<string>): boolean {
+  const f = parseSharedWhole(command);
+  if (f === PARSE_FAIL) return false;
+  let found = false;
+  walk(f, (node: unknown) => {
+    if (!node || found) return false;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const n = node as any;
+    if (n.kind !== 'CallExpr') return true;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const words: (string | null)[] = (n.Args || []).map((a: any) => resolveWordLiteral(a));
+    const head = unwrapCommandHead(words);
+    if (head < words.length && programs.has(baseWord(words[head]))) found = true;
+    return true;
+  });
+  return found;
+}
+
 export function analyzeSqlDestructive(
   command: string
 ): { ruleName: string; verdict: 'review'; reason: string; description: string } | null {
   // Cheap pre-check before parsing — most commands have no DDL keyword.
   if (!SQL_DDL_RE.test(command)) return null;
   const { actions } = analyzeShellCommand(command);
-  if (!actions.some((a) => SQL_DB_CLIS.has(a))) return null; // no real DB CLI command
+  // A client is one by its first word, or by the program behind its wrappers
+  // in any spelling: `winpty psql`, `mysql.exe`, `env psql`.
+  if (!actions.some((a) => SQL_DB_CLIS.has(a)) && !runsProgram(command, SQL_DB_CLIS)) return null;
   return {
     ruleName: 'review-drop-truncate-shell',
     verdict: 'review',
@@ -3244,12 +3294,13 @@ function chmodHasOpenPermMode(command: string): boolean {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const words: (string | null)[] = (n.Args || []).map((a: any) => resolveWordLiteral(a));
       if (words.length === 0) return true;
-      const name = (words[0] ?? '').toLowerCase();
+      // By the program's name: `chmod.exe` and `/bin/chmod` are chmod.
+      const name = baseWord(words[0]);
       // chmod as the command name, or as a word inside a wrapper's args.
       let idx = -1;
       if (name === 'chmod') idx = 0;
       else if (COMMAND_WRAPPERS.has(name))
-        idx = words.findIndex((w, i) => i > 0 && w?.toLowerCase() === 'chmod');
+        idx = words.findIndex((w, i) => i > 0 && baseWord(w) === 'chmod');
       if (idx < 0) return true;
       // Mode = first non-flag slot after chmod (skip -R, -v, --, …). The slot is
       // consumed once reached, literal or dynamic — a dynamic mode is unknowable
@@ -3479,6 +3530,21 @@ function windowsBaseName(word: string | null | undefined): string {
   return ((word ?? '').split(/[\\/]/).pop() ?? '').toLowerCase();
 }
 
+/** wsl's options that take a value; every other one stands alone. */
+export const WSL_VALUE_OPTIONS = new Set([
+  '-d',
+  '--distribution',
+  '-u',
+  '--user',
+  '--cd',
+  '--shell-type',
+]);
+
+/** Does this name run the command that follows it (`sudo`, `env`, `uv`, `find`)? */
+function isWrapperName(name: string): boolean {
+  return COMMAND_WRAPPERS.has(name) || RUNNER_WRAPPERS.has(name) || name === 'find';
+}
+
 /** Strip leading wrappers/runners from a resolved arg list, returning the index
  *  of the real command head. Handles `sudo -u www python3`, `env -u FOO python3`,
  *  `timeout 5 python3`, `uv run python`, `conda run -n env python`,
@@ -3525,6 +3591,17 @@ export function unwrapCommandHead(
       }
       if (t.startsWith('-')) {
         i++;
+        // `--` ends the wrapper's options: the word after it is the command
+        // (or an operand such as timeout's), never an option's value.
+        if (t === '--') continue;
+        // winpty and wsl are read by their own options, which are few and
+        // known: none of winpty's takes a value, and wsl's `-e` / `--exec`
+        // stand alone before the command.
+        if (head === 'winpty') continue;
+        if (head === 'wsl') {
+          if (WSL_VALUE_OPTIONS.has(lt) && i < words.length) i++;
+          continue;
+        }
         // `-u FOO`, `-n 5`, `-I {}`, `-c base`: if the NEXT token is not itself a
         // flag and not a plausible command, treat it as this flag's operand.
         const nxt = words[i];
@@ -4143,7 +4220,7 @@ function inlineExecCalls(
 // parse is unlikely to run, but this detector gates a bypass tunnel — degrade
 // to the old narrow check, never to silence.
 const INLINE_EXEC_FALLBACK =
-  /(^|[|;&]|&&)\s*(?:[\w./-]*\/)?(python[\d.]*|perl|ruby|node|php|lua|deno|bun|pwsh|osascript|rscript|bash|sh|zsh)\s+-{1,2}[a-z]*[ceEr]/i;
+  /(^|[|;&]|&&)\s*(?:[\w.:\\/-]*[\\/])?(python[\d.]*|perl|ruby|node|php|lua|deno|bun|pwsh|osascript|rscript|bash|sh|zsh)(?:\.exe)?\s+-{1,2}[a-z]*[ceEr]/i;
 
 /**
  * AST-aware inline-execution detector. Returns true when the command runs code
@@ -8216,8 +8293,10 @@ export function baseWord(w: string | null | undefined): string {
   // Windows spells a program with `.exe` (or `.cmd`, as npm's are), and its
   // path with `\` when quoted: `python.exe`, `"C:\Python312\python.exe"` and
   // `npm.cmd` run `python` and `npm`.
-  if (WINDOWS_PROGRAM_SUFFIX.test(word))
-    return (word.slice(0, -4).split(/[\\/]/).pop() ?? '').toLowerCase();
+  // A drive path runs the same program without the ending:
+  // `"C:\Python312\python"`.
+  if (WINDOWS_PROGRAM_WORD.test(word))
+    return (word.split(/[\\/]/).pop() ?? '').toLowerCase().replace(/\.(?:exe|cmd)$/, '');
   return word.split('/').pop()?.toLowerCase() ?? '';
 }
 const isReaderWord = (w: string | null) => w !== null && FS_READ_TOOLS.has(baseWord(w));

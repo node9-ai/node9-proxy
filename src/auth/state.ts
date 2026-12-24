@@ -7,6 +7,7 @@ import { matchesPattern } from '../policy';
 import {
   COMMAND_WRAPPERS,
   SHELL_INTERPRETERS,
+  baseWord,
   detectInlineExec,
   isShellShapedTool,
   resolveShellInput,
@@ -223,7 +224,11 @@ function prefixNamesTheCommand(command: string): boolean {
   if (NOT_ONE_SIMPLE_COMMAND_RE.test(command)) return false;
   const first = command.split(/\s+/)[0];
   if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(first)) return false;
-  if (RUNS_ANOTHER_COMMAND.has((first.split('/').pop() ?? '').toLowerCase())) return false;
+  // A quoted first word (`"C:\Program Files\Git\bin\bash.exe" x.sh`) splits
+  // inside its quotes: two such words do not name a command.
+  if (/^["']/.test(first)) return false;
+  // By the program's name: `sudo.exe` and `bash.exe` run another command too.
+  if (RUNS_ANOTHER_COMMAND.has(baseWord(first))) return false;
   try {
     return !detectInlineExec(command);
   } catch {

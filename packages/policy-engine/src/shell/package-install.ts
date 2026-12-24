@@ -18,6 +18,7 @@
 // marketplace (code, codium and their siblings, --install-extension).
 import {
   COMMAND_WRAPPERS,
+  WSL_VALUE_OPTIONS,
   baseWord,
   functionCommands,
   parseShared,
@@ -1385,8 +1386,6 @@ function launchHead(command: string): string {
   return command.replace(/\\/g, '/').replace(/\.(?:exe|cmd|bat|ps1)$/i, '');
 }
 
-const WSL_VALUE_FLAGS = new Set(['-d', '--distribution', '-u', '--user', '--cd']);
-
 /**
  * Step over one launcher in front of the real command, the ones MCP configs on
  * Windows use: `cmd [/d /s] /c …`, `wsl [-d distro] [-e] …`, and
@@ -1401,7 +1400,7 @@ function stepOverLauncher(words: (string | null)[]): (string | null)[] | null {
     for (; i < words.length; i++) {
       const w = words[i];
       if (w === null || !w.startsWith('-')) break;
-      if (WSL_VALUE_FLAGS.has(w)) i++;
+      if (WSL_VALUE_OPTIONS.has(w)) i++;
     }
     return i < words.length ? words.slice(i) : null;
   }

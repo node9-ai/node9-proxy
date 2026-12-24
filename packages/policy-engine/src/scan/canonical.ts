@@ -953,7 +953,9 @@ export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v58';
 // `winpty` and `wsl` are stepped over as the wrappers they are. The extractor
 // meets this in every reader that names a program. Measured on the same
 // 8,582 real commands as the note below: 0 changed a finding, so histories
-// are not read again for it.
+// are not read again for it. The same day, same measure and same result:
+// a drive path with no ending, wsl's and winpty's own options, and the word
+// after `--` as the command behind any wrapper.
 // 2026-12-23, hash bumped with NO version bump: shell-program.ts reads
 // PowerShell's own switches and shell/index.ts reads the line behind `cmd /c`
 // for the inline-code reading. The extractor meets both in the jail: the code
@@ -1056,7 +1058,7 @@ export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v58';
  * files changed, this hash must change too, and you must consciously
  * decide whether to bump CANONICAL_EXTRACTOR_VERSION."
  */
-export const CANONICAL_EXTRACTOR_HASH = '43eadf992d8160c2';
+export const CANONICAL_EXTRACTOR_HASH = 'c2fb1d03c7c71d17';
 
 // Dedupe key length cap — match what scan.ts:502 uses today.
 const DEDUPE_PREVIEW_LEN = 120;

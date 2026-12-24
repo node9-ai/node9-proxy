@@ -3,7 +3,7 @@
 import { lazy } from './mvdan';
 import { walk } from './plain-tree';
 import {
-  WINDOWS_PROGRAM_SUFFIX,
+  isWindowsProgramWord,
   baseWord,
   parseShared,
   parseableCommand,
@@ -183,8 +183,7 @@ const base = (s: string | null): string =>
     .split('/')
     .pop() ?? '';
 /** The program a command word names: `cat.exe` and `"C:\bin\cat.exe"` run `cat`. */
-const programName = (s: string | null): string =>
-  WINDOWS_PROGRAM_SUFFIX.test(s ?? '') ? baseWord(s) : base(s);
+const programName = (s: string | null): string => (isWindowsProgramWord(s) ? baseWord(s) : base(s));
 const quoteGlob = (s: string): string => s.replace(/[\\*?\[\]{}()!+@]/g, '\\$&');
 const asWord = (p: Piece): Word => ({ value: p.value, ...(p.glob ? { pattern: p.pattern } : {}) });
 

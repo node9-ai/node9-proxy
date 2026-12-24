@@ -86,6 +86,11 @@ describe('persistentScope: what an approval covers and how it is shown', () => {
     'python3 -c "print(1)"',
     "node -e 'console.log(1)'",
     'sudo apt install jq',
+    // The same words in their Windows spelling.
+    'sudo.exe apt install jq',
+    'bash.exe -c "npm test"',
+    '"C:\\Program Files\\Git\\bin\\bash.exe" build.sh',
+    'winpty npm test',
     'env NODE_ENV=test npm test',
     'timeout 5 npm test',
     'xargs rm',

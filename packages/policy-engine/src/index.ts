@@ -105,6 +105,7 @@ export {
   FS_READ_TOOLS,
   COMMAND_WRAPPERS,
   SHELL_INTERPRETERS,
+  baseWord,
   NET_BINARIES,
   positionedArgs,
   PATTERN_VERB_NAMES,
