@@ -67,9 +67,9 @@ exports[`N6 — state-aware phrasing (enabledShields injected) > ink scorecard: 
 │ node9 login (for free)                   │ │ Tools / session ~385                     │
 │                                          │ │ Cost / session  ~$372                    │
 ╰──────────────────────────────────────────╯ ╰──────────────────────────────────────────╯
-━━━━━━━━━━━━━━━━━━ Critical (2 secrets leaked + 2 ops would be blocked) ━━━━━━━━━━━━━━━━━━
+━━━━━━━━━━━━━ Critical (2 secrets in agent history + 2 ops would be blocked) ━━━━━━━━━━━━━
 ╭──────────────────────────────────────────╮ ╭──────────────────────────────────────────╮
-│ CREDENTIAL LEAKS                         │ │ WOULD HAVE BLOCKED                       │
+│ SECRETS IN AGENT HISTORY                 │ │ WOULD HAVE BLOCKED                       │
 │   2d GitHub Token   [Bash]        claude │ │ ✗ block-read-ssh    ×1  ✓ shield:projec… │
 │  19d GCP API Key    [user-prompt] gemini │ │ ✗ block-eval-remote ×1  needs shield:ba… │
 │ → DLP · node9 mask (runtime + cleanup)   │ │ → ✓ marks rules from enabled shields · … │
@@ -450,9 +450,9 @@ exports[`renderScanScorecardInk — output snapshots > panel fixture (critical s
 │ node9 login (for free)                   │ │ Tools / session ~385                     │
 │                                          │ │ Cost / session  ~$372                    │
 ╰──────────────────────────────────────────╯ ╰──────────────────────────────────────────╯
-━━━━━━━━━━━━━━━━━━ Critical (2 secrets leaked + 2 ops would be blocked) ━━━━━━━━━━━━━━━━━━
+━━━━━━━━━━━━━ Critical (2 secrets in agent history + 2 ops would be blocked) ━━━━━━━━━━━━━
 ╭──────────────────────────────────────────╮ ╭──────────────────────────────────────────╮
-│ CREDENTIAL LEAKS                         │ │ WOULD HAVE BLOCKED                       │
+│ SECRETS IN AGENT HISTORY                 │ │ WOULD HAVE BLOCKED                       │
 │   2d GitHub Token   [Bash]        claude │ │ ✗ block-read-ssh   ×1 needs shield:proj… │
 │  19d GCP API Key    [user-prompt] gemini │ │ ✗ block-eval-remote ×1  needs shield:ba… │
 │ → DLP · node9 mask (runtime + cleanup)   │ │ → install node9 + enable shields above   │

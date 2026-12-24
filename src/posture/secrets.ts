@@ -94,15 +94,17 @@ function credentialMaterial(home: string): CredentialFile[] {
  *  and the line says which applies here. No path: the fix ships. */
 export function jailStepEffect(found: CredentialFile[]): string {
   const effect = jailEffectOf(found);
-  if (effect === 'review') return 'the agent then needs your approval to read these files';
+  const these = found.length === 1 ? 'this file' : 'these files';
+  if (effect === 'review') return `the agent then needs your approval to read ${these}`;
   if (effect === 'both') {
     const blocked = nounsOf(found.filter((c) => c.jail === 'block'));
+    const asked = found.filter((c) => c.jail === 'review').length;
     return (
       `blocks agent reads of ${blocked}, and the agent then needs your approval ` +
-      'to read the other files'
+      `to read the other ${asked === 1 ? 'file' : 'files'}`
     );
   }
-  return 'blocks agent reads of these files';
+  return `blocks agent reads of ${these}`;
 }
 
 /** Paths node9 planted as decoys (canary). A read failure means "none": posture must
@@ -172,8 +174,12 @@ export function checkSecrets(ctx: CheckContext): Finding[] {
       // Named from the files found: a machine with a Docker login and no SSH
       // key must not be told its SSH keys can be read.
       what: `Your ${nounsOf(found)} can be read by programs you run.`,
-      why: 'They sit unlocked in your home folder.',
-      who: 'An unsandboxed agent could read them and act with your access.',
+      // By the number of files, not of nouns: one Docker config is "the file".
+      why:
+        found.length === 1
+          ? 'The file sits unlocked in your home folder.'
+          : 'The files sit unlocked in your home folder.',
+      who: `An unsandboxed agent could read ${found.length === 1 ? 'it' : 'them'} and act with your access.`,
       detail: credPaths.map((p) => displayPath(p, home)),
       fix: `Fix it now: ${remedy.shield(source, 'project-jail')} (${jailStepEffect(found)}).`,
       owner: 'node9',

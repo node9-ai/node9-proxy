@@ -20,6 +20,7 @@ import { shellFetch } from '../../exposure/shell-fetch';
 import { extractContentDestinations } from '@node9/policy-engine';
 import { configHashOf } from './scan-cache';
 import { scanArgs, DLP_SCAN_LIMITS } from '../../dlp';
+import { scrubLocalDefaultDbUrls } from './scan-local-defaults';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -199,9 +200,14 @@ export class HistoryJudge {
     // can be fed; the other agents' state-dependent layers run blind and the
     // verdict says so (`session-state` in `unknown`).
     const session = this.session(call.sessionId, { blind: call.agent !== 'claude' });
+    // A database URL for this machine with a default password is not counted
+    // as a secret in the history report (scan-local-defaults.ts). The call is
+    // judged without it, so the rest of it is still read: a real credential
+    // beside the URL is a leak, and a rule the command meets is a finding.
+    const judged = scrubLocalDefaultDbUrls(call.input);
     const verdict = await forecastDecision(
       call.toolName,
-      call.input,
+      judged,
       { agent: call.agent, sessionId: call.sessionId },
       {
         cwd: call.cwd,
@@ -248,7 +254,7 @@ export class HistoryJudge {
     // real credential beside the decoy is still a leak (an observation, not a
     // second verdict; design 4.1).
     if (verdict.layer === 'canary' && call.scrubbed) {
-      const m = scanArgs(call.scrubbed);
+      const m = scanArgs(scrubLocalDefaultDbUrls(call.scrubbed));
       if (m) {
         dlpMatched = true;
         const k = `${m.patternName}|${m.redactedSample}|${call.project}|${dayKey(call.timestamp || undefined)}`;

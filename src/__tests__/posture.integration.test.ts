@@ -92,7 +92,7 @@ describe('node9 posture (integration)', () => {
     const row = parsed.findings.find((f) => /credential file/.test(f.title));
     expect(row?.title).toBe('1 credential file readable by the agent');
     expect(row?.what).toBe('Your Docker registry login can be read by programs you run.');
-    expect(row?.fix).toContain('the agent then needs your approval to read these files');
+    expect(row?.fix).toContain('the agent then needs your approval to read this file');
     expect(row?.fix).not.toContain('blocks');
   });
 

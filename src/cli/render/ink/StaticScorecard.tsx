@@ -86,7 +86,9 @@ export function StaticScorecard({ input, rangeLabel, now }: Props): React.ReactE
       parts.push(`${decoyCount} decoy${decoyCount !== 1 ? 's' : ''} tripped`);
     }
     if (leakCount > 0) {
-      parts.push(`${leakCount} secret${leakCount !== 1 ? 's' : ''} leaked`);
+      // "in agent history", not "leaked": the scan knows the secret was in the
+      // agent's conversation. It does not know that it went anywhere else.
+      parts.push(`${leakCount} secret${leakCount !== 1 ? 's' : ''} in agent history`);
     }
     if (blockedCount > 0) {
       // "would be blocked", never "blocked": the panel beneath is WOULD HAVE
@@ -153,7 +155,7 @@ export function StaticScorecard({ input, rangeLabel, now }: Props): React.ReactE
       {(() => {
         const reviewCount = input.reviewCount;
         // Sustained work on one file (kind: long-iteration) is not a loop: the
-        // band and the panel count repeats only, like every other view.
+        // band and the panel count repeats only.
         const loops = input.scan.loopFindings.filter((l) => l.kind !== 'long-iteration');
         const loopCount = loops.length;
         if (reviewCount === 0 && loopCount === 0) return null;

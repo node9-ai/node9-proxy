@@ -196,6 +196,12 @@ describe('a credential file is reported for what it holds', () => {
     ['docker: not JSON', dockerConfigHoldsSecret, '{"auths": ', true],
     ['netrc: a password', netrcHoldsSecret, NETRC_WITH_LOGIN, true],
     [
+      'netrc: a password on its own line',
+      netrcHoldsSecret,
+      'machine example.test\n  login someone\n  password\n  fixture-value\n',
+      true,
+    ],
+    [
       'netrc: a machine with no password',
       netrcHoldsSecret,
       'machine example.test login someone\n',
@@ -290,7 +296,8 @@ describe('posture and blast agree on the Docker Desktop default', () => {
     const row = credRow();
     expect(row?.title).toBe('1 credential file readable by the agent');
     expect(row?.what).toBe('Your Docker registry login can be read by programs you run.');
-    expect(row?.who).toBe('An unsandboxed agent could read them and act with your access.');
+    expect(row?.why).toBe('The file sits unlocked in your home folder.');
+    expect(row?.who).toBe('An unsandboxed agent could read it and act with your access.');
     expect(row?.what).not.toContain('SSH');
     const blast = runBlast().reachable.find((r) => r.label === '~/.docker/config.json');
     expect(blast).toMatchObject({ description: 'Docker registry auth tokens', jail: 'review' });
@@ -301,9 +308,12 @@ describe('posture and blast agree on the Docker Desktop default', () => {
     plant(['.ssh', 'id_ed25519']);
     plant(['.aws', 'credentials'], AWS_WITH_KEY);
     plant(['.npmrc'], NPMRC_WITH_TOKEN);
-    expect(credRow()?.what).toBe(
+    const row = credRow();
+    expect(row?.what).toBe(
       'Your SSH keys, AWS access keys and npm token can be read by programs you run.'
     );
+    expect(row?.why).toBe('The files sit unlocked in your home folder.');
+    expect(row?.who).toBe('An unsandboxed agent could read them and act with your access.');
   });
 });
 
@@ -332,7 +342,7 @@ describe('the fix line says what project-jail does for the files found', () => {
   it('key files: the shield blocks', () => {
     plant(['.ssh', 'id_rsa']);
     expect(fix()).toBe(
-      'Fix it now: run `node9 shield enable project-jail` (blocks agent reads of these files).'
+      'Fix it now: run `node9 shield enable project-jail` (blocks agent reads of this file).'
     );
   });
 
@@ -352,7 +362,7 @@ describe('the fix line says what project-jail does for the files found', () => {
     expect(fix()).toBe(
       'Fix it now: run `node9 shield enable project-jail` ' +
         '(blocks agent reads of SSH keys, and the agent then needs your approval ' +
-        'to read the other files).'
+        'to read the other file).'
     );
     // The fix ships to the dashboard: no path in it.
     expect(fix()).not.toContain('.ssh');

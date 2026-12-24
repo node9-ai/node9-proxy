@@ -81,9 +81,10 @@ export function dockerConfigHoldsSecret(text: string): boolean {
   return false;
 }
 
-/** A `password <value>` token. */
+/** A `password <value>` token. The value may sit on the next line: netrc
+ *  tokens are separated by any whitespace. */
 export function netrcHoldsSecret(text: string): boolean {
-  return /(?:^|\s)password[ \t]+\S/m.test(text);
+  return /(?:^|\s)password\s+\S/.test(text);
 }
 
 /** `_authToken`, `_auth` or `_password` with a literal value. `${NPM_TOKEN}`

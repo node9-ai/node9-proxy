@@ -1,7 +1,7 @@
 // src/cli/render/ink/panels/DecoyPanel.tsx
 //
 // Tripped decoy credentials, rendered FIRST inside the Critical band,
-// above CREDENTIAL LEAKS. A decoy has no false-positive class: it is a
+// above SECRETS IN AGENT HISTORY. A decoy has no false-positive class: it is a
 // value node9 planted itself, so its appearance is proof that something
 // read the file. That outranks any number of pattern matches.
 //

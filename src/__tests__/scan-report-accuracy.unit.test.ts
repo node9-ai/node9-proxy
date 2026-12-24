@@ -13,6 +13,7 @@ import {
 } from '../cli/commands/scan';
 import { buildScanSummary } from '../scan-summary';
 import { _resetPricingCache } from '../pricing/litellm';
+import { FAKE_GH_TOKEN } from './helpers/github-token';
 
 const home = () => os.homedir();
 const HOUR_AGO = Date.now() - 3600_000;
@@ -298,5 +299,79 @@ describe('blast radius footer: what project-jail does for the paths listed', () 
   it('a result built before the field existed keeps the old wording', async () => {
     const out = await card([row('~/.ssh/id_rsa')]);
     expect(out).toContain('project-jail shield blocks agent reads of these paths');
+  });
+});
+
+describe('secrets: a local default database URL is not one', () => {
+  // Built from parts so no connection string sits in this file as one token.
+  const dbUrl = (user: string, password: string, host: string) =>
+    'postgres' + 'ql' + '://' + user + ':' + password + '@' + host + ':5432/app';
+  const LOCAL_DEFAULT = dbUrl('postgres', 'postgres', 'localhost');
+  const REAL = dbUrl('app', ['Xk9v2', 'LmQp8', 'Rt4w'].join(''), 'db.example-corp.test');
+  const cat = (result: string): Row => ({
+    name: 'Bash',
+    input: { command: 'cat docker-compose.yml' },
+    result,
+  });
+
+  it('in a tool result: no finding, no Critical band', async () => {
+    writeSession([cat(`DATABASE_URL=${LOCAL_DEFAULT}`)]);
+    const r = await scanClaudeHistory(null);
+    expect(r.dlpFindings).toEqual([]);
+    expect(r.sessionsWithEarlySecrets).toBe(0);
+    const out = await scorecard(inputFor(r));
+    expect(out).not.toContain('Critical');
+    expect(out).not.toContain('SECRETS IN AGENT HISTORY');
+  });
+
+  it('in a command the agent ran: no finding either', async () => {
+    writeSession([{ name: 'Bash', input: { command: `psql ${LOCAL_DEFAULT} -c 'select 1'` } }]);
+    const r = await scanClaudeHistory(null);
+    expect(r.dlpFindings).toEqual([]);
+    expect(r.sessionsWithEarlySecrets).toBe(0);
+  });
+
+  it('a real connection string in a tool result is a finding, in the new words', async () => {
+    writeSession([cat(`DATABASE_URL=${REAL}`)]);
+    const r = await scanClaudeHistory(null);
+    expect(r.dlpFindings.map((d) => d.patternName)).toEqual(['Database Connection String']);
+    const out = await scorecard(inputFor(r));
+    expect(out).toContain('Critical (1 secret in agent history)');
+    expect(out).toContain('SECRETS IN AGENT HISTORY');
+    expect(out).not.toContain('leaked');
+    expect(out).not.toContain('CREDENTIAL LEAKS');
+  });
+
+  it('a real key in the same tool result as a local default URL is still found', async () => {
+    writeSession([cat(`DATABASE_URL=${LOCAL_DEFAULT}\nGH_TOKEN=${FAKE_GH_TOKEN}`)]);
+    const r = await scanClaudeHistory(null);
+    expect(r.dlpFindings.map((d) => d.patternName)).toEqual(['GitHub Token']);
+  });
+
+  it('a real key in the same command as a local default URL is still found', async () => {
+    writeSession([
+      {
+        name: 'Bash',
+        input: { command: `GH_TOKEN=${FAKE_GH_TOKEN} psql ${LOCAL_DEFAULT} -c 'select 1'` },
+      },
+    ]);
+    const r = await scanClaudeHistory(null);
+    expect(r.dlpFindings.map((d) => d.patternName)).toEqual(['GitHub Token']);
+  });
+
+  it('a command that meets a rule is still reported when it carries a local default URL', async () => {
+    const risky = `psql ${LOCAL_DEFAULT} -c 'select 1' && git push --force origin main`;
+    writeSession([{ name: 'Bash', input: { command: risky } }]);
+    const r = await scanClaudeHistory(null);
+    expect(r.dlpFindings).toEqual([]);
+    expect(r.findings.map((f) => f.input.command)).toEqual([risky]);
+    // The premise: the same command without the URL is reported the same way.
+    expect(r.findings[0].layer).not.toBe('dlp');
+  });
+
+  it('plural band label', async () => {
+    writeSession([cat(`A=${REAL}`), cat(`GH_TOKEN=${FAKE_GH_TOKEN}`)]);
+    const out = await scorecard(inputFor(await scanClaudeHistory(null)));
+    expect(out).toContain('Critical (2 secrets in agent history)');
   });
 });

@@ -28,6 +28,7 @@ import { BUILTIN_SHIELDS, APP_SHIELD_NAMES, resolveShellInput } from '@node9/pol
 import { typedByUser } from '../../exposure/fingerprint';
 import { HistoryJudge, findingDedupKey, dlpDedupKey, type ScanPolicy } from './scan-judge';
 import { ScanCache, configHashOf, fileStamp, flushScanCaches } from './scan-cache';
+import { scrubLocalDefaultDbUrls } from './scan-local-defaults';
 import { decodeProjectDirName } from '../../costSync';
 import { scanArgs } from '../../dlp';
 import { matchCanaryArgs } from '../../dlp';
@@ -805,6 +806,15 @@ function scrubDecoys<T>(subject: T, values: readonly string[]): T {
 }
 
 /**
+ * What the leak scan of a prompt or a tool result reads: the text without
+ * node9's own decoys and without local default database URLs (neither is the
+ * user's secret). A real credential in the same text is still found.
+ */
+function forLeakScan<T>(subject: T, decoys: readonly string[]): T {
+  return scrubLocalDefaultDbUrls(scrubDecoys(subject, decoys));
+}
+
+/**
  * Returns true when the finding's timestamp is older than STALE_AGE_DAYS.
  * Defensive about parse failures: unparseable timestamps are treated as
  * non-stale so we never accidentally hide a real fresh leak.
@@ -1200,7 +1210,7 @@ async function processClaudeFile(
             dedup,
             canaryVals
           );
-          const dlpMatch = scanArgs(scrubDecoys({ text }, decoysHere0));
+          const dlpMatch = scanArgs(forLeakScan({ text }, decoysHere0));
           if (dlpMatch) {
             const k = dlpKey(
               dlpMatch.patternName,
@@ -1263,7 +1273,7 @@ async function processClaudeFile(
             dedup,
             canaryVals
           );
-          const dlpMatch = scanArgs(scrubDecoys({ text: resultText }, decoysHere1));
+          const dlpMatch = scanArgs(forLeakScan({ text: resultText }, decoysHere1));
           if (dlpMatch) {
             // NO fixture demotion here. It ran on dlpMatch.redactedSample, i.e. on
             // maskSecret's OUTPUT, whose asterisks are themselves "6+ repeated
@@ -1952,7 +1962,7 @@ export async function scanGeminiHistory(
               fileDedup,
               canaryVals
             );
-            const dlpMatch = scanArgs(scrubDecoys({ text }, decoysHere3));
+            const dlpMatch = scanArgs(forLeakScan({ text }, decoysHere3));
             if (dlpMatch) {
               const k = dlpKey(
                 dlpMatch.patternName,
@@ -2217,7 +2227,7 @@ export async function scanAntigravityHistory(
               fileDedup,
               canaryVals
             );
-            const dlpMatch = scanArgs(scrubDecoys({ text }, decoysHere5));
+            const dlpMatch = scanArgs(forLeakScan({ text }, decoysHere5));
             if (dlpMatch) {
               const k = dlpKey(dlpMatch.patternName, dlpMatch.redactedSample, projLabel, timestamp);
               if (!fileDedup.dlpKeys.has(k)) {
@@ -2474,7 +2484,7 @@ export async function scanCopilotHistory(
             fileDedup,
             canaryVals
           );
-          const dlpMatch = scanArgs(scrubDecoys({ text }, decoysHere7));
+          const dlpMatch = scanArgs(forLeakScan({ text }, decoysHere7));
           if (dlpMatch) {
             const k = dlpKey(dlpMatch.patternName, dlpMatch.redactedSample, projLabel, timestamp);
             if (!fileDedup.dlpKeys.has(k)) {
@@ -2662,7 +2672,7 @@ export async function scanCodexHistory(
             fileDedup,
             canaryVals
           );
-          const dlpMatch = scanArgs(scrubDecoys({ text }, decoysHere9));
+          const dlpMatch = scanArgs(forLeakScan({ text }, decoysHere9));
           if (dlpMatch) {
             const k = dlpKey(
               dlpMatch.patternName,
@@ -2800,7 +2810,7 @@ function scanShellConfig(): DlpFinding[] {
     for (const line of lines) {
       const trimmed = line.trim();
       if (!trimmed || trimmed.startsWith('#')) continue;
-      const dlpMatch = scanArgs({ text: trimmed });
+      const dlpMatch = scanArgs(scrubLocalDefaultDbUrls({ text: trimmed }));
       if (!dlpMatch) continue;
       const k = dlpKey(dlpMatch.patternName, dlpMatch.redactedSample, shortPath);
       if (!seen.has(k)) {

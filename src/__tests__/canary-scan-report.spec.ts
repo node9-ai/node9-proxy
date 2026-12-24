@@ -334,7 +334,7 @@ describe('S. node9 scan report', () => {
       // severity band label also says "decoy" and would satisfy a loose
       // search even with the panel deleted (caught by mutation).
       const decoyAt = s.search(/DECOY TRIPPED/);
-      const leakAt = s.search(/CREDENTIAL LEAKS|LEAKS  ·/);
+      const leakAt = s.search(/SECRETS IN AGENT HISTORY|LEAKS  ·/);
       expect(decoyAt, String(flags)).toBeGreaterThanOrEqual(0);
       expect(leakAt, String(flags)).toBeGreaterThanOrEqual(0);
       expect(decoyAt, `${flags}: decoy must come first`).toBeLessThan(leakAt);
