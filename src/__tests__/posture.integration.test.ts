@@ -63,6 +63,39 @@ describe('node9 posture (integration)', () => {
     expect(r.stdout).toMatch(/Score: \d+\/100/);
   });
 
+  it('a Docker config that only names a credential helper is not a credential finding', () => {
+    fs.mkdirSync(path.join(home, '.docker'));
+    fs.writeFileSync(
+      path.join(home, '.docker', 'config.json'),
+      JSON.stringify({ auths: {}, credsStore: 'desktop' })
+    );
+    const r = runPosture(['--json'], home);
+    expect(r.status).not.toBeNull();
+    const parsed = JSON.parse(r.stdout) as { findings: Array<{ title: string }> };
+    expect(parsed.findings.some((f) => /credential file/.test(f.title))).toBe(false);
+    const text = runPosture([], home).stdout;
+    expect(text).not.toContain('credential file');
+    expect(text).not.toContain('read the credentials');
+  });
+
+  it('a Docker config with a stored login is reported in its own words', () => {
+    fs.mkdirSync(path.join(home, '.docker'));
+    fs.writeFileSync(
+      path.join(home, '.docker', 'config.json'),
+      JSON.stringify({ auths: { 'registry.example.test': { auth: 'Zml4dHVyZTpmaXh0dXJl' } } })
+    );
+    const r = runPosture(['--json'], home);
+    expect(r.status).not.toBeNull();
+    const parsed = JSON.parse(r.stdout) as {
+      findings: Array<{ title: string; what?: string; fix?: string }>;
+    };
+    const row = parsed.findings.find((f) => /credential file/.test(f.title));
+    expect(row?.title).toBe('1 credential file readable by the agent');
+    expect(row?.what).toBe('Your Docker registry login can be read by programs you run.');
+    expect(row?.fix).toContain('the agent then needs your approval to read these files');
+    expect(row?.fix).not.toContain('blocks');
+  });
+
   it('emits valid JSON with --json containing score, findings, and all checks', () => {
     const r = runPosture(['--json'], home);
     const parsed = JSON.parse(r.stdout);

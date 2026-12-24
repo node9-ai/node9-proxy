@@ -17,7 +17,12 @@ import { AGENT_SPECS } from '../agent-wiring';
 import type { CheckContext, Finding } from './types';
 import { loadCanaries } from '../canary/registry';
 import { readCappedText } from '../utils/read-capped';
-import { homeCredentialFiles } from '../credential-files';
+import {
+  jailEffectOf,
+  nounsOf,
+  reachableCredentialFiles,
+  type CredentialFile,
+} from '../credential-files';
 import { scanArgs } from '../dlp';
 import { cap, policySourceOf, remedy } from './remedy';
 
@@ -77,11 +82,27 @@ function candidateFiles(home: string, cwd: string): string[] {
 }
 
 /** Private-key / cloud-credential files an unsandboxed agent can read: the
- *  one list blast reads too (fw#408), key and token material only. */
-function credentialMaterial(home: string): string[] {
-  return homeCredentialFiles(home)
-    .filter((c) => c.kind === 'credential')
-    .map((c) => c.full);
+ *  one list blast reads too (fw#408), key and token material only, and only
+ *  the files that hold a secret (a config that names a credential helper and
+ *  stores nothing is not one). */
+function credentialMaterial(home: string): CredentialFile[] {
+  return reachableCredentialFiles(home).filter((c) => c.kind === 'credential');
+}
+
+/** What turning project-jail on does for the files found, in the fix line's
+ *  parenthesis. The shield blocks key files and asks before the token files,
+ *  and the line says which applies here. No path: the fix ships. */
+export function jailStepEffect(found: CredentialFile[]): string {
+  const effect = jailEffectOf(found);
+  if (effect === 'review') return 'the agent then needs your approval to read these files';
+  if (effect === 'both') {
+    const blocked = nounsOf(found.filter((c) => c.jail === 'block'));
+    return (
+      `blocks agent reads of ${blocked}, and the agent then needs your approval ` +
+      'to read the other files'
+    );
+  }
+  return 'blocks agent reads of these files';
 }
 
 /** Paths node9 planted as decoys (canary). A read failure means "none": posture must
@@ -141,29 +162,20 @@ export function checkSecrets(ctx: CheckContext): Finding[] {
   }
 
   // ── Credential material the agent can read (high) ───────────────────────
-  const creds: string[] = [];
-  const credPaths: string[] = [];
-  for (const file of credentialMaterial(home)) {
-    if (planted.has(file)) continue;
-    try {
-      if (fs.statSync(file).isFile()) {
-        creds.push(displayPath(file, home));
-        credPaths.push(file);
-      }
-    } catch {
-      /* absent — good */
-    }
-  }
-  if (creds.length > 0) {
+  const found = credentialMaterial(home).filter((c) => !planted.has(c.full));
+  if (found.length > 0) {
+    const credPaths = found.map((c) => c.full);
     findings.push({
       category: 'Secrets',
       severity: 'high',
-      title: `${creds.length} credential file${creds.length === 1 ? '' : 's'} readable by the agent`,
-      what: 'Your SSH keys / cloud login files can be read by programs you run.',
+      title: `${found.length} credential file${found.length === 1 ? '' : 's'} readable by the agent`,
+      // Named from the files found: a machine with a Docker login and no SSH
+      // key must not be told its SSH keys can be read.
+      what: `Your ${nounsOf(found)} can be read by programs you run.`,
       why: 'They sit unlocked in your home folder.',
-      who: 'An unsandboxed agent could read them and use them to reach your servers / cloud.',
-      detail: creds,
-      fix: `Fix it now: ${remedy.shield(source, 'project-jail')} (blocks ~/.ssh, ~/.aws, .env reads in-path).`,
+      who: 'An unsandboxed agent could read them and act with your access.',
+      detail: credPaths.map((p) => displayPath(p, home)),
+      fix: `Fix it now: ${remedy.shield(source, 'project-jail')} (${jailStepEffect(found)}).`,
       owner: 'node9',
       coverageProbe: { kind: 'fileRead', paths: credPaths, jailFix: true },
     });

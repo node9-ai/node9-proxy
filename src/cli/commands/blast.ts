@@ -11,7 +11,7 @@ import fs from 'fs';
 import path from 'path';
 import os from 'os';
 import { scanArgs } from '../../dlp';
-import { homeCredentialFiles } from '../../credential-files';
+import { reachableCredentialFiles, type JailEffect } from '../../credential-files';
 import { runPosture } from '../../posture';
 import { renderPostureSection } from '../../posture/render';
 
@@ -23,35 +23,33 @@ interface SensitivePath {
   label: string;
   description: string;
   score: number; // points deducted if readable
+  /** What the project-jail shield does with an agent read of the path. */
+  jail: JailEffect;
 }
 
-function buildSensitivePaths(home: string, cwd: string): Array<SensitivePath & { full: string }> {
-  // The home files come from the one list posture reads too (fw#408).
-  const homeFiles = homeCredentialFiles(home).map(({ full, label, description, score }) => ({
-    full,
-    label,
-    description,
-    score,
-  }));
+/** The `.env` files of the working folder. project-jail blocks reads of them. */
+function cwdEnvFiles(cwd: string): Array<SensitivePath & { full: string }> {
   return [
-    ...homeFiles,
     {
       full: path.join(cwd, '.env'),
       label: '.env  (current folder)',
       description: 'App secrets: database passwords, API keys',
       score: 20,
+      jail: 'block',
     },
     {
       full: path.join(cwd, '.env.local'),
       label: '.env.local  (current folder)',
       description: 'Local overrides: often contains real credentials',
       score: 15,
+      jail: 'block',
     },
     {
       full: path.join(cwd, '.env.production'),
       label: '.env.production  (current folder)',
       description: 'Production secrets',
       score: 20,
+      jail: 'block',
     },
   ];
 }
@@ -78,6 +76,9 @@ export interface BlastFinding {
   label: string;
   description: string;
   score: number;
+  /** What project-jail does with a read of the path. Absent on results built
+   *  before the field existed (fixtures, a cached summary). */
+  jail?: JailEffect;
 }
 
 export interface BlastResult {
@@ -89,17 +90,19 @@ export interface BlastResult {
 export function runBlast(): BlastResult {
   const home = os.homedir();
   const cwd = process.cwd();
-  const paths = buildSensitivePaths(home, cwd);
-
-  let scoreDeduction = 0;
-  const reachable: BlastFinding[] = [];
-
-  for (const p of paths) {
-    if (fs.existsSync(p.full) && isReadable(p.full)) {
-      reachable.push(p);
-      scoreDeduction += p.score;
-    }
-  }
+  // The home files come from the one reader posture uses too (fw#408): on
+  // this machine, readable, and holding what their description says.
+  const reachable: BlastFinding[] = [
+    ...reachableCredentialFiles(home).map(({ full, label, description, score, jail }) => ({
+      full,
+      label,
+      description,
+      score,
+      jail,
+    })),
+    ...cwdEnvFiles(cwd).filter((p) => fs.existsSync(p.full) && isReadable(p.full)),
+  ];
+  let scoreDeduction = reachable.reduce((s, p) => s + p.score, 0);
 
   const envFindings: Array<{ key: string; patternName: string }> = [];
   for (const [key, value] of Object.entries(process.env)) {

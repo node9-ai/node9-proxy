@@ -14,6 +14,7 @@ import React from 'react';
 import { Box, Text } from 'ink';
 
 import type { CompactInput } from '../../../commands/scan.js';
+import { jailEffectOf } from '../../../../credential-files.js';
 import { topOf } from './title-count.js';
 
 // CompactInput.blast carries the BlastResult shape (envFindings is an
@@ -35,6 +36,17 @@ const ROW_LIMIT = 4;
 /** Max env-var rows (matches the slice(0, 3) in the render). */
 const ENV_ROW_LIMIT = 3;
 
+/** What the shield does for the paths listed: it blocks key files and `.env`,
+ *  and asks before token files. A result with no `jail` on its rows (built
+ *  before the field existed) keeps the old wording. */
+export function jailFooter(blast: BlastInput): string | null {
+  if (blast.reachable.length === 0) return null; // env vars only: no path to jail
+  const effect = jailEffectOf(blast.reachable);
+  if (effect === 'review') return ' shield asks you before the agent reads these paths';
+  if (effect === 'both') return ' shield blocks or asks you before the agent reads these paths';
+  return ' shield blocks agent reads of these paths';
+}
+
 export function BlastRadiusPanel({
   blast,
   blastExposures,
@@ -44,6 +56,7 @@ export function BlastRadiusPanel({
 
   const shown =
     Math.min(blast.reachable.length, ROW_LIMIT) + Math.min(blast.envFindings.length, ENV_ROW_LIMIT);
+  const footer = jailFooter(blast);
 
   return (
     <Box borderStyle="round" borderColor="yellow" paddingX={1} flexDirection="column" width={width}>
@@ -80,13 +93,15 @@ export function BlastRadiusPanel({
       {/* No `… +N more` row — the subset signal lives in the panel
        *  title (`· top N of M`) so the panel stays one row tighter.
        *  The severity band above carries the totals as well. */}
-      <Box>
-        <Text dimColor>{'→ '}</Text>
-        <Text bold color="cyan">
-          project-jail
-        </Text>
-        <Text dimColor>{' shield blocks agent reads of these paths'}</Text>
-      </Box>
+      {footer ? (
+        <Box>
+          <Text dimColor>{'→ '}</Text>
+          <Text bold color="cyan">
+            project-jail
+          </Text>
+          <Text dimColor>{footer}</Text>
+        </Box>
+      ) : null}
     </Box>
   );
 }

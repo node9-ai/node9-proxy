@@ -252,3 +252,51 @@ describe('loops: a repeat is the same call again, not another edit of one file',
     expect(r.loopFindings[0]).toMatchObject({ toolName: 'Bash', count: 3, kind: 'loop' });
   });
 });
+
+describe('blast radius footer: what project-jail does for the paths listed', () => {
+  const empty = async () => scanClaudeHistory(null);
+  const row = (label: string, jail?: 'block' | 'review') => ({
+    full: '/h/' + label,
+    label,
+    description: 'd',
+    score: 10,
+    ...(jail && { jail }),
+  });
+  const card = async (reachable: ReturnType<typeof row>[], envs: string[] = []) =>
+    scorecard(
+      inputFor(await empty(), {
+        reachable,
+        envFindings: envs.map((key) => ({ key, patternName: 'p' })),
+        score: 50,
+      })
+    );
+
+  it('key files only: blocks', async () => {
+    const out = await card([row('~/.ssh/id_rsa', 'block')]);
+    expect(out).toContain('project-jail shield blocks agent reads of these paths');
+  });
+
+  it('token files only: asks, and does not say it blocks', async () => {
+    const out = await card([row('~/.docker/config.json', 'review'), row('~/.npmrc', 'review')]);
+    expect(out).toContain('project-jail shield asks you before the agent reads these paths');
+    expect(out).not.toContain('blocks');
+  });
+
+  it('both kinds: blocks or asks', async () => {
+    const out = await card([row('~/.ssh/id_rsa', 'block'), row('~/.npmrc', 'review')]);
+    expect(out).toContain(
+      'project-jail shield blocks or asks you before the agent reads these paths'
+    );
+  });
+
+  it('environment variables only: no jail line, the shield does not cover them', async () => {
+    const out = await card([], ['SOME_TOKEN']);
+    expect(out).toContain('BLAST RADIUS');
+    expect(out).not.toContain('project-jail shield');
+  });
+
+  it('a result built before the field existed keeps the old wording', async () => {
+    const out = await card([row('~/.ssh/id_rsa')]);
+    expect(out).toContain('project-jail shield blocks agent reads of these paths');
+  });
+});
