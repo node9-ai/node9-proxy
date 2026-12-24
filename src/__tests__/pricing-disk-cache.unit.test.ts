@@ -89,3 +89,61 @@ describe('pricingFor — reads the on-disk cache on the sync path (local == clou
     expect(p![0]).toBe(0.75e-6);
   });
 });
+
+// A first `npx node9-ai scan` has no disk cache: the bundled table is the only
+// price source, so it has to carry the models people run today.
+describe('bundled table covers the current Claude models', () => {
+  // [model id as a transcript writes it, input USD/token, output USD/token, cache read USD/token]
+  const CURRENT: Array<[string, number, number, number]> = [
+    ['claude-opus-4-8', 5e-6, 25e-6, 0.5e-6],
+    ['claude-opus-5', 5e-6, 25e-6, 0.5e-6],
+    ['claude-opus-5-5', 4e-6, 20e-6, 0.2e-6],
+    ['claude-opus-5-6', 4e-6, 20e-6, 0.2e-6],
+    ['claude-sonnet-5', 2e-6, 10e-6, 0.2e-6],
+    ['claude-sonnet-5-5', 2e-6, 10e-6, 0.1e-6],
+    ['claude-sonnet-5-6', 2e-6, 10e-6, 0.1e-6],
+    ['claude-haiku-4-5-20251001', 1e-6, 5e-6, 0.1e-6],
+    ['claude-haiku-5-5', 0.1e-6, 0.5e-6, 0.01e-6],
+    ['claude-fable-5', 10e-6, 50e-6, 1e-6],
+    ['claude-fable-5-1', 10e-6, 50e-6, 0.25e-6],
+    ['claude-fable-5-2', 8e-6, 40e-6, 0.2e-6],
+    ['claude-mythos-5', 10e-6, 50e-6, 1e-6],
+    ['claude-mythos-5-1', 10e-6, 50e-6, 0.25e-6],
+    ['claude-mythos-5-2', 8e-6, 40e-6, 0.2e-6],
+  ];
+
+  it.each(CURRENT)('%s is priced with no disk cache', (model, input, output, cacheRead) => {
+    expect(fs.existsSync(cacheFile())).toBe(false);
+    const p = pricingFor(model);
+    expect(p).not.toBeNull();
+    expect(p![0]).toBeCloseTo(input, 12);
+    expect(p![1]).toBeCloseTo(output, 12);
+    expect(p![3]).toBeCloseTo(cacheRead, 12);
+  });
+
+  it('prices a cache write at 1.25x the input price for every current model', () => {
+    for (const [model] of CURRENT) {
+      const p = pricingFor(model)!;
+      expect(p[2]).toBeCloseTo(p[0] * 1.25, 12);
+    }
+  });
+});
+
+describe('an exact bundled key beats a prefix guess from the disk cache', () => {
+  it('prices a model the cache does not carry yet from its own bundled row', () => {
+    // The cache knows the older sibling only. Prefix matching inside the cache
+    // used to answer first and price the new model as the old one.
+    writeCache({ 'claude-opus-5': [5e-6, 25e-6, 6.25e-6, 0.5e-6] });
+    expect(pricingFor('claude-opus-5-6')).toEqual([4e-6, 20e-6, 5e-6, 0.2e-6]);
+  });
+
+  it('still lets an exact cache key win over the bundled row', () => {
+    writeCache({ 'claude-opus-5-6': [3e-6, 15e-6, 3.75e-6, 0.15e-6] });
+    expect(pricingFor('claude-opus-5-6')).toEqual([3e-6, 15e-6, 3.75e-6, 0.15e-6]);
+  });
+
+  it('still prefix-matches inside the cache when no source has the exact key', () => {
+    writeCache({ 'claude-newfamily-9': [7e-6, 35e-6, 8.75e-6, 0.7e-6] });
+    expect(pricingFor('claude-newfamily-9-1')).toEqual([7e-6, 35e-6, 8.75e-6, 0.7e-6]);
+  });
+});

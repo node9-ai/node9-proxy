@@ -101,6 +101,9 @@ export interface ScanSummary {
      *  tally as `bashCalls` (fw#403). */
     mcpCalls: number;
     mcpByServer: Record<string, number>;
+    /** Tokens no price table covers, per model id. Their cost is not in
+     *  `totalCostUSD`. Absent when every row was priced. */
+    unpricedTokens?: Record<string, number>;
   };
   byVerdict: {
     blocked: number; // any verdict === 'block' (regardless of source)
@@ -137,6 +140,8 @@ export interface AgentSummary {
   sessions: number;
   findings: number; // findings + leaks + loops (what a user calls "issues")
   costUSD: number;
+  /** Tokens of this agent no price table covers (not in `costUSD`). */
+  unpricedTokens?: number;
 }
 
 export type SectionSourceType = 'default' | 'shield' | 'user' | 'cloud';
@@ -300,9 +305,13 @@ export function computeLoopWaste(
   return { usd, pricedIterations, unpricedIterations };
 }
 
+function sumCounts(counts: Record<string, number> | undefined): number {
+  return Object.values(counts ?? {}).reduce((s, n) => s + n, 0);
+}
+
 export function buildScanSummary(agents: AgentScanInput[]): ScanSummary {
   // Aggregate stats across all agents
-  const stats = {
+  const stats: ScanSummary['stats'] = {
     sessions: 0,
     totalToolCalls: 0,
     bashCalls: 0,
@@ -313,6 +322,10 @@ export function buildScanSummary(agents: AgentScanInput[]): ScanSummary {
     mcpByServer: {} as Record<string, number>,
   };
   for (const a of agents) {
+    for (const [model, n] of Object.entries(a.scan.unpricedTokens ?? {})) {
+      stats.unpricedTokens ??= {};
+      stats.unpricedTokens[model] = (stats.unpricedTokens[model] ?? 0) + n;
+    }
     stats.sessions += a.scan.sessions;
     stats.totalToolCalls += a.scan.totalToolCalls;
     stats.bashCalls += a.scan.bashCalls;
@@ -392,6 +405,9 @@ export function buildScanSummary(agents: AgentScanInput[]): ScanSummary {
       sessions: a.scan.sessions,
       findings: a.scan.findings.length + a.scan.dlpFindings.length + a.scan.loopFindings.length,
       costUSD: a.scan.totalCostUSD,
+      ...(sumCounts(a.scan.unpricedTokens) > 0 && {
+        unpricedTokens: sumCounts(a.scan.unpricedTokens),
+      }),
     }))
     .filter((s) => s.sessions > 0 || s.findings > 0);
 

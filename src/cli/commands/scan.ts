@@ -31,7 +31,7 @@ import { decodeProjectDirName } from '../../costSync';
 import { scanArgs } from '../../dlp';
 import { matchCanaryArgs } from '../../dlp';
 import { canaryCtxValues } from '../../canary/registry';
-import { pricingFor } from '../../pricing/litellm';
+import { pricingFor, normalizeModel } from '../../pricing/litellm';
 import { geminiPriceFor } from '../../cost-gemini';
 import { listCodexSessionFiles, parseCodexUsage } from '../../cost-codex';
 import { parseCopilotSession } from '../../cost-copilot';
@@ -242,6 +242,10 @@ export interface ScanResult {
   /** Inputs the forecast could not reproduce, per call count (`package-registry`,
    *  `session-state`, `cloud-gate`). Per file, so a cached file keeps its own. */
   unknownInputs?: Record<string, number>;
+  /** Tokens of rows whose model has no price in any table, per normalized
+   *  model id. Their cost is NOT in `totalCostUSD`: a renderer must say "not
+   *  priced" rather than show the smaller total as if it were whole. */
+  unpricedTokens?: Record<string, number>;
   /** Per-file results only: the file's activity split by local day, so a
    *  window is a merge over days and the judged file never depends on the
    *  window it was first scanned for (fw#406). Key `YYYY-MM-DD`, or `unknown`
@@ -261,6 +265,8 @@ export interface DayTally {
   mcpByServer: Record<string, number>;
   costUSD: number;
   unknownInputs: Record<string, number>;
+  /** Same as ScanResult.unpricedTokens, for this day. Absent when all priced. */
+  unpricedTokens?: Record<string, number>;
   first?: string;
   last?: string;
 }
@@ -361,6 +367,16 @@ export interface SessionCost {
 // ---------------------------------------------------------------------------
 // Pricing (for all-time cost summary)
 // ---------------------------------------------------------------------------
+
+/** Count a row no table can price, on the file and on its day. */
+function noteUnpriced(result: ScanResult, day: DayTally, model: string, tokens: number): void {
+  if (!(tokens > 0)) return;
+  const key = normalizeModel(model);
+  result.unpricedTokens ??= {};
+  result.unpricedTokens[key] = (result.unpricedTokens[key] ?? 0) + tokens;
+  day.unpricedTokens ??= {};
+  day.unpricedTokens[key] = (day.unpricedTokens[key] ?? 0) + tokens;
+}
 
 // Single-sourced from `pricingFor` (LiteLLM) — the SAME table the upload path
 // and `node9 report` use, so every cost surface agrees on price. (Was a
@@ -1260,6 +1276,16 @@ async function processClaudeFile(
         result.totalCostUSD += rowCost;
         session.costUSD += rowCost;
         day.costUSD += rowCost;
+      } else {
+        noteUnpriced(
+          result,
+          day,
+          model,
+          (usage.input_tokens ?? 0) +
+            (usage.output_tokens ?? 0) +
+            (usage.cache_creation_input_tokens ?? 0) +
+            (usage.cache_read_input_tokens ?? 0)
+        );
       }
     }
 
@@ -1588,6 +1614,10 @@ export function mergeFileScan(
       result.unknownInputs ??= {};
       result.unknownInputs[what] = (result.unknownInputs[what] ?? 0) + n;
     }
+    for (const [model, n] of Object.entries(file.unpricedTokens ?? {})) {
+      result.unpricedTokens ??= {};
+      result.unpricedTokens[model] = (result.unpricedTokens[model] ?? 0) + n;
+    }
   } else {
     if (inWindow) {
       result.sessions += Math.min(1, file.sessions);
@@ -1605,6 +1635,10 @@ export function mergeFileScan(
       for (const [what, n] of Object.entries(d.unknownInputs)) {
         result.unknownInputs ??= {};
         result.unknownInputs[what] = (result.unknownInputs[what] ?? 0) + n;
+      }
+      for (const [model, n] of Object.entries(d.unpricedTokens ?? {})) {
+        result.unpricedTokens ??= {};
+        result.unpricedTokens[model] = (result.unpricedTokens[model] ?? 0) + n;
       }
       if (d.first && (!result.firstDate || d.first < result.firstDate)) result.firstDate = d.first;
       if (d.last && (!result.lastDate || d.last > result.lastDate)) result.lastDate = d.last;
@@ -1928,6 +1962,9 @@ export async function scanGeminiHistory(
             const cost = nonCached * p.i + tokens.cached * p.cr + tokens.output * p.o;
             fileResult.totalCostUSD += cost;
             day.costUSD += cost;
+          } else {
+            // `input` already includes the cached part.
+            noteUnpriced(fileResult, day, model, tokens.input + tokens.output);
           }
         }
 
@@ -2767,6 +2804,9 @@ function mergeScans(a: ScanResult, b: ScanResult): ScanResult {
     mcpCalls: (a.mcpCalls ?? 0) + (b.mcpCalls ?? 0),
     mcpByServer: mergeCounts(a.mcpByServer, b.mcpByServer),
     unknownInputs: mergeCounts(a.unknownInputs, b.unknownInputs),
+    ...((a.unpricedTokens || b.unpricedTokens) && {
+      unpricedTokens: mergeCounts(a.unpricedTokens, b.unpricedTokens),
+    }),
   };
 }
 

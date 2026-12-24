@@ -32,6 +32,9 @@ function fmtNum(n: number): string {
 export function ActivityPanel({ summary, scan, width }: Props): React.ReactElement {
   const { sessions, totalToolCalls, bashCalls, totalCostUSD, mcpCalls, mcpByServer } =
     summary.stats;
+  // No price for any of the usage: an average of $0 would be a claim.
+  const noPrice =
+    totalCostUSD === 0 && Object.values(summary.stats.unpricedTokens ?? {}).some((n) => n > 0);
   const perSession = sessions > 0 ? totalCostUSD / sessions : 0;
   const toolsPerSession = sessions > 0 ? Math.round(totalToolCalls / sessions) : 0;
   const mcpCount = mcpCalls ?? 0;
@@ -88,7 +91,7 @@ export function ActivityPanel({ summary, scan, width }: Props): React.ReactEleme
         <Box width={LABEL_W}>
           <Text>Cost / session</Text>
         </Box>
-        <Text>{'~$' + Math.round(perSession).toLocaleString()}</Text>
+        <Text>{noPrice ? 'n/a' : '~$' + Math.round(perSession).toLocaleString()}</Text>
       </Box>
 
       {topAgent ? (
