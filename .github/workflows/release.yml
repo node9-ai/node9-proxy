@@ -8,7 +8,37 @@ permissions:
   contents: read
 
 jobs:
+  # The full check (format, lint, types, every test, e2e, build) runs here, in
+  # a job that holds no secret and can write nothing. It used to run inside
+  # `npm publish` (the `prepublishOnly` script), in the same step as the
+  # release token and the right to publish: every dev dependency and every
+  # test ran next to them.
+  validate:
+    name: Validate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build workspace engine
+        # The typecheck inside `validate` needs the engine's .d.ts files.
+        run: npm --workspace @node9/policy-engine run build
+
+      - name: Validate
+        # The same script `prepublishOnly` runs.
+        run: npm run validate
+
   release:
+    needs: validate
     # The write set lives on the job that needs it, not on the workflow.
     permissions:
       contents: write # create tags + commits
@@ -52,6 +82,11 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.AUTO_PR_TOKEN }}
           NPM_CONFIG_PROVENANCE: 'true'
+          # `npm publish` must not run lifecycle scripts in this step:
+          # `prepublishOnly` is the whole test run, and it already passed in
+          # the `validate` job, which holds no token. The package is built by
+          # the Build step above; no script is needed to pack it.
+          NPM_CONFIG_IGNORE_SCRIPTS: 'true'
         run: npx semantic-release
 
       - name: Detect whether this run cut a release
@@ -171,7 +206,7 @@ jobs:
             exit 0
           fi
           echo "Publishing @node9/policy-engine@$ENGINE_VERSION"
-          # Use npx npm@latest for OIDC trusted-publisher auth (npm 10 bundled
+          # Use a newer npm through npx for OIDC trusted-publisher auth (npm 10 bundled
           # by Node 22 only supports OIDC for provenance signing, not for
           # publish authentication — see commit history around 1.26.x for the
           # E404 case that drove this).
@@ -180,8 +215,12 @@ jobs:
           # `packages/policy-engine` as GitHub-shorthand (user/repo) and tries
           # to `git ls-remote` against github.com/packages/policy-engine.git.
           # Run 26271334044 hit exactly that bug.
+          #
+          # An exact npm version, not `latest`: this step holds the publish
+          # right, and `latest` would run an npm release published minutes
+          # earlier. Raise it by hand (11.5.1 is the minimum for OIDC publish).
           cd $GITHUB_WORKSPACE
-          npx --yes npm@latest publish ./packages/policy-engine --provenance --access public
+          npx --yes npm@12.2.3 publish ./packages/policy-engine --provenance --access public --ignore-scripts
 
       - name: Sync and publish wrapper (node9-ai)
         env:
@@ -234,7 +273,7 @@ jobs:
           git diff --cached --quiet || git commit -m "chore: sync README and bump version to ${VERSION}"
           git diff origin/main..HEAD --quiet || git push
           # Publish from GITHUB_WORKSPACE so NPM_CONFIG_USERCONFIG auth applies.
-          # Use npx npm@latest to invoke npm 11.5+, which is required for OIDC
+          # Use a pinned npm through npx (11.5+), which is required for OIDC
           # trusted-publisher auth on `npm publish` (Node 22 bundles npm 10.9.x
           # which only supports OIDC for provenance signing, not auth). A
           # full `npm install -g npm@latest` would self-clobber its running
@@ -242,7 +281,7 @@ jobs:
           # for one shot only. NODE_AUTH_TOKEN remains in env as a fallback —
           # ignored once npm 11.5+ detects the trusted publisher.
           cd $GITHUB_WORKSPACE
-          npx --yes npm@latest publish /tmp/node9-wrapper --provenance --access public --ignore-scripts
+          npx --yes npm@12.2.3 publish /tmp/node9-wrapper --provenance --access public --ignore-scripts
 
       - name: Notify homebrew tap
         run: |
