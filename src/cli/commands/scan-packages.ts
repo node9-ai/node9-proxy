@@ -9,17 +9,18 @@
 // What leaves the machine is what the install gate's own online lookup sends:
 // registry package names and pinned versions. It follows the gate's switches
 // (`policy.packageCheck.enabled`, `onlineFallback`), per project. A name that
-// can come from a registry the user configured is not sent. That is read again
-// at the moment of sending: the answer stored with a cached transcript is as
-// old as the entry, and a registry may have been configured since.
+// may belong to a private registry is not sent (check.ts, `privateNames`);
+// the other names of the same command are. That is read again at the moment
+// of sending: the answer stored with a cached transcript is as old as the
+// entry, and a registry may have been configured since.
 //
 // A cached file keeps its pending installs, so the next run asks about them
 // again without reading the transcript. An index synced later drops the cache
 // (scan-cache.ts hashes its metadata) and the walk itself settles them.
 
-import { indexSettles, publicRegistryOnly } from '../../supply-chain/check';
+import { indexSettles, privateNames } from '../../supply-chain/check';
 import { queryOsvMalicious, type OnlineQuery } from '../../supply-chain/osv-online';
-import { HistoryJudge, findingDedupKey, type PendingPackageCall } from './scan-judge';
+import { HistoryJudge, findingDedupKey, heldKey, type PendingPackageCall } from './scan-judge';
 import type { ScanResult } from './scan';
 
 /** At most this many distinct packages in one run. */
@@ -72,20 +73,26 @@ export async function resolveHistoryPackages(
     return !!cfg?.enabled && cfg.onlineFallback;
   };
 
-  const isPublic = (p: PendingPackageCall): boolean =>
-    p.publicOnly &&
-    publicRegistryOnly(
-      typeof p.call.input?.command === 'string' ? p.call.input.command : '',
-      p.call.cwd
-    );
+  // Per call: which of its names a public service may be asked about. Held
+  // back when the first reading said so, or when the registries say so now.
+  const sendable = new Map<PendingPackageCall, (q: OnlineQuery) => boolean>();
+  const canSend = (p: PendingPackageCall, q: OnlineQuery): boolean => !!sendable.get(p)?.(q);
 
   // The distinct queries worth sending: allowed for their project, public,
   // and not something the local index settles by now.
   const wanted = new Map<string, OnlineQuery>();
   for (const scan of scans)
     for (const p of scan.pendingPackages ?? []) {
-      if (!p.call.input || !lookupOn(p.call.cwd) || !isPublic(p)) continue;
-      for (const q of p.queries) if (!indexSettles(q)) wanted.set(keyOf(q), q);
+      if (!p.call.input || !lookupOn(p.call.cwd)) continue;
+      if (p.publicOnly || p.heldBack) {
+        const held = new Set(p.heldBack ?? []);
+        const isPrivate = await privateNames(
+          typeof p.call.input.command === 'string' ? p.call.input.command : '',
+          p.call.cwd
+        );
+        sendable.set(p, (q) => !held.has(heldKey(q)) && !isPrivate(q.ecosystem, q.name));
+      }
+      for (const q of p.queries) if (!indexSettles(q) && canSend(p, q)) wanted.set(keyOf(q), q);
     }
   const sent = [...wanted.values()].slice(0, HISTORY_QUERY_CAP);
   const sentKeys = new Set(sent.map(keyOf));
@@ -130,7 +137,7 @@ export async function resolveHistoryPackages(
           ? 'not-stored'
           : !lookupOn(p.call.cwd)
             ? 'lookup-off'
-            : !isPublic(p)
+            : p.queries.some((q) => !answers.has(keyOf(q)) && !indexSettles(q) && !canSend(p, q))
               ? 'private-registry'
               : p.queries.some((q) => wanted.has(keyOf(q)) && !sentKeys.has(keyOf(q)))
                 ? 'over-cap'

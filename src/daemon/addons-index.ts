@@ -12,7 +12,7 @@ import os from 'os';
 import { AGENT_SPECS } from '../agent-wiring';
 import { collectMcpDetail, collectMcpLists, type AddonMcp } from '../addons/collect';
 import { claudeProjectMcpPackages } from '../addons/claude-mcp';
-import { refreshPackageStanding } from '../addons/package-standing';
+import { refreshPackageStanding, type StandingTarget } from '../addons/package-standing';
 import { writeMcpIndex } from '../addons/index-file';
 import { refreshMcpSeen } from '../addons/mcp-seen';
 import { applyPluginBlocks } from '../addons/plugin-blocks';
@@ -176,13 +176,14 @@ export async function refreshStandingOnce(
   standingRunning = true;
   try {
     if (getConfig().policy.packageCheck?.enabled === false) return;
-    const targets = collectMcpDetail(home, env).flatMap(({ entry, pkg }) =>
-      pkg ? [{ identity: entry.identity, pkg }] : []
+    const targets: StandingTarget[] = collectMcpDetail(home, env).flatMap(
+      ({ entry, pkg, places }) => (pkg ? [{ identity: entry.identity, pkg, places }] : [])
     );
     // And the servers Claude Code projects configure: the hook stops those
     // too, so their packages must be checked (release review 2026-11-27).
-    const known = new Set(targets.map((t) => t.identity));
-    for (const t of claudeProjectMcpPackages(home)) if (!known.has(t.identity)) targets.push(t);
+    // One the user level already names is sent too: the check merges the
+    // places, and a project's registries may make the name a private one.
+    targets.push(...claudeProjectMcpPackages(home));
     await run(targets, home);
   } catch {
     /* the next round tries again */

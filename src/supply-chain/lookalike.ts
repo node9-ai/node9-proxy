@@ -125,6 +125,15 @@ export function editDistance(a: string, b: string, max: number): number {
 
 const stripSeparators = (s: string): string => s.replace(/[-_.]/g, '');
 
+/** A test for "one of the most downloaded names of this registry": such a
+ *  name is public by definition, whatever registry an install takes it from. */
+export async function popularNameTest(eco: PackageEcosystem): Promise<(name: string) => boolean> {
+  const list = (await popular())[eco];
+  if (!list) return () => false;
+  const { names } = prepare(list);
+  return (name) => names.has(normalizedName(eco, name));
+}
+
 /** The near miss of `name` among the popular names of its registry, or null. */
 export async function nearMiss(eco: PackageEcosystem, name: string): Promise<NearMiss | null> {
   const list = (await popular())[eco];

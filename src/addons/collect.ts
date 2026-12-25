@@ -27,7 +27,10 @@ import {
   mcpIdentityFromCommand,
   mcpIdentityFromUrl,
   mcpPackageFromCommand,
+  mcpLaunchLine,
+  MAX_MCP_PLACES,
   type McpPackage,
+  type McpPlace,
 } from './identity';
 import { readStanding } from './standing-file';
 import { claudeProjectMcp, type ClaudeProjectMcp } from './claude-mcp';
@@ -115,6 +118,8 @@ export interface AddonMcp {
 export interface McpDetail {
   entry: AddonMcp;
   pkg: McpPackage | null;
+  /** Where the server is configured, for one that runs a package. */
+  places?: McpPlace[];
 }
 
 export interface AddonsReport {
@@ -279,6 +284,8 @@ export function collectMcpDetail(
     let state: AddonMcp['state'];
     let pkg: McpPackage | null = null;
     let auth: McpRemoteAuth | null = null;
+    let launch: string | undefined;
+    const rawEnv = (e.raw as { env?: unknown } | undefined)?.env;
     if (e.state === 'remote') {
       const raw = (e.raw ?? {}) as Record<string, unknown>;
       identity = mcpIdentityFromUrl(raw.url ?? raw.httpUrl ?? raw.serverUrl);
@@ -290,11 +297,13 @@ export function collectMcpDetail(
       const [command, ...args] = tokenize(upstream);
       identity = mcpIdentityFromCommand(command ?? '', args);
       pkg = mcpPackageFromCommand(command ?? '', args);
+      launch = mcpLaunchLine(command ?? '', args, rawEnv);
       serverKey = getServerKey(substituteEnv(upstream, env).resolved);
       state = 'governed';
     } else {
       identity = mcpIdentityFromCommand(e.command, e.args);
       pkg = mcpPackageFromCommand(e.command, e.args);
+      launch = mcpLaunchLine(e.command, e.args, rawEnv);
       state = 'outside';
     }
     const name = label(e.name) ?? identity;
@@ -302,6 +311,8 @@ export function collectMcpDetail(
     const row = byKey.get(key);
     if (row) {
       if (!row.entry.agents.includes(e.agent)) row.entry.agents.push(e.agent);
+      // Another agent's copy may name another registry for the same package.
+      if (launch && row.places && row.places.length < MAX_MCP_PLACES) row.places.push({ launch });
       continue;
     }
     if (byKey.size >= MAX_MCP) break;
@@ -315,6 +326,7 @@ export function collectMcpDetail(
         ...(auth ? { auth } : {}),
       },
       pkg,
+      ...(pkg && launch ? { places: [{ launch }] } : {}),
     });
   }
   return [...byKey.values()];

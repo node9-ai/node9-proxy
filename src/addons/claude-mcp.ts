@@ -22,7 +22,10 @@ import {
   mcpIdentityFromCommand,
   mcpIdentityFromUrl,
   mcpPackageFromCommand,
+  mcpLaunchLine,
+  MAX_MCP_PLACES,
   type McpPackage,
+  type McpPlace,
 } from './identity';
 import type { McpIndexEntry } from './index-file';
 
@@ -149,6 +152,8 @@ export interface ClaudeProjectServer {
   entry: McpIndexEntry;
   pkg: McpPackage | null;
   auth?: McpRemoteAuth;
+  /** The projects that configure it, for a server that runs a package. */
+  places?: McpPlace[];
 }
 
 /**
@@ -162,27 +167,40 @@ export interface ClaudeProjectServer {
 export function claudeProjectMcp(home: string = os.homedir()): ClaudeProjectMcp {
   const names = new Set<string>();
   const servers = new Map<string, ClaudeProjectServer>();
-  const add = (group: Record<string, unknown>) => {
+  const add = (group: Record<string, unknown>, dir: string) => {
     for (const [name, raw] of Object.entries(group).slice(0, 200)) {
       names.add(name);
       const entry = entryOf(name, raw);
       if (!entry) continue;
       const auth = entry.state === 'remote' ? remoteAuthKind(raw) : null;
       const key = `${entry.name}\0${entry.identity}\0${entry.state}\0${auth ?? ''}`;
-      if (servers.has(key)) continue;
       const l = launchOf(raw);
+      const place: McpPlace | null = l
+        ? {
+            launch: mcpLaunchLine(l.command, l.args, (raw as { env?: unknown }).env),
+            ...(path.isAbsolute(dir) ? { cwd: dir } : {}),
+          }
+        : null;
+      const known = servers.get(key);
+      if (known) {
+        // The same server in another project: that project's registries count too.
+        if (place && known.places && known.places.length < MAX_MCP_PLACES) known.places.push(place);
+        continue;
+      }
+      const pkg = l ? mcpPackageFromCommand(l.command, l.args) : null;
       servers.set(key, {
         entry,
-        pkg: l ? mcpPackageFromCommand(l.command, l.args) : null,
+        pkg,
         ...(auth ? { auth } : {}),
+        ...(pkg && place ? { places: [place] } : {}),
       });
     }
   };
   const projects = serversOf(readJson(path.join(home, '.claude.json'))?.projects);
   for (const [dir, p] of Object.entries(projects).slice(0, MAX_PROJECTS)) {
-    add(serversOf((p as { mcpServers?: unknown } | null)?.mcpServers));
+    add(serversOf((p as { mcpServers?: unknown } | null)?.mcpServers), dir);
     if (path.isAbsolute(dir) && path.resolve(dir) !== path.resolve(home))
-      add(serversOf(readJson(path.join(dir, '.mcp.json'))?.mcpServers));
+      add(serversOf(readJson(path.join(dir, '.mcp.json'))?.mcpServers), dir);
   }
   return { names: [...names], servers: [...servers.values()] };
 }
@@ -205,9 +223,13 @@ export function claudeProjectMcpNames(home: string = os.homedir()): string[] {
  */
 export function claudeProjectMcpPackages(
   home: string = os.homedir()
-): Array<{ identity: string; pkg: McpPackage }> {
-  const out = new Map<string, McpPackage>();
-  for (const { entry, pkg } of claudeProjectMcp(home).servers)
-    if (pkg && !out.has(entry.identity)) out.set(entry.identity, pkg);
-  return [...out].map(([identity, pkg]) => ({ identity, pkg }));
+): Array<{ identity: string; pkg: McpPackage; places: McpPlace[] }> {
+  const out = new Map<string, { pkg: McpPackage; places: McpPlace[] }>();
+  for (const { entry, pkg, places } of claudeProjectMcp(home).servers) {
+    if (!pkg) continue;
+    const known = out.get(entry.identity);
+    if (known) known.places.push(...(places ?? []));
+    else out.set(entry.identity, { pkg, places: [...(places ?? [])] });
+  }
+  return [...out].map(([identity, v]) => ({ identity, ...v }));
 }

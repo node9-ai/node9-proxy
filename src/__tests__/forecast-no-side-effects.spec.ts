@@ -138,10 +138,25 @@ describe('a forecast run has no consequences', () => {
     expect(decisions.filter((d) => d.endsWith(' block')).length).toBeGreaterThanOrEqual(4);
     expect(decisions[14]).toBe('Bash block');
 
+    // An open for reading changes nothing: the package check reads the
+    // package managers' own config files that way (registries.ts), to learn
+    // which names a private registry serves. Any other open counts.
+    const WRITES =
+      fs.constants.O_WRONLY |
+      fs.constants.O_RDWR |
+      fs.constants.O_CREAT |
+      fs.constants.O_APPEND |
+      fs.constants.O_TRUNC;
+    const readOnly = (flags: unknown): boolean =>
+      flags === undefined || flags === 'r' || (typeof flags === 'number' && (flags & WRITES) === 0);
     for (const spy of writers) {
-      const underHome = spy.mock.calls.filter((c) => String(c[0]).startsWith(home));
+      const calls =
+        spy.getMockName() === 'openSync'
+          ? spy.mock.calls.filter((c) => !readOnly(c[1]))
+          : spy.mock.calls;
+      const underHome = calls.filter((c) => String(c[0]).startsWith(home));
       expect(underHome, `${spy.getMockName()} under HOME`).toEqual([]);
-      const underTmp = spy.mock.calls.filter((c) => String(c[0]).startsWith(tmp));
+      const underTmp = calls.filter((c) => String(c[0]).startsWith(tmp));
       expect(underTmp, `${spy.getMockName()} under TMPDIR`).toEqual([]);
     }
     expect(socket).not.toHaveBeenCalled();

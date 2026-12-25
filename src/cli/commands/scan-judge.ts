@@ -62,8 +62,12 @@ export interface HistoricalCall {
  */
 export interface PendingPackageCall {
   queries: OnlineQuery[];
-  /** The names can only come from the public registry. */
+  /** No name of the call may belong to a private registry. */
   publicOnly: boolean;
+  /** The names that may (`heldKey`), so the others can still be asked about.
+   *  Absent on an entry cached before names were told apart: with
+   *  `publicOnly` false, nothing of that call is sent. */
+  heldBack?: string[];
   /** The folder the session was started in, when the transcript said. */
   sessionRoot?: string;
   call: Pick<
@@ -71,6 +75,10 @@ export interface PendingPackageCall {
     'agent' | 'toolName' | 'timestamp' | 'sessionId' | 'project' | 'cwd'
   > & { input?: Record<string, unknown> };
 }
+
+/** A package name as `heldBack` lists it. */
+export const heldKey = (q: Pick<OnlineQuery, 'ecosystem' | 'name'>): string =>
+  `${q.ecosystem}\0${q.name}`;
 
 export interface JudgedCall {
   verdict: ForecastVerdict;
@@ -319,10 +327,14 @@ export class HistoryJudge {
         verdict.layer !== 'dlp' &&
         verdict.layer !== 'canary' &&
         Object.keys(judged).every((k) => !CONTENT_FIELDS.has(k));
+      const heldBack = verdict.unansweredPackages
+        .filter((u) => !u.publicOnly)
+        .flatMap((u) => u.queries.map(heldKey));
       result.pendingPackages ??= [];
       result.pendingPackages.push({
         queries: verdict.unansweredPackages.flatMap((u) => u.queries),
-        publicOnly: verdict.unansweredPackages.every((u) => u.publicOnly),
+        publicOnly: heldBack.length === 0,
+        ...(heldBack.length > 0 && { heldBack }),
         ...(this.roots.get(call.sessionId) && { sessionRoot: this.roots.get(call.sessionId) }),
         call: {
           agent: call.agent,

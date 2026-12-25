@@ -217,6 +217,8 @@ describe('refreshStandingOnce', () => {
       {
         identity: 'npm:@acme/db-mcp',
         pkg: { ecosystem: 'npm', name: '@acme/db-mcp', version: '1.2.3' },
+        // The launch line: the check reads it for a private registry.
+        places: [{ launch: "'npx' '-y' '@acme/db-mcp@1.2.3'" }],
       },
     ]);
   });
@@ -246,6 +248,12 @@ describe('refreshStandingOnce', () => {
         return { v: 1 as const, entries: {} };
       });
       expect(seen[0].map((t) => t.identity).sort()).toEqual(['npm:evil-mcp', 'pypi:acme-db-mcp']);
+      // Each with the project folder: its registries decide whether the
+      // package name may be asked of a public service.
+      const places = (seen[0] as Array<{ places?: Array<{ cwd?: string }> }>).map((t) =>
+        t.places?.map((p) => p.cwd)
+      );
+      expect(places).toEqual([[proj], [proj]]);
     } finally {
       fs.rmSync(proj, { recursive: true, force: true });
     }

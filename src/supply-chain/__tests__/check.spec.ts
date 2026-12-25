@@ -5,7 +5,8 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { runPackageCheck, type PackageCheckConfig } from '../check';
+import { checkPackageNames, runPackageCheck, type PackageCheckConfig } from '../check';
+import { _resetRegistryCache } from '../registries';
 import { registryInfo } from '../registry';
 import { _setPopularNamesForTests } from '../lookalike';
 import { writeMeta, writeShard, shardOf, indexKey } from '../osv-index';
@@ -1470,5 +1471,218 @@ describe('runPackageCheck: a history lookup', () => {
       { ...OFFLINE, history: { unanswered: (_q, publicOnly) => seen.push(publicOnly) } }
     );
     expect(seen).toEqual([false]);
+  });
+});
+
+// A package of a private registry: its name is compared with the local index
+// and asked of no public service (docs: private-package-names-design, phase 1).
+describe('runPackageCheck: names that may belong to a private registry', () => {
+  let project: string;
+  const HELD = 'it can come from a private registry';
+  beforeEach(() => {
+    _resetRegistryCache();
+    project = fs.mkdtempSync(path.join(os.tmpdir(), 'node9-pkgcheck-private-'));
+  });
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    _setPopularNamesForTests(null);
+    fs.rmSync(project, { recursive: true, force: true });
+  });
+  const file = (name: string, text: string) => fs.writeFileSync(path.join(project, name), text);
+
+  const CASES: Array<[string, () => void, string, PackageEcosystem, string]> = [
+    [
+      'a scope mapped in .npmrc',
+      () => file('.npmrc', '@node9-canary-corp:registry=https://npm.corp.example/\n'),
+      'npm install @node9-canary-corp/billing-core',
+      'npm',
+      '@node9-canary-corp/billing-core',
+    ],
+    [
+      'the default registry replaced in .npmrc',
+      () => file('.npmrc', 'registry=https://repo.corp.example/npm/\n'),
+      'npm install node9-canary-billing-core',
+      'npm',
+      'node9-canary-billing-core',
+    ],
+    [
+      'an extra index in PIP_EXTRA_INDEX_URL',
+      () => vi.stubEnv('PIP_EXTRA_INDEX_URL', 'https://pypi.corp.example/simple'),
+      'pip install node9-canary-billing',
+      'PyPI',
+      'node9-canary-billing',
+    ],
+    [
+      'index-url in pip.conf',
+      () => file('pip.conf', '[global]\nindex-url = https://pypi.corp.example/simple\n'),
+      'pip install node9-canary-billing==2.1.0',
+      'PyPI',
+      'node9-canary-billing',
+    ],
+    [
+      'a registry named on the command',
+      () => {},
+      'npm install --registry https://npm.corp.example node9-canary-billing-core',
+      'npm',
+      'node9-canary-billing-core',
+    ],
+    [
+      'an index named on the command',
+      () => {},
+      'uvx --index-url https://pypi.corp.example/simple node9-canary-mcp',
+      'PyPI',
+      'node9-canary-mcp',
+    ],
+    [
+      'a registry on this machine',
+      () => {},
+      'npm install --registry http://localhost:4873 node9-canary-billing-core',
+      'npm',
+      'node9-canary-billing-core',
+    ],
+  ];
+
+  it.each(CASES)(
+    '%s, no local index: nothing is asked, and it is a miss',
+    async (_n, setup, cmd) => {
+      setup();
+      const r = await runPackageCheck(...bash(cmd), CFG, project);
+      expect(calls).toEqual([]);
+      expect(r.verdict).toBe('allow');
+      expect(r.misses.join('\n')).toContain(HELD);
+    }
+  );
+
+  it.each(CASES)(
+    '%s, a current local index: nothing is asked, and nothing is missing',
+    async (_n, setup, cmd, eco) => {
+      setup();
+      indexWith(eco, 'node9-canary-other', []);
+      const r = await runPackageCheck(...bash(cmd), CFG, project);
+      expect(calls).toEqual([]);
+      expect(r).toMatchObject({ verdict: 'allow', misses: [], checked: 1 });
+    }
+  );
+
+  it.each(CASES)(
+    '%s: a name on the malicious list is still stopped',
+    async (_n, setup, cmd, eco, name) => {
+      setup();
+      indexWith(eco, name, [{ id: 'MAL-0000-0009', all: true }]);
+      const r = await runPackageCheck(...bash(cmd), CFG, project);
+      expect(calls).toEqual([]);
+      expect(r.verdict).toBe('block');
+      expect(r.reason).toContain('MAL-0000-0009');
+    }
+  );
+
+  it('a mixed command: only the name outside the mapped scope is asked', async () => {
+    file('.npmrc', '@node9-canary-corp:registry=https://npm.corp.example/\n');
+    indexWith('npm', 'node9-canary-other', []);
+    routes['http://registry.test/node9-canary-pub'] = () => npmDoc('1.0.0');
+    const r = await runPackageCheck(
+      ...bash('npm install @node9-canary-corp/core node9-canary-pub@1.0.0'),
+      { ...CFG, newPackage: 'off' },
+      project
+    );
+    expect(calls).toEqual(['http://registry.test/node9-canary-pub']);
+    expect(r.checked).toBe(2);
+  });
+
+  it('one of the most downloaded names is public behind any registry: it is asked', async () => {
+    file('.npmrc', 'registry=https://repo.corp.example/npm/\n');
+    _setPopularNamesForTests({ npm: ['node9-canary-popular'], PyPI: [] });
+    indexWith('npm', 'node9-canary-other', []);
+    routes['http://registry.test/node9-canary-popular'] = () => npmDoc('1.0.0');
+    await runPackageCheck(
+      ...bash('npm install node9-canary-popular@1.0.0 node9-canary-own@1.0.0'),
+      { ...CFG, newPackage: 'off' },
+      project
+    );
+    expect(calls).toEqual(['http://registry.test/node9-canary-popular']);
+  });
+
+  it('a name outside the mapped scope can only be public: a 404 for it is still a finding', async () => {
+    file('.npmrc', '@node9-canary-corp:registry=https://npm.corp.example/\n');
+    indexWith('npm', 'node9-canary-other', []);
+    routes['http://registry.test/node9-canary-nowhere'] = () => json({}, 404);
+    const r = await runPackageCheck(
+      ...bash('npm install @node9-canary-corp/core node9-canary-nowhere'),
+      CFG,
+      project
+    );
+    expect(r.findings.map((f) => [f.pkg.name, f.kind])).toEqual([
+      ['node9-canary-nowhere', 'absent'],
+    ]);
+  });
+
+  it('a private registry for Python says nothing about npm names', async () => {
+    file('pip.conf', '[global]\nindex-url = https://pypi.corp.example/simple\n');
+    indexWith('npm', 'node9-canary-other', []);
+    routes['http://registry.test/node9-canary-pub'] = () => npmDoc('1.0.0');
+    await runPackageCheck(
+      ...bash('npm install node9-canary-pub@1.0.0'),
+      { ...CFG, newPackage: 'off' },
+      project
+    );
+    expect(calls).toEqual(['http://registry.test/node9-canary-pub']);
+  });
+
+  it('a private name takes no place under the per-command cap', async () => {
+    file('.npmrc', '@node9-canary-corp:registry=https://npm.corp.example/\n');
+    indexWith('npm', 'node9-canary-other', []);
+    const names = Array.from({ length: 10 }, (_, i) => `node9-canary-pub${i}`);
+    for (const n of names) routes[`http://registry.test/${n}`] = () => npmDoc('1.0.0');
+    await runPackageCheck(
+      ...bash(
+        `npm install @node9-canary-corp/a @node9-canary-corp/b ${names.map((n) => `${n}@1.0.0`).join(' ')}`
+      ),
+      { ...CFG, newPackage: 'off' },
+      project
+    );
+    expect([...calls].sort()).toEqual(names.map((n) => `http://registry.test/${n}`).sort());
+  });
+
+  it('an MCP server entry that names a registry: its package is asked of nobody', async () => {
+    const r = await runPackageCheck(
+      'Write',
+      {
+        file_path: path.join(project, '.mcp.json'),
+        content: JSON.stringify({
+          mcpServers: {
+            own: {
+              command: 'npx',
+              args: ['-y', 'node9-canary-mcp'],
+              env: { NPM_CONFIG_REGISTRY: 'https://npm.corp.example/' },
+            },
+          },
+        }),
+      },
+      CFG,
+      project
+    );
+    expect(calls).toEqual([]);
+    expect(r.checked).toBe(1);
+    expect(r.misses.join('\n')).toContain(HELD);
+  });
+});
+
+describe('checkPackageNames: names the caller marks private', () => {
+  it('asks only about the others', async () => {
+    indexWith('npm', 'node9-canary-other', []);
+    routes['http://registry.test/node9-canary-pub'] = () => npmDoc('1.0.0');
+    const req = (name: string) => ({
+      ecosystem: 'npm' as const,
+      manager: 'npx',
+      name,
+      version: '1.0.0',
+      raw: `${name}@1.0.0`,
+    });
+    const out = await checkPackageNames([req('node9-canary-own'), req('node9-canary-pub')], {
+      networkCap: 30,
+      isPrivate: (i) => i === 0,
+    });
+    expect(calls).toEqual(['http://registry.test/node9-canary-pub']);
+    expect(out.map((c) => c.registryAsked)).toEqual([false, true]);
   });
 });

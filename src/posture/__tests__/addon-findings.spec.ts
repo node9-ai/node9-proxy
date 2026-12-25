@@ -33,6 +33,7 @@ import {
 } from '../../supply-chain/osv-index';
 import { hostCachePath } from '../../addons/host-lookup';
 import { writeStanding } from '../../addons/standing-file';
+import { _resetRegistryCache } from '../../supply-chain/registries';
 import { checkSupplyChain } from '../supply-chain';
 import { deriveHeadline } from '../headline';
 import { buildShipBody } from '../ship';
@@ -258,5 +259,43 @@ describe('what leaves the machine, and the headline', () => {
     expect(wire).not.toContain('evil-tools');
     expect(wire).not.toContain('MAL-2026-1');
     expect(wire).not.toMatch(/"tools\b/);
+  });
+});
+
+// A name that can come from a private registry is asked of no public service,
+// so the local malicious-package list is its only check: say when it is missing.
+describe('a private registry with no local malicious-package list', () => {
+  const TITLE = 'Packages from your private registry';
+  const meta = (eco: 'npm' | 'PyPI', syncedAt: string) =>
+    writeMeta(eco, { syncedAt, lastModifiedMs: 0, records: 0, mode: 'full' });
+
+  it('is an advisory row that names the registry and the fix', () => {
+    _resetRegistryCache();
+    fs.writeFileSync(
+      path.join(home, '.npmrc'),
+      '@node9-canary-corp:registry=https://npm.corp.example.test/\n'
+    );
+    const f = titled(checkSupplyChain(ctx()), TITLE)!;
+    expect(f).toMatchObject({ severity: 'advisory', owner: 'node9' });
+    expect(f.why).toContain('for npm.');
+    expect(f.fix).toContain('node9 package-index sync');
+  });
+
+  it('is not shown with a current list, and comes back when the list is old', () => {
+    _resetRegistryCache();
+    fs.writeFileSync(path.join(home, '.npmrc'), 'registry=https://npm.corp.example.test/\n');
+    meta('npm', new Date().toISOString());
+    expect(titled(checkSupplyChain(ctx()), TITLE)).toBeUndefined();
+    meta('npm', '2020-01-01T00:00:00Z');
+    expect(titled(checkSupplyChain(ctx()), TITLE)).toBeDefined();
+  });
+
+  it('is not shown without a private registry, or with the package check off', () => {
+    _resetRegistryCache();
+    expect(titled(checkSupplyChain(ctx()), TITLE)).toBeUndefined();
+    fs.writeFileSync(path.join(home, '.npmrc'), 'registry=https://npm.corp.example.test/\n');
+    _resetRegistryCache();
+    checks = { 'loading.malicious-package': 'off' };
+    expect(titled(checkSupplyChain(ctx()), TITLE)).toBeUndefined();
   });
 });

@@ -154,6 +154,86 @@ describe('refreshPackageStanding', () => {
     expect(check).toHaveBeenCalledTimes(3);
   });
 
+  // A package that may come from a private registry, in any place that
+  // configures its server, is asked of no public service.
+  it('marks a package private when its launch line or its project names a private registry', async () => {
+    const h = home();
+    vi.stubEnv('HOME', h);
+    vi.stubEnv('USERPROFILE', h);
+    const proj = fs.mkdtempSync(path.join(os.tmpdir(), 'n9-standing-proj-'));
+    homes.push(proj);
+    fs.writeFileSync(path.join(proj, '.npmrc'), 'registry=https://npm.corp.example.test/\n');
+    const pkg = (name: string) => ({ ecosystem: 'npm' as const, name });
+    const held: boolean[] = [];
+    const check = vi.fn(
+      async (requests: unknown[], o: { isPrivate?: (i: number) => boolean } = {}) => {
+        requests.forEach((_, i) => held.push(o.isPrivate?.(i) === true));
+        return requests.map(() => clean({ registryAsked: false }));
+      }
+    );
+    await refreshPackageStanding(
+      [
+        {
+          identity: 'npm:node9-canary-flag',
+          pkg: pkg('node9-canary-flag'),
+          places: [
+            {
+              launch: "'npx' '-y' '--registry' 'https://npm.corp.example.test' 'node9-canary-flag'",
+            },
+          ],
+        },
+        {
+          identity: 'npm:node9-canary-env',
+          pkg: pkg('node9-canary-env'),
+          places: [
+            {
+              launch:
+                "NPM_CONFIG_REGISTRY='https://npm.corp.example.test/' 'npx' 'node9-canary-env'",
+            },
+          ],
+        },
+        // The same server in two projects: one of them is behind a private registry.
+        {
+          identity: 'npm:node9-canary-proj',
+          pkg: pkg('node9-canary-proj'),
+          places: [{ launch: "'npx' 'node9-canary-proj'", cwd: h }],
+        },
+        {
+          identity: 'npm:node9-canary-proj',
+          pkg: pkg('node9-canary-proj'),
+          places: [{ launch: "'npx' 'node9-canary-proj'", cwd: proj }],
+        },
+        {
+          identity: 'npm:node9-canary-pub',
+          pkg: pkg('node9-canary-pub'),
+          places: [{ launch: "'npx' 'node9-canary-pub'" }],
+        },
+        // No place known (an older caller): the user's own configuration is read.
+        { identity: 'npm:node9-canary-bare', pkg: pkg('node9-canary-bare') },
+      ],
+      h,
+      { check: check as never, now: NOW }
+    );
+    expect(held).toEqual([true, true, true, false, false]);
+  });
+
+  it('keeps the name on the machine when the registries cannot be read', async () => {
+    const h = home();
+    let heldBack: boolean | undefined;
+    const check = vi.fn(async (_r: unknown[], o: { isPrivate?: (i: number) => boolean } = {}) => {
+      heldBack = o.isPrivate?.(0);
+      return [clean({ registryAsked: false })];
+    });
+    await refreshPackageStanding([target()], h, {
+      check: check as never,
+      now: NOW,
+      privateNames: async () => {
+        throw new Error('unreadable');
+      },
+    });
+    expect(heldBack).toBe(true);
+  });
+
   it('a registry that did not answer is not "checked", and is asked again sooner', async () => {
     const h = home();
     const check = vi.fn(async () => [clean({ registryAsked: false, misses: ['offline'] })]);

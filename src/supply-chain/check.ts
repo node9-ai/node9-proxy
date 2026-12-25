@@ -32,7 +32,6 @@ import {
   extractPackageInstalls,
   extractRegistryOverrides,
   isBashTool,
-  isPublicRegistryHost,
   type PackageEcosystem,
   type PackageInstallRequest,
 } from '@node9/policy-engine';
@@ -48,8 +47,8 @@ import {
 } from './registry';
 import { npmSourceRepo, pypiSourceRepo, type SourceRepo } from './provenance';
 import { resolveInstalled, LOCAL_FIRST_MANAGERS } from './local-resolve';
-import { configuredRegistryHosts } from './registries';
-import { describeNearMiss, nearMiss } from './lookalike';
+import { isPrivateHost, registryRouting } from './registries';
+import { describeNearMiss, nearMiss, popularNameTest } from './lookalike';
 import { endpoints } from './net';
 import { mcpConfigInstalls, mcpShellInstalls } from './mcp-config';
 
@@ -75,9 +74,13 @@ interface CheckContext {
   command: string;
   /** The hook's validated absolute working directory. */
   cwd?: string;
-  /** Whether an install in this command can only come from the public
-   *  registry; worked out once per command, on the first name that needs it. */
-  publicRegistryOnly: () => boolean;
+  /** Whether this name can only come from the public registry: no private
+   *  registry serves its scope or its ecosystem (`nameSources`). A 404 from
+   *  the public registry proves nothing about any other name. */
+  publicOnly: (p: PackageInstallRequest) => boolean;
+  /** Whether this name may be a package of a private registry (`privateNames`):
+   *  it is then compared with the local index and asked of nobody. */
+  isPrivate: (p: PackageInstallRequest) => boolean;
   /** Set when the caller reads history (`node9 scan`). */
   history?: HistoryLookup;
 }
@@ -165,20 +168,6 @@ const LOOKALIKE_MAX_AGE_MS = 365 * 24 * 3_600_000;
 /** An npm lookalike under this many downloads a week has no standing by use. */
 const LOOKALIKE_MIN_WEEKLY_DOWNLOADS = 1000;
 
-/**
- * Whether an install in this command can only come from the public registry:
- * no registry or index named on the command line, and none in the user's
- * package-manager configuration (registries.ts). A 404 from the public
- * registry proves nothing about a name a private registry may serve.
- */
-export function publicRegistryOnly(command: string, cwd: string | undefined): boolean {
-  if (extractRegistryOverrides(command).length > 0) return false;
-  for (const host of configuredRegistryHosts(cwd)) {
-    if (!isPublicRegistryHost(host)) return false;
-  }
-  return true;
-}
-
 /** The same request named twice (by the command and by a file it writes) is one. */
 function withoutRepeats(requests: PackageInstallRequest[]): PackageInstallRequest[] {
   const seen = new Set<string>();
@@ -190,14 +179,82 @@ function withoutRepeats(requests: PackageInstallRequest[]): PackageInstallReques
   });
 }
 
-function contextFor(command: string, cwd: string | undefined): CheckContext {
-  let publicOnly: boolean | undefined;
+/** Front-ends whose registry flag or variable speaks for npm names; the
+ *  others (`pip`, `uv`, `pipx`, `pipenv`) speak for PyPI names. */
+const NPM_FRONT_ENDS = new Set(['npm', 'pnpm', 'yarn', 'bun', 'npx', 'pnpx', 'bunx']);
+
+/** Says whether a name may be a package of a private registry. */
+export type PrivateNames = (ecosystem: PackageEcosystem, name: string) => boolean;
+
+/** What the registries around a command say about a name. */
+interface NameSources {
+  /** A private registry may serve it: its scope is mapped to one, or one
+   *  stands in for its whole ecosystem. */
+  privateMay: PrivateNames;
+  /** `privateMay`, less the names that are public wherever they come from. */
+  isPrivate: PrivateNames;
+}
+
+const NOWHERE_PRIVATE: NameSources = { privateMay: () => false, isPrivate: () => false };
+
+/**
+ * Where the names of this command can come from:
+ *
+ *   - an npm name under a scope the configuration maps to a private registry;
+ *   - any npm or PyPI name when a private registry stands in for the whole
+ *     ecosystem: the default registry is replaced, an extra index is
+ *     configured, or the command names one (`--registry`, `--index-url`,
+ *     `PIP_INDEX_URL=…`), also on an MCP launch line.
+ *
+ * Such a name is asked of no public service, since the name of a company's
+ * own package tells an outsider what to publish under it. The exception is a
+ * name among the most downloaded of its registry: that one is public wherever
+ * the install takes it from. Other ecosystems have no registry lookup and no
+ * private setting read here.
+ */
+async function nameSources(command: string, cwd: string | undefined): Promise<NameSources> {
+  const routing = registryRouting(cwd);
+  const named = extractRegistryOverrides(command).filter((o) => isPrivateHost(o.host));
+  const npm = routing.npm || named.some((o) => NPM_FRONT_ENDS.has(o.manager));
+  const pypi = routing.pypi || named.some((o) => !NPM_FRONT_ENDS.has(o.manager));
+  if (!npm && !pypi && routing.npmScopes.size === 0) return NOWHERE_PRIVATE;
+  const privateMay: PrivateNames = (ecosystem, name) => {
+    if (ecosystem === 'PyPI') return pypi;
+    if (ecosystem !== 'npm') return false;
+    if (npm) return true;
+    const scope = name.startsWith('@') ? name.slice(0, name.indexOf('/')).toLowerCase() : '';
+    return scope !== '' && routing.npmScopes.has(scope);
+  };
+  // Read once here, so the answer per name is immediate.
+  const popular = { npm: await popularNameTest('npm'), PyPI: await popularNameTest('PyPI') };
+  return {
+    privateMay,
+    isPrivate: (ecosystem, name) =>
+      privateMay(ecosystem, name) && !popular[ecosystem as 'npm' | 'PyPI'](name),
+  };
+}
+
+/** The names of this command that no public service is asked about
+ *  (`nameSources`). For the callers that send names themselves. */
+export async function privateNames(
+  command: string,
+  cwd: string | undefined
+): Promise<PrivateNames> {
+  return (await nameSources(command, cwd)).isPrivate;
+}
+
+function contextFor(command: string, cwd: string | undefined, from: NameSources): CheckContext {
   return {
     command,
     cwd,
-    publicRegistryOnly: () => (publicOnly ??= publicRegistryOnly(command, cwd)),
+    publicOnly: (p) => !from.privateMay(p.ecosystem, p.name),
+    isPrivate: (p) => from.isPrivate(p.ecosystem, p.name),
   };
 }
+
+/** Why a package is asked of no service: over the per-command cap (or the
+ *  caller is offline), or its name may belong to a private registry. */
+type NoNetwork = false | 'cap' | 'private';
 
 /**
  * The lookalike finding for a name that resembles a popular one
@@ -218,7 +275,7 @@ async function lookalikeFinding(
   if (!near) return null;
   const alike = `${label(p)} looks like "${near.popular}" (${describeNearMiss(near)})`;
   if (absent) {
-    if (!ctx.publicRegistryOnly()) return null;
+    if (!ctx.publicOnly(p)) return null;
     return {
       pkg: p,
       kind: 'lookalike',
@@ -290,7 +347,7 @@ async function maliciousFor(
   version: string | undefined,
   cfg: PackageCheckConfig,
   misses: string[],
-  networkCapped: boolean,
+  networkCapped: NoNetwork,
   ctx?: CheckContext
 ): Promise<PackageFinding | null> {
   const names = osvNames(p);
@@ -313,9 +370,15 @@ async function maliciousFor(
     if (held.length > 0 && held.every((ids) => ids !== undefined)) {
       perName = held as string[][];
     } else if (!cfg.onlineFallback || networkCapped) {
-      ctx?.history?.unanswered?.(queries, ctx.publicRegistryOnly());
+      ctx?.history?.unanswered?.(queries, !ctx.isPrivate(p));
       misses.push(
-        `${label(p, version)}: local index ${status}, no online lookup (${networkCapped ? 'over the per-command network cap' : 'online fallback off'})`
+        `${label(p, version)}: local index ${status}, no online lookup (${
+          networkCapped === 'private'
+            ? 'it can come from a private registry'
+            : networkCapped
+              ? 'over the per-command network cap'
+              : 'online fallback off'
+        })`
       );
       return null;
     } else {
@@ -399,7 +462,7 @@ function checkInstalled(
               detail: `installed ${label(p, version)} (${held.join(', ')})`,
             },
           ];
-    if (ctx) ctx.history?.unanswered?.([query], ctx.publicRegistryOnly());
+    if (ctx) ctx.history?.unanswered?.([query], !ctx.isPrivate(p));
     misses.push(`${label(p, version)}: installed copy, local index unavailable`);
     return [];
   }
@@ -422,7 +485,7 @@ async function checkOne(
   p: PackageInstallRequest,
   cfg: PackageCheckConfig,
   misses: string[],
-  networkCapped: boolean,
+  networkCapped: NoNetwork,
   ctx: CheckContext
 ): Promise<PackageFinding[]> {
   const { cwd } = ctx;
@@ -488,7 +551,7 @@ async function checkOne(
   if (cfg.lookalike !== 'off' && (absent || info)) {
     const alike = await lookalikeFinding(p, version, info, absent, ctx, misses);
     if (alike) findings.push(alike);
-    else if (absent && ctx.publicRegistryOnly()) {
+    else if (absent && ctx.publicOnly(p)) {
       findings.push({
         pkg: p,
         kind: 'absent',
@@ -708,14 +771,19 @@ export async function runPackageCheck(
     const misses: string[] = [...unread];
     const checked = requests;
     // Registry flags are read off the command and off the launch lines it writes.
+    const line = [command, written.commandLine].filter(Boolean).join('\n');
     const ctx: CheckContext = {
-      ...contextFor([command, written.commandLine].filter(Boolean).join('\n'), cwd),
+      ...contextFor(line, cwd, await nameSources(line, cwd)),
       ...(opts.history && { history: opts.history }),
     };
+    // A private name is asked of nobody and takes no place under the cap.
+    let asked = 0;
+    const held = checked.map((p): NoNetwork => {
+      if (ctx.isPrivate(p)) return 'private';
+      return opts.offline === true || asked++ >= MAX_NETWORK_PACKAGES ? 'cap' : false;
+    });
     const settled = await Promise.allSettled(
-      checked.map((p, i) =>
-        checkOne(p, cfg, misses, opts.offline === true || i >= MAX_NETWORK_PACKAGES, ctx)
-      )
+      checked.map((p, i) => checkOne(p, cfg, misses, held[i], ctx))
     );
     const findings: PackageFinding[] = [];
     settled.forEach((s, i) => {
@@ -772,7 +840,15 @@ export interface NameCheck {
  */
 export async function checkPackageNames(
   requests: PackageInstallRequest[],
-  opts: { networkCap: number; offline?: boolean; concurrency?: number; created?: boolean } = {
+  opts: {
+    networkCap: number;
+    offline?: boolean;
+    concurrency?: number;
+    created?: boolean;
+    /** Names that may belong to a private registry (`privateNames`), by their
+     *  place in `requests`: compared with the local index, asked of nobody. */
+    isPrivate?: (index: number) => boolean;
+  } = {
     networkCap: 100,
   }
 ): Promise<NameCheck[]> {
@@ -787,7 +863,12 @@ export async function checkPackageNames(
     onlineFallback: true,
     allow: [],
   };
-  const ctx: CheckContext = { command: '', publicRegistryOnly: () => true };
+  const privateAt = new Set(requests.flatMap((_, i) => (opts.isPrivate?.(i) ? [i] : [])));
+  const ctx: CheckContext = {
+    command: '',
+    publicOnly: (p) => !privateAt.has(requests.indexOf(p)),
+    isPrivate: (p) => privateAt.has(requests.indexOf(p)),
+  };
   const out: NameCheck[] = requests.map(() => ({
     findings: [],
     misses: [],
@@ -804,8 +885,11 @@ export async function checkPackageNames(
   const worker = async () => {
     while (next < requests.length) {
       const i = next++;
-      const capped =
-        opts.offline === true || i >= opts.networkCap || failedInARow >= MAX_FAILED_IN_A_ROW;
+      const capped: NoNetwork = privateAt.has(i)
+        ? 'private'
+        : opts.offline === true || i >= opts.networkCap || failedInARow >= MAX_FAILED_IN_A_ROW
+          ? 'cap'
+          : false;
       const misses: string[] = [];
       try {
         out[i].findings = await checkOne(requests[i], cfg, misses, capped, ctx);

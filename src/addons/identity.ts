@@ -7,6 +7,7 @@
 // read, and only when it looks like a package name.
 
 import path from 'path';
+import { mcpLaunchCommandLine } from '@node9/policy-engine';
 
 const MAX_LEN = 128;
 /** Characters a package, image, host or program name is made of. Anything else
@@ -218,4 +219,25 @@ export function mcpPackageFromCommand(command: string, args: string[]): McpPacka
     break;
   }
   return { ecosystem, name, ...(version ? { version } : {}) };
+}
+
+/** Where a server is configured: its launch as one shell line (the entry's
+ *  registry variables in front), and for a project's server the project folder.
+ *  The package check reads both for a private registry (supply-chain/check.ts,
+ *  `privateNames`). */
+export interface McpPlace {
+  launch: string;
+  cwd?: string;
+}
+
+/** At most this many places are kept for one server. */
+export const MAX_MCP_PLACES = 8;
+
+/** A launch as one shell line, with the string values of the entry's `env`. */
+export function mcpLaunchLine(command: string, args: string[], env?: unknown): string {
+  const vars: Record<string, string> = {};
+  if (env && typeof env === 'object' && !Array.isArray(env))
+    for (const [k, v] of Object.entries(env as Record<string, unknown>))
+      if (typeof v === 'string') vars[k] = v;
+  return mcpLaunchCommandLine({ command, args, env: vars });
 }

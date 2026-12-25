@@ -22,6 +22,8 @@ import { readCappedText } from '../utils/read-capped';
 import { parseNode9Launch } from '../mcp-entry';
 import { addonStanding, type AddonFinding } from '../addons/standing-report';
 import { MALICIOUS_RULE } from '../addons/standing-file';
+import { registryRouting } from '../supply-chain/registries';
+import { INDEX_FRESH_MS, readMeta } from '../supply-chain/osv-index';
 
 interface McpEntry {
   name: string;
@@ -191,6 +193,21 @@ function pluginsAndPackages(ctx: CheckContext, home: string): Finding[] {
     });
   }
   const pkg = checkValue(settings, 'loading.malicious-package');
+  const unlisted = pkg === 'off' ? [] : privateWithoutList(ctx, home);
+  if (unlisted.length > 0) {
+    findings.push({
+      category: 'Supply chain',
+      severity: 'advisory',
+      title:
+        'Packages from your private registry are not checked against the malicious-package list',
+      what: 'node9 does not send the name of a package that can come from a private registry to npm, PyPI or OSV. It compares the name with the malicious-package list on this machine.',
+      why: `This machine has no up-to-date copy of that list for ${unlisted.join(' and ')}.`,
+      who: 'A listed package installed under such a name would not be stopped.',
+      detail: [],
+      owner: 'node9',
+      fix: 'Run `node9 package-index sync`. The node9 daemon keeps the list current once it runs.',
+    });
+  }
   if (pkg === 'off') {
     findings.push({
       category: 'Supply chain',
@@ -205,6 +222,24 @@ function pluginsAndPackages(ctx: CheckContext, home: string): Finding[] {
     });
   }
   return findings;
+}
+
+/**
+ * The registries (npm, PyPI) for which a private registry is configured here
+ * and the local malicious-package list is missing or out of date. A name that
+ * can come from a private registry is asked of no public service
+ * (supply-chain/check.ts, `privateNames`), so the local list is its only check.
+ */
+function privateWithoutList(ctx: CheckContext, home: string): string[] {
+  const routing = registryRouting(ctx.cwd, ctx.env ?? process.env, home);
+  const stale = (eco: 'npm' | 'PyPI'): boolean => {
+    const meta = readMeta(eco);
+    return !meta || !(Date.now() - Date.parse(meta.syncedAt) < INDEX_FRESH_MS);
+  };
+  const out: string[] = [];
+  if ((routing.npm || routing.npmScopes.size > 0) && stale('npm')) out.push('npm');
+  if (routing.pypi && stale('PyPI')) out.push('PyPI');
+  return out;
 }
 
 // ── What the add-on checks found (docs: installed-addons-in-reports-design) ──

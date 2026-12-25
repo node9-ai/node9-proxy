@@ -11,8 +11,8 @@
 
 import os from 'os';
 import { normalizePyPiName, type PackageInstallRequest } from '@node9/policy-engine';
-import { checkPackageNames, type NameCheck } from '../supply-chain/check';
-import type { McpPackage } from './identity';
+import { checkPackageNames, privateNames, type NameCheck } from '../supply-chain/check';
+import type { McpPackage, McpPlace } from './identity';
 import {
   MALICIOUS_RULE,
   readStanding,
@@ -33,6 +33,9 @@ const NETWORK_CAP = 30;
 export interface StandingTarget {
   identity: string;
   pkg: McpPackage;
+  /** Where the server is configured: each place's launch line and folder are
+   *  read for a private registry. None: the user's own configuration only. */
+  places?: McpPlace[];
 }
 
 function request(pkg: McpPackage): PackageInstallRequest {
@@ -74,6 +77,25 @@ function isFresh(e: StandingEntry | undefined, pkg: McpPackage, now: number): bo
   return age >= 0 && age < (e.registry ? FRESH_MS : RETRY_MS);
 }
 
+/** Whether the package may belong to a private registry in one of its places.
+ *  With no place known, the user's own configuration is read. A reader that
+ *  fails counts as "may": the name stays on the machine. */
+async function heldBack(
+  r: PackageInstallRequest,
+  places: McpPlace[],
+  opts: { privateNames?: typeof privateNames }
+): Promise<boolean> {
+  const read = opts.privateNames ?? privateNames;
+  try {
+    for (const p of places.length > 0 ? places : [{ launch: '' }]) {
+      if ((await read(p.launch, p.cwd))(r.ecosystem, r.name)) return true;
+    }
+    return false;
+  } catch {
+    return true;
+  }
+}
+
 /**
  * Check the servers whose stored result is missing or old, and write the file.
  * Entries of servers no longer configured are dropped. Returns the file as
@@ -82,7 +104,12 @@ function isFresh(e: StandingEntry | undefined, pkg: McpPackage, now: number): bo
 export async function refreshPackageStanding(
   targets: StandingTarget[],
   home: string = os.homedir(),
-  opts: { check?: typeof checkPackageNames; now?: number; offline?: boolean } = {}
+  opts: {
+    check?: typeof checkPackageNames;
+    now?: number;
+    offline?: boolean;
+    privateNames?: typeof privateNames;
+  } = {}
 ): Promise<StandingFile> {
   const now = opts.now ?? Date.now();
   const prev = readStanding(home);
@@ -90,9 +117,12 @@ export async function refreshPackageStanding(
   const byIdentity = new Map<string, McpPackage>();
   // One identity, one check: a pinned copy wins over an unpinned one, so the
   // verdict is about a version the check could name.
-  for (const t of targets)
+  const placesOf = new Map<string, McpPlace[]>();
+  for (const t of targets) {
     if (!byIdentity.has(t.identity) || (t.pkg.version && !byIdentity.get(t.identity)!.version))
       byIdentity.set(t.identity, t.pkg);
+    placesOf.set(t.identity, [...(placesOf.get(t.identity) ?? []), ...(t.places ?? [])]);
+  }
 
   const stale: Array<[string, McpPackage]> = [];
   for (const [identity, pkg] of byIdentity) {
@@ -103,10 +133,18 @@ export async function refreshPackageStanding(
   if (stale.length > 0) {
     let checks: NameCheck[] = [];
     try {
-      checks = await (opts.check ?? checkPackageNames)(
-        stale.map(([, pkg]) => request(pkg)),
-        { networkCap: NETWORK_CAP, created: true, ...(opts.offline ? { offline: true } : {}) }
+      const requests = stale.map(([, pkg]) => request(pkg));
+      // A package that may come from a private registry, in any place that
+      // configures its server, is asked of no public service.
+      const held = await Promise.all(
+        stale.map(([identity], i) => heldBack(requests[i], placesOf.get(identity) ?? [], opts))
       );
+      checks = await (opts.check ?? checkPackageNames)(requests, {
+        networkCap: NETWORK_CAP,
+        created: true,
+        isPrivate: (i) => held[i],
+        ...(opts.offline ? { offline: true } : {}),
+      });
     } catch {
       /* the check failed as a whole: nothing new is known */
     }
