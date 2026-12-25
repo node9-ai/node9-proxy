@@ -207,4 +207,46 @@ describe('node9 check: the name of a private package stays on the machine', () =
       expect(naming('node9-canary-own-billing').length).toBeGreaterThanOrEqual(1);
     }
   );
+
+  // Phase 3: an own package in an install the public registry can answer.
+  const ownList = (level: string) =>
+    fs.writeFileSync(
+      path.join(home, '.node9', 'config.json'),
+      JSON.stringify({
+        settings: { mode: level },
+        policy: { packageCheck: { internal: ['node9-canary-own-*'] } },
+      })
+    );
+  const reason = (r: CheckResult): string =>
+    (JSON.parse(r.stdout) as { hookSpecificOutput?: { permissionDecisionReason?: string } })
+      .hookSpecificOutput?.permissionDecisionReason ?? '';
+
+  itCli('an own package with no private registry set up: asked, and nothing is sent', async () => {
+    ownList('standard');
+    const r = await check('npm install node9-canary-own-billing');
+    expect(r.status).toBe(0);
+    expect(decision(r)).toBe('ask');
+    expect(reason(r)).toContain("one of your company's packages");
+    expect(seen).toEqual([]);
+  });
+
+  itCli('the same install with the private registry set up is allowed', async () => {
+    ownList('standard');
+    fs.writeFileSync(
+      path.join(project, '.npmrc'),
+      'registry=https://repo.corp.example.test/npm/\n'
+    );
+    const r = await check('npm install node9-canary-own-billing');
+    expect(r.status).toBe(0);
+    expect(decision(r)).toBe('allow');
+    expect(seen).toEqual([]);
+  });
+
+  itCli('it asks at the Soft level too', async () => {
+    ownList('soft');
+    const r = await check('npm install node9-canary-own-billing');
+    expect(r.status).toBe(0);
+    expect(decision(r)).toBe('ask');
+    expect(reason(r)).toContain("one of your company's packages");
+  });
 });

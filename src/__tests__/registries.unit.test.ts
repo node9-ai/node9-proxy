@@ -267,3 +267,105 @@ describe('registryRouting', () => {
     expect(route().scopes).toEqual({ '@corp': 'localhost' });
   });
 });
+
+// What phase 3 of the private-package design needs to know about Python:
+// whether PyPI is still pip's default index, and uv's index strategy.
+describe('registryRouting: where pip and uv still ask PyPI', () => {
+  let dir: string;
+  beforeEach(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'node9-routing-py-'));
+    _resetRegistryCache();
+  });
+  afterEach(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const pipConf = (text: string) => {
+    fs.mkdirSync(path.join(dir, '.config', 'pip'), { recursive: true });
+    fs.writeFileSync(path.join(dir, '.config', 'pip', 'pip.conf'), text);
+  };
+
+  it('index-url in a pip config file replaces the default; extra-index-url does not', () => {
+    pipConf('[global]\nextra-index-url = https://pypi.corp.example/simple\n');
+    let r = registryRouting(undefined, {}, dir);
+    expect(r).toMatchObject({ pypi: true, pipDefault: false });
+    _resetRegistryCache();
+    pipConf('[global]\nindex-url = https://pypi.corp.example/simple\n');
+    r = registryRouting(undefined, {}, dir);
+    expect(r).toMatchObject({ pypi: true, pipDefault: true });
+  });
+
+  it('a public index-url is not a private default', () => {
+    pipConf('[global]\nindex-url = https://pypi.org/simple\n');
+    expect(registryRouting(undefined, {}, dir)).toMatchObject({ pypi: false, pipDefault: false });
+  });
+
+  it('PIP_INDEX_URL replaces the default; PIP_EXTRA_INDEX_URL does not', () => {
+    expect(
+      registryRouting(undefined, { PIP_EXTRA_INDEX_URL: 'https://pypi.corp.example/simple' }, dir)
+    ).toMatchObject({ pypi: true, pipDefault: false });
+    expect(
+      registryRouting(undefined, { PIP_INDEX_URL: 'https://pypi.corp.example/simple' }, dir)
+    ).toMatchObject({ pypi: true, pipDefault: true });
+  });
+
+  it("uv's index-url is not pip's: it does not make PyPI unreachable for pip", () => {
+    fs.writeFileSync(path.join(dir, 'uv.toml'), 'index-url = "https://pypi.corp.example/simple"\n');
+    expect(registryRouting(dir, {}, dir)).toMatchObject({ pypi: true, pipDefault: false });
+  });
+
+  it('reads an unsafe uv index strategy from the file and from the variable', () => {
+    expect(registryRouting(dir, {}, dir).uvUnsafe).toBe(false);
+    expect(registryRouting(dir, { UV_INDEX_STRATEGY: 'unsafe-best-match' }, dir).uvUnsafe).toBe(
+      true
+    );
+    expect(registryRouting(dir, { UV_INDEX_STRATEGY: 'first-index' }, dir).uvUnsafe).toBe(false);
+    fs.writeFileSync(
+      path.join(dir, 'pyproject.toml'),
+      '[tool.uv]\nindex-strategy = "unsafe-first-match"\n'
+    );
+    _resetRegistryCache();
+    expect(registryRouting(dir, {}, dir).uvUnsafe).toBe(true);
+  });
+
+  it('a registry packages are published to is not where installs come from', () => {
+    fs.writeFileSync(
+      path.join(dir, '.yarnrc.yml'),
+      'npmPublishRegistry: "https://npm.corp.example"\n'
+    );
+    fs.writeFileSync(path.join(dir, '.npmrc'), 'publish-registry=https://npm.corp.example/\n');
+    expect(registryRouting(dir, {}, dir).npm).toBe(false);
+    // The same host as the install registry too: that line counts.
+    _resetRegistryCache();
+    fs.writeFileSync(
+      path.join(dir, '.npmrc'),
+      'publish-registry=https://npm.corp.example/\nregistry=https://npm.corp.example/\n'
+    );
+    expect(registryRouting(dir, {}, dir).npm).toBe(true);
+  });
+
+  it('PyPI as an extra index of pip is seen, in the file and in the variable', () => {
+    pipConf(
+      '[global]\nindex-url = https://pypi.corp.example/simple\nextra-index-url =\n    https://pypi.org/simple\n'
+    );
+    expect(registryRouting(undefined, {}, dir)).toMatchObject({
+      pipDefault: true,
+      pipPublicExtra: true,
+    });
+    _resetRegistryCache();
+    pipConf('[global]\nindex-url = https://pypi.corp.example/simple\n');
+    expect(registryRouting(undefined, {}, dir).pipPublicExtra).toBe(false);
+    expect(
+      registryRouting(undefined, { PIP_EXTRA_INDEX_URL: 'https://pypi.org/simple' }, dir)
+        .pipPublicExtra
+    ).toBe(true);
+  });
+
+  it("reads pnpm's own global file and the machine-wide npmrc format", () => {
+    fs.mkdirSync(path.join(dir, '.config', 'pnpm'), { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, '.config', 'pnpm', 'rc'),
+      '@node9-canary-corp:registry=https://npm.corp.example/\n'
+    );
+    expect(registryRouting(undefined, {}, dir).npmScopes.get('@node9-canary-corp')).toBe(
+      'npm.corp.example'
+    );
+  });
+});

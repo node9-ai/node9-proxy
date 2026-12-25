@@ -59,7 +59,7 @@ const ENV_VARS = [
   'UV_DEFAULT_INDEX',
   'PIPENV_PYPI_MIRROR',
 ];
-/** Variables that move a config file. */
+/** Variables that move a config file, or change how the files are read. */
 const PATH_VARS = [
   'NPM_CONFIG_USERCONFIG',
   'npm_config_userconfig',
@@ -67,6 +67,8 @@ const PATH_VARS = [
   'PIP_CONFIG_FILE',
   'VIRTUAL_ENV',
   'UV_CONFIG_FILE',
+  'APPDATA',
+  'UV_INDEX_STRATEGY',
 ];
 /** Keys that name a registry or an index. */
 const REGISTRY_KEY_RE = /registry|index|find-links|mirror/i;
@@ -76,7 +78,7 @@ const URL_RE = /https?:\/\/[^\s"'<>,;]+/gi;
 
 /** Whose format a config file is written in: it decides how its registry
  *  lines are placed (a scope, the default registry, a Python index). */
-type FileKind = 'npmrc' | 'yarnrc' | 'yarn-yml' | 'bunfig' | 'python';
+type FileKind = 'npmrc' | 'yarnrc' | 'yarn-yml' | 'bunfig' | 'pip' | 'python';
 interface ConfigFile {
   file: string;
   kind: FileKind;
@@ -86,6 +88,7 @@ const KIND_OF: Record<string, FileKind> = {
   '.yarnrc': 'yarnrc',
   '.yarnrc.yml': 'yarn-yml',
   'bunfig.toml': 'bunfig',
+  'pip.conf': 'pip',
 };
 
 function userFiles(home: string, env: NodeJS.ProcessEnv): ConfigFile[] {
@@ -95,22 +98,28 @@ function userFiles(home: string, env: NodeJS.ProcessEnv): ConfigFile[] {
   return [
     ...of(
       'npmrc',
-      env.NPM_CONFIG_USERCONFIG || env.npm_config_userconfig || path.join(home, '.npmrc')
+      env.NPM_CONFIG_USERCONFIG || env.npm_config_userconfig || path.join(home, '.npmrc'),
+      '/etc/npmrc',
+      // pnpm's own global file, in .npmrc format.
+      path.join(xdg, 'pnpm', 'rc')
     ),
     ...of('yarnrc', path.join(home, '.yarnrc')),
     ...of('yarn-yml', path.join(home, '.yarnrc.yml')),
     ...of('bunfig', path.join(home, '.bunfig.toml')),
     ...of(
-      'python',
+      'pip',
       env.PIP_CONFIG_FILE || '',
       path.join(xdg, 'pip', 'pip.conf'),
       path.join(home, '.pip', 'pip.conf'),
       '/etc/pip.conf',
       env.VIRTUAL_ENV ? path.join(env.VIRTUAL_ENV, 'pip.conf') : '',
-      env.UV_CONFIG_FILE || '',
-      path.join(xdg, 'uv', 'uv.toml'),
-      '/etc/uv/uv.toml'
+      // macOS and Windows keep pip's file elsewhere.
+      path.join(home, 'Library', 'Application Support', 'pip', 'pip.conf'),
+      env.APPDATA ? path.join(env.APPDATA, 'pip', 'pip.ini') : '',
+      path.join(home, 'pip', 'pip.ini'),
+      env.VIRTUAL_ENV ? path.join(env.VIRTUAL_ENV, 'pip.ini') : ''
     ),
+    ...of('python', env.UV_CONFIG_FILE || '', path.join(xdg, 'uv', 'uv.toml'), '/etc/uv/uv.toml'),
   ];
 }
 
@@ -181,7 +190,22 @@ export interface RegistryRouting {
   npm: boolean;
   /** A private index is configured for Python, in place of PyPI or beside it. */
   pypi: boolean;
+  /** pip's default index is a private one (`index-url` in a pip config file,
+   *  `PIP_INDEX_URL`): pip then never asks PyPI. An extra index does not set
+   *  this, and pip takes the highest version from every index it has. */
+  pipDefault: boolean;
+  /** uv is told to weigh every index together (`index-strategy =
+   *  "unsafe-best-match"` or `"unsafe-first-match"`, or `UV_INDEX_STRATEGY`).
+   *  By default uv stops at the first index that has the name. */
+  uvUnsafe: boolean;
+  /** pip is given PyPI as an extra index (`extra-index-url` in a pip config
+   *  file, `PIP_EXTRA_INDEX_URL`): PyPI answers even with a private default. */
+  pipPublicExtra: boolean;
 }
+
+const PYPI_URL_RE = /https?:\/\/(?:[^@/\s]*@)?(?:pypi\.org|pypi\.python\.org)(?:[/:\s"']|$)/i;
+
+const UNSAFE_STRATEGY_RE = /^unsafe-(?:best|first)-match$/i;
 
 /** Not one of the public registries. Unlike `isPublicRegistryHost`, the
  *  machine itself is private. */
@@ -286,7 +310,7 @@ function placeBunfig(text: string): Placed[] {
   return out;
 }
 
-const PLACERS: Record<Exclude<FileKind, 'python'>, (text: string) => Placed[]> = {
+const PLACERS: Record<Exclude<FileKind, 'python' | 'pip'>, (text: string) => Placed[]> = {
   npmrc: placeIni,
   yarnrc: placeIni,
   'yarn-yml': placeYarnYml,
@@ -294,8 +318,21 @@ const PLACERS: Record<Exclude<FileKind, 'python'>, (text: string) => Placed[]> =
 };
 
 function routeText(kind: FileKind, text: string, hosts: Set<string>, r: RegistryRouting): void {
-  if (kind === 'python') {
+  if (kind === 'python' || kind === 'pip') {
     for (const h of hosts) if (isPrivateHost(h)) r.pypi = true;
+    // Its value may continue on indented lines: the file is tested as a whole.
+    if (kind === 'pip' && /^\s*extra[-_]index[-_]url\s*[=:]/im.test(text) && PYPI_URL_RE.test(text))
+      r.pipPublicExtra = true;
+    for (const line of text.split(/\r?\n/)) {
+      const m = /^\s*(index[-_]url|index[-_]strategy)\s*[=:]\s*["']?([^\s"']+)/i.exec(line);
+      if (!m) continue;
+      if (/strategy/i.test(m[1])) {
+        if (UNSAFE_STRATEGY_RE.test(m[2])) r.uvUnsafe = true;
+      } else if (kind === 'pip') {
+        const host = registryHost(m[2]);
+        if (host && isPrivateHost(host)) r.pipDefault = true;
+      }
+    }
     return;
   }
   const placed = new Set<string>();
@@ -307,14 +344,23 @@ function routeText(kind: FileKind, text: string, hosts: Set<string>, r: Registry
   }
   // A registry line this reader could not place on a scope (a format it does
   // not know) may be the default registry: every npm name may be private.
-  const loose = new Set(hosts);
+  // Where packages are published to says nothing about where installs come from.
+  const loose = new Set<string>();
+  const publish = new Set<string>();
   for (const line of text.split(/\r?\n/)) {
-    if (!/registry/i.test(line) || /^\s*[#;]/.test(line)) continue;
+    if (/^\s*[#;]/.test(line)) continue;
+    const to = /publish/i.test(keyOf(line.trim()) ?? '')
+      ? publish
+      : /registry/i.test(line)
+        ? loose
+        : null;
+    if (!to) continue;
     for (const m of line.matchAll(URL_RE)) {
       const h = registryHost(m[0]);
-      if (h) loose.add(h);
+      if (h) to.add(h);
     }
   }
+  for (const h of hosts) if (!publish.has(h)) loose.add(h);
   for (const h of loose) if (!placed.has(h) && isPrivateHost(h)) r.npm = true;
 }
 
@@ -337,7 +383,14 @@ function configured(cwd: string | undefined, env: NodeJS.ProcessEnv, home: strin
   const hit = cache.get(key);
   if (hit && Date.now() - hit.at < TTL_MS) return hit.value;
   const hosts = new Set<string>();
-  const routing: RegistryRouting = { npmScopes: new Map(), npm: false, pypi: false };
+  const routing: RegistryRouting = {
+    npmScopes: new Map(),
+    npm: false,
+    pypi: false,
+    pipDefault: false,
+    uvUnsafe: UNSAFE_STRATEGY_RE.test(env.UV_INDEX_STRATEGY ?? ''),
+    pipPublicExtra: PYPI_URL_RE.test(env.PIP_EXTRA_INDEX_URL ?? ''),
+  };
   for (const name of ENV_VARS) {
     const v = env[name];
     if (!v) continue;
@@ -348,6 +401,7 @@ function configured(cwd: string | undefined, env: NodeJS.ProcessEnv, home: strin
       if (!isPrivateHost(host)) continue;
       if (NPM_ENV_RE.test(name)) routing.npm = true;
       else routing.pypi = true;
+      if (name === 'PIP_INDEX_URL') routing.pipDefault = true;
     }
   }
   for (const { file, kind } of [...userFiles(home, env), ...projectFiles(cwd)]) {
