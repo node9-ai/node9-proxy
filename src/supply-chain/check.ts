@@ -37,7 +37,7 @@ import {
   type PackageInstallRequest,
 } from '@node9/policy-engine';
 import { lookupIndex, entryCovers, type OsvEntry } from './osv-index';
-import { queryOsvMalicious } from './osv-online';
+import { queryOsvMalicious, type OnlineQuery } from './osv-online';
 import {
   HAS_REGISTRY_CLIENT,
   pypiHistory,
@@ -78,6 +78,24 @@ interface CheckContext {
   /** Whether an install in this command can only come from the public
    *  registry; worked out once per command, on the first name that needs it. */
   publicRegistryOnly: () => boolean;
+  /** Set when the caller reads history (`node9 scan`). */
+  history?: HistoryLookup;
+}
+
+/**
+ * A reading of history asks the advisory service once for everything it
+ * found, not once per call (cli/commands/scan-packages.ts). The check stays
+ * offline: it reports what the local index could not settle, and on a second
+ * reading takes the answers back.
+ */
+export interface HistoryLookup {
+  /** The advisory ids the caller already holds for a query; undefined when it
+   *  never asked. An empty list is an answer: nothing known. */
+  answers?: (query: OnlineQuery) => string[] | undefined;
+  /** The queries one package needs that neither the local index nor `answers`
+   *  settled. `publicOnly`: the names can only come from the public registry,
+   *  so asking a public service about them tells it nothing private. */
+  unanswered?: (queries: OnlineQuery[], publicOnly: boolean) => void;
 }
 
 export interface PackageFinding {
@@ -259,13 +277,21 @@ export function osvNames(p: PackageInstallRequest): string[] {
   return out;
 }
 
+/** Whether the local index settles a query by itself: a record, or a fresh
+ *  index with none. The test `maliciousFor` applies before it goes online. */
+export function indexSettles(query: OnlineQuery): boolean {
+  const local = lookupIndex(query.ecosystem, query.name);
+  return local.status === 'hit' || (local.status === 'clean' && local.fresh);
+}
+
 /** Malicious lookup for one package: local index first, OSV online on a gap. */
 async function maliciousFor(
   p: PackageInstallRequest,
   version: string | undefined,
   cfg: PackageCheckConfig,
   misses: string[],
-  networkCapped: boolean
+  networkCapped: boolean,
+  ctx?: CheckContext
 ): Promise<PackageFinding | null> {
   const names = osvNames(p);
   const local = names.map((n) => lookupIndex(p.ecosystem, n));
@@ -276,20 +302,29 @@ async function maliciousFor(
 
   if (!entries && !freshClean) {
     // No index, or a stale one that has nothing: ask OSV online.
-    if (!cfg.onlineFallback || networkCapped) {
+    const queries: OnlineQuery[] = names.map((name) => ({
+      ecosystem: p.ecosystem,
+      name,
+      ...(version ? { version } : {}),
+    }));
+    // A reading of history may already hold the answer (HistoryLookup).
+    const held = ctx?.history?.answers ? queries.map((q) => ctx.history!.answers!(q)) : [];
+    let perName: string[][] | null = null;
+    if (held.length > 0 && held.every((ids) => ids !== undefined)) {
+      perName = held as string[][];
+    } else if (!cfg.onlineFallback || networkCapped) {
+      ctx?.history?.unanswered?.(queries, ctx.publicRegistryOnly());
       misses.push(
         `${label(p, version)}: local index ${status}, no online lookup (${networkCapped ? 'over the per-command network cap' : 'online fallback off'})`
       );
       return null;
-    }
-    let perName: string[][] | null = null;
-    try {
-      perName = await queryOsvMalicious(
-        names.map((name) => ({ ecosystem: p.ecosystem, name, version }))
-      );
-    } catch (err) {
-      misses.push(`${label(p, version)}: OSV online ${(err as Error).message}`);
-      return null;
+    } else {
+      try {
+        perName = await queryOsvMalicious(queries);
+      } catch (err) {
+        misses.push(`${label(p, version)}: OSV online ${(err as Error).message}`);
+        return null;
+      }
     }
     const ids = perName ? [[...new Set(perName.flat())]] : null;
     if (!ids) {
@@ -427,7 +462,7 @@ async function checkOne(
   }
   const version = p.version ?? info?.version;
 
-  const mal = await maliciousFor(p, version, cfg, misses, networkCapped);
+  const mal = await maliciousFor(p, version, cfg, misses, networkCapped, ctx);
   if (mal) findings.push(mal);
 
   // `absent` is only ever true after a registry answer, so this block never
@@ -615,6 +650,8 @@ export async function runPackageCheck(
     /** The file a write names is not read: it is not the file the call met
      *  (a history scan). Everything the write names then counts as added. */
     fileUnknown?: boolean;
+    /** The caller reads history and asks the advisory service itself. */
+    history?: HistoryLookup;
   } = {}
 ): Promise<PackageCheckResult> {
   if (!cfg.enabled) return ALLOW;
@@ -653,7 +690,10 @@ export async function runPackageCheck(
     const misses: string[] = [...unread];
     const checked = requests;
     // Registry flags are read off the command and off the launch lines it writes.
-    const ctx = contextFor([command, written.commandLine].filter(Boolean).join('\n'), cwd);
+    const ctx: CheckContext = {
+      ...contextFor([command, written.commandLine].filter(Boolean).join('\n'), cwd),
+      ...(opts.history && { history: opts.history }),
+    };
     const settled = await Promise.allSettled(
       checked.map((p, i) =>
         checkOne(p, cfg, misses, opts.offline === true || i >= MAX_NETWORK_PACKAGES, ctx)

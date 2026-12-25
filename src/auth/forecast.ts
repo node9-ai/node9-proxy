@@ -18,7 +18,13 @@ import {
 import type { Config } from '../config';
 import { getConfig } from '../config';
 import { _authorizeHeadlessCore, type AuthResult } from './orchestrator';
-import { runForecast, type ForecastRow, type ForecastRun } from './forecast-context';
+import {
+  runForecast,
+  type ForecastRow,
+  type ForecastRun,
+  type UnansweredPackage,
+} from './forecast-context';
+import type { OnlineQuery } from '../supply-chain/osv-online';
 import { ForecastSessionState } from './forecast-state';
 
 export type ForecastDecision = 'allow' | 'log' | 'review' | 'block';
@@ -70,6 +76,9 @@ export interface ForecastVerdict {
   /** Inputs the forecast could not reproduce; a verdict with entries here is
    *  still a verdict, with a caveat. */
   unknown: string[];
+  /** Packages the call installs or runs that the local malicious-package
+   *  index could not settle. The forecast asks nobody: the caller may. */
+  unansweredPackages?: UnansweredPackage[];
 }
 
 export interface ForecastMeta {
@@ -96,6 +105,8 @@ export interface ForecastOptions {
   sessionTaintGated?: boolean;
   /** Let the package check go online, as the hook does (ForecastRun). */
   onlinePackages?: boolean;
+  /** Advisory ids the caller already holds (ForecastRun.packageAnswers). */
+  packageAnswers?: (query: OnlineQuery) => string[] | undefined;
   /** A session replayed from its start has spent nothing (ForecastRun). */
   freshSpend?: boolean;
 }
@@ -183,6 +194,7 @@ export async function forecastDecision(
     unknown: new Set(),
     now: opts.at ?? Date.now(),
     ...(opts.onlinePackages && { onlinePackages: true }),
+    ...(opts.packageAnswers && { packageAnswers: opts.packageAnswers }),
     ...(opts.freshSpend && { freshSpend: true }),
   };
   const result = await runForecast(run, () =>
@@ -269,5 +281,6 @@ function toVerdict(
     policySource: config.policySource,
     rows,
     unknown: [...run.unknown].sort(),
+    ...(run.unansweredPackages?.length && { unansweredPackages: run.unansweredPackages }),
   };
 }

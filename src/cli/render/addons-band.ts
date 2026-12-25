@@ -13,6 +13,7 @@
 
 import chalk from 'chalk';
 import type { AddonStanding } from '../../addons/standing-report';
+import type { HistoryPackages, NotCheckedReason } from '../commands/scan-packages';
 
 const MALICIOUS_RULE = 'mcp.package-malicious';
 const LABEL = 'Installed add-ons';
@@ -118,5 +119,40 @@ export function addonsBandLines(s: AddonStanding, opts: { color?: boolean } = {}
         paint('node9 posture', chalk.cyan) +
         paint(' for the list', chalk.dim)
     );
+  return lines;
+}
+
+const REASON: Record<NotCheckedReason, string> = {
+  'lookup-off': 'the online lookup is switched off',
+  'private-registry': 'a private registry is in use, so the names are not sent',
+  'over-cap': 'too many packages for one lookup',
+  'no-answer': 'the online lookup did not answer',
+};
+
+/**
+ * The installs in history nobody could check against the malicious-package
+ * list: a line above the band, in the same two columns. Empty when every
+ * install was checked. The fix is the local list: with it the scan needs no
+ * lookup, and reads the installs it cached again on the next run.
+ */
+export function historyPackagesLines(p: HistoryPackages, opts: { color?: boolean } = {}): string[] {
+  if (p.notChecked === 0) return [];
+  const color = opts.color !== false;
+  const paint = (text: string, how: (t: string) => string): string => (color ? how(text) : text);
+  const pad = ' '.repeat(LABEL_COLUMN);
+  const text =
+    `${p.notChecked} in history not checked against the malicious-package list` +
+    (p.reason ? ` (${REASON[p.reason]})` : '');
+  const lines = wrap(text, WIDTH - LABEL_COLUMN).map(
+    (l, i) =>
+      (i === 0 ? paint('Package installs'.padEnd(LABEL_COLUMN), chalk.dim) : pad) +
+      paint(l, chalk.yellow)
+  );
+  lines.push(
+    pad +
+      paint('run ', chalk.dim) +
+      paint('node9 package-index sync', chalk.cyan) +
+      paint(' to check them', chalk.dim)
+  );
   return lines;
 }

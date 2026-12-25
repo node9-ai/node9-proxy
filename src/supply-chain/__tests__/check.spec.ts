@@ -1372,3 +1372,84 @@ describe('runPackageCheck — the release before this one (node9Firewall#385)', 
     });
   });
 });
+
+// A scan of history asks the advisory service once for everything it found,
+// not once per call: the check reports what the index could not settle, and
+// takes the answers back on a second reading.
+describe('runPackageCheck: a history lookup', () => {
+  const OFFLINE = { offline: true } as const;
+
+  it('reports the queries the index could not settle, and sends nothing', async () => {
+    const asked: Array<{ queries: object[]; publicOnly: boolean }> = [];
+    const r = await runPackageCheck(...bash('pip install node9-canary-mal==1.4.0'), CFG, home, {
+      ...OFFLINE,
+      history: { unanswered: (queries, publicOnly) => asked.push({ queries, publicOnly }) },
+    });
+    expect(r.verdict).toBe('allow');
+    expect(r.misses.join(' ')).toContain('no online lookup');
+    expect(asked).toEqual([
+      {
+        queries: [{ ecosystem: 'PyPI', name: 'node9-canary-mal', version: '1.4.0' }],
+        publicOnly: true,
+      },
+    ]);
+    expect(calls).toEqual([]);
+  });
+
+  it('a pinned version the answers name is blocked, with the advisory id', async () => {
+    const unanswered = vi.fn();
+    const r = await runPackageCheck(...bash('pip install node9-canary-mal==1.4.0'), CFG, home, {
+      ...OFFLINE,
+      history: {
+        answers: (q) => (q.name === 'node9-canary-mal' ? ['MAL-0000-0007'] : undefined),
+        unanswered,
+      },
+    });
+    expect(r.verdict).toBe('block');
+    expect(r.reason).toContain('MAL-0000-0007');
+    expect(r.misses).toEqual([]);
+    expect(unanswered).not.toHaveBeenCalled();
+    expect(calls).toEqual([]);
+  });
+
+  it('an unpinned install the answers name is a review: some version is on the list', async () => {
+    const r = await runPackageCheck(...bash('pip install node9-canary-mal'), CFG, home, {
+      ...OFFLINE,
+      history: { answers: () => ['MAL-0000-0007'] },
+    });
+    expect(r.verdict).toBe('review');
+    expect(r.reason).toContain('has known malicious versions');
+  });
+
+  it('an empty answer settles the package: allowed, no miss, nothing left to ask', async () => {
+    const unanswered = vi.fn();
+    const r = await runPackageCheck(...bash('npm install node9-canary-ok@2.0.0'), CFG, home, {
+      ...OFFLINE,
+      history: { answers: () => [], unanswered },
+    });
+    expect(r).toMatchObject({ verdict: 'allow', misses: [] });
+    expect(unanswered).not.toHaveBeenCalled();
+  });
+
+  it('the index answers first: a package it covers is never reported as unanswered', async () => {
+    indexWith('npm', 'node9-canary-mal', [{ id: 'MAL-0000-0001', versions: ['1.0.0'] }]);
+    const unanswered = vi.fn();
+    const r = await runPackageCheck(...bash('npm install node9-canary-mal@1.0.0'), CFG, home, {
+      ...OFFLINE,
+      history: { unanswered },
+    });
+    expect(r.verdict).toBe('block');
+    expect(unanswered).not.toHaveBeenCalled();
+  });
+
+  it('a registry flag on the command marks the names as not for the public service', async () => {
+    const seen: boolean[] = [];
+    await runPackageCheck(
+      ...bash('npm install node9-canary-int@1.0.0 --registry https://npm.corp.example'),
+      CFG,
+      home,
+      { ...OFFLINE, history: { unanswered: (_q, publicOnly) => seen.push(publicOnly) } }
+    );
+    expect(seen).toEqual([false]);
+  });
+});

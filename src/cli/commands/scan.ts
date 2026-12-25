@@ -26,7 +26,13 @@ import { DEFAULT_CONFIG, getConfig } from '../../config';
 const toolInspectionMap: ToolInspection = DEFAULT_CONFIG.policy.toolInspection;
 import { BUILTIN_SHIELDS, APP_SHIELD_NAMES, resolveShellInput } from '@node9/policy-engine';
 import { typedByUser } from '../../exposure/fingerprint';
-import { HistoryJudge, findingDedupKey, dlpDedupKey, type ScanPolicy } from './scan-judge';
+import {
+  HistoryJudge,
+  findingDedupKey,
+  dlpDedupKey,
+  type PendingPackageCall,
+  type ScanPolicy,
+} from './scan-judge';
 import { ScanCache, configHashOf, fileStamp, flushScanCaches } from './scan-cache';
 import { scrubLocalDefaultDbUrls } from './scan-local-defaults';
 import { decodeProjectDirName } from '../../costSync';
@@ -58,7 +64,8 @@ import {
 import { getAgentWiring } from '../../agent-wiring';
 import { runBlast, labelColumnWidth, type BlastFinding } from './blast';
 import { addonStanding, type AddonStanding } from '../../addons/standing-report';
-import { addonsBandLines } from '../render/addons-band';
+import { addonsBandLines, historyPackagesLines } from '../render/addons-band';
+import { resolveHistoryPackages, type HistoryPackages } from './scan-packages';
 import {
   boxPanel,
   computeLoopWaste,
@@ -263,6 +270,9 @@ export interface ScanResult {
   /** The working directories the judge resolved a configuration for while
    *  judging this file: the cache re-checks their hashes before a hit. */
   configCwds?: string[];
+  /** Installs the local malicious-package index could not settle, for the one
+   *  query the scan makes after the walk (scan-packages.ts). */
+  pendingPackages?: PendingPackageCall[];
 }
 
 /** One local day of one transcript: what a window sums. */
@@ -1704,6 +1714,11 @@ export function mergeFileScan(
     dedup.findingsKeys.add(k);
     result.findings.push(f);
   }
+  for (const p of file.pendingPackages ?? []) {
+    if (!tsIn(p.call.timestamp)) continue;
+    result.pendingPackages ??= [];
+    result.pendingPackages.push(p);
+  }
   for (const d of file.dlpFindings) {
     if (!tsIn(d.timestamp)) continue;
     const k = dlpDedupKey(d);
@@ -2979,6 +2994,9 @@ export interface CompactInput {
    *  "Installed add-ons" band. Absent = no band: snapshot fixtures omit it
    *  and stay hermetic (no config read during a render). */
   addons?: AddonStanding;
+  /** Installs in history that could not be checked against the
+   *  malicious-package list; a line of its own above the band. */
+  historyPackages?: HistoryPackages | null;
   /** Shields the gate is ACTUALLY enforcing right now — read off
    *  `getConfig().policy.appliedShields` (the apply loop's own testimony,
    *  N6). Renderers use it to phrase recommendations: an enabled shield
@@ -2994,11 +3012,17 @@ export interface CompactInput {
   keyed?: boolean;
 }
 
-/** Print the "Installed add-ons" band, then a blank line; nothing on a
- *  machine with no add-on, or when the caller has no reading of them. */
-function printAddonsBand(addons: AddonStanding | undefined, indent: string): void {
-  if (!addons) return;
-  const lines = addonsBandLines(addons);
+/** Print the installs in history that were not checked and the "Installed
+ *  add-ons" band, then a blank line; nothing when neither has a line. */
+function printAddonsBand(
+  addons: AddonStanding | undefined,
+  indent: string,
+  historyPackages?: HistoryPackages | null
+): void {
+  const lines = [
+    ...(historyPackages ? historyPackagesLines(historyPackages) : []),
+    ...(addons ? addonsBandLines(addons) : []),
+  ];
   if (lines.length === 0) return;
   for (const l of lines) console.log(indent + l);
   console.log('');
@@ -3157,7 +3181,7 @@ export function renderCompactScorecard(input: CompactInput): void {
   }
 
   // ── CTA ──────────────────────────────────────────────────────────────
-  printAddonsBand(input.addons, '');
+  printAddonsBand(input.addons, '', input.historyPackages);
   console.log(
     chalk.dim('→  Machine score: run ') +
       chalk.cyan('node9 posture') +
@@ -3333,7 +3357,7 @@ export function renderNarrativeScorecard(input: CompactInput): void {
   }
 
   // ── CTA ────────────────────────────────────────────────────────────
-  printAddonsBand(input.addons, '');
+  printAddonsBand(input.addons, '', input.historyPackages);
   console.log(
     chalk.dim('→  Machine score: run ') +
       chalk.cyan('node9 posture') +
@@ -4007,6 +4031,15 @@ export function registerScanCommand(program: Command): void {
           scanOpts
         );
         stopInterruptHandler();
+        // Installs the local malicious-package index could not settle: one
+        // request for all of them, before the results are merged and counted.
+        const historyPackages = await resolveHistoryPackages([
+          claudeScan,
+          geminiScan,
+          antigravityScan,
+          copilotScan,
+          codexScan,
+        ]);
         const scan = mergeScans(
           mergeScans(mergeScans(mergeScans(claudeScan, geminiScan), antigravityScan), copilotScan),
           codexScan
@@ -4100,6 +4133,7 @@ export function registerScanCommand(program: Command): void {
             summary,
             blast,
             addons,
+            ...(historyPackages && { packageInstalls: historyPackages }),
             isWired,
             generatedAt: new Date().toISOString(),
           });
@@ -4141,6 +4175,7 @@ export function registerScanCommand(program: Command): void {
             enabledShields,
             keyed,
             addons,
+            historyPackages,
           });
           return;
         }
@@ -4160,6 +4195,7 @@ export function registerScanCommand(program: Command): void {
             enabledShields,
             keyed,
             addons,
+            historyPackages,
           });
           return;
         }
@@ -4338,7 +4374,7 @@ export function registerScanCommand(program: Command): void {
             // which is a different command for installed users.
             // The one machine score lives in posture (fw#421): say so before
             // the CTAs, in every scorecard mode.
-            printAddonsBand(addons, '  ');
+            printAddonsBand(addons, '  ', historyPackages);
             console.log(
               chalk.dim('  Machine score: run ') +
                 chalk.cyan('node9 posture') +
@@ -4658,7 +4694,7 @@ export function registerScanCommand(program: Command): void {
         }
 
         // ── The one machine score lives in posture (fw#421) ───────────────────
-        printAddonsBand(addons, '  ');
+        printAddonsBand(addons, '  ', historyPackages);
         console.log(
           chalk.dim('  Machine score: run ') +
             chalk.cyan('node9 posture') +
