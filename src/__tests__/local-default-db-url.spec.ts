@@ -1,7 +1,7 @@
 // A database URL for this machine with a default password is left out of the
-// secrets the history report counts. Everything else stays a finding.
+// secrets the reports count. Everything else stays a finding.
 import { describe, it, expect } from 'vitest';
-import { isLocalDefaultDbUrl, scrubLocalDefaultDbUrls } from '../cli/commands/scan-local-defaults';
+import { isLocalDefaultDbUrl, scrubLocalDefaultDbUrls } from '../local-default-db-url';
 import { scanArgs } from '../dlp';
 import { FAKE_GH_TOKEN } from './helpers/github-token';
 

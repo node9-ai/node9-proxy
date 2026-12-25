@@ -21,7 +21,7 @@ import { shellFetch } from '../../exposure/shell-fetch';
 import { extractContentDestinations } from '@node9/policy-engine';
 import { configHashOf } from './scan-cache';
 import { scanArgs, DLP_SCAN_LIMITS } from '../../dlp';
-import { scrubLocalDefaultDbUrls } from './scan-local-defaults';
+import { scrubLocalDefaultDbUrls } from '../../local-default-db-url';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -221,7 +221,7 @@ export class HistoryJudge {
     // verdict says so (`session-state` in `unknown`).
     const session = this.session(call.sessionId, { blind: call.agent !== 'claude' });
     // A database URL for this machine with a default password is not counted
-    // as a secret in the history report (scan-local-defaults.ts). The call is
+    // as a secret in the history report (local-default-db-url.ts). The call is
     // judged without it, so the rest of it is still read: a real credential
     // beside the URL is a leak, and a rule the command meets is a finding.
     const judged = scrubLocalDefaultDbUrls(call.input);

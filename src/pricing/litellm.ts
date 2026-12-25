@@ -39,19 +39,15 @@ export type PricingTuple = readonly [number, number, number, number];
  * Values are [in, out, cacheWrite, cacheRead] in USD-per-token.
  */
 // Pricing source: LiteLLM (https://github.com/BerriAI/litellm) —
-// direct-Anthropic-API entries, not Bedrock-marked-up. Verified
-// 2026-05-05: bundled values match `~/.node9/model-pricing.json`
-// keys `claude-opus-4-*` / `claude-sonnet-4-*` exactly.
+// direct-Anthropic-API entries, not Bedrock-marked-up.
 //
-// Note: these are LOWER than Anthropic's claude.ai/api website
-// "list price" of $15/$75/M for Opus and $3/$15/M for Sonnet —
-// LiteLLM appears to track the actual API token-pricing tier rather
-// than the website's headline number. Don't "correct" these to
-// match the website without first checking what LiteLLM has.
+// Opus 4 and 4.1 are $15/$75 per million tokens; Opus 4.5 and later are
+// $5/$25 (Anthropic's pricing page, read 2026-12-25). LiteLLM no longer lists
+// the first two under their plain names, so these rows are their only price.
 const BUNDLED_PRICING: Record<string, PricingTuple> = {
   // Anthropic
-  'claude-opus-4': [5e-6, 25e-6, 6.25e-6, 0.5e-6],
-  'claude-opus-4-1': [5e-6, 25e-6, 6.25e-6, 0.5e-6],
+  'claude-opus-4': [15e-6, 75e-6, 18.75e-6, 1.5e-6],
+  'claude-opus-4-1': [15e-6, 75e-6, 18.75e-6, 1.5e-6],
   'claude-opus-4-5': [5e-6, 25e-6, 6.25e-6, 0.5e-6],
   'claude-opus-4-6': [5e-6, 25e-6, 6.25e-6, 0.5e-6],
   'claude-opus-4-7': [5e-6, 25e-6, 6.25e-6, 0.5e-6],
@@ -305,6 +301,21 @@ export async function ensurePricingLoaded(): Promise<void> {
  */
 const lookupCache = new Map<string, PricingTuple | null>();
 
+/**
+ * The keys a normalised model name is looked up by: the name as written, then,
+ * for a Claude name, the same name with its version dots as dashes. Copilot and
+ * Cursor write `claude-haiku-4.5`; both tables key it `claude-haiku-4-5`. Read
+ * only as written, the name prefix-matches the family's first row
+ * (`claude-haiku-4`), which is another model at another price.
+ *
+ * The lookup key only: the name a cost row shows and uploads is not changed.
+ */
+function lookupKeys(norm: string): string[] {
+  if (!norm.startsWith('claude-')) return [norm];
+  const dashed = norm.replace(/(\d)\.(?=\d)/g, '$1-');
+  return dashed === norm ? [norm] : [norm, dashed];
+}
+
 export function pricingFor(model: string, options: { exact?: boolean } = {}): PricingTuple | null {
   const norm = normalizeModel(model);
   const lookupKey = options.exact ? `exact:${norm}` : norm;
@@ -342,19 +353,25 @@ export function pricingFor(model: string, options: { exact?: boolean } = {}): Pr
   // Exact in every source first, prefix second. A prefix hit is a guess at the
   // family's price (`claude-opus-5-6` read as `claude-opus-5`); a source that
   // names the model exactly knows better, whichever source it is.
-  let resolved: PricingTuple | null = null;
-  for (const source of sources) {
-    const exact = source[norm];
-    if (exact) {
-      resolved = exact;
-      break;
+  const keys = lookupKeys(norm);
+  const exactHit = (): PricingTuple | null => {
+    for (const key of keys) {
+      for (const source of sources) {
+        const hit = source[key];
+        if (hit) return hit;
+      }
     }
-  }
+    return null;
+  };
+  let resolved = exactHit();
   if (!resolved && !options.exact) {
+    // The dashed form when there is one: a dotted name has no family prefix of
+    // its own (`claude-opus-4.5` would land on `claude-opus-4`).
+    const name = keys[keys.length - 1]!;
     for (const source of sources) {
       let best: string | null = null;
       for (const key of Object.keys(source)) {
-        if (norm.startsWith(key.toLowerCase()) && (best === null || key.length > best.length)) {
+        if (name.startsWith(key.toLowerCase()) && (best === null || key.length > best.length)) {
           best = key;
         }
       }

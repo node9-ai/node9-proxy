@@ -919,17 +919,16 @@ describe('aggregateReportFromAudit', () => {
 });
 
 // Regression: the local cost reader must source price from the SAME table as
-// the upload path (`pricingFor`), not a hardcoded copy. The copy had drifted —
-// claude-opus-4 read $15/M locally vs the authoritative $5/M upload (a silent
-// 3× gap on every opus-4 session). claudeModelPrice now delegates to
-// pricingFor, so local `node9 report` and cloud Report agree on price.
+// the upload path (`pricingFor`), not a hardcoded copy: two tables drift, and
+// local `node9 report` and cloud Report then disagree on every session of the
+// model. claudeModelPrice delegates to pricingFor.
 describe('claudeModelPrice — single-sourced from pricingFor (no drift)', () => {
-  it('prices claude-opus-4 from pricingFor ($5/M), not the old hardcoded $15/M', () => {
+  it('prices claude-opus-4 from pricingFor, at the price of that model', () => {
     const p = claudeModelPrice('claude-opus-4');
     expect(p).not.toBeNull();
-    // The bug: i was 15e-6. Authoritative (pricingFor / LiteLLM) is 5e-6.
-    expect(p!.i).toBe(5e-6);
-    expect(p!.i).not.toBe(15e-6);
+    // Opus 4 and 4.1 are $15 per million input tokens; $5 is Opus 4.5 and later.
+    expect(p!.i).toBe(pricingFor('claude-opus-4')![0]);
+    expect(p!.i).toBe(15e-6);
   });
 
   it('returns exactly what pricingFor returns, for every Claude tier', () => {

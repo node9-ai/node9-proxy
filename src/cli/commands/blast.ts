@@ -11,6 +11,7 @@ import fs from 'fs';
 import path from 'path';
 import os from 'os';
 import { scanArgs } from '../../dlp';
+import { scrubLocalDefaultDbUrls } from '../../local-default-db-url';
 import { reachableCredentialFiles, type JailEffect } from '../../credential-files';
 import { runPosture } from '../../posture';
 import { renderPostureSection } from '../../posture/render';
@@ -107,7 +108,9 @@ export function runBlast(): BlastResult {
   const envFindings: Array<{ key: string; patternName: string }> = [];
   for (const [key, value] of Object.entries(process.env)) {
     if (!value) continue;
-    const match = scanArgs({ [key]: value });
+    // A database URL for this machine with a default password is not an
+    // exposure: the reports agree on that (local-default-db-url.ts).
+    const match = scanArgs(scrubLocalDefaultDbUrls({ [key]: value }));
     if (match) {
       envFindings.push({ key, patternName: match.patternName });
       scoreDeduction += 10;

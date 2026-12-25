@@ -2,7 +2,9 @@
 // Check 1 — Secrets exposure.
 //
 // Reuses the SAME DLP engine that runs in-path (`scanText`), so "what posture
-// flags" == "what node9 would block on a tool call." Two distinct findings:
+// flags" == "what node9 would block on a tool call." One exception: a database
+// URL for this machine with a default password is not counted as a secret here
+// (local-default-db-url.ts); the gate still reads it as one. Two distinct findings:
 //   • plaintext secrets sitting in files the agent can read   → critical
 //   • private-key / cloud-credential material on disk         → high
 //
@@ -24,6 +26,7 @@ import {
   type CredentialFile,
 } from '../credential-files';
 import { scanArgs } from '../dlp';
+import { scrubLocalDefaultDbUrls } from '../local-default-db-url';
 import { cap, policySourceOf, remedy } from './remedy';
 
 /** What removes a plaintext secret, said before any jail step (which only
@@ -132,7 +135,7 @@ export function checkSecrets(ctx: CheckContext): Finding[] {
     if (planted.has(file)) continue;
     const text = safeRead(file);
     if (!text) continue;
-    const match = scanText(text);
+    const match = scanText(scrubLocalDefaultDbUrls(text));
     if (match) {
       // Type + location only — never the value.
       plaintext.push(`${match.patternName} in ${displayPath(file, home)}`);
@@ -192,7 +195,7 @@ export function checkSecrets(ctx: CheckContext): Finding[] {
   const envSecrets: string[] = [];
   for (const [key, value] of Object.entries(ctx.env ?? process.env)) {
     if (!value) continue;
-    const match = scanArgs({ [key]: value });
+    const match = scanArgs(scrubLocalDefaultDbUrls({ [key]: value }));
     if (match) envSecrets.push(`${key} (${match.patternName})`);
   }
   if (envSecrets.length > 0) {

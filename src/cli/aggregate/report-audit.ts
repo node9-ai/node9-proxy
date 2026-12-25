@@ -366,8 +366,8 @@ function isDlp(checkedBy: string | undefined): boolean {
  *  (LiteLLM-backed) — the *same* source the upload path (`costSync`) uses, so
  *  local and cloud no longer carry independent price tables that drift. This
  *  used to be a hardcoded table that did exactly that: `claude-opus-4` read
- *  $15/M locally vs the authoritative $5/M upstream (a silent 3× gap on every
- *  opus-4 session, hidden behind the reconcile net's magnitude band).
+ *  $15/M locally and $5/M upstream (a silent 3× gap on every opus-4 session,
+ *  hidden behind the reconcile net's magnitude band).
  *
  *  Caveat: `pricingFor` resolves against the in-memory LiteLLM cache when it's
  *  been primed (`ensurePricingLoaded`), else the bundled snapshot. The upload

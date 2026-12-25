@@ -34,7 +34,7 @@ import {
   type ScanPolicy,
 } from './scan-judge';
 import { ScanCache, configHashOf, fileStamp, flushScanCaches } from './scan-cache';
-import { scrubLocalDefaultDbUrls } from './scan-local-defaults';
+import { scrubLocalDefaultDbUrls } from '../../local-default-db-url';
 import { decodeProjectDirName } from '../../costSync';
 import { scanArgs } from '../../dlp';
 import { matchCanaryArgs } from '../../dlp';
@@ -399,8 +399,7 @@ function noteUnpriced(result: ScanResult, day: DayTally, model: string, tokens: 
 
 // Single-sourced from `pricingFor` (LiteLLM) — the SAME table the upload path
 // and `node9 report` use, so every cost surface agrees on price. (Was a
-// hardcoded copy where claude-opus-4 drifted to $15/M vs the authoritative
-// $5/M.)
+// hardcoded copy, and the two tables drifted apart.)
 function claudeModelPrice(model: string): { i: number; o: number; cw: number; cr: number } | null {
   const t = pricingFor(model);
   if (!t) return null;

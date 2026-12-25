@@ -1,7 +1,8 @@
 // A database URL that points at this machine and carries a default password is
 // not a secret: everyone who installed that database knows the password, and
-// the address opens nothing from anywhere else. The history report leaves it
-// out of the secrets it counts.
+// the address opens nothing from anywhere else. The reports leave it out of
+// the secrets they count: the history scan, posture's plaintext and
+// environment rows, and the blast environment row.
 //
 // This runs on the RAW text, before the DLP scan, and removes exactly the one
 // shape it names. Everything else in the same text is still scanned, so a real
@@ -9,7 +10,7 @@
 // the masked sample after the scan and dropped real credentials; see the note
 // at the tool-result scan in scan.ts.)
 //
-// Report only. The runtime gate does not use this.
+// Reports only. The runtime gate does not use this.
 
 /** What a removed URL is replaced with. A marker, not an empty string:
  *  deleting the bytes could join the neighbouring text into a new match. */
