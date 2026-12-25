@@ -62,6 +62,14 @@ describe.skipIf(process.platform === 'win32')('the login service after brew upgr
     expect(m.job()?.command[1]).toBe(stable(m));
   }, 60_000);
 
+  it('macOS: the rewritten file keeps the permissions the user gave it', async () => {
+    const { m, newCli } = await upgraded('darwin');
+    fs.chmodSync(m.unit, 0o600);
+    expect((await m.refresh(newCli)).status, m.log()).toBe(0);
+    expect(fs.readFileSync(m.unit, 'utf-8')).toContain(`<string>${stable(m)}</string>`);
+    expect(fs.statSync(m.unit).mode & 0o777).toBe(0o600);
+  }, 60_000);
+
   it('macOS: launchd refuses the new job: a daemon runs anyway, and the next login is repaired', async () => {
     const { m, newCli, oldPid } = await upgraded('darwin');
     m.breakVerb('fail-load');

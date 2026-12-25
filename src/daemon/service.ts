@@ -1064,8 +1064,16 @@ function repointUnitFile(
     return { ok: false, reason: 'the login service changed meanwhile; it was left as it is' };
   }
   const file = fs.realpathSync(named); // a dotfiles manager may link it
-  const mode = fs.statSync(file).mode & 0o777;
-  const before = fs.readFileSync(file, 'utf-8');
+  // Both from one open file, so the mode is that of the text that was read.
+  const fd = fs.openSync(file, 'r');
+  let mode: number;
+  let before: string;
+  try {
+    mode = fs.fstatSync(fd).mode & 0o777;
+    before = fs.readFileSync(fd, 'utf-8');
+  } finally {
+    fs.closeSync(fd);
+  }
   const after = withServiceCommand(before, platform, command);
   if (after === null) return { ok: false, reason: 'the login service file is not one node9 wrote' };
   atomicWriteSync(file, after, { mode });
