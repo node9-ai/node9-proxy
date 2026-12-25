@@ -963,6 +963,15 @@ export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v58';
 // netrc, gcloud, credentials or sqlite3: 0 of 2,450 changed a jail verdict, and
 // 0 of the 355 distinct ones naming netrc, gcloud or sqlite3 changed a finding,
 // so histories are not read again for it.
+// 2026-12-24, hash bumped with NO version bump: the command handed on by
+// `cmd /c`, `docker exec`, `docker compose exec`, `podman exec` and `kubectl
+// exec` is read as a command of its own, `py` is read as python, and a
+// program built at run time is seen where one of these hands it on. The
+// extractor meets this in the jail and in every reader that names a program.
+// A file `tee` writes by name from a heredoc counts as a script the command
+// wrote (git.ts). Measured on every real command that names cmd, a container
+// front-end, py, exec or tee: 0 of 12,316 changed a finding, so histories are
+// not read again for it.
 // 2026-12-24, hash bumped with NO version bump: a program in its Windows
 // spelling (`cat.exe`, a drive path, `npm.cmd`) is read by its plain name, and
 // `winpty` and `wsl` are stepped over as the wrappers they are. The extractor
@@ -1073,7 +1082,7 @@ export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v58';
  * files changed, this hash must change too, and you must consciously
  * decide whether to bump CANONICAL_EXTRACTOR_VERSION."
  */
-export const CANONICAL_EXTRACTOR_HASH = '630f358970c46619';
+export const CANONICAL_EXTRACTOR_HASH = 'ae2e411773b6ad93';
 
 // Dedupe key length cap — match what scan.ts:502 uses today.
 const DEDUPE_PREVIEW_LEN = 120;

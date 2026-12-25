@@ -59,6 +59,11 @@ describe('persistentScope: what an approval covers and how it is shown', () => {
       'Bash(git push)'
     );
     expect(auth.persistentScope('Bash', { command: 'ls' }).key).toBe('Bash(ls)');
+    // A container front-end that hands no command on is named by its words.
+    expect(auth.persistentScope('Bash', { command: 'docker ps -a' }).key).toBe('Bash(docker ps)');
+    expect(auth.persistentScope('Bash', { command: 'kubectl get pods -A' }).key).toBe(
+      'Bash(kubectl get)'
+    );
   });
 
   it.each([
@@ -91,6 +96,13 @@ describe('persistentScope: what an approval covers and how it is shown', () => {
     'bash.exe -c "npm test"',
     '"C:\\Program Files\\Git\\bin\\bash.exe" build.sh',
     'winpty npm test',
+    // A command handed on to another shell or into a container.
+    'cmd /c "npm test"',
+    'cmd.exe /c npm test',
+    'docker exec app npm test',
+    'docker compose exec web npm test',
+    'kubectl exec pod -- npm test',
+    'py -c "print(1)"',
     'env NODE_ENV=test npm test',
     'timeout 5 npm test',
     'xargs rm',

@@ -918,7 +918,8 @@ function literalPayloadsOf(
   const out: string[] = called === null ? [] : [called];
   if (
     !/\b(?:sh|bash|zsh|dash|ksh|mksh|ash|eval)\b/.test(command) &&
-    !COMMAND_SLOT_HINT.test(command)
+    !COMMAND_SLOT_HINT.test(command) &&
+    !mayHandCommandOn(command)
   )
     return out;
   const f = parseShared(command);
@@ -1578,13 +1579,25 @@ function dangerousShellExecOf(command: string): 'block' | 'review' | null {
         headWords[0]?.toLowerCase() === 'command' &&
         headWords.slice(1).some((w) => w === '-v' || w === '-V');
       const unboundBody = callDepth === 0 && inBody(n.pos ?? -1);
+      // The program `docker exec`, `kubectl exec` or `cmd /c` is handed is an
+      // executable as well: `docker exec app $CMD`.
+      const handed = handedProgramAt(headWords, head);
       if (
         !lookup &&
         !unboundBody &&
         (opaqueExecutable(args[0], assigned, known) ||
-          opaqueExecutable(args[head], assigned, known))
+          opaqueExecutable(args[head], assigned, known) ||
+          (handed !== null &&
+            !handed.line &&
+            [handed.at, ...handed.also].some((at) => opaqueExecutable(args[at], assigned, known))))
       )
         result = 'review';
+      // A whole cmd line (`cmd /c "LINE"`) is code handed to a shell, as the
+      // code word of `sh -c` is: an expansion anywhere in it may be a command.
+      if (handed !== null && handed.line && !lookup && !unboundBody) {
+        const v = scanArgsForDynamicExec([args[handed.at]], 0);
+        if (v === 'block' || (v === 'review' && result === null)) result = v;
+      }
 
       // Resolve the command name (first arg, single Lit)
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -1852,7 +1865,10 @@ function opaqueExecutable(
   assigned: Set<string>,
   known: ReadonlySet<string> = EMPTY_NAMES
 ): boolean {
-  const parts = executableParts(word, assigned, false, known);
+  return opaqueProgramParts(executableParts(word, assigned, false, known));
+}
+
+function opaqueProgramParts(parts: ExecutablePart[]): boolean {
   let lastSlash = -1;
   parts.forEach((p, i) => {
     if (p.kind === 'Lit' && p.value.includes('/')) lastSlash = i;
@@ -2958,8 +2974,9 @@ const FS_OP_PRESCREEN_RE = new RegExp(
   // prescreen rejected every string-wrapped read before the parser ran.
   // Found 2026-09-11 by instrumenting the walk -- no CallExpr was ever visited.
   // A backslash too: a quoted Windows path puts the reader after one
-  // (`"C:\Git\usr\bin\cat.exe" X`).
-  `(?:^|[\\s|;&("'\`\\n/\\\\])(?:rm|${[...FS_READ_TOOLS, ...COPY_VERB_HEADS]
+  // (`"C:\Git\usr\bin\cat.exe" X`). And cmd's `@`, which runs the command
+  // after it with its echo off (`cmd /c "@type X"`).
+  `(?:^|[\\s|;&("'\`\\n/\\\\@])(?:rm|${[...FS_READ_TOOLS, ...COPY_VERB_HEADS]
     // Escape defensively: every current name is bare word characters, but a
     // future addition with a `.` or `+` would otherwise become a wildcard and
     // silently widen the prescreen.
@@ -3244,21 +3261,25 @@ const SQL_DDL_RE = /\b(DROP|TRUNCATE)\s+(TABLE|DATABASE|SCHEMA|INDEX)\b/i;
 /** Does any simple command in the text run one of these programs, read past
  *  its wrappers and by its plain name? False for a command that does not parse. */
 function runsProgram(command: string, programs: ReadonlySet<string>): boolean {
-  const f = parseSharedWhole(command);
-  if (f === PARSE_FAIL) return false;
-  let found = false;
-  walk(f, (node: unknown) => {
-    if (!node || found) return false;
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const n = node as any;
-    if (n.kind !== 'CallExpr') return true;
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const words: (string | null)[] = (n.Args || []).map((a: any) => resolveWordLiteral(a));
-    const head = unwrapCommandHead(words);
-    if (head < words.length && programs.has(baseWord(words[head]))) found = true;
-    return true;
-  });
-  return found;
+  const runs = (text: string): boolean => {
+    const f = parseSharedWhole(text);
+    if (f === PARSE_FAIL) return false;
+    let found = false;
+    walk(f, (node: unknown) => {
+      if (!node || found) return false;
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const n = node as any;
+      if (n.kind !== 'CallExpr') return true;
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const words: (string | null)[] = (n.Args || []).map((a: any) => resolveWordLiteral(a));
+      const head = unwrapCommandHead(words);
+      if (head < words.length && programs.has(baseWord(words[head]))) found = true;
+      return true;
+    });
+    return found;
+  };
+  // Also in a line the command hands on: `cmd /c "psql …"`, `docker exec db psql …`.
+  return runs(command) || nestedCommands(command).some(runs);
 }
 
 export function analyzeSqlDestructive(
@@ -4137,7 +4158,11 @@ function cmdLineCalls(stmt: any, depth: number): InlineCall[] {
     // The word resolver keeps `\"` inside double quotes: the line without
     // the escapes is the other way to read it, as the package reader does.
     const unescaped = line.replace(/\\(["\\$`])/g, '$1');
-    return cmdLinesCalls(unescaped !== line ? [line, unescaped] : [line], depth, true);
+    const lines = unescaped !== line ? [line, unescaped] : [line];
+    // And word by word, as cmd splits it: the reading for a line this parser
+    // does not read (`if exist F CMD`), or reads by quotes cmd does not have.
+    lines.push(cmdLineReading(unescaped));
+    return cmdLinesCalls(lines, depth, true);
   }
   const lines = [cmdArgvLine(run)];
   // A first word with a space in it starts with a quote on cmd's line: cmd
@@ -4145,6 +4170,111 @@ function cmdLineCalls(stmt: any, depth: number): InlineCall[] {
   const first = run[0];
   if (first !== null && /\s/.test(first) && run.every((w) => w !== null)) lines.push(run.join(' '));
   return cmdLinesCalls(lines, depth, false);
+}
+
+/**
+ * The inline code behind `docker exec CONTAINER …` and `kubectl exec POD --
+ * …`: the interpreter runs in the container, and it runs the same code.
+ */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function containerExecCalls(stmt: any, depth: number): InlineCall[] {
+  const cmd = stmt?.Cmd;
+  if (!cmd || cmd.kind !== 'CallExpr') return [];
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const words: (string | null)[] = (cmd.Args || []).map((a: any) => resolveWordLiteral(a));
+  const h = unwrapCommandHead(words);
+  const calls: InlineCall[] = [];
+  for (const line of containerExecLines(baseWord(words[h]), words.slice(h + 1))) {
+    const inner = inlineExecCalls(line, depth + 1);
+    if (inner !== PARSE_FAIL) calls.push(...inner);
+  }
+  return calls;
+}
+
+/**
+ * The words a cmd builtin at the head of a command runs as a command of
+ * their own: `call PROGRAM …`, `start ["title"] [/switches] PROGRAM …` (the
+ * title cannot be told from the program once the quotes are read, so both
+ * readings are given), `@PROGRAM`, and `%COMSPEC%`, which is cmd.
+ */
+function cmdHandedOn(words: ReadonlyArray<string | null>): (string | null)[][] {
+  const first = words[0];
+  if (first === null || first === undefined) return [];
+  const bare = first.replace(/^@+/, '');
+  const head = bare.toLowerCase();
+  if (head === '%comspec%') return [['cmd', ...words.slice(1)]];
+  if (head === 'call') return [words.slice(1)];
+  if (head === 'start') {
+    // Past `start`'s own switches; `/d` takes the folder after it.
+    const pastSwitches = (from: number): number => {
+      let i = from;
+      for (; i < words.length; i++) {
+        const w = words[i];
+        if (w === null || !w.startsWith('/')) break;
+        if (/^\/d$/i.test(w)) i++;
+      }
+      return i;
+    };
+    const program = pastSwitches(1);
+    const rests = [words.slice(program)];
+    if (program < words.length) rests.push(words.slice(pastSwitches(program + 1)));
+    return rests;
+  }
+  return bare !== first ? [[bare, ...words.slice(1)]] : [];
+}
+
+/**
+ * The commands at the end of cmd's `if` and `for`, as words: `if [/i] [not]
+ * exist F CMD`, `if A==B CMD [else CMD]`, `for %v in (SET) do CMD`, and the
+ * command a `for /f` reads its lines from. Empty when the head is neither, or
+ * the condition is in no form read here.
+ */
+function cmdConditionalRests(words: ReadonlyArray<string | null>): (string | null)[][] {
+  const lower = (w: string | null | undefined): string => (w ?? '').toLowerCase();
+  const head = lower(words[0]).replace(/^[(@]+/, '');
+  let rest: (string | null)[];
+  const sets: (string | null)[][] = [];
+  if (head === 'for') {
+    const d = words.findIndex((w, k) => k > 0 && lower(w) === 'do');
+    if (d < 0) return [];
+    rest = words.slice(d + 1);
+    // `for /f … in ('CMD') do …` runs CMD and reads its output (a backquoted
+    // set with usebackq): the set is a command as well.
+    const at = words.findIndex((w, k) => k > 0 && k < d && lower(w) === 'in');
+    const set = words.slice(at + 1, d);
+    if (at > 0 && words.slice(1, at).some((w) => lower(w) === '/f') && !set.includes(null)) {
+      const quoted = /^\(*(['`])(.*)\1\)*$/.exec(set.join(' '));
+      if (quoted !== null) sets.push(cmdLineWords(quoted[2]));
+    }
+  } else if (head === 'if') {
+    let i = 1;
+    if (lower(words[i]) === '/i') i++;
+    if (lower(words[i]) === 'not') i++;
+    const test = lower(words[i]);
+    const next = lower(words[i + 1]);
+    if (/^(?:exist|defined|errorlevel|cmdextversion)$/.test(test)) i += 2;
+    else if (/^(?:==|equ|neq|lss|leq|gtr|geq)$/.test(next)) i += 3;
+    else if (test.endsWith('==') || next.startsWith('==')) i += 2;
+    else if (test.includes('==')) i += 1;
+    else return [];
+    rest = words.slice(i);
+  } else return [];
+  // `( A ) else ( B )`: each side is a command; the brackets are cmd's.
+  const sides: (string | null)[][] = [[]];
+  for (const w of rest) {
+    if (lower(w).replace(/^\)+|\(+$/g, '') === 'else') sides.push([]);
+    else sides[sides.length - 1].push(w);
+  }
+  return [
+    ...sets,
+    ...sides.map((side) => {
+      const out = [...side];
+      if (typeof out[0] === 'string') out[0] = out[0].replace(/^[(@]+/, '');
+      const last = out.length - 1;
+      if (typeof out[last] === 'string') out[last] = (out[last] as string).replace(/\)+$/, '');
+      return out.filter((w) => w !== '');
+    }),
+  ].filter((side) => side.length > 0);
 }
 
 /**
@@ -4175,28 +4305,7 @@ function cmdBuiltinCalls(stmt: any, depth: number): InlineCall[] {
       if (INLINE_INTERPRETER.test(baseWord(name)) || CMD_LINE_RUNNER.test(name))
         rests.push([program, ...words.slice(k + 1)]);
     }
-  } else if (head === '%comspec%') {
-    rests.push(['cmd', ...words.slice(1)]);
-  } else if (bare !== first && head !== 'call' && head !== 'start') {
-    rests.push([bare, ...words.slice(1)]);
-  }
-  if (head === 'call') {
-    rests.push(words.slice(1));
-  } else if (head === 'start') {
-    // Past `start`'s own switches; `/d` takes the folder after it.
-    const pastSwitches = (from: number): number => {
-      let i = from;
-      for (; i < words.length; i++) {
-        const w = words[i];
-        if (w === null || !w.startsWith('/')) break;
-        if (/^\/d$/i.test(w)) i++;
-      }
-      return i;
-    };
-    const program = pastSwitches(1);
-    rests.push(words.slice(program));
-    if (program < words.length) rests.push(words.slice(pastSwitches(program + 1)));
-  }
+  } else rests.push(...cmdHandedOn(words));
   const lines = rests.filter((r) => r.length > 0).map((r) => cmdArgvLine(r));
   return lines.length > 0 ? cmdLinesCalls(lines, depth, false) : [];
 }
@@ -4214,6 +4323,7 @@ function inlineExecCalls(
   // Cheap gate for the `cmd /c` reading: quotes and escapes are dropped first,
   // so `c"m"d` still wakes it, and `$'…'` can spell any letter by its code.
   const mayRunCmd = command.includes("$'") || /cmd/i.test(command.replace(/[\\'"^]/g, ''));
+  const mayRunInside = mayHandCommandOn(command);
   try {
     walk(f, (node: unknown) => {
       if (!node || calls.length >= MAX_INLINE_CALLS) return false;
@@ -4236,6 +4346,7 @@ function inlineExecCalls(
         else if (depth < MAX_UNWRAP_DEPTH) {
           if (mayRunCmd) calls.push(...cmdLineCalls(n, depth));
           if (inCmd) calls.push(...cmdBuiltinCalls(n, depth));
+          if (mayRunInside) calls.push(...containerExecCalls(n, depth));
         }
       }
       return true;
@@ -8079,8 +8190,9 @@ function structuralJailRead(command: string): FsOpVerdict | null {
 /** An interpreter name inlineLanguageOf reads, in either reading of the
  *  command: the prescreen for the inline-code jail walk. */
 // A whole word, so `node_modules`, `ubuntu` and `bundle` do not pay for the walk.
+// `py` is the Python launcher: a word of its own, never the ending of `x.py`.
 const INLINE_INTERP_PRESCREEN_RE =
-  /(?:^|[^\w-])(?:python|node|tsx|ts-node|deno|bun|perl|ruby|irb|php)(?![A-Za-z_])/i;
+  /(?:^|[^\w-])(?:python|node|tsx|ts-node|deno|bun|perl|ruby|irb|php)(?![A-Za-z_])|(?:^|[^\w.-])pyw?(?:\.exe)?(?![\w.])/i;
 const runsInlineInterpreter = (command: string, normalized: string): boolean =>
   INLINE_INTERP_PRESCREEN_RE.test(command) || INLINE_INTERP_PRESCREEN_RE.test(normalized);
 
@@ -8363,6 +8475,16 @@ function readsUnknownEnvFile(command: string): boolean {
   });
 }
 
+/** A program that is another one under a second name. `py` (and `pyw`) is the
+ *  Python launcher on Windows: `py -3 -c CODE` runs what `python -c CODE`
+ *  runs, and its own options (`-3`, `-3.12`, `-V:3.12`, `-0`) take no value.
+ *  `pythonw` is python with no console. */
+const PROGRAM_ALIASES = new Map([
+  ['py', 'python'],
+  ['pyw', 'python'],
+  ['pythonw', 'python'],
+]);
+
 // Basenamed, because unwrapCommandHead basenames its head: without it
 // `env /bin/cat KEY` unwrapped to `/bin/cat` and then failed the reader test.
 /** The command name of a word: basename, lowercased; '' for a dynamic word. */
@@ -8373,9 +8495,10 @@ export function baseWord(w: string | null | undefined): string {
   // `npm.cmd` run `python` and `npm`.
   // A drive path runs the same program without the ending:
   // `"C:\Python312\python"`.
-  if (WINDOWS_PROGRAM_WORD.test(word))
-    return (word.split(/[\\/]/).pop() ?? '').toLowerCase().replace(/\.(?:exe|cmd)$/, '');
-  return word.split('/').pop()?.toLowerCase() ?? '';
+  const name = WINDOWS_PROGRAM_WORD.test(word)
+    ? (word.split(/[\\/]/).pop() ?? '').toLowerCase().replace(/\.(?:exe|cmd)$/, '')
+    : (word.split('/').pop()?.toLowerCase() ?? '');
+  return PROGRAM_ALIASES.get(name) ?? name;
 }
 const isReaderWord = (w: string | null) => w !== null && FS_READ_TOOLS.has(baseWord(w));
 // Stage 3: one builder for the direct and the wrapped path, so `sudo cp KEY X`
@@ -9107,6 +9230,15 @@ export function handedValues(payload: ShellPayload): Array<[string, string | nul
 const COMMAND_SLOT_HINT =
   /\bgit\b[^\n]*\s-c\s|--compress-p|--checkpoint-a|--to-c|--use-c|--rsh-c|\btar\b[^\n]*\s-I\b|\bsed\b|\bsystem\s*\(|\s-delete\b|\b(?:GIT_SSH_COMMAND|GIT_PAGER|PAGER|GIT_EDITOR|GIT_SEQUENCE_EDITOR|EDITOR|VISUAL|GIT_EXTERNAL_DIFF|BASH_ENV)=/;
 
+/**
+ * A cheap test for "this text may run `cmd /c` or a container's `exec`". It
+ * reads the text with quotes, escapes and line ends dropped, so `c"m"d`,
+ * `docker "exec"` and a continued line wake it, and `$'…'` can spell any
+ * letter by its code.
+ */
+const mayHandCommandOn = (command: string): boolean =>
+  command.includes("$'") || /cmd|exec/i.test(command.replace(/[\\'"^\n]/g, ''));
+
 /** Environment variables whose value a program runs as a command line. */
 const ENV_COMMAND_VARS = new Set([
   'GIT_SSH_COMMAND',
@@ -9137,6 +9269,288 @@ const GIT_VALUE_OPTIONS = new Set([
   '--config-env',
 ]);
 const NOT_A_COMMAND = /^(?:true|false|yes|no|on|off|0|1)?$/i;
+
+/** Options of docker, podman and compose, before the subcommand, that take
+ *  the next word (`docker --context prod exec`, `docker compose -f F exec`). */
+const DOCKER_VALUE_OPTIONS = new Set([
+  ...['--config', '-c', '--context', '-H', '--host', '-l', '--log-level'],
+  ...['--tlscacert', '--tlscert', '--tlskey', '--connection', '--url', '--identity'],
+  ...['-f', '--file', '-p', '--project-name', '--profile', '--env-file'],
+  ...['--project-directory', '--ansi', '--parallel', '--progress'],
+]);
+/** Options of `docker exec`, `podman exec` and `docker compose exec` that take
+ *  the next word; every other one stands alone. */
+const CONTAINER_EXEC_VALUE_OPTIONS = new Set([
+  ...['-e', '--env', '--env-file', '-u', '--user', '-w', '--workdir'],
+  ...['--detach-keys', '--index'],
+]);
+/** Options of kubectl that take the next word, its own and those of `exec`. */
+const KUBECTL_VALUE_OPTIONS = new Set([
+  ...['-n', '--namespace', '--context', '--cluster', '--user', '--kubeconfig'],
+  ...['-s', '--server', '--token', '--as', '--as-group', '--as-uid'],
+  ...['--request-timeout', '--certificate-authority', '--client-certificate'],
+  ...['--client-key', '--cache-dir', '--tls-server-name', '-v', '--v'],
+  ...['-c', '--container', '-f', '--filename', '--pod-running-timeout'],
+]);
+
+/** Options of the three `exec` commands that stand alone. Any other long
+ *  option written without `=` may take the word after it. */
+const CONTAINER_EXEC_FLAGS = new Set([
+  ...['--interactive', '--tty', '--detach', '--privileged', '--no-TTY', '--no-tty'],
+  ...['--latest', '--stdin', '--quiet'],
+]);
+
+/**
+ * The words of the command a container front-end runs inside a container:
+ * `docker exec [OPTIONS] CONTAINER CMD…` (also `podman`, `docker container
+ * exec`, `docker compose exec SERVICE CMD…`, `docker-compose exec`) and
+ * `kubectl exec POD -- CMD…`. Empty when the call is not one of them.
+ *
+ * The first reading takes an option this table does not know as standing
+ * alone, and a word built at run time where the container stands as the
+ * container. Either may be wrong by one word (`--preserve-fds 3`, `$OPTS
+ * app`), so a second reading then starts one word later.
+ */
+function containerExecReadings(head: string, rest: (string | null)[]): (string | null)[][] {
+  const kubectl = head === 'kubectl';
+  if (!kubectl && head !== 'docker' && head !== 'podman' && head !== 'docker-compose') return [];
+  let i = 0;
+  let unsure = false;
+  // Past a run of options: a known value option takes the next word, as does
+  // a bundle of short ones that ends in one (`-itu root`).
+  const pastOptions = (values: ReadonlySet<string>): void => {
+    while (i < rest.length) {
+      const w = rest[i];
+      if (w === null || w === '--' || !w.startsWith('-')) return;
+      const bundled = /^-[A-Za-z]{2,}$/.test(w) && values.has(`-${w[w.length - 1]}`);
+      const takesNext = values.has(w) || bundled;
+      if (!takesNext && /^--[^=]+$/.test(w) && !CONTAINER_EXEC_FLAGS.has(w)) unsure = true;
+      i += takesNext ? 2 : 1;
+    }
+  };
+  // Up to the subcommand: the front-end's own options, a word built at run
+  // time among them, and the value of an option the table does not know.
+  const general = kubectl ? KUBECTL_VALUE_OPTIONS : DOCKER_VALUE_OPTIONS;
+  for (let stepped = 0; ;) {
+    pastOptions(general);
+    if (i >= rest.length) return [];
+    const w = rest[i];
+    if (w === 'exec') break;
+    const before = i > 0 ? rest[i - 1] : null;
+    const unknownValue = before !== null && /^--[^=]+$/.test(before) && !general.has(before);
+    if (!kubectl && (w === 'container' || w === 'compose')) i++;
+    else if ((w === null || unknownValue) && stepped++ < 2) i++;
+    else return [];
+  }
+  i++;
+  unsure = false;
+  if (kubectl) {
+    // Everything after `--` is the command. Without it, kubectl's options may
+    // stand on either side of the pod.
+    const dashes = rest.indexOf('--', i);
+    if (dashes >= 0) {
+      i = dashes + 1;
+      unsure = false;
+    } else {
+      pastOptions(general);
+      if (rest[i] === null) unsure = true;
+      i++;
+      pastOptions(general);
+    }
+  } else {
+    pastOptions(CONTAINER_EXEC_VALUE_OPTIONS);
+    if (rest[i] === null) unsure = true;
+    if (rest[i] === '--') i++;
+    i++;
+    if (rest[i] === '--') i++;
+  }
+  const readings: (string | null)[][] = [];
+  if (i < rest.length) readings.push(rest.slice(i));
+  if (unsure && i + 1 < rest.length) readings.push(rest.slice(i + 1));
+  return readings;
+}
+
+/**
+ * Does a simple command in the text hand a command on to another shell or
+ * into a container (`cmd /c …`, `docker exec CONTAINER …`, `kubectl exec POD
+ * -- …`)? Its first words then say nothing about what runs, as after a
+ * wrapper. False for a text that does not parse.
+ */
+export function handsCommandOn(command: string): boolean {
+  if (!mayHandCommandOn(command)) return false;
+  const f = parseShared(command);
+  if (f === PARSE_FAIL) return false;
+  let found = false;
+  try {
+    walk(f, (node: unknown) => {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const n = node as any;
+      if (!n || found) return false;
+      if (n.kind !== 'CallExpr') return true;
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const words: (string | null)[] = (n.Args || []).map((a: any) => resolveWordLiteral(a));
+      if (handedProgramAt(words, unwrapCommandHead(words)) !== null) found = true;
+      return true;
+    });
+  } catch {
+    /* a walker error keeps what was found */
+  }
+  return found;
+}
+
+/** Where the program stands that the command at `words[head]` hands on to
+ *  another shell or into a container (`cmd /c PROGRAM …`, `docker exec
+ *  CONTAINER PROGRAM …`, `kubectl exec POD -- PROGRAM …`), or null. `line`
+ *  when that word is cmd's whole line rather than one program word. */
+function handedProgramAt(
+  words: (string | null)[],
+  head: number
+): { at: number; line: boolean; also: number[] } | null {
+  const name = baseWord(words[head]);
+  const rest = words.slice(head + 1);
+  const readings = name === 'cmd' ? [cmdCommandWords(rest)] : containerExecReadings(name, rest);
+  const inside = readings[0] ?? null;
+  // cmd takes a program written onto its switch (`/cdir`): the switch word.
+  if (inside === null || inside.length === 0 || inside.length > rest.length) return null;
+  const at = words.length - inside.length;
+  return {
+    at,
+    line: name === 'cmd' && inside.length === 1,
+    // Where the program stands in the second reading of a container call
+    // with an option the table does not know. Not when the container itself
+    // is built at run time: the word after the program is then an argument
+    // (`docker exec $CTR cat "$F"`).
+    also:
+      words[at - 1] === null
+        ? []
+        : readings.slice(1).map((r) => words.length - (r as (string | null)[]).length),
+  };
+}
+
+/** The command a container front-end runs inside the container, as command
+ *  lines: one for each reading whose program is not built at run time. */
+function containerExecLines(head: string, rest: (string | null)[]): string[] {
+  return containerExecReadings(head, rest)
+    .filter((inside) => inside[0] !== null)
+    .map((inside) => inside.map((w) => (w === null ? '"$NODE9_UNKNOWN"' : shellWord(w))).join(' '));
+}
+
+/**
+ * A cmd line as this parser reads it the way cmd does: split into words by
+ * cmd's own rule and written out again (cmdArgvLine). An apostrophe, a `#`
+ * and a backslash mean nothing to cmd, so what a POSIX reading takes for one
+ * quoted word or a comment is read here as the commands cmd runs. The round
+ * brackets cmd groups commands with are dropped at the edge of a word and
+ * next to `&` and `|`.
+ */
+function cmdLineReading(line: string): string {
+  const words = cmdLineWords(line)
+    .map((w) =>
+      w
+        .replace(/^\(+|\)+$/g, '')
+        .replace(/([&|])\(+/g, '$1')
+        .replace(/\)+([&|])/g, '$1')
+    )
+    .filter((w) => w !== '');
+  return cmdArgvLine(words);
+}
+
+/** A cmd line's words as cmd splits them: at blanks outside double quotes.
+ *  The quotes themselves go. */
+function cmdLineWords(line: string): string[] {
+  const out: string[] = [];
+  let word = '';
+  let started = false;
+  let quoted = false;
+  for (const c of line) {
+    if (c === '"') {
+      quoted = !quoted;
+      started = true;
+    } else if (!quoted && /\s/.test(c)) {
+      if (started) out.push(word);
+      word = '';
+      started = false;
+    } else {
+      word += c;
+      started = true;
+    }
+  }
+  if (started) out.push(word);
+  return out;
+}
+
+/** Lines read out of one `cmd /c`: its own, and those its builtins hand on. */
+const MAX_CMD_LINES = 32;
+/**
+ * The line that stands for the part of a `cmd /c` that was not read: more
+ * handed-on commands than the limits above and below allow. It does not
+ * parse, so the command counts as one that could only be read in part
+ * (unreadShellSyntax) and is asked about.
+ */
+const CMD_LINES_UNREAD = "'more cmd commands than node9 reads in one line";
+
+/**
+ * The command lines `cmd /c …` runs, written for this parser (`/k`, `/r`,
+ * `cmd.exe`, Git Bash's `//c`). Several words are an argv, read as cmd reads
+ * it (cmdArgvLine). One word with a space in it is the whole line: read as
+ * written when this parser reads it, and always by cmd's own word split too
+ * (cmdLineReading), since the two disagree about quotes. Then the command
+ * each of cmd's own words hands on: `call CMD`, `start CMD`, `@CMD`,
+ * `if … CMD`, `for … do CMD`. Empty when cmd is given no run switch.
+ */
+function cmdRunLines(rest: (string | null)[]): string[] {
+  const run = cmdCommandWords(rest);
+  if (run === null) return [];
+  const only = run.length === 1 ? run[0] : null;
+  const lines: string[] = [];
+  const add = (line: string): void => {
+    if (line.trim() !== '' && !lines.includes(line)) lines.push(line);
+  };
+  if (only !== null && /\s/.test(only)) {
+    // The word resolver keeps `\"` inside double quotes: the line without
+    // the escapes is the other way to read it, as the inline-code reader does.
+    for (const whole of new Set([only, only.replace(/\\(["\\$`])/g, '$1')])) {
+      if (parseSharedWhole(whole) !== PARSE_FAIL) add(whole);
+      add(cmdLineReading(whole));
+    }
+  } else add(cmdArgvLine(run));
+  // A chain of `if … if … CMD` hands on nearly its whole text again at every
+  // step: the lines are bounded by their total length as well as their count.
+  let budget = 4 * lines.reduce((n, line) => n + line.length, 0) + 4096;
+  let unread = false;
+  for (let k = 0; k < lines.length; k++) {
+    const f = parseSharedWhole(lines[k]);
+    if (f === PARSE_FAIL) continue;
+    walk(f, (node: unknown) => {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const n = node as any;
+      if (!n || n.kind !== 'CallExpr') return true;
+      // A backslash is no escape to cmd: an unquoted word is taken as it is
+      // written (`call type C:\Users\x\f`).
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const words: (string | null)[] = (n.Args || []).map((a: any) => {
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        const parts: any[] = a?.Parts || [];
+        return parts.length > 0 && parts.every((p) => p.kind === 'Lit')
+          ? parts.map((p) => p.Value ?? '').join('')
+          : resolveWordLiteral(a);
+      });
+      for (const handed of [...cmdHandedOn(words), ...cmdConditionalRests(words)]) {
+        if (handed.length === 0) continue;
+        const line = cmdArgvLine(handed);
+        if (line.trim() === '' || lines.includes(line)) continue;
+        if (lines.length >= MAX_CMD_LINES || line.length > budget) unread = true;
+        else {
+          budget -= line.length;
+          lines.push(line);
+        }
+      }
+      return true;
+    });
+  }
+  if (unread) lines.push(CMD_LINES_UNREAD);
+  return lines;
+}
 
 /** A word as a shell would need it written to stay one word. */
 function shellWord(text: string): string {
@@ -9314,6 +9728,9 @@ function sedExecutedReplacements(line: string): string[] {
  *   sed  the GNU `e CMD` command of a literal script, and the replacement
  *        of a substitution with the `e` flag (`s/.../CMD/e`)
  *   awk  system("CMD") with a literal string
+ *   cmd  the line after `/c` (`/k`, `/r`)
+ *   docker exec CONTAINER CMD, docker compose exec SERVICE CMD, podman exec,
+ *        kubectl exec POD -- CMD: the command that runs in the container
  *   GIT_SSH_COMMAND, GIT_PAGER, PAGER, GIT_EDITOR, GIT_SEQUENCE_EDITOR,
  *   EDITOR, VISUAL, GIT_EXTERNAL_DIFF = CMD
  *   BASH_ENV = FILE before bash: `. FILE`, then bash's own `-c` code, as one
@@ -9343,6 +9760,11 @@ export function commandSlotPayload(
       out.push(`. ${shellWord(value)}${code ? `\n${code}` : ''}`);
     }
   }
+
+  // What runs behind another shell or inside a container is the same command:
+  // `cmd /c "git push --force"`, `docker exec app rm -rf /srv`.
+  if (head === 'cmd') out.push(...cmdRunLines(rest));
+  out.push(...containerExecLines(head, rest));
 
   if (head === 'git') {
     for (let i = 0; i < rest.length; i++) {

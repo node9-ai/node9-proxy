@@ -9,6 +9,7 @@ import {
   SHELL_INTERPRETERS,
   baseWord,
   detectInlineExec,
+  handsCommandOn,
   isShellShapedTool,
   resolveShellInput,
 } from '@node9/policy-engine';
@@ -229,6 +230,9 @@ function prefixNamesTheCommand(command: string): boolean {
   if (/^["']/.test(first)) return false;
   // By the program's name: `sudo.exe` and `bash.exe` run another command too.
   if (RUNS_ANOTHER_COMMAND.has(baseWord(first))) return false;
+  // `cmd /c LINE`, `docker exec CONTAINER CMD` and `kubectl exec POD -- CMD`
+  // run another command as well.
+  if (handsCommandOn(command)) return false;
   try {
     return !detectInlineExec(command);
   } catch {

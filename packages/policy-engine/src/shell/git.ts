@@ -780,7 +780,9 @@ class GitWalk {
     // The body: a heredoc on stdin, or what echo/printf writes, or nothing.
     const hdoc = redirs.find((r) => r?.Hdoc);
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const words = ((cmd.Args || []) as any[]).map((a) => resolveWordLiteral(a));
+    const all = ((cmd.Args || []) as any[]).map((a) => resolveWordLiteral(a));
+    // The writer may stand behind a wrapper: `sudo tee`, `env echo`.
+    const words = all.slice(unwrapCommandHead(all));
     const head = baseWord(words[0]);
     let body: string | null = null;
     if (hdoc) body = resolveWordLiteral(hdoc.Hdoc);
@@ -792,10 +794,11 @@ class GitWalk {
         : rest.filter((w) => !/^-[neE]+$/.test(w as string)).join(' ');
       if (body !== null) body = body.replace(/\\n/g, '\n');
     }
-    if (body !== null && hookBodyIsEmpty(body)) this.found(hooksBypassed(shownOf(words)));
+    if (body !== null && hookBodyIsEmpty(body)) this.found(hooksBypassed(shownOf(all)));
   }
 
-  /** A statement that writes a literal text to a path, by redirect. */
+  /** A statement that writes a literal text to a path: by redirect, or as a
+   *  file `tee` is given by name (`tee F <<EOF`). */
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   private recordScriptWrite(stmt: any): void {
     const cmd = stmt.Cmd;
@@ -803,13 +806,11 @@ class GitWalk {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const redirs: any[] = stmt.Redirs || [];
     const target = redirs.find((r) => r?.Word && !r.Hdoc && (r.N == null || r.N.Value === '1'));
-    if (!target) return;
-    const path = resolveWordLiteral(target.Word);
-    if (path === null) return;
-    const append = /^>>/.test(target.Op?.toString() ?? '') || redirOpIsAppend(target);
     const hdoc = redirs.find((r) => r?.Hdoc);
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const words = ((cmd.Args || []) as any[]).map((a) => resolveWordLiteral(a));
+    const all = ((cmd.Args || []) as any[]).map((a) => resolveWordLiteral(a));
+    // The writer may stand behind a wrapper: `winpty cat > f <<EOF`.
+    const words = all.slice(unwrapCommandHead(all));
     const head = baseWord(words[0]);
     let text: string | null = null;
     if (hdoc && (head === 'cat' || head === 'tee')) text = resolveWordLiteral(hdoc.Hdoc);
@@ -820,9 +821,20 @@ class GitWalk {
         : rest.filter((w) => !/^-[neE]+$/.test(w as string)).join(' ');
       if (text !== null && head === 'printf') text = text.replace(/\\n/g, '\n');
     } else return;
-    const prev = this.written.get(path);
-    if (text === null || (append && prev === null)) this.written.set(path, null);
-    else this.written.set(path, append && typeof prev === 'string' ? `${prev}\n${text}` : text);
+    const record = (path: string, append: boolean): void => {
+      const prev = this.written.get(path);
+      if (text === null || (append && prev === null)) this.written.set(path, null);
+      else this.written.set(path, append && typeof prev === 'string' ? `${prev}\n${text}` : text);
+    };
+    // `tee [-a] FILE… <<EOF` writes the text to each file it names.
+    if (head === 'tee' && hdoc) {
+      const operands = words.slice(1).filter((w): w is string => w !== null);
+      const append = operands.some((w) => w === '--append' || /^-[^-]*a/.test(w));
+      for (const w of operands) if (!w.startsWith('-')) record(w, append);
+    }
+    const path = target ? resolveWordLiteral(target.Word) : null;
+    if (path === null) return;
+    record(path, /^>>/.test(target.Op?.toString() ?? '') || redirOpIsAppend(target));
   }
 
   /** A statement that runs a path this command wrote: the text is the script. */

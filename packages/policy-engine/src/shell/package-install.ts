@@ -20,6 +20,7 @@ import {
   COMMAND_WRAPPERS,
   WSL_VALUE_OPTIONS,
   baseWord,
+  commandSlotPayload,
   functionCommands,
   parseShared,
   resolveWordLiteral,
@@ -1760,6 +1761,10 @@ function collect(command: string, out: PackageInstallRequest[], depth: number): 
       const words = ((node.Args as any[]) || []).map((a) => resolveWordLiteral(a));
       const start = out.length;
       if (words.length > 0) fromCall(words, out, depth);
+      // A command handed on to another program is read as well: the line of
+      // `cmd /c`, what `docker exec` runs in the container, a git pager.
+      const handed = depth < MAX_NESTING ? commandSlotPayload(words, node.Assigns) : null;
+      if (handed !== null) collect(handed, out, depth + 1);
       const steps = contexts.get(node.pos);
       for (let i = start; i < out.length; i++) {
         // A user-wide MCP server starts somewhere this command does not name.
