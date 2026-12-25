@@ -8,11 +8,13 @@ import { addonsBand, addonsBandLines } from '../cli/render/addons-band';
 function standing(over: {
   counts?: Partial<AddonStanding['counts']>;
   findings?: AddonFinding[];
+  skillText?: AddonStanding['skillText'];
   notChecked?: Partial<AddonStanding['notChecked']>;
 }): AddonStanding {
   return {
     counts: { mcp: 0, skills: 0, plugins: 0, ...over.counts },
     findings: over.findings ?? [],
+    skillText: over.skillText ?? [],
     notChecked: {
       packageList: [],
       registry: 0,
@@ -91,7 +93,7 @@ describe('addonsBand', () => {
       })
     )!;
     expect(b.notChecked).toEqual([
-      'the package of 2 MCP servers (no malicious-package list on this machine)',
+      'the package of 2 MCP servers (no current malicious-package list on this machine)',
       '1 MCP server reached by URL',
       'the tool definitions of 3 MCP servers',
       'the domains 1 skill names',
@@ -100,6 +102,25 @@ describe('addonsBand', () => {
     // Servers nobody could look up are a reason to open posture, too.
     expect(b.pointer).toBe(true);
     expect(addonsBand(standing({ counts: { mcp: 1 } }))!.notChecked).toEqual([]);
+  });
+});
+
+describe('addonsBand: what the band must not pass over', () => {
+  it('a skill whose text was flagged is said, not "no findings"', () => {
+    const b = addonsBand(
+      standing({
+        counts: { skills: 3 },
+        skillText: [{ name: 'x', agents: ['claude'], rules: [{ rule: 'CI-6', severity: 'high' }] }],
+      })
+    )!;
+    expect(b.findings).toBe('the text of 1 skill needs a look (named in node9 scan --json)');
+    expect(b.tone).toBe('warn');
+    // Posture has no such row, so the band does not send the reader there.
+    expect(b.pointer).toBe(false);
+  });
+
+  it('plugins alone do not read as checked', () => {
+    expect(addonsBand(standing({ counts: { plugins: 2 } }))!.notChecked).toEqual(['plugin code']);
   });
 });
 

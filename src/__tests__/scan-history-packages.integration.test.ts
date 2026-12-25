@@ -207,6 +207,69 @@ describe('node9 scan: installs in history, no malicious-package list on the mach
     });
   });
 
+  it('one call is one row: a package block takes the place of the review it had', async () => {
+    history([
+      `sudo pip install ${BAD}==1.4.0`,
+      `pip install ${BAD}==1.4.0 && git push --force origin main`,
+    ]);
+    const r = await runScan(['--no-cache', '--json'], await startService());
+    const doc = JSON.parse(r.stdout) as ScanJson;
+    expect(doc.totals).toMatchObject({ blocked: 2, review: 0 });
+  });
+
+  it('a registry configured after the scan was cached keeps the names here', async () => {
+    history(['npm install node9-canary-int@1.0.0']);
+    const first = await runScan(['--json'], undefined);
+    expect((JSON.parse(first.stdout) as ScanJson).packageInstalls).toMatchObject({ notChecked: 1 });
+    fs.writeFileSync(path.join(home, '.npmrc'), 'registry=https://npm.corp.example/\n');
+    const second = await runScan(['--json'], await startService());
+    expect(received).toEqual([]);
+    expect((JSON.parse(second.stdout) as ScanJson).packageInstalls).toMatchObject({
+      notChecked: 1,
+      reason: 'private-registry',
+    });
+  });
+
+  it('a package named in a file write is counted as not checked, and not asked', async () => {
+    history([]);
+    const dir = path.join(home, '.claude', 'projects', '-work-app');
+    const id = '11111111-2222-3333-4444-555555555555';
+    fs.writeFileSync(
+      path.join(dir, `${id}.jsonl`),
+      JSON.stringify({
+        type: 'assistant',
+        timestamp: new Date(Date.now() - 60 * 60 * 1000).toISOString(),
+        sessionId: id,
+        cwd: home,
+        message: {
+          role: 'assistant',
+          model: 'claude-opus-4-7',
+          content: [
+            {
+              type: 'tool_use',
+              id: 'toolu_w',
+              name: 'Write',
+              input: {
+                file_path: path.join(home, '.mcp.json'),
+                content: JSON.stringify({
+                  mcpServers: { x: { command: 'uvx', args: [`${BAD}==1.4.0`] } },
+                }),
+              },
+            },
+          ],
+          usage: { input_tokens: 1, output_tokens: 1 },
+        },
+      }) + '\n'
+    );
+    const r = await runScan(['--no-cache', '--json'], await startService());
+    expect(received).toEqual([]);
+    expect((JSON.parse(r.stdout) as ScanJson).packageInstalls).toMatchObject({
+      pending: 1,
+      notChecked: 1,
+      reason: 'not-stored',
+    });
+  });
+
   it('a cached transcript is asked about again on the next run', async () => {
     history(INSTALLS);
     // First run: the service is down. The judged transcript is cached.

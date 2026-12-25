@@ -1442,6 +1442,25 @@ describe('runPackageCheck: a history lookup', () => {
     expect(unanswered).not.toHaveBeenCalled();
   });
 
+  it('npx with a copy in node_modules is reported and answered like an install', async () => {
+    const dir = path.join(home, 'node_modules', 'node9-canary-mal');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ version: '1.4.0' }));
+    const unanswered = vi.fn();
+    await runPackageCheck(...bash('npx node9-canary-mal'), CFG, home, {
+      ...OFFLINE,
+      history: { unanswered },
+    });
+    const query = { ecosystem: 'npm', name: 'node9-canary-mal', version: '1.4.0' };
+    expect(unanswered).toHaveBeenCalledWith([query], true);
+    const r = await runPackageCheck(...bash('npx node9-canary-mal'), CFG, home, {
+      ...OFFLINE,
+      history: { answers: () => ['MAL-0000-0007'] },
+    });
+    expect(r.verdict).toBe('block');
+    expect(r.reason).toContain('installed npm package "node9-canary-mal@1.4.0"');
+  });
+
   it('a registry flag on the command marks the names as not for the public service', async () => {
     const seen: boolean[] = [];
     await runPackageCheck(

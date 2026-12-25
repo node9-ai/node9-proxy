@@ -54,12 +54,19 @@ export function addonsBand(s: AddonStanding): AddonsBand | null {
   if (listed.size > 0) parts.push(`${listed.size} on the malicious-package list`);
   if (others.size > 0)
     parts.push(`${others.size} with ${listed.size > 0 ? 'other findings' : 'findings'}`);
+  // Read from the skill's text, and not in posture's list: named in --json.
+  const text = s.skillText.length;
+  const pointer = parts.length > 0 || s.notChecked.packageList.length > 0;
+  if (text > 0)
+    parts.push(
+      `the text of ${plural(text, 'skill')} ${text === 1 ? 'needs' : 'need'} a look (named in node9 scan --json)`
+    );
 
   const n = s.notChecked;
   const notChecked: string[] = [];
   if (n.packageList.length > 0)
     notChecked.push(
-      `the package of ${plural(n.packageList.length, 'MCP server')} (no malicious-package list on this machine)`
+      `the package of ${plural(n.packageList.length, 'MCP server')} (no current malicious-package list on this machine)`
     );
   if (n.remote > 0) notChecked.push(`${plural(n.remote, 'MCP server')} reached by URL`);
   if (n.definitions > 0)
@@ -68,15 +75,17 @@ export function addonsBand(s: AddonStanding): AddonsBand | null {
     notChecked.push(
       `the domains ${plural(n.skillHosts, 'skill')} ${n.skillHosts === 1 ? 'names' : 'name'}`
     );
-  // No check reads what a skill's bundled scripts do.
+  // No check reads the code a plugin brings (its hooks and commands; its
+  // skills are read as skills), or what a skill's bundled scripts do.
+  if (plugins > 0) notChecked.push('plugin code');
   if (skills > 0) notChecked.push('skill scripts');
 
   return {
     counts,
     findings: parts.length > 0 ? parts.join(', ') : 'no findings in what was checked',
-    tone: listed.size > 0 ? 'bad' : others.size > 0 ? 'warn' : 'ok',
+    tone: listed.size > 0 ? 'bad' : others.size > 0 || text > 0 ? 'warn' : 'ok',
     notChecked,
-    pointer: parts.length > 0 || n.packageList.length > 0,
+    pointer,
   };
 }
 
@@ -126,6 +135,7 @@ const REASON: Record<NotCheckedReason, string> = {
   'lookup-off': 'the online lookup is switched off',
   'private-registry': 'a private registry is in use, so the names are not sent',
   'over-cap': 'too many packages for one lookup',
+  'not-stored': 'named in a file write or beside a credential, which the scan does not store',
   'no-answer': 'the online lookup did not answer',
 };
 
@@ -133,7 +143,7 @@ const REASON: Record<NotCheckedReason, string> = {
  * The installs in history nobody could check against the malicious-package
  * list: a line above the band, in the same two columns. Empty when every
  * install was checked. The fix is the local list: with it the scan needs no
- * lookup, and reads the installs it cached again on the next run.
+ * lookup, and the next run reads the history again against it.
  */
 export function historyPackagesLines(p: HistoryPackages, opts: { color?: boolean } = {}): string[] {
   if (p.notChecked === 0) return [];

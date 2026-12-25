@@ -13,8 +13,9 @@
 //       (host-lookup.ts), never a new question
 //
 // So every check has a "not checked" count beside its findings: a report must
-// not print silence as "clean". Skill text findings (CI-6) are not here: they
-// are posture's Instruction files row.
+// not print silence as "clean". Skill text findings (CI-6) are a list of their
+// own (`skillText`), not findings: posture's Instruction files row grades that
+// text by its own rules, and a second grade here would count it twice.
 //
 // Synchronous, no network, never throws. Not for the hook bundle: it reads
 // through collect.ts. The stored results are read from `home`; the index is
@@ -22,7 +23,7 @@
 
 import os from 'os';
 import { normalizePyPiName } from '@node9/policy-engine';
-import { entryCovers, lookupIndex } from '../supply-chain/osv-index';
+import { entryCovers, INDEX_FRESH_MS, lookupIndex } from '../supply-chain/osv-index';
 import { collectAddonsDetail, configuredMcpDetail, type McpDetail } from './collect';
 import { readDefinitionScans } from './definitions-file';
 import { cachedDomainAnswers } from './host-lookup';
@@ -36,6 +37,8 @@ const MALICIOUS_RECORD_RULE = 'mcp.package-malicious-record';
  *  finish, not something found. */
 const DEFINITION_INCOMPLETE_RULE = 'mcp.definition-incomplete';
 const HOST_RULE = 'skill.host-unregistered';
+/** Weaker text matches are advice for the skill's author, not a warning. */
+const TEXT_SEVERITIES = new Set(['critical', 'high', 'medium']);
 
 export interface AddonFinding {
   kind: 'mcp' | 'skill';
@@ -46,6 +49,9 @@ export interface AddonFinding {
   name: string;
   /** Agent ids (`claude`, `codex`) that load it. */
   agents: string[];
+  /** mcp: the server runs behind the node9 gateway, which refuses to start
+   *  one whose package is on the malicious list (mcp-gateway/index.ts). */
+  governed?: boolean;
   /** mcp: the registry package the server runs, when it runs one. */
   pkg?: McpPackage;
   /** Advisory ids (`MAL-2026-1234`), for a package finding that has them. */
@@ -59,9 +65,16 @@ export interface AddonStanding {
    *  calls), skills, Claude Code plugins. */
   counts: { mcp: number; skills: number; plugins: number };
   findings: AddonFinding[];
+  /** Skills whose text the instruction check flagged at medium or above. */
+  skillText: Array<{
+    name: string;
+    agents: string[];
+    rules: Array<{ rule: string; severity: string }>;
+  }>;
   notChecked: {
-    /** Servers whose package could not be looked up at all: no stored result
-     *  and no local index. By config name. */
+    /** Servers whose package was not looked up in a current list: no stored
+     *  result for this version, and no local index or an old one. By config
+     *  name. */
     packageList: string[];
     /** Servers looked up in the local index only: the registry questions
      *  (look-alike name, absent, removed, new) wait for the daemon. */
@@ -86,6 +99,7 @@ function empty(): AddonStanding {
   return {
     counts: { mcp: 0, skills: 0, plugins: 0 },
     findings: [],
+    skillText: [],
     notChecked: {
       packageList: [],
       registry: 0,
@@ -109,7 +123,9 @@ function lookupLocal(pkg: McpPackage): LocalLookup {
   const name = pkg.ecosystem === 'PyPI' ? normalizePyPiName(pkg.name) : pkg.name;
   const hit = lookupIndex(pkg.ecosystem, name);
   if (hit.status === 'unavailable') return { status: 'unavailable' };
-  if (hit.status === 'clean') return { status: 'clean' };
+  // An old index still counts for what it lists, but "not listed" in it is no
+  // answer: the install gate asks online there (check.ts maliciousFor).
+  if (hit.status === 'clean') return { status: hit.fresh ? 'clean' : 'unavailable' };
   const ids = (want: true | 'unknown'): string[] => [
     ...new Set(hit.entries.filter((e) => entryCovers(e, pkg.version) === want).map((e) => e.id)),
   ];
@@ -120,11 +136,25 @@ function lookupLocal(pkg: McpPackage): LocalLookup {
   return { status: 'clean' };
 }
 
+/** The two rules that answer for one version of a package. */
+const isVersionRule = (rule: string): boolean =>
+  rule === MALICIOUS_RULE || rule === MALICIOUS_RECORD_RULE;
+
+function isRecent(checkedAt: string): boolean {
+  const age = Date.now() - Date.parse(checkedAt);
+  return age >= 0 && age < INDEX_FRESH_MS;
+}
+
 function mcpStanding(out: AddonStanding, servers: McpDetail[], home: string): void {
   const standing = readStanding(home).entries;
   const definitions = readDefinitionScans(home);
   for (const { entry, pkg } of servers) {
-    const base = { kind: 'mcp' as const, name: entry.name, agents: [...entry.agents] };
+    const base = {
+      kind: 'mcp' as const,
+      name: entry.name,
+      agents: [...entry.agents],
+      ...(entry.state === 'governed' ? { governed: true } : {}),
+    };
     if (entry.state === 'remote') {
       out.notChecked.remote++;
       continue;
@@ -134,11 +164,27 @@ function mcpStanding(out: AddonStanding, servers: McpDetail[], home: string): vo
       out.notChecked.noPackage++;
     } else {
       const stored = standing[entry.identity];
-      // Stored counts when the registry answered, or something was found anyway
-      // (the collector's rule for "checked").
-      const storedFindings =
-        stored && (stored.registry || stored.findings.length > 0) ? stored.findings : null;
-      for (const f of storedFindings ?? [])
+      // The identity carries no version, so a result about another version (the
+      // user pinned a safe one since, or a second server pins its own) says
+      // nothing about this server's place on the malicious list.
+      const sameVersion = !!stored && (stored.version ?? '') === (pkg.version ?? '');
+      let found = (stored?.findings ?? []).filter((f) => sameVersion || !isVersionRule(f.rule));
+      // The local index is read as well: it syncs more often than the daemon
+      // asks about a server again, so a record added since the stored result
+      // must not wait for the next round (the gateway reads both, too).
+      const local = lookupLocal(pkg);
+      if (local.status === 'malicious' && !found.some((f) => f.rule === MALICIOUS_RULE))
+        // It answers the "version in use not known" of an older record.
+        found = [
+          { rule: MALICIOUS_RULE, severity: 'critical', advisories: local.advisories },
+          ...found.filter((f) => f.rule !== MALICIOUS_RECORD_RULE),
+        ];
+      else if (local.status === 'record' && !found.some((f) => isVersionRule(f.rule)))
+        found = [
+          { rule: MALICIOUS_RECORD_RULE, severity: 'high', advisories: local.advisories },
+          ...found,
+        ];
+      for (const f of found)
         out.findings.push({
           ...base,
           rule: f.rule,
@@ -146,23 +192,11 @@ function mcpStanding(out: AddonStanding, servers: McpDetail[], home: string): vo
           pkg,
           ...(f.advisories?.length ? { advisories: f.advisories } : {}),
         });
-      // The local index is read as well: it syncs more often than the daemon
-      // asks about a server again, so a record added since the stored result
-      // must not wait for the next round (the gateway reads both, too).
-      const onList = (storedFindings ?? []).some(
-        (f) => f.rule === MALICIOUS_RULE || f.rule === MALICIOUS_RECORD_RULE
-      );
-      const local = lookupLocal(pkg);
-      if (!onList && (local.status === 'malicious' || local.status === 'record'))
-        out.findings.push({
-          ...base,
-          rule: local.status === 'malicious' ? MALICIOUS_RULE : MALICIOUS_RECORD_RULE,
-          severity: local.status === 'malicious' ? 'critical' : 'high',
-          pkg,
-          advisories: local.advisories,
-        });
-      if (!storedFindings && local.status === 'unavailable')
-        out.notChecked.packageList.push(entry.name);
+      const listRead =
+        local.status !== 'unavailable' ||
+        found.some((f) => isVersionRule(f.rule)) ||
+        (sameVersion && stored.registry && isRecent(stored.checkedAt));
+      if (!listRead) out.notChecked.packageList.push(entry.name);
       else if (!stored?.registry) out.notChecked.registry++;
     }
     // ── The tool definitions ───────────────────────────────────────────────
@@ -207,6 +241,8 @@ export function addonStanding(
       home
     );
     for (const skill of detail.report.skills) {
+      const rules = skill.findings.filter((f) => TEXT_SEVERITIES.has(f.severity));
+      if (rules.length > 0) out.skillText.push({ name: skill.name, agents: [skill.agent], rules });
       const hosts = detail.hosts.get(skill) ?? [];
       if (hosts.some((h) => typeof answers.get(h.domain) !== 'boolean'))
         out.notChecked.skillHosts++;

@@ -171,7 +171,7 @@ const LOOKALIKE_MIN_WEEKLY_DOWNLOADS = 1000;
  * package-manager configuration (registries.ts). A 404 from the public
  * registry proves nothing about a name a private registry may serve.
  */
-function publicRegistryOnly(command: string, cwd: string | undefined): boolean {
+export function publicRegistryOnly(command: string, cwd: string | undefined): boolean {
   if (extractRegistryOverrides(command).length > 0) return false;
   for (const host of configuredRegistryHosts(cwd)) {
     if (!isPublicRegistryHost(host)) return false;
@@ -378,10 +378,28 @@ async function maliciousFor(
 function checkInstalled(
   p: PackageInstallRequest,
   version: string,
-  misses: string[]
+  misses: string[],
+  ctx?: CheckContext
 ): PackageFinding[] {
   const local = lookupIndex(p.ecosystem, p.name);
   if (local.status === 'unavailable') {
+    // A reading of history asks about it with the rest (HistoryLookup).
+    const query: OnlineQuery = { ecosystem: p.ecosystem, name: p.name, version };
+    const held = ctx?.history?.answers?.(query);
+    if (held)
+      return held.length === 0
+        ? []
+        : [
+            {
+              pkg: p,
+              version,
+              installed: true,
+              kind: 'malicious',
+              advisories: held,
+              detail: `installed ${label(p, version)} (${held.join(', ')})`,
+            },
+          ];
+    if (ctx) ctx.history?.unanswered?.([query], ctx.publicRegistryOnly());
     misses.push(`${label(p, version)}: installed copy, local index unavailable`);
     return [];
   }
@@ -420,7 +438,7 @@ async function checkOne(
         : undefined;
     const installed = resolveInstalled(p.name, localCwd);
     if (installed && (!p.version || p.version === installed.version))
-      return checkInstalled(p, installed.version, misses);
+      return checkInstalled(p, installed.version, misses, ctx);
   }
   const findings: PackageFinding[] = [];
   let info: RegistryInfo | null = null;

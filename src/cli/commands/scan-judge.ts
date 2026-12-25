@@ -57,7 +57,8 @@ export interface HistoricalCall {
  * An install in history the local malicious-package index could not settle.
  * Kept on the per-file result (and so in the scan cache) for the one query
  * the scan makes after the walk (scan-packages.ts), and judged again with the
- * answer. Shell calls only: a file write's content is not kept.
+ * answer. A call whose content the scan does not store (a file write, a call
+ * that carried a credential) has no `input`: it is counted, never re-read.
  */
 export interface PendingPackageCall {
   queries: OnlineQuery[];
@@ -67,8 +68,8 @@ export interface PendingPackageCall {
   sessionRoot?: string;
   call: Pick<
     HistoricalCall,
-    'agent' | 'toolName' | 'input' | 'timestamp' | 'sessionId' | 'project' | 'cwd'
-  >;
+    'agent' | 'toolName' | 'timestamp' | 'sessionId' | 'project' | 'cwd'
+  > & { input?: Record<string, unknown> };
 }
 
 export interface JudgedCall {
@@ -309,16 +310,15 @@ export class HistoryJudge {
     }
 
     // An install the local index could not settle: kept for the one query the
-    // scan makes after the walk. Not a call that carried a credential (its
-    // command is not stored a second time), and not a file write (its content
-    // is not kept, so it cannot be read again).
-    if (
-      verdict.unansweredPackages?.length &&
-      !dlpMatched &&
-      verdict.layer !== 'dlp' &&
-      verdict.layer !== 'canary' &&
-      Object.keys(judged).every((k) => !CONTENT_FIELDS.has(k))
-    ) {
+    // scan makes after the walk. The input is left out of a call that carried
+    // a credential (its command is not stored a second time) and of a file
+    // write (its content is not kept): those are only counted as not checked.
+    if (verdict.unansweredPackages?.length) {
+      const storable =
+        !dlpMatched &&
+        verdict.layer !== 'dlp' &&
+        verdict.layer !== 'canary' &&
+        Object.keys(judged).every((k) => !CONTENT_FIELDS.has(k));
       result.pendingPackages ??= [];
       result.pendingPackages.push({
         queries: verdict.unansweredPackages.flatMap((u) => u.queries),
@@ -327,7 +327,7 @@ export class HistoryJudge {
         call: {
           agent: call.agent,
           toolName: call.toolName,
-          input: judged,
+          ...(storable && { input: judged }),
           timestamp: call.timestamp,
           sessionId: call.sessionId,
           project: call.project,
@@ -344,6 +344,10 @@ export class HistoryJudge {
    * check's own verdict is taken: every other layer already had its say on
    * the first reading, with the session state of that moment.
    *
+   * One call is one row: a package verdict takes the place of the row the
+   * first reading gave the call, as it does when the index is there from the
+   * start. A row that blocked is not replaced by one that only asks.
+   *
    * `seen`: the run-wide keys of the findings `result` already holds.
    */
   async rejudgePackages(
@@ -353,10 +357,12 @@ export class HistoryJudge {
     seen: Set<string>
   ): Promise<{ found: boolean; unknown: boolean }> {
     const { call } = pending;
+    if (!call.input) return { found: false, unknown: true };
+    const input = call.input;
     const config = this.configFor(call.cwd);
     const verdict = await forecastDecision(
       call.toolName,
-      call.input,
+      input,
       { agent: call.agent, sessionId: call.sessionId },
       {
         cwd: call.cwd,
@@ -376,14 +382,32 @@ export class HistoryJudge {
       const finding = findingOf(
         // The blind state of this reading is not a caveat of the finding.
         { ...verdict, decision, unknown: verdict.unknown.filter((u) => u !== 'session-state') },
-        call,
+        { ...call, input },
         config,
         call.cwd ? { cwd: call.cwd, ...(repo && { repo }) } : {}
       );
-      const k = findingDedupKey(finding);
-      if (!seen.has(k)) {
-        seen.add(k);
-        result.findings.push(finding);
+      // The first reading's rows of this call, or of the same command in the
+      // same place (one row stands for its repeats).
+      const text = JSON.stringify(finding.input);
+      const isSame = (f: Finding): boolean =>
+        f.layer !== 'package' &&
+        f.toolName === finding.toolName &&
+        f.project === finding.project &&
+        f.repo === finding.repo &&
+        ((f.sessionId === finding.sessionId &&
+          !!f.timestamp &&
+          f.timestamp === finding.timestamp &&
+          preview(f.input) === preview(finding.input)) ||
+          JSON.stringify(f.input) === text);
+      const stronger =
+        decision !== 'block' && result.findings.some((f) => isSame(f) && f.decision === 'block');
+      if (!stronger) {
+        result.findings = result.findings.filter((f) => !isSame(f));
+        const k = findingDedupKey(finding);
+        if (!seen.has(k)) {
+          seen.add(k);
+          result.findings.push(finding);
+        }
       }
       found = true;
     }

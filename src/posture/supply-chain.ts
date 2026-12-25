@@ -21,6 +21,7 @@ import { policySourceOf, remedy } from './remedy';
 import { readCappedText } from '../utils/read-capped';
 import { parseNode9Launch } from '../mcp-entry';
 import { addonStanding, type AddonFinding } from '../addons/standing-report';
+import { MALICIOUS_RULE } from '../addons/standing-file';
 
 interface McpEntry {
   name: string;
@@ -318,11 +319,25 @@ const MAX_ADDON_DETAIL = 8;
 
 function addonFindings(ctx: CheckContext, home: string): Finding[] {
   const standing = addonStanding(home, ctx.env ?? process.env);
+  const config = getConfig(ctx.cwd);
+  const settings = catalogSettingsFrom(config.settings, config.policy);
+  // The gateway does not start a server whose package is on the list, under
+  // the same setting (mcp-gateway/index.ts). `review` starts it and asks later.
+  const gate = config.policy.packageCheck;
+  const gatewayStops = gate?.enabled !== false && gate?.onMalicious === 'block';
+  const isStopped = (f: AddonFinding): boolean =>
+    f.rule === MALICIOUS_RULE && f.governed === true && gatewayStops;
   const out: Finding[] = [];
-  // One row per rule, in the order the rules were first met.
+  // One row per rule, in the order the rules were first met. Servers node9
+  // refuses to start are a row of their own: their code does not run.
   const byRule = new Map<string, AddonFinding[]>();
-  for (const f of standing.findings) byRule.set(f.rule, [...(byRule.get(f.rule) ?? []), f]);
-  for (const [rule, rows] of byRule) {
+  for (const f of standing.findings) {
+    const key = `${f.rule}\0${isStopped(f)}`;
+    byRule.set(key, [...(byRule.get(key) ?? []), f]);
+  }
+  for (const rows of byRule.values()) {
+    const { rule } = rows[0];
+    const stopped = isStopped(rows[0]);
     const n = rows.length;
     const subject =
       rows[0].kind === 'skill'
@@ -340,6 +355,12 @@ function addonFindings(ctx: CheckContext, home: string): Finding[] {
       // A rule this build has no words for still shows, by its id.
       title: text ? `${subject} ${text.predicate(n)}` : `${subject} flagged by ${rule}`,
       ...(text ? { what: text.what, why: text.why, who: text.who, fix: text.fix } : {}),
+      ...(stopped
+        ? {
+            who: 'The node9 gateway refuses to start the server, so its code does not run.',
+            coverage: { state: 'covered' as const, level: 'block' as const, via: 'node9 gateway' },
+          }
+        : {}),
       detail: rows.slice(0, MAX_ADDON_DETAIL).map(addonDetail),
       // Taking a server or a skill out is the user's step.
       owner: 'os',
@@ -349,8 +370,6 @@ function addonFindings(ctx: CheckContext, home: string): Finding[] {
   // Silence must not read as "clean": servers nobody could look up are named.
   // Not when the user switched the package check off: that row says so.
   const unchecked = standing.notChecked.packageList;
-  const config = getConfig(ctx.cwd);
-  const settings = catalogSettingsFrom(config.settings, config.policy);
   if (unchecked.length > 0 && checkValue(settings, 'loading.malicious-package') !== 'off') {
     const n = unchecked.length;
     out.push({
@@ -358,7 +377,7 @@ function addonFindings(ctx: CheckContext, home: string): Finding[] {
       severity: 'advisory',
       title: `${n} MCP server${n === 1 ? '' : 's'} not checked against the malicious-package list`,
       what: 'node9 could not look up the package these MCP servers run.',
-      why: 'This machine has no local copy of the malicious-package list, and the node9 daemon has not checked these servers yet.',
+      why: 'This machine has no up-to-date copy of the malicious-package list, and no recent check by the node9 daemon covers these servers.',
       who: 'A server that runs a listed package would not be named in this report.',
       detail: unchecked.slice(0, MAX_ADDON_DETAIL),
       owner: 'node9',

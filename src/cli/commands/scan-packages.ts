@@ -3,35 +3,41 @@
 // `node9 scan` judges history offline, so on a machine with no index (the
 // first `npx node9-ai scan`) every past install went unchecked, and nothing in
 // the report said so. After the walk the scan now asks the advisory service
-// ONCE for the distinct packages it found, judges those calls again with the
+// once for each distinct package it found, judges those calls again with the
 // answers, and says how many installs it still could not check.
 //
 // What leaves the machine is what the install gate's own online lookup sends:
 // registry package names and pinned versions. It follows the gate's switches
 // (`policy.packageCheck.enabled`, `onlineFallback`), per project. A name that
-// can come from a registry the user configured is never sent.
+// can come from a registry the user configured is not sent. That is read again
+// at the moment of sending: the answer stored with a cached transcript is as
+// old as the entry, and a registry may have been configured since.
 //
 // A cached file keeps its pending installs, so the next run asks about them
 // again without reading the transcript. An index synced later drops the cache
 // (scan-cache.ts hashes its metadata) and the walk itself settles them.
 
-import { indexSettles } from '../../supply-chain/check';
+import { indexSettles, publicRegistryOnly } from '../../supply-chain/check';
 import { queryOsvMalicious, type OnlineQuery } from '../../supply-chain/osv-online';
-import { HistoryJudge, findingDedupKey } from './scan-judge';
+import { HistoryJudge, findingDedupKey, type PendingPackageCall } from './scan-judge';
 import type { ScanResult } from './scan';
 
-/** At most this many distinct packages in the one request. */
+/** At most this many distinct packages in one run. */
 export const HISTORY_QUERY_CAP = 1000;
-/** Measured 2026-12-25: 372 unpinned popular names came back in 4.3 s and
- *  627 KB. The hook's own limits (2.5 s, 1 MiB) are for one install. */
-const HISTORY_LIMITS = { timeoutMs: 10_000, maxBytes: 8 * 1024 * 1024 };
+/** Names per request. The requests go out together, and one that fails costs
+ *  its own names only. Measured 2026-12-25 for 1,000 names: 14.3 s in one
+ *  request; in ten side by side, 4 to 5 s each with one at 14.4 s. */
+export const HISTORY_BATCH = 100;
+/** The hook's own limits (2.5 s, 1 MiB) are for one install. */
+const HISTORY_LIMITS = { timeoutMs: 15_000, maxBytes: 8 * 1024 * 1024 };
 
-export type NotCheckedReason = 'lookup-off' | 'private-registry' | 'over-cap' | 'no-answer';
+export type NotCheckedReason =
+  'lookup-off' | 'private-registry' | 'over-cap' | 'not-stored' | 'no-answer';
 
 export interface HistoryPackages {
   /** Install calls the local index could not settle on the first reading. */
   pending: number;
-  /** Distinct packages the advisory service answered for, in one request. */
+  /** Distinct packages the advisory service answered for. */
   answered: number;
   /** Install calls still not checked against the malicious-package list. */
   notChecked: number;
@@ -66,25 +72,35 @@ export async function resolveHistoryPackages(
     return !!cfg?.enabled && cfg.onlineFallback;
   };
 
+  const isPublic = (p: PendingPackageCall): boolean =>
+    p.publicOnly &&
+    publicRegistryOnly(
+      typeof p.call.input?.command === 'string' ? p.call.input.command : '',
+      p.call.cwd
+    );
+
   // The distinct queries worth sending: allowed for their project, public,
   // and not something the local index settles by now.
   const wanted = new Map<string, OnlineQuery>();
   for (const scan of scans)
     for (const p of scan.pendingPackages ?? []) {
-      if (!p.publicOnly || !lookupOn(p.call.cwd)) continue;
+      if (!p.call.input || !lookupOn(p.call.cwd) || !isPublic(p)) continue;
       for (const q of p.queries) if (!indexSettles(q)) wanted.set(keyOf(q), q);
     }
   const sent = [...wanted.values()].slice(0, HISTORY_QUERY_CAP);
   const sentKeys = new Set(sent.map(keyOf));
   const answers = new Map<string, string[]>();
-  if (sent.length > 0) {
-    try {
-      const ids = await (opts.query ?? queryOsvMalicious)(sent, HISTORY_LIMITS);
-      ids?.forEach((list, i) => answers.set(keyOf(sent[i]), list));
-    } catch {
-      // No answer: the installs stay "not checked", and the report says so.
-    }
-  }
+  const batches: OnlineQuery[][] = [];
+  for (let i = 0; i < sent.length; i += HISTORY_BATCH)
+    batches.push(sent.slice(i, i + HISTORY_BATCH));
+  const replies = await Promise.allSettled(
+    batches.map((b) => (opts.query ?? queryOsvMalicious)(b, HISTORY_LIMITS))
+  );
+  replies.forEach((r, n) => {
+    // No answer: those installs stay "not checked", and the report says so.
+    if (r.status !== 'fulfilled' || !r.value) return;
+    r.value.forEach((ids, i) => answers.set(keyOf(batches[n][i]), ids));
+  });
 
   const out: HistoryPackages = {
     pending: total,
@@ -110,13 +126,15 @@ export async function resolveHistoryPackages(
       }
       out.notChecked++;
       reasons.add(
-        !lookupOn(p.call.cwd)
-          ? 'lookup-off'
-          : !p.publicOnly
-            ? 'private-registry'
-            : p.queries.some((q) => wanted.has(keyOf(q)) && !sentKeys.has(keyOf(q)))
-              ? 'over-cap'
-              : 'no-answer'
+        !p.call.input
+          ? 'not-stored'
+          : !lookupOn(p.call.cwd)
+            ? 'lookup-off'
+            : !isPublic(p)
+              ? 'private-registry'
+              : p.queries.some((q) => wanted.has(keyOf(q)) && !sentKeys.has(keyOf(q)))
+                ? 'over-cap'
+                : 'no-answer'
       );
     }
   }

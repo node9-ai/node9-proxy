@@ -7,6 +7,7 @@ import os from 'os';
 import path from 'path';
 
 let checks: Record<string, string> = {};
+let onMalicious: 'block' | 'review' = 'block';
 
 vi.mock('../../config', async () => {
   const actual = await vi.importActual<typeof import('../../config')>('../../config');
@@ -14,7 +15,11 @@ vi.mock('../../config', async () => {
     ...actual,
     getConfig: () => ({
       ...actual.DEFAULT_CONFIG,
-      policy: { ...actual.DEFAULT_CONFIG.policy, checks: { ...checks } },
+      policy: {
+        ...actual.DEFAULT_CONFIG.policy,
+        checks: { ...checks },
+        packageCheck: { ...actual.DEFAULT_CONFIG.policy.packageCheck, onMalicious },
+      },
     }),
   };
 });
@@ -42,6 +47,7 @@ beforeEach(() => {
   vi.stubEnv('HOME', home); // the index lives under the process home
   vi.stubEnv('USERPROFILE', home);
   checks = {};
+  onMalicious = 'block';
 });
 
 afterEach(() => {
@@ -141,6 +147,45 @@ describe('Supply chain: the package behind an MCP server', () => {
     expect(titled(all, 'not on the registry')!.detail).toEqual([
       'c (Claude Code): npm nobody-published-this',
     ]);
+  });
+});
+
+describe('Supply chain: a listed package behind the node9 gateway', () => {
+  const wrapped = {
+    command: 'node9',
+    args: ['mcp-gateway', '--config-name', 'w', '--upstream', 'uvx evil-tools==1.4.0'],
+  };
+  const direct = { command: 'uvx', args: ['evil-tools==1.4.0'] };
+  const listed = (all: Finding[]) =>
+    all.filter((f) => f.title.includes('runs a package on the malicious-package list'));
+  beforeEach(() => index('PyPI', { 'evil-tools': [{ id: 'MAL-2026-1', versions: ['1.4.0'] }] }));
+
+  it('is covered: the gateway does not start it, so it is no headline', () => {
+    servers({ w: wrapped });
+    const all = checkSupplyChain(ctx());
+    expect(listed(all)).toMatchObject([
+      {
+        severity: 'critical',
+        coverage: { state: 'covered', level: 'block', via: 'node9 gateway' },
+      },
+    ]);
+    expect(deriveHeadline(all)?.risk ?? '').not.toContain('malicious-package list');
+  });
+
+  it('a second server outside the gateway stays open and leads', () => {
+    servers({ w: wrapped, d: direct });
+    const all = checkSupplyChain(ctx());
+    expect(listed(all).map((f) => [f.coverage?.state ?? 'open', f.detail[0].slice(0, 1)])).toEqual([
+      ['covered', 'w'],
+      ['open', 'd'],
+    ]);
+    expect(deriveHeadline(all)?.risk).toContain('malicious-package list');
+  });
+
+  it('on review the gateway starts the server and asks later: open', () => {
+    onMalicious = 'review';
+    servers({ w: wrapped });
+    expect(listed(checkSupplyChain(ctx()))[0].coverage).toBeUndefined();
   });
 });
 
