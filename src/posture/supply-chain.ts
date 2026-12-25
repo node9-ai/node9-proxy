@@ -20,6 +20,7 @@ import { isCodexAppManagedServer } from '../setup';
 import { policySourceOf, remedy } from './remedy';
 import { readCappedText } from '../utils/read-capped';
 import { parseNode9Launch } from '../mcp-entry';
+import { addonStanding, type AddonFinding } from '../addons/standing-report';
 
 interface McpEntry {
   name: string;
@@ -87,7 +88,7 @@ export function checkSupplyChain(ctx: CheckContext): Finding[] {
     if (!spec.mcpFile || spec.mcpInventory === false) continue;
     servers.push(...readServers(spec.mcpFile(home), spec.mcpFormat ?? 'json', spec.label));
   }
-  const findings: Finding[] = [...pluginsAndPackages(ctx, home)];
+  const findings: Finding[] = [...pluginsAndPackages(ctx, home), ...addonFindings(ctx, home)];
   if (servers.length === 0) return findings;
 
   // node9-wrapped servers are gated; anything else runs direct (bypasses node9).
@@ -203,4 +204,166 @@ function pluginsAndPackages(ctx: CheckContext, home: string): Finding[] {
     });
   }
   return findings;
+}
+
+// ── What the add-on checks found (docs: installed-addons-in-reports-design) ──
+//
+// node9 already checks the package behind each MCP server, the tool
+// definitions of a server behind the gateway and the domains a skill names;
+// the results went to the dashboard's Add-ons page only. Here they are rows of
+// this report, by the rule ids and severities that page shows. Read from disk
+// (addons/standing-report.ts): no lookup happens while the report runs.
+//
+// Names stay in `detail`, which never leaves the machine (ship.ts): the title
+// and the prose say what kind of thing was found, not which.
+
+interface AddonRuleText {
+  /** What follows "N MCP servers" / "N skills" in the title, by count. */
+  predicate: (n: number) => string;
+  what: string;
+  why: string;
+  who: string;
+  fix: string;
+}
+
+const runs = (n: number, rest: string): string => `${n === 1 ? 'runs' : 'run'} ${rest}`;
+const has = (n: number, rest: string): string => `${n === 1 ? 'has' : 'have'} ${rest}`;
+
+const ADDON_RULES: Record<string, AddonRuleText> = {
+  'mcp.package-malicious': {
+    predicate: (n) => runs(n, 'a package on the malicious-package list'),
+    what: 'An MCP server configured for an agent here starts a package that the malicious-package list names.',
+    why: 'Its launch command names that package, at a version the record covers.',
+    who: "The package's code runs with the agent's rights each time the agent starts the server.",
+    fix: "Remove the server from the agent's MCP config, and treat every credential it could reach as exposed: rotate them.",
+  },
+  'mcp.package-malicious-record': {
+    predicate: (n) =>
+      runs(n, 'a package that has a malicious-package record (version in use not known)'),
+    what: 'An MCP server starts a package of which some versions are on the malicious-package list.',
+    why: 'Its launch command pins no version, so node9 cannot tell which one runs.',
+    who: "If the version that runs is a listed one, its code runs with the agent's rights.",
+    fix: "Pin the server's package to a version the record does not cover, or remove the server.",
+  },
+  'mcp.package-lookalike': {
+    predicate: (n) => runs(n, 'a package whose name is a near miss of a popular one'),
+    what: 'An MCP server starts a package whose name is one slip away from a much more used one.',
+    why: 'The name in its launch command differs from a popular package by a letter, a separator or a scope.',
+    who: 'A look-alike name is how a planted package gets installed in place of the real one.',
+    fix: "Check the name against the package you meant; correct it in the agent's MCP config or remove the server.",
+  },
+  'mcp.package-absent': {
+    predicate: (n) => runs(n, 'a package that is not on the registry'),
+    what: 'An MCP server starts a package name the registry does not have.',
+    why: 'The name in its launch command was never published, or was taken down.',
+    who: 'Anyone can publish under that name, and the agent would run what they publish.',
+    fix: "Point the server at the package you meant, or remove it from the agent's MCP config.",
+  },
+  'mcp.package-removed': {
+    predicate: (n) => runs(n, 'a package the registry removed for security'),
+    what: 'An MCP server starts a package the registry took down as malicious.',
+    why: 'Its launch command still names the removed package.',
+    who: 'A copy installed before the removal may still run on this machine.',
+    fix: "Remove the server from the agent's MCP config, and treat every credential it could reach as exposed: rotate them.",
+  },
+  'mcp.package-new': {
+    predicate: (n) => runs(n, 'a package first published in the last 7 days'),
+    what: 'An MCP server starts a package that is days old.',
+    why: 'The registry shows its first release inside the last week.',
+    who: 'A package this new has no track record, and planted packages are found in their first days.',
+    fix: 'Check who published the package before the agent keeps running it.',
+  },
+  'mcp.definition-injection': {
+    predicate: (n) => has(n, 'a tool definition that carries instructions for the agent'),
+    what: 'A tool description this MCP server sends reads as an order to the agent, not as a description of the tool.',
+    why: 'The node9 gateway scanned the definitions the server handed over.',
+    who: 'The agent reads tool descriptions as trusted text and may act on what they say.',
+    fix: 'Remove the server unless you know why its tool descriptions give orders; a tool description is text the agent obeys.',
+  },
+  'mcp.definition-secret': {
+    predicate: (n) => has(n, 'a tool definition that contains a secret'),
+    what: 'A tool definition this MCP server sends holds a credential.',
+    why: 'The node9 gateway scanned the definitions the server handed over.',
+    who: 'Tool definitions go to the model with every request, and the credential goes with them.',
+    fix: "Rotate the credential and take it out of the server's configuration or code.",
+  },
+  'mcp.definition-suspicious': {
+    predicate: (n) => has(n, 'tool definition text worth a look'),
+    what: 'A tool description this MCP server sends has wording that may be addressed to the agent.',
+    why: 'The node9 gateway scanned the definitions the server handed over; this match is a weak one.',
+    who: 'If it is an instruction, the agent may act on it.',
+    fix: "Read the server's tool descriptions once; remove the server if they say more than what the tools do.",
+  },
+  'skill.host-unregistered': {
+    predicate: (n) => `${n === 1 ? 'sends' : 'send'} the agent to a domain nobody has registered`,
+    what: 'A skill tells the agent to fetch from, or send to, an internet domain that does not exist.',
+    why: 'The skill names the domain in a command or a request, and DNS has no such domain.',
+    who: 'Whoever registers the domain first receives what the agent sends there, and serves what it fetches.',
+    fix: 'Take that line out of the skill, or remove the skill.',
+  },
+};
+
+const agentLabel = (id: string): string =>
+  AGENT_SPECS.find((s) => String(s.id) === id)?.label ?? id;
+
+function addonDetail(f: AddonFinding): string {
+  if (f.kind === 'skill') return `${f.name}: ${(f.domains ?? []).join(', ')}`;
+  const who = `${f.name} (${f.agents.map(agentLabel).join(', ')})`;
+  if (!f.pkg) return who;
+  const pkg = `${f.pkg.ecosystem} ${f.pkg.name}${f.pkg.version ? `@${f.pkg.version}` : ''}`;
+  return `${who}: ${[pkg, ...(f.advisories ?? [])].join(', ')}`;
+}
+
+const MAX_ADDON_DETAIL = 8;
+
+function addonFindings(ctx: CheckContext, home: string): Finding[] {
+  const standing = addonStanding(home, ctx.env ?? process.env);
+  const out: Finding[] = [];
+  // One row per rule, in the order the rules were first met.
+  const byRule = new Map<string, AddonFinding[]>();
+  for (const f of standing.findings) byRule.set(f.rule, [...(byRule.get(f.rule) ?? []), f]);
+  for (const [rule, rows] of byRule) {
+    const n = rows.length;
+    const subject =
+      rows[0].kind === 'skill'
+        ? `${n} skill${n === 1 ? '' : 's'}`
+        : `${n} MCP server${n === 1 ? '' : 's'}`;
+    const text = ADDON_RULES[rule];
+    out.push({
+      category: 'Supply chain',
+      // The severity the check gave it (the worst, should rows differ).
+      severity: rows.some((r) => r.severity === 'critical')
+        ? 'critical'
+        : rows.some((r) => r.severity === 'high')
+          ? 'high'
+          : 'medium',
+      // A rule this build has no words for still shows, by its id.
+      title: text ? `${subject} ${text.predicate(n)}` : `${subject} flagged by ${rule}`,
+      ...(text ? { what: text.what, why: text.why, who: text.who, fix: text.fix } : {}),
+      detail: rows.slice(0, MAX_ADDON_DETAIL).map(addonDetail),
+      // Taking a server or a skill out is the user's step.
+      owner: 'os',
+    });
+  }
+
+  // Silence must not read as "clean": servers nobody could look up are named.
+  // Not when the user switched the package check off: that row says so.
+  const unchecked = standing.notChecked.packageList;
+  const config = getConfig(ctx.cwd);
+  const settings = catalogSettingsFrom(config.settings, config.policy);
+  if (unchecked.length > 0 && checkValue(settings, 'loading.malicious-package') !== 'off') {
+    const n = unchecked.length;
+    out.push({
+      category: 'Supply chain',
+      severity: 'advisory',
+      title: `${n} MCP server${n === 1 ? '' : 's'} not checked against the malicious-package list`,
+      what: 'node9 could not look up the package these MCP servers run.',
+      why: 'This machine has no local copy of the malicious-package list, and the node9 daemon has not checked these servers yet.',
+      who: 'A server that runs a listed package would not be named in this report.',
+      detail: unchecked.slice(0, MAX_ADDON_DETAIL),
+      owner: 'node9',
+      fix: 'Run `node9 package-index sync`. The node9 daemon keeps the list current once it runs.',
+    });
+  }
+  return out;
 }

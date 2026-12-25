@@ -320,6 +320,24 @@ export function collectMcpDetail(
   return [...byKey.values()];
 }
 
+/**
+ * Every configured server with its package: user level, then the servers of
+ * Claude Code's projects, as the report lists them, without the servers seen
+ * only in calls. For a reader that needs the package itself (the report rows
+ * carry the identity only). Config reads only; never throws.
+ */
+export function configuredMcpDetail(
+  home: string = os.homedir(),
+  env: NodeJS.ProcessEnv = process.env
+): McpDetail[] {
+  const userLevel = collectMcpDetail(home, env);
+  try {
+    return withProjectServers(userLevel, claudeProjectMcp(home).servers);
+  } catch {
+    return userLevel;
+  }
+}
+
 /** What makes two config entries one row of the report: the same name, the
  *  same identity, the same state, and the same sign-in kind. */
 function mcpRowKey(e: {

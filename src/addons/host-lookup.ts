@@ -71,6 +71,26 @@ function fresh(e: CacheEntry | undefined, now: number, ttl: number): e is CacheE
   return age >= 0 && age < ttl;
 }
 
+/**
+ * What the cache already holds for these domains, and nothing else: no DNS
+ * question and no write. For a report that must not wait on the network
+ * (standing-report.ts). An answer older than a lookup round would trust is
+ * `null`, as a domain never asked about is. Never throws.
+ */
+export function cachedDomainAnswers(
+  domains: string[],
+  home: string = os.homedir(),
+  now: number = Date.now()
+): Map<string, DomainAnswer> {
+  const out = new Map<string, DomainAnswer>();
+  const cache = readCache(home);
+  for (const d of new Set(domains)) {
+    const e = cache.domains[d];
+    out.set(d, fresh(e, now, FRESH_MS) ? e.exists : null);
+  }
+  return out;
+}
+
 /** How one name is asked. Injected in tests. */
 export type NsQuery = (name: string) => Promise<unknown>;
 

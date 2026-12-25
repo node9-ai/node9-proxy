@@ -67,6 +67,23 @@ export function deriveHeadline(
   // and the rows speak for themselves.
   if (findings.length === 0 || findings.every((f) => f.severity === 'advisory')) return null;
 
+  // A package on the malicious-package list that an MCP server runs is code
+  // already running with the agent's rights: it leads, whatever else is open.
+  // (The only critical row Supply chain gives; see supply-chain.ts.) The action
+  // is the row's own fix with no location added: the headline leaves the
+  // machine (ship.ts), the server and package names do not.
+  const maliciousAddon = findings.find(
+    (f) => f.category === 'Supply chain' && f.severity === 'critical'
+  );
+  if (maliciousAddon?.fix) {
+    return {
+      risk:
+        'An MCP server configured on this machine runs a package on the malicious-package list. ' +
+        "Its code runs with the agent's rights every time the agent starts that server.",
+      action: maliciousAddon.fix,
+    };
+  }
+
   const has = (category: string) => findings.some((f) => f.category === category);
   const secrets = has('Secrets');
   const egressOpen = has('Egress');

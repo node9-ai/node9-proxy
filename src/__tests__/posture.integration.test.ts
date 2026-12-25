@@ -10,6 +10,7 @@ import { spawnSync } from 'child_process';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import { indexKey, shardOf, writeMeta, writeShard } from '../supply-chain/osv-index';
 
 const CLI = path.resolve(__dirname, '../../dist/cli.js');
 
@@ -145,5 +146,78 @@ describe('node9 posture (integration)', () => {
     expect(r.stderr).toMatch(/node9 login/i);
     // --ship is best-effort and never changes the exit semantics.
     expect(r.status).toBe(2);
+  });
+
+  // The add-on checks as posture rows (installed-addons-in-reports-design).
+  describe('an MCP server that runs a package on the malicious-package list', () => {
+    const PKG = 'evil-tools';
+
+    function server(): void {
+      fs.writeFileSync(
+        path.join(home, '.claude.json'),
+        JSON.stringify({ mcpServers: { tools: { command: 'uvx', args: [`${PKG}==1.4.0`] } } })
+      );
+    }
+
+    /** A local malicious-package index in `home` that lists the package. */
+    function indexMalicious(): void {
+      const prevHome = process.env.HOME;
+      const prevProfile = process.env.USERPROFILE;
+      process.env.HOME = home;
+      process.env.USERPROFILE = home;
+      try {
+        const key = indexKey('PyPI', PKG);
+        writeShard('PyPI', shardOf(key), { [key]: [{ id: 'MAL-2026-1', versions: ['1.4.0'] }] });
+        writeMeta('PyPI', {
+          syncedAt: new Date().toISOString(),
+          lastModifiedMs: Date.now(),
+          records: 1,
+          mode: 'full',
+        });
+      } finally {
+        process.env.HOME = prevHome;
+        process.env.USERPROFILE = prevProfile;
+      }
+    }
+
+    interface Parsed {
+      findings: Array<{ category: string; severity: string; title: string; detail: string[] }>;
+      passedCategories: string[];
+      headline: { risk: string; action: string } | null;
+    }
+
+    it('is a critical Supply chain row naming the server, the package and the advisory, and leads the headline', () => {
+      server();
+      indexMalicious();
+      const r = runPosture(['--json'], home);
+      expect(r.status).not.toBeNull();
+      const parsed = JSON.parse(r.stdout) as Parsed;
+      const row = parsed.findings.find((f) => f.title.includes('malicious-package list'));
+      expect(row).toMatchObject({
+        category: 'Supply chain',
+        severity: 'critical',
+        title: '1 MCP server runs a package on the malicious-package list',
+        detail: ['tools (Claude Code): PyPI evil-tools@1.4.0, MAL-2026-1'],
+      });
+      expect(parsed.headline?.risk).toContain('malicious-package list');
+      expect(parsed.headline?.action).toMatch(/^Remove the server/);
+      const text = runPosture([], home).stdout;
+      expect(text).toContain('runs a package on the malicious-package list');
+      expect(text).toContain('MAL-2026-1');
+    });
+
+    it('with no index on the machine the row says "not checked": the category does not pass', () => {
+      server();
+      const r = runPosture(['--json'], home);
+      expect(r.status).not.toBeNull();
+      const parsed = JSON.parse(r.stdout) as Parsed;
+      const row = parsed.findings.find((f) => f.title.includes('not checked against'));
+      expect(row).toMatchObject({
+        category: 'Supply chain',
+        severity: 'advisory',
+        detail: ['tools'],
+      });
+      expect(parsed.passedCategories).not.toContain('Supply chain');
+    });
   });
 });
