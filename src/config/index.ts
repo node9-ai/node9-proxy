@@ -256,7 +256,11 @@ export interface Config {
     // `installScript` (each review or off); a name that looks like a popular
     // one, does not exist, or was removed as malicious → `lookalike`
     // (node9Firewall#385 wave 3). `allow` holds package-name globs
-    // that are never checked. A failed lookup always allows and is recorded
+    // that are never checked. `internal` holds the globs of the company's own
+    // packages (`@acme/*`, `acme-*`): a name that matches is compared with the
+    // local index and never sent to a registry or to OSV, and with a list
+    // every other name is looked up even behind a private registry
+    // (supply-chain/check.ts). A failed lookup always allows and is recorded
     // in hook-debug.log. The 2.27.0 key `registrySignals` (one boolean for
     // the registry signals) is still read: false turns newPackage,
     // installScript and lookalike off, true changes nothing.
@@ -270,6 +274,7 @@ export interface Config {
       establishedAge: 'review' | 'off';
       onlineFallback: boolean;
       allow: string[];
+      internal: string[];
     };
     skillPinning: {
       enabled: boolean;
@@ -662,6 +667,7 @@ export const DEFAULT_CONFIG: Config = {
       establishedAge: 'off',
       onlineFallback: true,
       allow: [],
+      internal: [],
     },
     skillPinning: { enabled: false, mode: 'warn', roots: [] },
     mcpDefinitions: { mode: 'log' },
@@ -1178,6 +1184,7 @@ export function getConfig(cwd?: string): Config {
     packageCheck: {
       ...DEFAULT_CONFIG.policy.packageCheck,
       allow: [...DEFAULT_CONFIG.policy.packageCheck.allow],
+      internal: [...DEFAULT_CONFIG.policy.packageCheck.internal],
     },
     skillPinning: {
       ...DEFAULT_CONFIG.policy.skillPinning,
@@ -1546,6 +1553,13 @@ export function getConfig(cwd?: string): Config {
           if (typeof a === 'string' && a.length > 0) cur.allow.push(a);
         }
       }
+      // Never from a repository's own file (project-floor.ts drops it first;
+      // this guard holds if that ever changes): it takes checks away.
+      if (Array.isArray(pc.internal) && !isProject) {
+        for (const a of pc.internal) {
+          if (typeof a === 'string' && a.length > 0) cur.internal.push(a);
+        }
+      }
     }
     if (p.mcpDefinitions && typeof p.mcpDefinitions === 'object') {
       const mode = (p.mcpDefinitions as { mode?: unknown }).mode;
@@ -1735,6 +1749,7 @@ export function getConfig(cwd?: string): Config {
             maxAgeHours?: unknown;
             onlineFallback?: unknown;
             allow?: unknown;
+            internal?: unknown;
           };
           loopDetection?: {
             enabled?: unknown;
@@ -2002,6 +2017,11 @@ export function getConfig(cwd?: string): Config {
             allow: Array.isArray(pc.allow)
               ? pc.allow.filter((a): a is string => typeof a === 'string' && a.length > 0)
               : cur.allow,
+            // The org's list of its own packages REPLACES the local one, as
+            // its allow list does.
+            internal: Array.isArray(pc.internal)
+              ? pc.internal.filter((a): a is string => typeof a === 'string' && a.length > 0)
+              : cur.internal,
           };
         }
         // fw#318: untrustedContent replaces the local config per field, like

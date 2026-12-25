@@ -236,6 +236,7 @@ export interface ManagedConfigCache {
     maxAgeHours?: number;
     onlineFallback?: boolean;
     allow?: string[];
+    internal?: string[];
   };
   jailPaths?: { path: string; verdict: string }[];
   trustedHosts?: string[];
@@ -309,6 +310,7 @@ export interface CloudPolicyBody {
       maxAgeHours?: unknown;
       onlineFallback?: unknown;
       allow?: unknown;
+      internal?: unknown;
     };
     jailPaths?: { path?: unknown; verdict?: unknown }[];
     trustedHosts?: unknown;
@@ -912,6 +914,8 @@ export function extractManagedConfig(body: CloudPolicyBody): ManagedConfigCache 
     if (typeof pc.onlineFallback === 'boolean') out2.onlineFallback = pc.onlineFallback;
     if (Array.isArray(pc.allow))
       out2.allow = pc.allow.filter((x): x is string => typeof x === 'string' && x.length > 0);
+    if (Array.isArray(pc.internal))
+      out2.internal = pc.internal.filter((x): x is string => typeof x === 'string' && x.length > 0);
     if (Object.keys(out2).length > 0) out.packageCheck = out2;
   }
   if (Array.isArray(mc.jailPaths)) {

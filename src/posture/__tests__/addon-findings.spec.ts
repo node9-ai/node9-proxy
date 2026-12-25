@@ -8,6 +8,7 @@ import path from 'path';
 
 let checks: Record<string, string> = {};
 let onMalicious: 'block' | 'review' = 'block';
+let internal: string[] = [];
 
 vi.mock('../../config', async () => {
   const actual = await vi.importActual<typeof import('../../config')>('../../config');
@@ -18,7 +19,7 @@ vi.mock('../../config', async () => {
       policy: {
         ...actual.DEFAULT_CONFIG.policy,
         checks: { ...checks },
-        packageCheck: { ...actual.DEFAULT_CONFIG.policy.packageCheck, onMalicious },
+        packageCheck: { ...actual.DEFAULT_CONFIG.policy.packageCheck, onMalicious, internal },
       },
     }),
   };
@@ -49,6 +50,7 @@ beforeEach(() => {
   vi.stubEnv('USERPROFILE', home);
   checks = {};
   onMalicious = 'block';
+  internal = [];
 });
 
 afterEach(() => {
@@ -265,7 +267,7 @@ describe('what leaves the machine, and the headline', () => {
 // A name that can come from a private registry is asked of no public service,
 // so the local malicious-package list is its only check: say when it is missing.
 describe('a private registry with no local malicious-package list', () => {
-  const TITLE = 'Packages from your private registry';
+  const TITLE = 'own packages are not checked';
   const meta = (eco: 'npm' | 'PyPI', syncedAt: string) =>
     writeMeta(eco, { syncedAt, lastModifiedMs: 0, records: 0, mode: 'full' });
 
@@ -288,6 +290,13 @@ describe('a private registry with no local malicious-package list', () => {
     expect(titled(checkSupplyChain(ctx()), TITLE)).toBeUndefined();
     meta('npm', '2020-01-01T00:00:00Z');
     expect(titled(checkSupplyChain(ctx()), TITLE)).toBeDefined();
+  });
+
+  it('is shown for a list of own packages with no private registry configured', () => {
+    _resetRegistryCache();
+    internal = ['@node9-canary-corp/*'];
+    const f = titled(checkSupplyChain(ctx()), TITLE)!;
+    expect(f.why).toContain('npm and PyPI');
   });
 
   it('is not shown without a private registry, or with the package check off', () => {

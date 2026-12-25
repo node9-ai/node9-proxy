@@ -176,4 +176,35 @@ describe('node9 check: the name of a private package stays on the machine', () =
       expect(naming('express').length).toBeGreaterThanOrEqual(1);
     }
   );
+
+  // Phase 2: the company's list of its own packages.
+  itCli(
+    "a name on the user's list of own packages: no request, with no registry configured",
+    async () => {
+      fs.writeFileSync(
+        path.join(home, '.node9', 'config.json'),
+        JSON.stringify({
+          settings: { mode: 'standard' },
+          policy: { packageCheck: { internal: ['node9-canary-own-*'] } },
+        })
+      );
+      const r = await check('npm install node9-canary-own-billing node9-canary-nowhere');
+      expect(r.status).toBe(0);
+      expect(naming('node9-canary-own-billing')).toEqual([]);
+      expect(naming('node9-canary-nowhere').length).toBeGreaterThanOrEqual(1);
+    }
+  );
+
+  itCli(
+    "a repository's own config file cannot mark names as the company's: they are still asked",
+    async () => {
+      fs.writeFileSync(
+        path.join(project, 'node9.config.json'),
+        JSON.stringify({ policy: { packageCheck: { internal: ['node9-canary-*'] } } })
+      );
+      const r = await check('npm install node9-canary-own-billing');
+      expect(r.status).toBe(0);
+      expect(naming('node9-canary-own-billing').length).toBeGreaterThanOrEqual(1);
+    }
+  );
 });

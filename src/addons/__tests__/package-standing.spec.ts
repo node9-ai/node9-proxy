@@ -217,6 +217,30 @@ describe('refreshPackageStanding', () => {
     expect(held).toEqual([true, true, true, false, false]);
   });
 
+  it("holds back a package on the company's own list, with no registry configured", async () => {
+    const h = home();
+    vi.stubEnv('HOME', h);
+    vi.stubEnv('USERPROFILE', h);
+    const held: boolean[] = [];
+    const check = vi.fn(
+      async (requests: unknown[], o: { isPrivate?: (i: number) => boolean } = {}) => {
+        requests.forEach((_, i) => held.push(o.isPrivate?.(i) === true));
+        return requests.map(() => clean({ registryAsked: false }));
+      }
+    );
+    const t = (name: string) => ({
+      identity: `npm:${name}`,
+      pkg: { ecosystem: 'npm' as const, name },
+      places: [{ launch: `'npx' '${name}'` }],
+    });
+    await refreshPackageStanding([t('node9-canary-own-mcp'), t('node9-canary-pub-mcp')], h, {
+      check: check as never,
+      now: NOW,
+      internal: ['node9-canary-own-*'],
+    });
+    expect(held).toEqual([true, false]);
+  });
+
   it('keeps the name on the machine when the registries cannot be read', async () => {
     const h = home();
     let heldBack: boolean | undefined;

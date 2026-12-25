@@ -383,6 +383,7 @@ describe('§K — keyed replace-mode: policy = DEFAULT_CONFIG ⊕ cloud only', (
         establishedAge: 'off',
         onlineFallback: true,
         allow: [],
+        internal: [],
       });
     });
 
@@ -396,6 +397,7 @@ describe('§K — keyed replace-mode: policy = DEFAULT_CONFIG ⊕ cloud only', (
           installScript: 'maybe',
           maxAgeHours: -1,
           allow: ['@myorg/*', 7],
+          internal: ['@myorg/*', 'myorg-*', 7, ''],
         },
       });
       expect(cfg().policy.packageCheck).toEqual({
@@ -408,6 +410,8 @@ describe('§K — keyed replace-mode: policy = DEFAULT_CONFIG ⊕ cloud only', (
         establishedAge: 'off',
         onlineFallback: true,
         allow: ['@myorg/*'],
+        // The org's list of its own packages, as its allow list: verbatim.
+        internal: ['@myorg/*', 'myorg-*'],
       });
     });
 

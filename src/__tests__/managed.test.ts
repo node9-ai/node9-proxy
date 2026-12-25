@@ -428,6 +428,7 @@ describe('extractManagedConfig — reviewChannel + approvalTimeoutMs (Preference
           installScript: 'maybe',
           maxAgeHours: 24,
           allow: ['@acme/*', 7],
+          internal: ['@acme/*', 'acme-*', 7, ''],
         },
         locked: [],
       },
@@ -437,6 +438,7 @@ describe('extractManagedConfig — reviewChannel + approvalTimeoutMs (Preference
       onMalicious: 'review',
       maxAgeHours: 24,
       allow: ['@acme/*'],
+      internal: ['@acme/*', 'acme-*'],
     });
     const legacy = extractManagedConfig({
       managedConfig: { packageCheck: { registrySignals: false, newPackage: 'review' }, locked: [] },

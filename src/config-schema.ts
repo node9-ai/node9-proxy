@@ -230,6 +230,7 @@ export const ConfigFileSchema = z
             maxAgeHours: z.number().min(0).optional(),
             onlineFallback: z.boolean().optional(),
             allow: z.array(z.string()).optional(),
+            internal: z.array(z.string()).optional(),
           })
           .optional(),
         untrustedContent: z

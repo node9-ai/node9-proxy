@@ -88,7 +88,8 @@ export async function resolveHistoryPackages(
         const held = new Set(p.heldBack ?? []);
         const isPrivate = await privateNames(
           typeof p.call.input.command === 'string' ? p.call.input.command : '',
-          p.call.cwd
+          p.call.cwd,
+          judge.configFor(p.call.cwd).policy.packageCheck?.internal
         );
         sendable.set(p, (q) => !held.has(heldKey(q)) && !isPrivate(q.ecosystem, q.name));
       }

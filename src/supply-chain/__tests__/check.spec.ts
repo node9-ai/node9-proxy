@@ -1667,6 +1667,124 @@ describe('runPackageCheck: names that may belong to a private registry', () => {
   });
 });
 
+// The company's list of its own packages (design, phase 2).
+describe('runPackageCheck: the list of own packages', () => {
+  let project: string;
+  const OWN = {
+    ...CFG,
+    newPackage: 'off' as const,
+    internal: ['@node9-canary-corp/*', 'node9-canary-own*'],
+  };
+  beforeEach(() => {
+    _resetRegistryCache();
+    project = fs.mkdtempSync(path.join(os.tmpdir(), 'node9-pkgcheck-own-'));
+  });
+  afterEach(() => {
+    _setPopularNamesForTests(null);
+    fs.rmSync(project, { recursive: true, force: true });
+  });
+  const pub = (name: string) => (routes[`http://registry.test/${name}`] = () => npmDoc('1.0.0'));
+
+  it('a listed name is asked of nobody, with no private registry anywhere', async () => {
+    const r = await runPackageCheck(
+      ...bash('npm install node9-canary-own-billing @node9-canary-corp/core'),
+      OWN,
+      project
+    );
+    expect(calls).toEqual([]);
+    expect(r.checked).toBe(2);
+    expect(r.misses.join('\n')).toContain('it can come from a private registry');
+  });
+
+  it('a listed name on the malicious list is still stopped', async () => {
+    indexWith('npm', 'node9-canary-own-billing', [{ id: 'MAL-0000-0010', all: true }]);
+    const r = await runPackageCheck(...bash('npm install node9-canary-own-billing'), OWN, project);
+    expect(calls).toEqual([]);
+    expect(r.verdict).toBe('block');
+  });
+
+  it('with a list, a name that is not on it is looked up even behind a private registry', async () => {
+    fs.writeFileSync(path.join(project, '.npmrc'), 'registry=https://repo.corp.example/npm/\n');
+    indexWith('npm', 'node9-canary-other', []);
+    pub('node9-canary-pub');
+    await runPackageCheck(
+      ...bash('npm install node9-canary-pub@1.0.0 node9-canary-own-billing@1.0.0'),
+      OWN,
+      project
+    );
+    expect(calls).toEqual(['http://registry.test/node9-canary-pub']);
+    // Without the list the same name stays on the machine (phase 1).
+    calls.length = 0;
+    await runPackageCheck(
+      ...bash('npm install node9-canary-pub@1.0.0'),
+      { ...OWN, internal: [] },
+      project
+    );
+    expect(calls).toEqual([]);
+  });
+
+  it('with a list, a 404 behind a private registry is still no finding: the list may be incomplete', async () => {
+    fs.writeFileSync(path.join(project, '.npmrc'), 'registry=https://repo.corp.example/npm/\n');
+    indexWith('npm', 'node9-canary-other', []);
+    routes['http://registry.test/node9-canary-forgotten'] = () => json({}, 404);
+    const r = await runPackageCheck(
+      ...bash('npm install node9-canary-forgotten'),
+      { ...OWN, newPackage: 'review' },
+      project
+    );
+    expect(r.findings).toEqual([]);
+  });
+
+  it('a scope the configuration maps stays private beside the list', async () => {
+    fs.writeFileSync(
+      path.join(project, '.npmrc'),
+      '@node9-canary-other-scope:registry=https://npm.corp.example/\n'
+    );
+    indexWith('npm', 'node9-canary-other', []);
+    await runPackageCheck(...bash('npm install @node9-canary-other-scope/x@1.0.0'), OWN, project);
+    expect(calls).toEqual([]);
+  });
+
+  it('a listed name is private even when it is one of the most downloaded', async () => {
+    _setPopularNamesForTests({ npm: ['node9-canary-own-popular'], PyPI: [] });
+    indexWith('npm', 'node9-canary-other', []);
+    await runPackageCheck(...bash('npm install node9-canary-own-popular@1.0.0'), OWN, project);
+    expect(calls).toEqual([]);
+  });
+
+  it('PyPI: a pattern written with one separator matches a name written with another', async () => {
+    indexWith('PyPI', 'node9-canary-other', []);
+    const r = await runPackageCheck(
+      ...bash('pip install node9_canary.py_billing==1.0.0'),
+      { ...OWN, internal: ['node9_canary_py_*'] },
+      project
+    );
+    expect(calls).toEqual([]);
+    expect(r.checked).toBe(1);
+  });
+
+  it('a pattern that names every package is left out: the lookups stay on', async () => {
+    indexWith('npm', 'node9-canary-other', []);
+    pub('node9-canary-pub');
+    await runPackageCheck(
+      ...bash('npm install node9-canary-pub@1.0.0'),
+      { ...OWN, internal: ['*', '**', '@*/*'] },
+      project
+    );
+    expect(calls).toEqual(['http://registry.test/node9-canary-pub']);
+  });
+
+  it('the list is by name, whatever the case it was written in', async () => {
+    indexWith('npm', 'node9-canary-other', []);
+    await runPackageCheck(
+      ...bash('npm install @node9-canary-corp/core@1.0.0'),
+      { ...OWN, internal: ['@Node9-Canary-Corp/*'] },
+      project
+    );
+    expect(calls).toEqual([]);
+  });
+});
+
 describe('checkPackageNames: names the caller marks private', () => {
   it('asks only about the others', async () => {
     indexWith('npm', 'node9-canary-other', []);

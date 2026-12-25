@@ -67,6 +67,10 @@ export interface PackageCheckConfig {
   establishedAge: 'review' | 'off';
   onlineFallback: boolean;
   allow: string[];
+  /** The company's own packages, as name globs (`@acme/*`, `acme-*`): never
+   *  asked of a public service, still compared with the local index. With a
+   *  list, every other name is looked up even behind a private registry. */
+  internal?: string[];
 }
 
 /** What the check knows about the command around the package. */
@@ -198,8 +202,28 @@ interface NameSources {
 const NOWHERE_PRIVATE: NameSources = { privateMay: () => false, isPrivate: () => false };
 
 /**
+ * The test for the company's list of its own packages (`packageCheck.internal`),
+ * or null when it names nothing. A pattern with no letter or digit (a bare
+ * star, or a star for both the scope and the name) would name every package and switch the lookups off for all of
+ * them: it is left out. PyPI treats `-`, `_` and `.` alike, so a pattern
+ * written with one matches a name written with another.
+ */
+function listedNames(internal: readonly string[] | undefined): PrivateNames | null {
+  const patterns = (internal ?? []).filter((p) => typeof p === 'string' && /[a-z0-9]/i.test(p));
+  if (patterns.length === 0) return null;
+  const asWritten = picomatch(patterns, { nocase: true });
+  const pep503 = picomatch(
+    patterns.map((p) => p.replace(/[-_.]+/g, '-')),
+    { nocase: true }
+  );
+  return (ecosystem, name) =>
+    asWritten(name) || (ecosystem === 'PyPI' && pep503(name.replace(/[-_.]+/g, '-')));
+}
+
+/**
  * Where the names of this command can come from:
  *
+ *   - a name on the company's list of its own packages, in any ecosystem;
  *   - an npm name under a scope the configuration maps to a private registry;
  *   - any npm or PyPI name when a private registry stands in for the whole
  *     ecosystem: the default registry is replaced, an extra index is
@@ -212,35 +236,52 @@ const NOWHERE_PRIVATE: NameSources = { privateMay: () => false, isPrivate: () =>
  * the install takes it from. Other ecosystems have no registry lookup and no
  * private setting read here.
  */
-async function nameSources(command: string, cwd: string | undefined): Promise<NameSources> {
+async function nameSources(
+  command: string,
+  cwd: string | undefined,
+  internal?: readonly string[]
+): Promise<NameSources> {
   const routing = registryRouting(cwd);
   const named = extractRegistryOverrides(command).filter((o) => isPrivateHost(o.host));
   const npm = routing.npm || named.some((o) => NPM_FRONT_ENDS.has(o.manager));
   const pypi = routing.pypi || named.some((o) => !NPM_FRONT_ENDS.has(o.manager));
-  if (!npm && !pypi && routing.npmScopes.size === 0) return NOWHERE_PRIVATE;
+  const listed = listedNames(internal);
+  if (!npm && !pypi && routing.npmScopes.size === 0 && !listed) return NOWHERE_PRIVATE;
+  const scoped: PrivateNames = (ecosystem, name) => {
+    if (ecosystem !== 'npm' || !name.startsWith('@')) return false;
+    return routing.npmScopes.has(name.slice(0, name.indexOf('/')).toLowerCase());
+  };
   const privateMay: PrivateNames = (ecosystem, name) => {
+    if (listed?.(ecosystem, name)) return true;
     if (ecosystem === 'PyPI') return pypi;
     if (ecosystem !== 'npm') return false;
-    if (npm) return true;
-    const scope = name.startsWith('@') ? name.slice(0, name.indexOf('/')).toLowerCase() : '';
-    return scope !== '' && routing.npmScopes.has(scope);
+    return npm || scoped(ecosystem, name);
   };
   // Read once here, so the answer per name is immediate.
   const popular = { npm: await popularNameTest('npm'), PyPI: await popularNameTest('PyPI') };
+  const wellKnown: PrivateNames = (ecosystem, name) =>
+    (ecosystem === 'npm' || ecosystem === 'PyPI') && popular[ecosystem](name);
   return {
     privateMay,
-    isPrivate: (ecosystem, name) =>
-      privateMay(ecosystem, name) && !popular[ecosystem as 'npm' | 'PyPI'](name),
+    // With a list the company has said which names are its own: those, and
+    // the names under a scope mapped to a private registry. Every other name
+    // is a public one and is looked up, also behind a private registry.
+    isPrivate: listed
+      ? (ecosystem, name) =>
+          listed(ecosystem, name) || (scoped(ecosystem, name) && !wellKnown(ecosystem, name))
+      : (ecosystem, name) => privateMay(ecosystem, name) && !wellKnown(ecosystem, name),
   };
 }
 
 /** The names of this command that no public service is asked about
- *  (`nameSources`). For the callers that send names themselves. */
+ *  (`nameSources`). For the callers that send names themselves. `internal`:
+ *  the company's list of its own packages (`policy.packageCheck.internal`). */
 export async function privateNames(
   command: string,
-  cwd: string | undefined
+  cwd: string | undefined,
+  internal?: readonly string[]
 ): Promise<PrivateNames> {
-  return (await nameSources(command, cwd)).isPrivate;
+  return (await nameSources(command, cwd, internal)).isPrivate;
 }
 
 function contextFor(command: string, cwd: string | undefined, from: NameSources): CheckContext {
@@ -773,7 +814,7 @@ export async function runPackageCheck(
     // Registry flags are read off the command and off the launch lines it writes.
     const line = [command, written.commandLine].filter(Boolean).join('\n');
     const ctx: CheckContext = {
-      ...contextFor(line, cwd, await nameSources(line, cwd)),
+      ...contextFor(line, cwd, await nameSources(line, cwd, cfg.internal)),
       ...(opts.history && { history: opts.history }),
     };
     // A private name is asked of nobody and takes no place under the cap.

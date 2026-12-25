@@ -175,7 +175,8 @@ export async function refreshStandingOnce(
   if (standingRunning) return;
   standingRunning = true;
   try {
-    if (getConfig().policy.packageCheck?.enabled === false) return;
+    const packageCheck = getConfig().policy.packageCheck;
+    if (packageCheck?.enabled === false) return;
     const targets: StandingTarget[] = collectMcpDetail(home, env).flatMap(
       ({ entry, pkg, places }) => (pkg ? [{ identity: entry.identity, pkg, places }] : [])
     );
@@ -184,7 +185,7 @@ export async function refreshStandingOnce(
     // One the user level already names is sent too: the check merges the
     // places, and a project's registries may make the name a private one.
     targets.push(...claudeProjectMcpPackages(home));
-    await run(targets, home);
+    await run(targets, home, { internal: packageCheck?.internal });
   } catch {
     /* the next round tries again */
   } finally {

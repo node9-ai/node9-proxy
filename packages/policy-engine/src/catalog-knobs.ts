@@ -43,6 +43,8 @@ export interface LegacyPolicyKnobs {
     maxAgeHours?: number;
     onlineFallback?: boolean;
     allow?: string[];
+    /** The organisation's own package names, as globs. */
+    internal?: string[];
   };
   untrustedContent?: {
     enabled?: boolean;
@@ -111,6 +113,11 @@ export const TUNING_FIELDS: readonly TuningField[] = [
     legacy: ['packageCheck', 'onlineFallback'],
   },
   { checkId: 'loading.malicious-package', name: 'allow', legacy: ['packageCheck', 'allow'] },
+  {
+    checkId: 'loading.malicious-package',
+    name: 'internal',
+    legacy: ['packageCheck', 'internal'],
+  },
   // fw#318: the verdict carries off / log (log-only) / review; the tuning
   // carries whether a review asks once per destination or every time, the
   // frame around outside content, and the organisation's own domains.

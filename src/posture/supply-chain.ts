@@ -193,14 +193,16 @@ function pluginsAndPackages(ctx: CheckContext, home: string): Finding[] {
     });
   }
   const pkg = checkValue(settings, 'loading.malicious-package');
-  const unlisted = pkg === 'off' ? [] : privateWithoutList(ctx, home);
+  const unlisted =
+    pkg === 'off'
+      ? []
+      : privateWithoutList(ctx, home, (config.policy.packageCheck?.internal ?? []).length > 0);
   if (unlisted.length > 0) {
     findings.push({
       category: 'Supply chain',
       severity: 'advisory',
-      title:
-        'Packages from your private registry are not checked against the malicious-package list',
-      what: 'node9 does not send the name of a package that can come from a private registry to npm, PyPI or OSV. It compares the name with the malicious-package list on this machine.',
+      title: "Your company's own packages are not checked against the malicious-package list",
+      what: 'node9 does not send the name of a package to npm, PyPI or OSV when it can come from a private registry or is on your list of own packages. It compares the name with the malicious-package list on this machine.',
       why: `This machine has no up-to-date copy of that list for ${unlisted.join(' and ')}.`,
       who: 'A listed package installed under such a name would not be stopped.',
       detail: [],
@@ -225,20 +227,21 @@ function pluginsAndPackages(ctx: CheckContext, home: string): Finding[] {
 }
 
 /**
- * The registries (npm, PyPI) for which a private registry is configured here
- * and the local malicious-package list is missing or out of date. A name that
+ * The registries (npm, PyPI) for which a private registry is configured here,
+ * or a list of own packages is set (`policy.packageCheck.internal`), and the
+ * local malicious-package list is missing or out of date. A name that
  * can come from a private registry is asked of no public service
  * (supply-chain/check.ts, `privateNames`), so the local list is its only check.
  */
-function privateWithoutList(ctx: CheckContext, home: string): string[] {
+function privateWithoutList(ctx: CheckContext, home: string, ownList: boolean): string[] {
   const routing = registryRouting(ctx.cwd, ctx.env ?? process.env, home);
   const stale = (eco: 'npm' | 'PyPI'): boolean => {
     const meta = readMeta(eco);
     return !meta || !(Date.now() - Date.parse(meta.syncedAt) < INDEX_FRESH_MS);
   };
   const out: string[] = [];
-  if ((routing.npm || routing.npmScopes.size > 0) && stale('npm')) out.push('npm');
-  if (routing.pypi && stale('PyPI')) out.push('PyPI');
+  if ((ownList || routing.npm || routing.npmScopes.size > 0) && stale('npm')) out.push('npm');
+  if ((ownList || routing.pypi) && stale('PyPI')) out.push('PyPI');
   return out;
 }
 

@@ -83,12 +83,12 @@ function isFresh(e: StandingEntry | undefined, pkg: McpPackage, now: number): bo
 async function heldBack(
   r: PackageInstallRequest,
   places: McpPlace[],
-  opts: { privateNames?: typeof privateNames }
+  opts: { privateNames?: typeof privateNames; internal?: readonly string[] }
 ): Promise<boolean> {
   const read = opts.privateNames ?? privateNames;
   try {
-    for (const p of places.length > 0 ? places : [{ launch: '' }]) {
-      if ((await read(p.launch, p.cwd))(r.ecosystem, r.name)) return true;
+    for (const p of places.length > 0 ? places : [{ launch: '' } as McpPlace]) {
+      if ((await read(p.launch, p.cwd, opts.internal))(r.ecosystem, r.name)) return true;
     }
     return false;
   } catch {
@@ -109,6 +109,8 @@ export async function refreshPackageStanding(
     now?: number;
     offline?: boolean;
     privateNames?: typeof privateNames;
+    /** The company's list of its own packages (`policy.packageCheck.internal`). */
+    internal?: readonly string[];
   } = {}
 ): Promise<StandingFile> {
   const now = opts.now ?? Date.now();
