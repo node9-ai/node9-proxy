@@ -61,6 +61,7 @@ import {
   type ScanSummary,
   wouldHaveVerb,
 } from '../../scan-summary';
+import { agentLoops } from '../../agent-loops';
 import { getAgentWiring } from '../../agent-wiring';
 import { runBlast, labelColumnWidth, type BlastFinding } from './blast';
 import { addonStanding, type AddonStanding } from '../../addons/standing-report';
@@ -169,8 +170,9 @@ export interface LoopFinding {
    * Distinguishes a true cyclic agent loop (`'loop'`) from sustained iteration
    * on the same target across a session (`'long-iteration'`).
    *
-   * A repeat is the same call again: the same command, or the same content
-   * written to the same file. Heuristic for a group of repeats, by the time
+   * A repeat is the same call again: the same command, all of it and not
+   * only the part that is printed, or the same content written to the same
+   * file. Heuristic for a group of repeats, by the time
    * span between its first and last call:
    *   - < LOOP_TIMESPAN_THRESHOLD_MS  → 'loop' (bursty, agent stuck)
    *   - ≥ LOOP_TIMESPAN_THRESHOLD_MS  → 'long-iteration' (deep work, not waste)
@@ -178,9 +180,9 @@ export interface LoopFinding {
    * Different edits to one file are 'long-iteration' whatever their span:
    * that is how a file gets written, not an agent going round in circles.
    *
-   * Only `'loop'` findings count toward the wasted-spend total. Long iteration
-   * shows up in a separate "high-iteration files" bucket so deep work isn't
-   * framed as money burned.
+   * Only `'loop'` findings are counted as loops, in every view and in the
+   * wasted-spend total (`agentLoops`). Long iteration is listed apart, so
+   * sustained work isn't framed as money burned.
    *
    * Optional for backwards compatibility; missing implies 'loop' (legacy data).
    */
@@ -595,6 +597,8 @@ export interface StuckTool {
  *
  * Pure function — testable in isolation.
  */
+export { agentLoops };
+
 export function computeStuckTools(loopFindings: LoopFinding[]): StuckTool[] {
   const byTool = new Map<string, number>();
   for (const f of loopFindings) {
@@ -916,11 +920,17 @@ export function detectLoops(
   for (const call of calls) {
     const tl = call.toolName.toLowerCase();
     if (!LOOP_TOOLS.has(tl)) continue;
-    const target = tl + '\0' + preview(call.input, 200);
     if (!EDIT_LOOP_TOOLS.has(tl)) {
-      countInto(repeats, target, call);
+      // The whole command, not the part that is printed: most commands are
+      // longer than a preview, and many open the same way (a variable holding
+      // a long path, an ssh line with its options) and then differ. The
+      // command text only, so the same command under another description is
+      // still the same command. Hashed, to keep the key short.
+      const whole = preview(call.input, Number.POSITIVE_INFINITY);
+      countInto(repeats, tl + '\0' + createHash('sha256').update(whole).digest('hex'), call);
       continue;
     }
+    const target = tl + '\0' + preview(call.input, 200);
     // `preview` reduces an edit to its file path, so on its own it called 38
     // different edits of one file a loop of 38. The whole input tells one
     // edit from another; hashed, because a Write carries the file's content.
@@ -3113,7 +3123,7 @@ export function renderCompactScorecard(input: CompactInput): void {
   // count toward wasted spend. Long iterations are sustained deep work on the
   // same target across many minutes — they look identical to a regex group-by
   // but are not waste, so we render them as a separate, lower-emphasis line.
-  const realLoops = scan.loopFindings.filter((l) => l.kind !== 'long-iteration');
+  const realLoops = agentLoops(scan.loopFindings);
   const longIterations = scan.loopFindings.filter((l) => l.kind === 'long-iteration');
 
   if (realLoops.length > 0) {
@@ -3136,7 +3146,7 @@ export function renderCompactScorecard(input: CompactInput): void {
       chalk.dim('📂  ') +
         chalk.dim.bold(String(longIterations.length).padEnd(4)) +
         chalk.dim('long iterations'.padEnd(20)) +
-        chalk.dim('(deep work — not waste)')
+        chalk.dim('(sustained work, not counted as loops)')
     );
   }
 
@@ -3262,12 +3272,13 @@ export function renderNarrativeScorecard(input: CompactInput): void {
   }
 
   // ── Loops → medium ──────────────────────────────────────────────────
-  if (scan.loopFindings.length > 0) {
-    const { wastePct, wastedCalls } = computeLoopWaste(scan.loopFindings, scan.totalToolCalls);
+  const loops = agentLoops(scan.loopFindings);
+  if (loops.length > 0) {
+    const { wastePct, wastedCalls } = computeLoopWaste(loops, scan.totalToolCalls);
     const cost = summary.loopWastedUSD > 0 ? `, ~${fmtCost(summary.loopWastedUSD)} wasted` : '';
     medium.push({
-      label: `${scan.loopFindings.length} agent loops (${wastedCalls} repeat calls, ${wastePct}% of calls${cost})`,
-      count: scan.loopFindings.length,
+      label: `${loops.length} agent loop${loops.length !== 1 ? 's' : ''} (${wastedCalls} repeat calls, ${wastePct}% of calls${cost})`,
+      count: loops.length,
     });
   }
 
@@ -3482,12 +3493,15 @@ export function renderPanelScorecard(input: CompactInput, now: Date = new Date()
       )
     );
   }
-  if (scan.loopFindings.length > 0) {
-    const { wastePct, wastedCalls } = computeLoopWaste(scan.loopFindings, scan.totalToolCalls);
+  // Loops are the same call again in a burst; sustained work on one file is
+  // not one (agentLoops). The top line and the panel count the same findings.
+  const loops = agentLoops(scan.loopFindings);
+  if (loops.length > 0) {
+    const { wastePct, wastedCalls } = computeLoopWaste(loops, scan.totalToolCalls);
     // Surface the dominant tool name inline — more useful than
     // "repeated patterns" filler and lets the line fit in 72 cols.
     const byTool = new Map<string, number>();
-    for (const f of scan.loopFindings) {
+    for (const f of loops) {
       byTool.set(f.toolName, (byTool.get(f.toolName) ?? 0) + Math.max(0, f.count - 1));
     }
     const top = [...byTool.entries()].sort((a, b) => b[1] - a[1])[0];
@@ -3497,7 +3511,7 @@ export function renderPanelScorecard(input: CompactInput, now: Date = new Date()
     topLines.push(
       mkLine(
         ['🔁 ', chalk.yellow],
-        [`${scan.loopFindings.length} agent loops detected  `, chalk.bold],
+        [`${loops.length} agent loop${loops.length !== 1 ? 's' : ''} detected  `, chalk.bold],
         [detail, chalk.dim]
       )
     );
@@ -3636,13 +3650,13 @@ export function renderPanelScorecard(input: CompactInput, now: Date = new Date()
   // ── AGENT LOOPS panel ───────────────────────────────────────────────
   // Efficiency, not severity. Split off from REVIEW so the eye isn't
   // confused about what "needs approval" vs "is wasteful but harmless".
-  if (scan.loopFindings.length > 0) {
-    const { wastePct, wastedCalls } = computeLoopWaste(scan.loopFindings, scan.totalToolCalls);
+  if (loops.length > 0) {
+    const { wastePct, wastedCalls } = computeLoopWaste(loops, scan.totalToolCalls);
 
     // Group loop findings by toolName to compute the breakdown.
     const byTool = new Map<string, number>();
     let totalRepeats = 0;
-    for (const f of scan.loopFindings) {
+    for (const f of loops) {
       const repeats = Math.max(0, f.count - 1);
       byTool.set(f.toolName, (byTool.get(f.toolName) ?? 0) + repeats);
       totalRepeats += repeats;
@@ -3661,7 +3675,7 @@ export function renderPanelScorecard(input: CompactInput, now: Date = new Date()
     }
 
     // Top stuck files: most-repeated single LoopFinding rows.
-    const topStuck = [...scan.loopFindings].sort((a, b) => b.count - a.count).slice(0, 3);
+    const topStuck = [...loops].sort((a, b) => b.count - a.count).slice(0, 3);
     if (topStuck.length > 0) {
       loopLines.push(mkLine([''])); // blank separator inside box
       loopLines.push(mkLine(['Top stuck patterns:', chalk.dim]));
@@ -3677,7 +3691,7 @@ export function renderPanelScorecard(input: CompactInput, now: Date = new Date()
 
     const wasteSuffix =
       wastedCalls > 0 ? `  ·  ${wastedCalls} repeat calls (${wastePct}% of all calls)` : '';
-    const title = `AGENT LOOPS  ·  ${scan.loopFindings.length} pattern${scan.loopFindings.length !== 1 ? 's' : ''}${wasteSuffix}`;
+    const title = `AGENT LOOPS  ·  ${loops.length} pattern${loops.length !== 1 ? 's' : ''}${wasteSuffix}`;
     for (const ln of boxPanel(title, loopLines)) console.log('  ' + ln);
     // Earlier the "N repeated calls (~N × cost-per-iteration)" line
     // printed below the panel, but it sat outside the frame and read
@@ -4153,7 +4167,7 @@ export function registerScanCommand(program: Command): void {
             review: reviewCount,
             leaks: scan.dlpFindings.length,
             canaries: scan.canaryFindings.length,
-            loops: scan.loopFindings.length,
+            loops: agentLoops(scan.loopFindings).length,
             totalCalls: scan.totalToolCalls,
           };
           appendScanHistory(currentRecord);
@@ -4259,13 +4273,16 @@ export function registerScanCommand(program: Command): void {
               chalk.red('🛑 ') + chalk.red.bold(String(blockedCount)) + chalk.dim(' blocked')
             );
           }
-          if (scan.loopFindings.length > 0) {
-            const { wastePct } = computeLoopWaste(scan.loopFindings, scan.totalToolCalls);
+          // The same findings the scorecard counts as loops (agentLoops).
+          const loops = agentLoops(scan.loopFindings);
+          const sustained = scan.loopFindings.filter((l) => l.kind === 'long-iteration');
+          if (loops.length > 0) {
+            const { wastePct } = computeLoopWaste(loops, scan.totalToolCalls);
             const wasteSuffix = wastePct > 0 ? chalk.dim(` (${wastePct}% of calls)`) : '';
             cardParts.push(
               chalk.yellow('🔁 ') +
-                chalk.yellow.bold(String(scan.loopFindings.length)) +
-                chalk.dim(' loops') +
+                chalk.yellow.bold(String(loops.length)) +
+                chalk.dim(` loop${loops.length !== 1 ? 's' : ''}`) +
                 wasteSuffix
             );
           }
@@ -4518,7 +4535,28 @@ export function registerScanCommand(program: Command): void {
           }
 
           // ── Agent Loops ────────────────────────────────────────────────────
-          if (scan.loopFindings.length > 0) {
+          // One row per finding. Symmetric with printFindingRow: a stale row
+          // is dimmed so old churn fades behind anything from this week.
+          const printLoopRow = (f: LoopFinding): void => {
+            const stale = isStaleFinding(f.timestamp);
+            const ts = f.timestamp ? chalk.dim(fmtTs(f.timestamp) + '  ') : '';
+            const proj = chalk.dim(f.project.slice(0, 22).padEnd(22) + '  ');
+            const agentLabel = agentBadgeText(f.agent);
+            const agentBadge = stale
+              ? chalk.dim(agentLabel)
+              : chalk[agentColorName(f.agent)](agentLabel);
+            const toolDisplay = stale ? chalk.dim(f.toolName) : chalk.yellow(f.toolName);
+            const cmdDisplay = stale ? chalk.dim(f.commandPreview) : chalk.gray(f.commandPreview);
+            const sessionSuffix = f.sessionId ? chalk.dim(`  → ${f.sessionId.slice(0, 8)}`) : '';
+            console.log(
+              `    ${ts}${proj}${agentBadge}` +
+                toolDisplay +
+                chalk.dim(`  ×${f.count}  `) +
+                cmdDisplay +
+                sessionSuffix
+            );
+          };
+          if (loops.length > 0) {
             console.log('  ' + chalk.dim('─'.repeat(70)));
             const loopCostLabel =
               summary.loopWastedUSD > 0
@@ -4530,37 +4568,14 @@ export function registerScanCommand(program: Command): void {
                 chalk.yellow.bold('🔁  Agent Loops') +
                 chalk.dim('  ·  ') +
                 chalk.yellow(
-                  `${num(scan.loopFindings.length)} repeated pattern${scan.loopFindings.length !== 1 ? 's' : ''} found`
+                  `${num(loops.length)} repeated pattern${loops.length !== 1 ? 's' : ''} found`
                 ) +
                 loopCostLabel
             );
-            const shownLoops = drillDown ? scan.loopFindings : scan.loopFindings.slice(0, topN);
-            for (const f of shownLoops) {
-              // Symmetric with printFindingRow: dim stale loops across the row
-              // so old churn fades behind anything from this week.
-              const stale = isStaleFinding(f.timestamp);
-              const ts = f.timestamp ? chalk.dim(fmtTs(f.timestamp) + '  ') : '';
-              const proj = chalk.dim(f.project.slice(0, 22).padEnd(22) + '  ');
-              const agentLabel = agentBadgeText(f.agent);
-              const agentBadge = stale
-                ? chalk.dim(agentLabel)
-                : chalk[agentColorName(f.agent)](agentLabel);
-              const toolDisplay = stale ? chalk.dim(f.toolName) : chalk.yellow(f.toolName);
-              const cmdDisplay = stale ? chalk.dim(f.commandPreview) : chalk.gray(f.commandPreview);
-              const sessionSuffix = f.sessionId ? chalk.dim(`  → ${f.sessionId.slice(0, 8)}`) : '';
+            for (const f of drillDown ? loops : loops.slice(0, topN)) printLoopRow(f);
+            if (!drillDown && loops.length > topN) {
               console.log(
-                `    ${ts}${proj}${agentBadge}` +
-                  toolDisplay +
-                  chalk.dim(`  ×${f.count}  `) +
-                  cmdDisplay +
-                  sessionSuffix
-              );
-            }
-            if (!drillDown && scan.loopFindings.length > topN) {
-              console.log(
-                chalk.dim(
-                  `    … and ${scan.loopFindings.length - topN} more  (--drill-down for full list)`
-                )
+                chalk.dim(`    … and ${loops.length - topN} more  (--drill-down for full list)`)
               );
             }
 
@@ -4568,7 +4583,7 @@ export function registerScanCommand(program: Command): void {
             // Aggregate repeat calls (count - 1 per finding) by toolName, so
             // a heavy user can see at a glance which tool is burning their
             // tokens. Hidden when total waste is trivial (<5) to avoid noise.
-            const stuckTools = computeStuckTools(scan.loopFindings);
+            const stuckTools = computeStuckTools(loops);
             if (stuckTools.length > 0) {
               console.log('');
               console.log('  ' + chalk.dim('Most stuck tools:'));
@@ -4583,6 +4598,23 @@ export function registerScanCommand(program: Command): void {
               }
             }
 
+            console.log('');
+          }
+
+          // ── Sustained work ─────────────────────────────────────────────────
+          // The full list only: many edits of one file, or one command run
+          // again over ten minutes or more. Listed apart and never counted
+          // in the loops above.
+          if (drillDown && sustained.length > 0) {
+            console.log('  ' + chalk.dim('─'.repeat(70)));
+            console.log(
+              '  ' +
+                chalk.bold('📂  Sustained work') +
+                chalk.dim(
+                  `  ·  ${num(sustained.length)} file${sustained.length !== 1 ? 's' : ''} or command${sustained.length !== 1 ? 's' : ''}, not counted as loops`
+                )
+            );
+            for (const f of sustained) printLoopRow(f);
             console.log('');
           }
 

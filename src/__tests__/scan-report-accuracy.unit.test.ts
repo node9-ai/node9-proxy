@@ -1,16 +1,22 @@
 // What the first-contact reports print must be what was found. These tests
 // drive the history scan on a synthetic transcript in the isolated HOME and
 // render the default (Ink) scorecard from its result.
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import {
+  agentLoops,
+  detectLoops,
+  renderCompactScorecard,
+  renderNarrativeScorecard,
+  renderPanelScorecard,
   scanClaudeHistory,
   stripTerminalEscapes,
   type CompactInput,
   type ScanResult,
 } from '../cli/commands/scan';
+import { buildScanJson } from '../cli/render/scan-json';
 import { buildScanSummary } from '../scan-summary';
 import { _resetPricingCache } from '../pricing/litellm';
 import { FAKE_GH_TOKEN } from './helpers/github-token';
@@ -373,5 +379,159 @@ describe('secrets: a local default database URL is not one', () => {
     writeSession([cat(`A=${REAL}`), cat(`GH_TOKEN=${FAKE_GH_TOKEN}`)]);
     const out = await scorecard(inputFor(await scanClaudeHistory(null)));
     expect(out).toContain('Critical (2 secrets in agent history)');
+  });
+});
+
+// A shell command is told from another by all of it. Most agent commands are
+// longer than the 200 characters the report prints, and many open the same
+// way: a variable holding a long path, an ssh line with its options.
+describe('loops: the same command is the whole command, not how it starts', () => {
+  const OPENING = 'S=/tmp/proj/scratch/' + 'a'.repeat(240) + '; cd /tmp/proj && ';
+  const call = (toolName: string, input: Record<string, unknown>, offsetSec: number) => ({
+    toolName,
+    input,
+    timestamp: at(offsetSec),
+  });
+  const loops = (calls: ReturnType<typeof call>[]) => detectLoops(calls, 'proj', 's1', 'claude');
+
+  it('three different commands that open the same way are not a loop', () => {
+    expect(
+      loops([
+        call('Bash', { command: OPENING + 'npm test' }, 0),
+        call('Bash', { command: OPENING + 'npm run lint' }, 20),
+        call('Bash', { command: OPENING + 'git status' }, 40),
+      ])
+    ).toEqual([]);
+  });
+
+  it('the same long command four times in a minute is one loop of four', () => {
+    const found = loops(
+      [0, 15, 30, 45].map((s) => call('Bash', { command: OPENING + 'npm test' }, s))
+    );
+    expect(found).toHaveLength(1);
+    expect(found[0]).toMatchObject({ toolName: 'Bash', count: 4, kind: 'loop' });
+    // What is printed is still the start of the command.
+    expect(found[0].commandPreview.length).toBeLessThanOrEqual(80);
+  });
+
+  it('the same command under three descriptions is still one command', () => {
+    const found = loops(
+      [0, 20, 40].map((s) =>
+        call('Bash', { command: OPENING + 'npm test', description: `try ${s}` }, s)
+      )
+    );
+    expect(found).toHaveLength(1);
+    expect(found[0].count).toBe(3);
+  });
+
+  it('spacing alone does not make another command', () => {
+    const found = loops([
+      call('Bash', { command: 'npm  run lint' }, 0),
+      call('Bash', { command: 'npm run lint\n' }, 20),
+      call('Bash', { command: 'npm run lint' }, 40),
+    ]);
+    expect(found).toHaveLength(1);
+    expect(found[0].count).toBe(3);
+  });
+
+  it('a tool with no command field is told apart by its whole input', () => {
+    const different = loops([
+      call('exec_command', { cmd: OPENING + 'npm test' }, 0),
+      call('exec_command', { cmd: OPENING + 'npm run lint' }, 20),
+      call('exec_command', { cmd: OPENING + 'git status' }, 40),
+    ]);
+    expect(different).toEqual([]);
+    const same = loops(
+      [0, 20, 40].map((s) => call('exec_command', { cmd: OPENING + 'npm test' }, s))
+    );
+    expect(same).toHaveLength(1);
+  });
+});
+
+// One number for "loops" wherever the report prints it. Sustained work on one
+// file is kept in the result (kind: long-iteration) and is not a loop.
+describe('loops: every view counts the same findings', () => {
+  const FILE = '/tmp/proj/proposal.md';
+  const edits: Row[] = Array.from({ length: 6 }, (_, i) => ({
+    name: 'Edit',
+    input: { file_path: FILE, old_string: `para ${i}`, new_string: `new text ${i}` },
+    offsetSec: i * 5,
+  }));
+  const lint: Row[] = [40, 50, 60].map((offsetSec) => ({
+    name: 'Bash',
+    input: { command: 'npm run lint' },
+    offsetSec,
+  }));
+
+  let printed: string[];
+  beforeEach(() => {
+    printed = [];
+    vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => {
+      printed.push(args.map(String).join(' '));
+    });
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+  const out = () => stripTerminalEscapes(printed.join('\n'));
+
+  it('the premise: one loop and one file of sustained work', async () => {
+    writeSession([...edits, ...lint]);
+    const r = await scanClaudeHistory(null);
+    expect(r.loopFindings.map((l) => [l.toolName, l.kind, l.count])).toEqual([
+      ['Edit', 'long-iteration', 6],
+      ['Bash', 'loop', 3],
+    ]);
+    expect(agentLoops(r.loopFindings)).toHaveLength(1);
+  });
+
+  it('the summary and --json totals count the loop only', async () => {
+    writeSession([...edits, ...lint]);
+    const r = await scanClaudeHistory(null);
+    const input = inputFor(r);
+    expect(input.summary.byVerdict.loops).toBe(1);
+    // The full list, with its kinds, stays in the result for a reader that wants it.
+    expect(input.summary.loops).toHaveLength(2);
+    const json = buildScanJson({
+      scan: r,
+      summary: input.summary,
+      blast: input.blast,
+      isWired: false,
+      generatedAt: new Date().toISOString(),
+    });
+    expect(json.totals.loops).toBe(1);
+    expect(input.summary.byAgent[0].findings).toBe(1);
+  });
+
+  it('--narrative counts the loop only', async () => {
+    writeSession([...edits, ...lint]);
+    renderNarrativeScorecard(inputFor(await scanClaudeHistory(null)));
+    expect(out()).toContain('1 agent loop (2 repeat calls');
+    expect(out()).not.toMatch(/2 agent loops/);
+  });
+
+  it('--classic counts the loop only, in its top line and its panel', async () => {
+    writeSession([...edits, ...lint]);
+    renderPanelScorecard(inputFor(await scanClaudeHistory(null)));
+    expect(out()).toContain('1 agent loop detected');
+    expect(out()).toContain('(Bash dominates, 2 repeat calls');
+    expect(out()).toContain('AGENT LOOPS  ·  1 pattern  ·  2 repeat calls');
+    expect(out()).not.toContain('proposal.md');
+  });
+
+  it('sustained work alone: no loop line in --narrative or --classic', async () => {
+    writeSession(edits);
+    const input = inputFor(await scanClaudeHistory(null));
+    expect(input.summary.byVerdict.loops).toBe(0);
+    renderNarrativeScorecard(input);
+    renderPanelScorecard(input);
+    expect(out()).not.toMatch(/agent loop/i);
+  });
+
+  it('--compact says the two apart, in plain punctuation', async () => {
+    writeSession([...edits, ...lint]);
+    renderCompactScorecard(inputFor(await scanClaudeHistory(null)));
+    expect(out()).toMatch(/1\s+agent loops/);
+    expect(out()).toMatch(/1\s+long iterations\s+\(sustained work, not counted as loops\)/);
   });
 });

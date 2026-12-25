@@ -232,6 +232,7 @@ export interface LoopRef {
 // the first place — whoever needed a price multiplied by the nearest one.
 export { LOOP_THRESHOLD_FOR_WASTE } from '@node9/policy-engine';
 import { LOOP_THRESHOLD_FOR_WASTE, levelOf } from '@node9/policy-engine';
+import { agentLoops } from './agent-loops';
 
 // ---------------------------------------------------------------------------
 // Main entry point
@@ -391,7 +392,7 @@ export function buildScanSummary(agents: AgentScanInput[]): ScanSummary {
     supervised: allFindings.filter((f) => f.source.rule.verdict === 'review').length,
     leaks: allLeaks.length,
     canaries: allCanaries.length,
-    loops: allLoops.length,
+    loops: agentLoops(allLoops).length,
     loggedOnly: allFindings.filter((f) => f.enforced === false).length,
   };
   const policy = agents.map((a) => a.scan.policy).find((p) => p !== undefined);
@@ -403,7 +404,8 @@ export function buildScanSummary(agents: AgentScanInput[]): ScanSummary {
       label: a.label,
       icon: a.icon,
       sessions: a.scan.sessions,
-      findings: a.scan.findings.length + a.scan.dlpFindings.length + a.scan.loopFindings.length,
+      findings:
+        a.scan.findings.length + a.scan.dlpFindings.length + agentLoops(a.scan.loopFindings).length,
       costUSD: a.scan.totalCostUSD,
       ...(sumCounts(a.scan.unpricedTokens) > 0 && {
         unpricedTokens: sumCounts(a.scan.unpricedTokens),
