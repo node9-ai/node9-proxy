@@ -7,6 +7,7 @@ import {
   gatewayUpstream,
   isMcpWrapSubcommand,
   MCP_WRAP_SUBCOMMAND,
+  remoteAuthKind,
 } from '../mcp-entry';
 
 const NODE = '/home/u/.nvm/versions/node/v25.9.0/bin/node';
@@ -217,5 +218,69 @@ describe('wrap vocabulary', () => {
     expect(isMcpWrapSubcommand('mcp')).toBe(true);
     expect(isMcpWrapSubcommand('mcp-server')).toBe(false);
     expect(isMcpWrapSubcommand(undefined)).toBe(false);
+  });
+});
+
+describe('remoteAuthKind: what a URL entry names for sign-in', () => {
+  const URL = 'https://mcp.example.com/mcp';
+
+  it('none: the entry names a URL and nothing about sign-in', () => {
+    expect(remoteAuthKind({ type: 'http', url: URL })).toBe('none');
+    expect(remoteAuthKind({ httpUrl: URL, timeout: 5000 })).toBe('none');
+    expect(remoteAuthKind({ serverUrl: URL })).toBe('none');
+  });
+
+  it('header: a fixed header, a header command, or a token variable', () => {
+    expect(remoteAuthKind({ url: URL, headers: { Authorization: 'Bearer x' } })).toBe('header');
+    expect(remoteAuthKind({ url: URL, headersHelper: '/usr/local/bin/get-headers' })).toBe(
+      'header'
+    );
+    expect(remoteAuthKind({ url: URL, bearer_token_env_var: 'ACME_TOKEN' })).toBe('header');
+    expect(remoteAuthKind({ url: URL, http_headers: { 'X-Region': 'eu' } })).toBe('header');
+    expect(remoteAuthKind({ url: URL, env_http_headers: { 'X-Key': 'ACME_KEY' } })).toBe('header');
+    expect(remoteAuthKind({ url: URL, http_headers_helper: 'get-headers' })).toBe('header');
+  });
+
+  it('oauth: the entry names an OAuth setting', () => {
+    expect(remoteAuthKind({ url: URL, oauth: { clientId: 'abc' } })).toBe('oauth');
+    expect(remoteAuthKind({ url: URL, auth: 'oauth' })).toBe('oauth');
+    expect(remoteAuthKind({ url: URL, auth: { CLIENT_ID: 'abc' } })).toBe('oauth');
+    expect(remoteAuthKind({ httpUrl: URL, authProviderType: 'google_credentials' })).toBe('oauth');
+    expect(remoteAuthKind({ url: URL, scopes: ['read'] })).toBe('oauth');
+    expect(remoteAuthKind({ url: URL, oauth_resource: URL })).toBe('oauth');
+    expect(remoteAuthKind({ url: URL, oauthClientId: 'abc' })).toBe('oauth');
+  });
+
+  it('oauth wins over a header named beside it', () => {
+    expect(
+      remoteAuthKind({ url: URL, headers: { 'X-Team': 'a' }, oauth: { clientId: 'abc' } })
+    ).toBe('oauth');
+  });
+
+  it('an empty or switched-off setting names nothing', () => {
+    expect(remoteAuthKind({ url: URL, headers: {} })).toBe('none');
+    expect(remoteAuthKind({ url: URL, headers: null, bearer_token_env_var: '  ' })).toBe('none');
+    expect(remoteAuthKind({ url: URL, scopes: [] })).toBe('none');
+    expect(remoteAuthKind({ url: URL, oauth: { enabled: false } })).toBe('none');
+    expect(remoteAuthKind({ url: URL, oauth: false })).toBe('none');
+    // A switched-off OAuth block does not hide a header.
+    expect(remoteAuthKind({ url: URL, oauth: { enabled: false }, headers: { A: 'b' } })).toBe(
+      'header'
+    );
+  });
+
+  it('null when the entry names no URL, or is not an entry', () => {
+    expect(remoteAuthKind({ headers: { Authorization: 'Bearer x' } })).toBeNull();
+    expect(remoteAuthKind({ url: '' })).toBeNull();
+    expect(remoteAuthKind({ url: 42 })).toBeNull();
+    expect(remoteAuthKind(null)).toBeNull();
+    expect(remoteAuthKind('https://mcp.example.com')).toBeNull();
+    expect(remoteAuthKind([{ url: URL }])).toBeNull();
+  });
+
+  it('reads own keys only', () => {
+    const entry = Object.create({ oauth: { clientId: 'abc' } }) as Record<string, unknown>;
+    entry.url = URL;
+    expect(remoteAuthKind(entry)).toBe('none');
   });
 });

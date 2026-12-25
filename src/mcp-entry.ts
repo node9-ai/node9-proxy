@@ -179,3 +179,69 @@ export function classifyMcp(s: { command?: unknown; args?: unknown }): McpServer
   if (typeof s.command !== 'string' || s.command.trim() === '') return 'remote';
   return 'ungoverned';
 }
+
+// ── What a URL entry names for sign-in ────────────────────────────────────────
+
+/** How an entry reached by URL signs in, as far as its config says.
+ *  `header`: a fixed header or token is named on the machine.
+ *  `oauth`: an OAuth setting is named; the agent signs in.
+ *  `none`: nothing is named: the server is open, or the agent finds out at
+ *  connect time that it has to sign in. The config cannot tell these apart. */
+export type McpRemoteAuth = 'none' | 'header' | 'oauth';
+
+// One list for every agent: the keys are distinct enough that an agent's own
+// table would only repeat it. Claude Code, Gemini CLI, Antigravity, VS Code:
+// `oauth`; Gemini CLI, Antigravity: `authProviderType`; Codex: `auth`,
+// `scopes`, `oauth_resource`; Cursor: `auth`; Windsurf, Copilot: `oauth*`.
+const REMOTE_URL_KEYS = ['url', 'httpUrl', 'serverUrl'];
+const REMOTE_OAUTH_KEYS = [
+  'oauth',
+  'auth',
+  'authProviderType',
+  'scopes',
+  'oauth_resource',
+  'oauthClientId',
+  'oauthClientSecret',
+  'oauthResource',
+  'oauthScopes',
+];
+// Claude Code, Gemini CLI, Cursor, Copilot, Antigravity: `headers`; Claude
+// Code: `headersHelper`; Codex: the rest.
+const REMOTE_HEADER_KEYS = [
+  'headers',
+  'headersHelper',
+  'http_headers',
+  'env_http_headers',
+  'http_headers_helper',
+  'bearer_token_env_var',
+];
+
+/** Whether a config value says something: an empty text, list or table, a
+ *  `false`, and a table switched off with `enabled: false` say nothing. */
+function isNamed(v: unknown): boolean {
+  if (v === undefined || v === null || v === false) return false;
+  if (typeof v === 'string') return v.trim() !== '';
+  if (Array.isArray(v)) return v.length > 0;
+  if (typeof v === 'object') {
+    const o = v as Record<string, unknown>;
+    return o.enabled !== false && Object.keys(o).length > 0;
+  }
+  return true;
+}
+
+/**
+ * The sign-in kind of an entry reached by URL, or null when it names no URL.
+ * Only whether a key is set is read: no header name, no value and no URL
+ * leaves this function. An OAuth setting wins over a header named beside it.
+ * The URL itself is not looked at: a key written into its path or query
+ * reads as `none`.
+ */
+export function remoteAuthKind(entry: unknown): McpRemoteAuth | null {
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return null;
+  const e = entry as Record<string, unknown>;
+  const named = (k: string): boolean => Object.hasOwn(e, k) && isNamed(e[k]);
+  if (!REMOTE_URL_KEYS.some((k) => typeof e[k] === 'string' && named(k))) return null;
+  if (REMOTE_OAUTH_KEYS.some(named)) return 'oauth';
+  if (REMOTE_HEADER_KEYS.some(named)) return 'header';
+  return 'none';
+}

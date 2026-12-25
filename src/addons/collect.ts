@@ -18,6 +18,7 @@ import { analyzeInstructionFile, analyzeWithdrawnGuidance } from '../ci-check/in
 import { parseFrontmatter, allowedToolsOf } from '../ci-check/frontmatter';
 import { observeAudit } from '../apps/detect';
 import { inventoryMcp, entryUpstream } from '../mcp-wrap';
+import { remoteAuthKind, type McpRemoteAuth } from '../mcp-entry';
 import { substituteEnv } from '../mcp-status';
 import { getServerKey } from '../mcp-pin';
 import { tokenize } from '../mcp-cmd';
@@ -98,6 +99,9 @@ export interface AddonMcp {
   lastSeenDay?: string;
   /** For a governed server: the key the mcpServers rows carry, to join them. */
   serverKey?: string;
+  /** `remote` only: what the entry names for sign-in (mcp-entry.ts). The kind
+   *  alone: no header name, no value. Absent when the entry names no URL. */
+  auth?: McpRemoteAuth;
   /** What the checks named in `checks` found (phase 4). Absent when none ran. */
   findings?: Array<{ rule: string; severity: string }>;
   /** The checks that ran for this server, so no finding reads as "nothing
@@ -274,10 +278,12 @@ export function collectMcpDetail(
     let serverKey: string | undefined;
     let state: AddonMcp['state'];
     let pkg: McpPackage | null = null;
+    let auth: McpRemoteAuth | null = null;
     if (e.state === 'remote') {
       const raw = (e.raw ?? {}) as Record<string, unknown>;
       identity = mcpIdentityFromUrl(raw.url ?? raw.httpUrl ?? raw.serverUrl);
       state = 'remote';
+      auth = remoteAuthKind(raw);
     } else if (e.state === 'gatewayed') {
       const upstream = entryUpstream(e);
       if (!upstream) continue;
@@ -292,7 +298,7 @@ export function collectMcpDetail(
       state = 'outside';
     }
     const name = label(e.name) ?? identity;
-    const key = `${name}\0${identity}\0${state}`;
+    const key = mcpRowKey({ name, identity, state, auth });
     const row = byKey.get(key);
     if (row) {
       if (!row.entry.agents.includes(e.agent)) row.entry.agents.push(e.agent);
@@ -306,11 +312,23 @@ export function collectMcpDetail(
         agents: [e.agent],
         state,
         ...(serverKey ? { serverKey } : {}),
+        ...(auth ? { auth } : {}),
       },
       pkg,
     });
   }
   return [...byKey.values()];
+}
+
+/** What makes two config entries one row of the report: the same name, the
+ *  same identity, the same state, and the same sign-in kind. */
+function mcpRowKey(e: {
+  name: string;
+  identity: string;
+  state: string;
+  auth?: McpRemoteAuth | null;
+}): string {
+  return `${e.name}\0${e.identity}\0${e.state}\0${e.auth ?? ''}`;
 }
 
 /** The two MCP lists a machine keeps, built from one read of the configs. */
@@ -383,15 +401,13 @@ function withProjectServers(
   userLevel: McpDetail[],
   project: ClaudeProjectMcp['servers']
 ): McpDetail[] {
-  const key = (e: { name: string; identity: string; state: string }) =>
-    `${e.name}\0${e.identity}\0${e.state}`;
   const out = new Map<string, McpDetail>();
   for (const d of userLevel)
-    out.set(key(d.entry), { entry: { ...d.entry, agents: [...d.entry.agents] }, pkg: d.pkg });
-  for (const { entry, pkg } of project) {
+    out.set(mcpRowKey(d.entry), { entry: { ...d.entry, agents: [...d.entry.agents] }, pkg: d.pkg });
+  for (const { entry, pkg, auth } of project) {
     // Named as the user-level servers are (a config name is text from a file).
     const name = label(entry.name) ?? entry.identity;
-    const k = key({ ...entry, name });
+    const k = mcpRowKey({ ...entry, name, auth });
     const row = out.get(k);
     if (row) {
       for (const a of entry.agents) if (!row.entry.agents.includes(a)) row.entry.agents.push(a);
@@ -399,7 +415,13 @@ function withProjectServers(
     }
     if (out.size >= MAX_MCP) break;
     out.set(k, {
-      entry: { name, identity: entry.identity, agents: [...entry.agents], state: entry.state },
+      entry: {
+        name,
+        identity: entry.identity,
+        agents: [...entry.agents],
+        state: entry.state,
+        ...(auth ? { auth } : {}),
+      },
       pkg,
     });
   }

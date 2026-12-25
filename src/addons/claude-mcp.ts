@@ -9,7 +9,13 @@
 
 import os from 'os';
 import path from 'path';
-import { MCP_WRAP_SUBCOMMAND, gatewayUpstream, parseNode9Launch } from '../mcp-entry';
+import {
+  MCP_WRAP_SUBCOMMAND,
+  gatewayUpstream,
+  parseNode9Launch,
+  remoteAuthKind,
+  type McpRemoteAuth,
+} from '../mcp-entry';
 import { tokenize } from '../mcp-cmd';
 import { readSmallFile } from '../utils/read-small-file';
 import {
@@ -133,9 +139,16 @@ function launchOf(raw: unknown): { command: string; args: string[] } | null {
 export interface ClaudeProjectMcp {
   /** Every server name a project gives, node9's own included. */
   names: string[];
-  /** One entry per name, identity and state, with its registry package when
-   *  it runs one. node9's own server is not an entry. */
-  servers: Array<{ entry: McpIndexEntry; pkg: McpPackage | null }>;
+  /** One entry per name, identity, state and sign-in kind, with its registry
+   *  package when it runs one, and for a server reached by URL the sign-in
+   *  its entry names. node9's own server is not an entry. */
+  servers: ClaudeProjectServer[];
+}
+
+export interface ClaudeProjectServer {
+  entry: McpIndexEntry;
+  pkg: McpPackage | null;
+  auth?: McpRemoteAuth;
 }
 
 /**
@@ -148,16 +161,21 @@ export interface ClaudeProjectMcp {
  */
 export function claudeProjectMcp(home: string = os.homedir()): ClaudeProjectMcp {
   const names = new Set<string>();
-  const servers = new Map<string, { entry: McpIndexEntry; pkg: McpPackage | null }>();
+  const servers = new Map<string, ClaudeProjectServer>();
   const add = (group: Record<string, unknown>) => {
     for (const [name, raw] of Object.entries(group).slice(0, 200)) {
       names.add(name);
       const entry = entryOf(name, raw);
       if (!entry) continue;
-      const key = `${entry.name}\0${entry.identity}\0${entry.state}`;
+      const auth = entry.state === 'remote' ? remoteAuthKind(raw) : null;
+      const key = `${entry.name}\0${entry.identity}\0${entry.state}\0${auth ?? ''}`;
       if (servers.has(key)) continue;
       const l = launchOf(raw);
-      servers.set(key, { entry, pkg: l ? mcpPackageFromCommand(l.command, l.args) : null });
+      servers.set(key, {
+        entry,
+        pkg: l ? mcpPackageFromCommand(l.command, l.args) : null,
+        ...(auth ? { auth } : {}),
+      });
     }
   };
   const projects = serversOf(readJson(path.join(home, '.claude.json'))?.projects);

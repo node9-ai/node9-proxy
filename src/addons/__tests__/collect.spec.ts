@@ -5,6 +5,7 @@ import path from 'path';
 import { spawnSync } from 'child_process';
 import { collectAddons, collectMcpLists, findSkillDirs } from '../collect';
 import { refreshMcpSeen, _resetMcpSeenCursor } from '../mcp-seen';
+import { addonsIndexPath, writeMcpIndex } from '../index-file';
 
 const homes: string[] = [];
 afterEach(() => {
@@ -263,6 +264,237 @@ describe('collectAddons: MCP servers', () => {
     expect(byName.wrapped.serverKey).toMatch(/^[0-9a-f]{16}$/);
     expect(byName.remote).toMatchObject({ identity: 'url:mcp.example.com', state: 'remote' });
     expect(JSON.stringify(r)).not.toContain('hunter2');
+  });
+});
+
+describe('collectAddons: the sign-in a URL server names', () => {
+  /** Text that must never reach the report: header names and values, the
+   *  name of a token variable, a client id, a helper command. */
+  const PRIVATE = [
+    'hunter2',
+    'Authorization',
+    'X-Acme-Key',
+    'ACME_TOKEN_NAME',
+    'ACME_HEADER_VAR',
+    'client-abc',
+    'get-headers',
+    'acme.read',
+  ];
+
+  function agentConfigs(h: string): void {
+    fs.writeFileSync(
+      path.join(h, '.claude.json'),
+      JSON.stringify({
+        mcpServers: {
+          open: { type: 'http', url: 'https://open.example.com/mcp' },
+          keyed: {
+            type: 'http',
+            url: 'https://keyed.example.com/mcp',
+            headers: { Authorization: 'Bearer hunter2', 'X-Acme-Key': 'hunter2' },
+          },
+          helper: {
+            type: 'http',
+            url: 'https://helper.example.com/mcp',
+            headersHelper: '/opt/acme/get-headers --secret hunter2',
+          },
+          signin: {
+            type: 'http',
+            url: 'https://signin.example.com/mcp',
+            oauth: { clientId: 'client-abc', callbackPort: 8123, scopes: 'acme.read' },
+          },
+          local: { command: 'npx', args: ['-y', '@acme/files-mcp'] },
+          broken: { type: 'http', headers: { Authorization: 'Bearer hunter2' } },
+        },
+      })
+    );
+    fs.mkdirSync(path.join(h, '.codex'), { recursive: true });
+    fs.writeFileSync(
+      path.join(h, '.codex', 'config.toml'),
+      [
+        '[mcp_servers.cx-open]',
+        'url = "https://cx-open.example.com/mcp"',
+        '',
+        '[mcp_servers.cx-token]',
+        'url = "https://cx-token.example.com/mcp"',
+        'bearer_token_env_var = "ACME_TOKEN_NAME"',
+        '',
+        '[mcp_servers.cx-headers]',
+        'url = "https://cx-headers.example.com/mcp"',
+        '',
+        '[mcp_servers.cx-headers.http_headers]',
+        'X-Acme-Key = "hunter2"',
+        '',
+        '[mcp_servers.cx-envheaders]',
+        'url = "https://cx-envheaders.example.com/mcp"',
+        '',
+        '[mcp_servers.cx-envheaders.env_http_headers]',
+        'X-Acme-Key = "ACME_HEADER_VAR"',
+        '',
+        '[mcp_servers.cx-oauth]',
+        'url = "https://cx-oauth.example.com/mcp"',
+        'scopes = ["acme.read"]',
+        '',
+      ].join('\n')
+    );
+    fs.mkdirSync(path.join(h, '.gemini', 'config'), { recursive: true });
+    fs.writeFileSync(
+      path.join(h, '.gemini', 'settings.json'),
+      JSON.stringify({
+        mcpServers: {
+          'gm-keyed': {
+            httpUrl: 'https://gm-keyed.example.com/mcp',
+            headers: { 'X-Acme-Key': 'hunter2' },
+          },
+          'gm-google': {
+            httpUrl: 'https://gm-google.example.com/mcp',
+            authProviderType: 'google_credentials',
+          },
+          'gm-off': { url: 'https://gm-off.example.com/sse', oauth: { enabled: false } },
+        },
+      })
+    );
+    fs.writeFileSync(
+      path.join(h, '.gemini', 'config', 'mcp_config.json'),
+      JSON.stringify({
+        mcpServers: {
+          'ag-keyed': {
+            serverUrl: 'https://ag-keyed.example.com/mcp',
+            headers: { Authorization: 'Bearer hunter2' },
+          },
+          'ag-signin': {
+            serverUrl: 'https://ag-signin.example.com/mcp',
+            oauth: { clientId: 'client-abc', clientSecret: 'hunter2' },
+          },
+        },
+      })
+    );
+  }
+
+  it('says the kind for each agent config shape, and nothing else of the entry', () => {
+    const h = home();
+    agentConfigs(h);
+    const r = collectAddons(h, {});
+    const auth = Object.fromEntries(r.mcp.map((m) => [m.name, m.auth]));
+    expect(auth).toEqual({
+      open: 'none',
+      keyed: 'header',
+      helper: 'header',
+      signin: 'oauth',
+      local: undefined,
+      // No URL to reach: nothing is said about its sign-in.
+      broken: undefined,
+      'cx-open': 'none',
+      'cx-token': 'header',
+      'cx-headers': 'header',
+      'cx-envheaders': 'header',
+      'cx-oauth': 'oauth',
+      'gm-keyed': 'header',
+      'gm-google': 'oauth',
+      'gm-off': 'none',
+      'ag-keyed': 'header',
+      'ag-signin': 'oauth',
+    });
+    for (const m of r.mcp) if (m.auth !== undefined) expect(m.state).toBe('remote');
+    const wire = JSON.stringify(r);
+    for (const text of PRIVATE) expect(wire, text).not.toContain(text);
+  });
+
+  it('keeps one row per kind when two agents name the same server differently', () => {
+    const h = home();
+    fs.writeFileSync(
+      path.join(h, '.claude.json'),
+      JSON.stringify({ mcpServers: { api: { type: 'http', url: 'https://api.example.com/mcp' } } })
+    );
+    fs.mkdirSync(path.join(h, '.gemini'), { recursive: true });
+    fs.writeFileSync(
+      path.join(h, '.gemini', 'settings.json'),
+      JSON.stringify({
+        mcpServers: {
+          api: { httpUrl: 'https://api.example.com/mcp', headers: { 'X-Acme-Key': 'hunter2' } },
+        },
+      })
+    );
+    const rows = collectAddons(h, {}).mcp.filter((m) => m.name === 'api');
+    expect(rows.map((m) => [m.auth, m.agents]).sort()).toEqual([
+      ['header', ['gemini']],
+      ['none', ['claude']],
+    ]);
+  });
+
+  it('merges the agents that name the same server the same way', () => {
+    const h = home();
+    const entry = { url: 'https://api.example.com/mcp', headers: { 'X-Acme-Key': 'hunter2' } };
+    fs.writeFileSync(
+      path.join(h, '.claude.json'),
+      JSON.stringify({ mcpServers: { api: { type: 'http', ...entry } } })
+    );
+    fs.mkdirSync(path.join(h, '.cursor'), { recursive: true });
+    fs.writeFileSync(
+      path.join(h, '.cursor', 'mcp.json'),
+      JSON.stringify({ mcpServers: { api: entry } })
+    );
+    const rows = collectAddons(h, {}).mcp.filter((m) => m.name === 'api');
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ auth: 'header', agents: ['claude', 'cursor'] });
+  });
+
+  it("says it for a Claude Code project's servers too, and not in the hook index", () => {
+    const h = home();
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'n9-proj-'));
+    homes.push(dir);
+    fs.writeFileSync(
+      path.join(dir, '.mcp.json'),
+      JSON.stringify({
+        mcpServers: {
+          'pj-keyed': {
+            type: 'http',
+            url: 'https://pj.example.com/mcp',
+            headers: { Authorization: 'Bearer hunter2' },
+          },
+          'pj-open': { type: 'sse', url: 'https://pj-open.example.com/sse' },
+        },
+      })
+    );
+    fs.writeFileSync(
+      path.join(h, '.claude.json'),
+      JSON.stringify({
+        mcpServers: {
+          keyed: {
+            type: 'http',
+            url: 'https://keyed.example.com/mcp',
+            headers: { Authorization: 'Bearer hunter2' },
+          },
+        },
+        projects: {
+          [dir]: {
+            mcpServers: {
+              'pj-signin': {
+                type: 'http',
+                url: 'https://pj-signin.example.com/mcp',
+                oauth: { clientId: 'client-abc' },
+              },
+            },
+          },
+        },
+      })
+    );
+    const lists = collectMcpLists(h, {});
+    expect(Object.fromEntries(lists.report.map((m) => [m.name, m.auth]))).toEqual({
+      keyed: 'header',
+      'pj-keyed': 'header',
+      'pj-open': 'none',
+      'pj-signin': 'oauth',
+    });
+    const wire = JSON.stringify(lists.report);
+    for (const text of PRIVATE) expect(wire, text).not.toContain(text);
+    // The file the agent hook reads keeps its four fields.
+    writeMcpIndex(lists.index, h);
+    const index = JSON.parse(fs.readFileSync(addonsIndexPath(h), 'utf8')) as {
+      mcp: Array<Record<string, unknown>>;
+    };
+    expect(index.mcp).toEqual([
+      { name: 'keyed', identity: 'url:keyed.example.com', state: 'remote', agents: ['claude'] },
+    ]);
   });
 });
 
