@@ -64,6 +64,22 @@ export function toolScanPaths(toolName: string, args: unknown): string[] {
   return paths;
 }
 
+/** File names the sensitive-path list holds only inside their folder
+ *  (`.kube/config`, `.docker/config.json`). */
+const HELD_WITH_FOLDER = ['config', 'config.json'];
+
+/** Whether the held file is there. A folder that cannot be looked into is
+ *  read as holding it, the answer scanFilePath gives for a path it cannot
+ *  resolve. */
+function holdsFile(file: string): boolean {
+  try {
+    return fs.statSync(file).isFile();
+  } catch (err: unknown) {
+    const code = (err as NodeJS.ErrnoException).code;
+    return code !== 'ENOENT' && code !== 'ENOTDIR';
+  }
+}
+
 /**
  * Checks whether a file path argument targets a sensitive credential file.
  * Resolves symlinks (if the file exists) before checking, to prevent symlink
@@ -105,5 +121,15 @@ export function scanFilePath(
     }
   }
 
-  return matchSensitivePath(resolved, filePath, options);
+  const named = matchSensitivePath(resolved, filePath, options);
+  if (named) return named;
+  // A folder that holds a held file (`~/.kube` holds `config`): a search aimed
+  // at the folder reads that file. The same pattern list decides, so only the
+  // folders it knows count, and only when the file is there.
+  for (const name of HELD_WITH_FOLDER) {
+    const child = path.join(resolved, name);
+    if (matchSensitivePath(child, filePath, options) && holdsFile(child))
+      return sensitivePathMatch(filePath);
+  }
+  return null;
 }

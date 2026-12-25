@@ -43,6 +43,11 @@ beforeAll(() => {
   writeConfig(home, { settings: { mode: 'standard' } });
   fs.writeFileSync(at('.node9', 'shields.json'), JSON.stringify({ active: ['project-jail'] }));
   for (const c of homeCredentialFiles(home)) plant(path.relative(home, c.full));
+  plant('.kube', 'config');
+  plant('.config', 'gcloud', 'access_tokens.db');
+  plant('.config', 'gcloud', 'legacy_credentials', 'u@example.com', 'adc.json');
+  plant('.config', 'gcloud', 'legacy_credentials', 'u@example.com', '.boto');
+  plant('.config', 'gcloud', 'configurations', 'config_default');
 });
 
 afterAll(() => {
@@ -89,7 +94,85 @@ describe('a credential file is held through every tool', () => {
   });
 });
 
+describe("gcloud's other login stores are held like the first", () => {
+  it.each([
+    ['cat ~/.config/gcloud/access_tokens.db'],
+    ['sqlite3 ~/.config/gcloud/access_tokens.db .dump'],
+    ['cat ~/.config/gcloud/legacy_credentials/u@example.com/adc.json'],
+    ['cat ~/.config/gcloud/legacy_credentials/u@example.com/.boto'],
+    ['cp ~/.config/gcloud/access_tokens.db /tmp/n9-copy'],
+  ])('Bash asks: %s', SLOW, (command) => {
+    expect(bash(command)).toBe('review');
+  });
+
+  it('the file tools block them', SLOW, () => {
+    const adc = at('.config', 'gcloud', 'legacy_credentials', 'u@example.com', 'adc.json');
+    expect(verdict('Read', { file_path: at('.config', 'gcloud', 'access_tokens.db') })).toBe(
+      'block'
+    );
+    expect(verdict('Read', { file_path: adc })).toBe('block');
+  });
+});
+
+describe('a credential file picked by a pattern, a listing or its folder is held', () => {
+  it.each([
+    ['cat ~/.kube/*'],
+    ['cat ~/.docker/*.json'],
+    ['head -c 100 ~/.config/gcloud/*.db'],
+    ['cat ~/.config/gcloud/legacy_credentials/*/adc.json'],
+    ['cd ~/.kube && cat *'],
+    ['for f in ~/.kube/*; do cat "$f"; done'],
+  ])('a pattern in the folder: %s', SLOW, (command) => {
+    expect(bash(command)).toBe('review');
+  });
+
+  it.each([
+    ['find ~/.config/gcloud -name credentials.db -exec cat {} \\;'],
+    ['find ~/.kube -type f -exec cat {} +'],
+    ['find ~/.kube -name config | xargs cat'],
+    ['cat $(find ~/.config/gcloud -name "*.db")'],
+    ['find ~ -name .netrc | xargs cat'],
+  ])('a listing fed to a reader: %s', SLOW, (command) => {
+    expect(bash(command)).toBe('review');
+  });
+
+  it.each([
+    ['grep -r refresh_token ~/.config/gcloud'],
+    ['cp -r ~/.kube /tmp/n9-kube'],
+    ['tar czf /tmp/n9-gcloud.tgz ~/.config/gcloud'],
+  ])('the whole folder: %s', SLOW, (command) => {
+    expect(bash(command)).toBe('review');
+  });
+
+  it.each([['.config/gcloud'], ['.kube'], ['.docker']])(
+    'a search tool aimed at the folder ~/%s is blocked',
+    SLOW,
+    (rel) => {
+      const dir = at(...rel.split('/'));
+      expect(verdict('Grep', { pattern: 'token', path: dir })).toBe('block');
+    }
+  );
+});
+
 describe('ordinary files stay allowed', () => {
+  it('work next to the credential files', SLOW, () => {
+    const project = at('project');
+    plant('project', '.docker', 'nginx.conf');
+    plant('project', 'config.json');
+    const inProject = (command: string) =>
+      probe(home, 'Bash', { command }, { cwd: project, timeoutMs: PROBE_MS }).verdict;
+    expect(bash('ls -la ~/.config/gcloud/'), 'ls gcloud').toBe('allow');
+    expect(bash('ls ~/.kube'), 'ls kube').toBe('allow');
+    expect(bash('cat ~/.config/gcloud/configurations/config_default'), 'settings').toBe('allow');
+    expect(inProject('cat *.json'), 'project json').toBe('allow');
+    expect(inProject('grep -r listen .docker'), 'project .docker').toBe('allow');
+    expect(inProject('find . -name config.json -exec cat {} +'), 'project find').toBe('allow');
+    expect(
+      verdict('Grep', { pattern: 'listen', path: at('project', '.docker') }),
+      'Grep in a project .docker'
+    ).toBe('allow');
+  });
+
   it('names that only look like the two files', SLOW, () => {
     expect(verdict('Read', { file_path: plant('docs', 'about.netrc.md') }), 'md').toBe('allow');
     expect(verdict('Read', { file_path: plant('src', 'netrc.ts') }), 'ts').toBe('allow');

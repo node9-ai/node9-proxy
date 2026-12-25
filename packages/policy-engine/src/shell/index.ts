@@ -3123,13 +3123,57 @@ const SENSITIVE_PATH_RULES: Array<{
       // above mentioned .kube but the regex didn't include it — a
       // textbook code-comment vs code drift). The JSON shield's
       // review-read-credentials-any-tool already had it. Now aligned.
-      // gcloud keeps its logins in `credentials.db`, an SQLite store: the
-      // file and SQLite's own side files (`-wal`, `-shm`, `-journal`).
-      /(?:credentials\.json|\.netrc|\.npmrc|\.docker[\\/]config\.json|gcloud[\\/]credentials(?:\.db(?:-\w+)?)?|\.kube[\\/]config)$/i.test(
+      // gcloud keeps its logins in two SQLite stores, `credentials.db` and
+      // `access_tokens.db`: each file and SQLite's own side files (`-wal`,
+      // `-shm`, `-journal`).
+      /(?:credentials\.json|\.netrc|\.npmrc|\.docker[\\/]+config\.json|gcloud[\\/]+(?:credentials(?:\.db(?:-\w+)?)?|access_tokens\.db(?:-\w+)?)|\.kube[\\/]+config)$/i.test(
+        p
+      ) ||
+      // One folder per account, every file in it a stored login (`adc.json`,
+      // `.boto`).
+      /gcloud[\\/]+legacy_credentials(?:[\\/]|$)/i.test(p) ||
+      // The folder of a held file, named whole (`grep -r x ~/.kube`, `cp -r
+      // ~/.config/gcloud /tmp/g`): what a recursive verb reads there includes
+      // the file. Directly under a home directory only, so a project's own
+      // `.docker` folder is not this, by a relative or an absolute name. A file
+      // in the folder that is not a credential stays free: only
+      // CREDENTIAL_FOLDER_NAMES are held.
+      /^(?:~|\$\{?HOME\}?|[\\/](?:home|Users)[\\/][^\\/]+|[\\/]root|[A-Za-z]:[\\/]Users[\\/][^\\/]+)[\\/]+(?:\.kube|\.docker|\.config[\\/]+gcloud)[\\/]*$/i.test(
         p
       ),
   },
 ];
+
+/**
+ * The names the credentials rule holds only together with their folder
+ * (`.kube/config`, `.docker/config.json`, gcloud's stores). A glob in a folder,
+ * or a listing of one, is tested as FOLDER/NAME for each of them it can
+ * select. In any other folder nothing matches (`./config.json` is no rule), so
+ * `cat *.json` and `find . -type f` in a project stay as they are.
+ */
+const CREDENTIAL_FOLDER_NAMES = ['config', 'config.json', 'credentials.db', 'access_tokens.db'];
+/** Held by name wherever it is, so it cannot tell a credential folder from a
+ *  project: counted only in a folder one of the names above already marks. */
+const CREDENTIAL_FOLDER_EXTRA_NAMES = ['application_default_credentials.json'];
+
+/** The held file a selection inside `folder` can pick, if any. */
+function credentialFolderPick(
+  folder: string,
+  selects: (name: string) => boolean
+): FsOpVerdict | null {
+  let marked = false;
+  for (const name of CREDENTIAL_FOLDER_NAMES) {
+    const hit = matchSensitivePath(`${folder}/${name}`);
+    if (!hit) continue;
+    if (selects(name)) return hit;
+    marked = true;
+  }
+  if (!marked) return null;
+  for (const name of CREDENTIAL_FOLDER_EXTRA_NAMES) {
+    if (selects(name)) return matchSensitivePath(`${folder}/${name}`);
+  }
+  return null;
+}
 
 export interface FsOpVerdict {
   ruleName: string;
@@ -6630,6 +6674,8 @@ function stricter(a: FsOpVerdict | null, b: FsOpVerdict | null): FsOpVerdict | n
   return b.verdict === 'block' && a.verdict !== 'block' ? b : a;
 }
 
+const isBlock = (v: FsOpVerdict | null): boolean => v?.verdict === 'block';
+
 // ── Stage 4: copy verbs, guarded by position ─────────────────────────────────
 // BUGS.md section A, open since 2026-08-21: `cat ~/.ssh/id_rsa` blocked while
 // `cp ~/.ssh/id_rsa /tmp/k` was allowed, because the jail asked "does this verb
@@ -7405,6 +7451,12 @@ function findOfJailedNames(stmt: any): FsOpVerdict | null {
   // One pattern aimed at a jailed name is enough: `-o` adds names, it never
   // takes .env away (only -not / -prune do, and those are skipped).
   for (const { pattern, nocase } of findNamePatterns(words.slice(head + 1))) {
+    // A name with no pattern characters is that file wherever find meets it:
+    // what `-exec cat {}` on the same find is judged as.
+    if (!hasGlobSyntax(pattern) && !mayBeBraceGroup(pattern)) {
+      const named = matchSensitivePath(pattern);
+      if (named) return named;
+    }
     for (const m of findNameReadings(pattern, nocase)) {
       if (m === null) return unreadableGlob(pattern);
       if (selectsAnyName(m)) continue;
@@ -7453,18 +7505,17 @@ function credentialDirListing(stmt: any): FsOpVerdict | null {
   const name = baseWord(words[head]);
   const rest = words.slice(head + 1);
   let targets: (string | null)[];
+  // What the listing can name: everything, or what find's -name filters select.
+  let selects = (_name: string): boolean => true;
   if (name === 'find') {
     for (let i = 0; i < rest.length; i++)
       if (rest[i] === '-type' && rest[i + 1] === 'd') return null;
     const patterns = findNamePatterns(rest);
-    const selectsPrivate =
-      patterns.length === 0 ||
-      patterns.some(({ pattern, nocase }) =>
-        findNameReadings(pattern, nocase).some(
-          (m) => m === null || PRIVATE_PROBE_NAMES.some((n) => m.mayMatch(n))
-        )
-      );
-    if (!selectsPrivate) return null;
+    if (patterns.length > 0)
+      selects = (n) =>
+        patterns.some(({ pattern, nocase }) =>
+          findNameReadings(pattern, nocase).some((m) => m === null || m.mayMatch(n))
+        );
     targets = findStartPoints(words, head).starts;
   } else if (name === 'ls') {
     targets = rest.filter((w) => w === null || !w.startsWith('-'));
@@ -7472,6 +7523,10 @@ function credentialDirListing(stmt: any): FsOpVerdict | null {
     // `fd PATTERN PATH...`: the pattern is a regular expression, not a path.
     targets = rest.filter((w) => w === null || !w.startsWith('-')).slice(1);
   } else return null;
+  const selectsPrivate = PRIVATE_PROBE_NAMES.some(selects);
+  // A file held with its folder (`.kube/config`) that the listing can name: a
+  // review, kept while the other targets are read for a block.
+  let review: FsOpVerdict | null = null;
   for (const target of targets) {
     if (target === null) continue;
     // `..` folded as for an entered directory: `find ~/.ssh/..` is the home.
@@ -7479,20 +7534,22 @@ function credentialDirListing(stmt: any): FsOpVerdict | null {
     // A listing of one public file (`ls ~/.ssh/known_hosts`) names only it.
     if (isPublicSshGlob(t)) continue;
     if (hasGlobSyntax(t)) {
-      const hit = matchSensitiveGlob(t, name === 'find');
+      const hit = selectsPrivate ? matchSensitiveGlob(t, name === 'find') : null;
       if (hit?.verdict === 'block') return hit;
       continue;
     }
-    const hit = matchSensitivePath(`${t}/n9-any-name`);
+    const hit = selectsPrivate ? matchSensitivePath(`${t}/n9-any-name`) : null;
     if (hit?.verdict === 'block') return { ...hit, path: `${t}/*` };
+    const picked = credentialFolderPick(t, selects);
+    if (picked) review ??= { ...picked, path: `${t}/*` };
   }
-  return null;
+  return review;
 }
 
 /** A listing whose names, once read, are a jailed read. */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 const listingVerdict = (stmt: any): FsOpVerdict | null =>
-  findOfJailedNames(stmt) ?? credentialDirListing(stmt);
+  stricter(findOfJailedNames(stmt), credentialDirListing(stmt));
 
 /**
  * A reader whose operands come from a listing of jailed names in a command
@@ -7504,15 +7561,17 @@ function listedNamesRead(command: string): FsOpVerdict | null {
   if (typeof f === 'symbol') return null;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const substVerdict = (node: any): FsOpVerdict | null => {
+    // A review does not end the walk: a later listing can be a block
+    // (`cat $(find ~/.kube -type f) $(find ~/.ssh -type f)`).
     let found: FsOpVerdict | null = null;
     walk(node, (n) => {
-      if (found) return false;
+      if (isBlock(found)) return false;
       if (n.kind !== 'CmdSubst') return true;
       // Every statement inside, also a pipeline stage (`$(ls ~/.ssh | head -1)`).
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       walk(n, (m: any) => {
-        if (m?.Cmd) found ??= listingVerdict(m);
-        return !found;
+        if (m?.Cmd) found = stricter(found, listingVerdict(m));
+        return !isBlock(found);
       });
       return false;
     });
@@ -7520,20 +7579,20 @@ function listedNamesRead(command: string): FsOpVerdict | null {
   };
   let hit: FsOpVerdict | null = null;
   walk(f, (n) => {
-    if (hit) return false;
+    if (isBlock(hit)) return false;
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const node = n as any;
     if (node.kind === 'CallExpr') {
       const words = callWords(node);
-      if (isReaderWord(words[unwrapCommandHead(words)])) hit = substVerdict(node);
+      if (isReaderWord(words[unwrapCommandHead(words)])) hit = stricter(hit, substVerdict(node));
     } else if (node.kind === 'ForClause') {
       const v = node.Loop?.Name?.Value;
       if (v && hasReader({ kind: 'Block', Stmts: node.Do }, v)) {
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        for (const item of node.Loop.Items ?? []) hit ??= substVerdict(item as any);
+        for (const item of node.Loop.Items ?? []) hit = stricter(hit, substVerdict(item as any));
       }
     }
-    return !hit;
+    return !isBlock(hit);
   });
   return hit;
 }
@@ -7577,7 +7636,7 @@ function findPipedToReader(command: string): FsOpVerdict | null {
   if (typeof f === 'symbol') return null;
   let hit: FsOpVerdict | null = null;
   walk(f, (n) => {
-    if (hit) return false;
+    if (isBlock(hit)) return false;
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const node = n as any;
     if (node.kind !== 'BinaryCmd' || !pipeOps().has(node.Op)) return true;
@@ -7594,11 +7653,11 @@ function findPipedToReader(command: string): FsOpVerdict | null {
         break;
       }
     }
-    for (let i = 0; i < stages.length - 1 && !hit; i++) {
+    for (let i = 0; i < stages.length - 1 && !isBlock(hit); i++) {
       const found = listingVerdict(stages[i]);
-      if (found && stages.slice(i + 1).some(readsFedNames)) hit = found;
+      if (found && stages.slice(i + 1).some(readsFedNames)) hit = stricter(hit, found);
     }
-    return !hit;
+    return !isBlock(hit);
   });
   return hit;
 }
@@ -7882,8 +7941,14 @@ function sensitiveGlobReading(
   const inside = prefix ? matchSensitivePath(`${prefix}/x`) : null;
   if (inside) return { ...inside, path: glob };
   const last = parts[parts.length - 1];
+  // The folder the last segment is in, when it is literal. `**` is any depth,
+  // depth zero included (find's `DIR/**` + `/NAME`).
+  const folderParts = parts.slice(0, -1).filter((seg) => seg !== '**');
+  const folder = folderParts.some((seg) => isGlob(seg)) ? null : folderParts.join('/');
   if (!isGlob(last)) {
-    const hit = matchSensitivePath(last);
+    const hit =
+      matchSensitivePath(last) ??
+      (folder ? credentialFolderPick(folder, (n) => n === last.toLowerCase()) : null);
     return hit ? { ...hit, path: glob } : null;
   }
   const selects = compileGlob(last, {
@@ -7892,6 +7957,12 @@ function sensitiveGlobReading(
     shell,
   });
   if (selects === null) return text ? null : unreadableGlob(glob);
+  // A credential file held with its folder: in that folder `*` is aimed at it
+  // too, the law `~/.ssh/*` follows.
+  if (folder) {
+    const hit = credentialFolderPick(folder, (name) => selects.mayMatch(name));
+    if (hit) return { ...hit, path: glob };
+  }
   // Only a pattern aimed at the jailed name counts (see selectsAnyName).
   if (selectsAnyName(selects)) return null;
   for (const name of JAILED_GLOB_NAMES) {
@@ -7955,11 +8026,13 @@ function structuralJailRead(command: string): FsOpVerdict | null {
   } catch {
     return null;
   }
-  const piped = findPipedToReader(command) ?? listedNamesRead(command);
-  if (piped) return piped;
+  // A listing of a file held with its folder is a review, so it no longer
+  // ends the reading: a block found below still wins.
+  const piped = stricter(findPipedToReader(command), listedNamesRead(command));
+  if (piped?.verdict === 'block') return piped;
   const sourcedHit = sourcedAndPrinted(command);
   if (sourcedHit?.verdict === 'block') return sourcedHit;
-  let review: FsOpVerdict | null = sourcedHit;
+  let review: FsOpVerdict | null = piped ?? sourcedHit;
   // A relative copy source under a directory the command entered, with the
   // jail's copy verdict for it (`cd ~/.ssh && cp id_rsa /tmp/k`).
   let relativeCopy: FsOpVerdict | null = null;

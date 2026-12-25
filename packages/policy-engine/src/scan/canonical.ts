@@ -948,6 +948,14 @@ export const LONG_OUTPUT_THRESHOLD_BYTES = 100 * 1024;
 // reported like the same read in a command that parses. Histories scanned
 // under v57 re-read.
 export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v58';
+// 2026-12-25, hash bumped with NO version bump: the shell path rule reads
+// gcloud's other login stores (`access_tokens.db`, `legacy_credentials`) as
+// credential files, and a file held with its folder (`.kube/config`,
+// `.docker/config.json`, gcloud's stores) is also held when a pattern in the
+// folder, a listing of it fed to a reader, or a recursive verb on the folder
+// reaches it. Measured on all 119,456 distinct real commands: 0 changed a jail
+// verdict or a pipe risk, and 0 of the 2,546 that name those folders, a find
+// by name or xargs changed a finding, so histories are not read again for it.
 // 2026-12-24, hash bumped with NO version bump: the shell path rule reads
 // gcloud's `credentials.db` as the credential file it is, `sqlite3` is a reader
 // of the database it is given, and the file-tool path list gained `.netrc`
@@ -1065,7 +1073,7 @@ export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v58';
  * files changed, this hash must change too, and you must consciously
  * decide whether to bump CANONICAL_EXTRACTOR_VERSION."
  */
-export const CANONICAL_EXTRACTOR_HASH = '3ac9fdcb15330956';
+export const CANONICAL_EXTRACTOR_HASH = '630f358970c46619';
 
 // Dedupe key length cap — match what scan.ts:502 uses today.
 const DEDUPE_PREVIEW_LEN = 120;
