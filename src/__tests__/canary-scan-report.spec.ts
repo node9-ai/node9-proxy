@@ -157,6 +157,7 @@ describe('S. node9 scan report', () => {
     const { r } = scanJson();
     const doc = JSON.parse(r.stdout) as Record<string, unknown>;
     expect(Object.keys(doc).sort()).toEqual([
+      'addons',
       'blast',
       'generatedAt',
       'isWired',

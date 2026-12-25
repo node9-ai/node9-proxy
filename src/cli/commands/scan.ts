@@ -57,6 +57,8 @@ import {
 } from '../../scan-summary';
 import { getAgentWiring } from '../../agent-wiring';
 import { runBlast, labelColumnWidth, type BlastFinding } from './blast';
+import { addonStanding, type AddonStanding } from '../../addons/standing-report';
+import { addonsBandLines } from '../render/addons-band';
 import {
   boxPanel,
   computeLoopWaste,
@@ -2973,6 +2975,10 @@ export interface CompactInput {
   blastExposures: number;
   blockedCount: number;
   reviewCount: number;
+  /** The add-ons installed now and what the checks found for them: the
+   *  "Installed add-ons" band. Absent = no band: snapshot fixtures omit it
+   *  and stay hermetic (no config read during a render). */
+  addons?: AddonStanding;
   /** Shields the gate is ACTUALLY enforcing right now — read off
    *  `getConfig().policy.appliedShields` (the apply loop's own testimony,
    *  N6). Renderers use it to phrase recommendations: an enabled shield
@@ -2986,6 +2992,16 @@ export interface CompactInput {
    *  an unconnected one at `node9 login`. Absent = unconnected — snapshot
    *  fixtures omit it and stay hermetic (no config read during a render). */
   keyed?: boolean;
+}
+
+/** Print the "Installed add-ons" band, then a blank line; nothing on a
+ *  machine with no add-on, or when the caller has no reading of them. */
+function printAddonsBand(addons: AddonStanding | undefined, indent: string): void {
+  if (!addons) return;
+  const lines = addonsBandLines(addons);
+  if (lines.length === 0) return;
+  for (const l of lines) console.log(indent + l);
+  console.log('');
 }
 
 export function renderCompactScorecard(input: CompactInput): void {
@@ -3141,6 +3157,7 @@ export function renderCompactScorecard(input: CompactInput): void {
   }
 
   // ── CTA ──────────────────────────────────────────────────────────────
+  printAddonsBand(input.addons, '');
   console.log(
     chalk.dim('→  Machine score: run ') +
       chalk.cyan('node9 posture') +
@@ -3316,6 +3333,7 @@ export function renderNarrativeScorecard(input: CompactInput): void {
   }
 
   // ── CTA ────────────────────────────────────────────────────────────
+  printAddonsBand(input.addons, '');
   console.log(
     chalk.dim('→  Machine score: run ') +
       chalk.cyan('node9 posture') +
@@ -4068,6 +4086,9 @@ export function registerScanCommand(program: Command): void {
         // the history record read it. Its score is not printed (fw#421).
         const blast = runBlast();
         const blastExposures = blast.reachable.length + blast.envFindings.length;
+        // What is installed now, beside the history: the add-ons band and
+        // the JSON envelope read it. From disk only, never throws.
+        const addons = addonStanding();
 
         // ── JSON output mode ────────────────────────────────────────────────
         // Emits one valid JSON object to stdout and returns. All preamble and
@@ -4078,6 +4099,7 @@ export function registerScanCommand(program: Command): void {
             scan,
             summary,
             blast,
+            addons,
             isWired,
             generatedAt: new Date().toISOString(),
           });
@@ -4118,6 +4140,7 @@ export function registerScanCommand(program: Command): void {
             reviewCount,
             enabledShields,
             keyed,
+            addons,
           });
           return;
         }
@@ -4136,6 +4159,7 @@ export function registerScanCommand(program: Command): void {
             reviewCount,
             enabledShields,
             keyed,
+            addons,
           });
           return;
         }
@@ -4314,6 +4338,7 @@ export function registerScanCommand(program: Command): void {
             // which is a different command for installed users.
             // The one machine score lives in posture (fw#421): say so before
             // the CTAs, in every scorecard mode.
+            printAddonsBand(addons, '  ');
             console.log(
               chalk.dim('  Machine score: run ') +
                 chalk.cyan('node9 posture') +
@@ -4633,6 +4658,7 @@ export function registerScanCommand(program: Command): void {
         }
 
         // ── The one machine score lives in posture (fw#421) ───────────────────
+        printAddonsBand(addons, '  ');
         console.log(
           chalk.dim('  Machine score: run ') +
             chalk.cyan('node9 posture') +
