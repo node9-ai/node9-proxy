@@ -63,6 +63,8 @@ const SOURCE_FILES = [
   'packages/policy-engine/src/severity/index.ts',
   'packages/policy-engine/src/shell/outbound.ts',
   'packages/policy-engine/src/shell/remote-command.ts',
+  'packages/policy-engine/src/shell/text-writes.ts',
+  'packages/policy-engine/src/shell/derived-writes.ts',
 ];
 
 describe('check-extractor-version.mjs', () => {

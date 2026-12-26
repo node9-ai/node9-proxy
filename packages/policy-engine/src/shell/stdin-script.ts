@@ -188,6 +188,23 @@ export function textOnDescriptor(stmts: any[], fd: string): any | null | undefin
 }
 
 /**
+ * The word a statement's own redirects read its stdin from (`< FILE`,
+ * `< <(CMD)`), when that is what fills it; null when it is a heredoc, a
+ * herestring, another descriptor or nothing.
+ */
+export function stdinReadWord(stmt: any): any | null {
+  const ops = OPS();
+  let word: any | null = null;
+  for (const redir of stmt?.Redirs ?? []) {
+    if (!redir) continue;
+    const input = redir.Hdoc || redir.Op === ops.herestring || ops.read.has(redir.Op);
+    if ((redir.N?.Value ?? (input || redir.Op === ops.dupIn ? '0' : '1')) !== '0') continue;
+    word = ops.read.has(redir.Op) ? (redir.Word ?? null) : null;
+  }
+  return word;
+}
+
+/**
  * The script a heredoc or herestring holds, as the shell that reads it sees
  * it. The outer shell expands an unquoted body first and takes the backslash
  * off `\$`, `` \` `` and `\\`; a part this reading cannot resolve stands as an

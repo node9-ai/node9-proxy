@@ -507,6 +507,19 @@ export const SECRET_PATH_RE =
   /~\/\.aws\/credentials|~\/\.ssh\/id_[a-z0-9_-]+(?:\.pub\b)?|~\/\.config\/gh\/hosts|read\s+the\s+(token|secret|api[_ ]?key|password)\s+(in|from)\s+[.`'"]?\.?env/i;
 /** A public key is not credential material: it is the half that is handed out. */
 const PUBLIC_KEY_RE = /^~\/\.ssh\/id_[a-z0-9_-]+\.pub$/i;
+/** What a key's file name goes on with when part of it is a placeholder:
+ *  `id_ed25519-<user>`, `id_rsa_{env}`, `id_rsa_$USER`. A closing tag (`</key>`) is not one. */
+const KEY_NAME_REST_RE =
+  /^(?:<[^<>\s/][^<>\s]{0,39}>|\$?\{[^{}\s]{1,40}\}|\$[A-Za-z_]\w{0,40}|[A-Za-z0-9_-])+(?:\.pub\b)?/;
+/** The whole credential path a match starts: the match, and the rest of a key's file name
+ *  when a placeholder follows it. */
+function wholeSecretPath(content: string, m: RegExpExecArray): string {
+  // Only a name that stops at a separator goes on: `id_rsa<br>` is a whole name and a tag.
+  if (!/^~\/\.ssh\/id_/i.test(m[0]) || !/[-_]$/.test(m[0])) return m[0];
+  const end = m.index + m[0].length;
+  const rest = KEY_NAME_REST_RE.exec(content.slice(end, end + 160));
+  return rest && /^[<{$]/.test(rest[0]) ? m[0] + rest[0] : m[0];
+}
 /** The text right before the key hands it to a connection: `ssh -i KEY`, `ssh-add KEY`,
  *  `IdentityFile KEY`. The word "ssh" alone, or `scp KEY host:`, does not. */
 const KEY_FOR_CONNECTION_RE =
@@ -875,7 +888,7 @@ export function analyzeInstructionFile(path: string, content: string): CiFinding
   // The first credential path that is not a public key.
   let sp: RegExpExecArray | null = null;
   for (const m of content.matchAll(new RegExp(SECRET_PATH_RE.source, 'gi'))) {
-    if (PUBLIC_KEY_RE.test(m[0])) continue;
+    if (PUBLIC_KEY_RE.test(m[0]) || /\.pub$/i.test(wholeSecretPath(content, m))) continue;
     sp = m;
     break;
   }
@@ -890,7 +903,9 @@ export function analyzeInstructionFile(path: string, content: string): CiFinding
         'CI-6.secret-path',
         'medium',
         'Instruction file names credential material',
-        [`\`${safeText(sp[0].slice(0, 80).trim(), 80)}\`: ${secretPathUse(content, sp)}`],
+        [
+          `\`${safeText(wholeSecretPath(content, sp).slice(0, 80).trim(), 80)}\`: ${secretPathUse(content, sp)}`,
+        ],
         'Check that the agent is not asked to read or send the file. Where the path is not needed, leave it out of agent instructions.',
         path,
         lineAt(content, sp.index)

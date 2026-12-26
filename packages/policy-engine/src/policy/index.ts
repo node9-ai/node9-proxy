@@ -36,6 +36,9 @@ import {
   toolMatchesRule,
   AST_FS_REGEX_RULES,
   REMOTE_READ_RULES,
+  remoteCodeUnseen,
+  remoteCommands,
+  remoteInlineReview,
   remoteLineUnparsed,
   remoteReadCut,
   type ShellCommandAnalysis,
@@ -1392,7 +1395,16 @@ async function evaluatePolicyCore(
 
     // Eval-remote — Class A, no knob. Kept as an immediate return: it is the
     // one built-in that can never be softened, so nothing later can raise it.
-    const evalVerdict = detectDangerousShellExec(shellCommand);
+    let evalVerdict = detectDangerousShellExec(shellCommand);
+    // The same on a line the command runs on another machine: code that is
+    // downloaded, decoded or built there and run. A program named by one of
+    // that machine's variables is not such code.
+    let remoteEval = false;
+    for (const line of remoteCommands(shellCommand)) {
+      const v = detectDangerousShellExec(line, 0, 'written');
+      if (v === 'block') evalVerdict = 'block';
+      else if (v === 'review') remoteEval = true;
+    }
     if (evalVerdict === 'block') {
       return {
         decision: 'block',
@@ -1431,11 +1443,14 @@ async function evaluatePolicyCore(
     // Inline execution (node9Firewall#385). Strict and Block all ask on every
     // inline call; every other level reads the code and asks when it does
     // something dangerous or cannot be read.
-    const inline = reviewsEveryInline(config.settings.mode)
+    const localInline = reviewsEveryInline(config.settings.mode)
       ? detectInlineExec(shellCommand)
         ? undefined
         : null
       : inlineExecReview(shellCommand, config.policy.jailPaths);
+    // Inline code on a line for another machine is asked about at every level
+    // when it deletes, stops a service or starts other programs.
+    const inline = localInline === null ? remoteInlineReview(shellCommand) : localInline;
     if (inline !== null) {
       consider('commands.inline-exec', {
         decision: 'review',
@@ -1459,6 +1474,28 @@ async function evaluatePolicyCore(
           fileRun !== null
             ? 'The AI writes a file and runs it as a script in the same command. What the file contains is not shown in the command (it is decoded, downloaded or copied), so what runs may differ from what is shown here.'
             : 'The AI is running a command that includes a variable or subshell expansion. The actual command executed at runtime may differ from what is shown here.',
+        tier: 3,
+        checkId: 'commands.eval-dynamic',
+      });
+    } else if (remoteCodeUnseen(shellCommand)) {
+      // A command or a script for another machine that this command does not
+      // hold: it comes out of a file, another program or a variable.
+      consider('commands.eval-dynamic', {
+        decision: 'review',
+        blockedByLabel: 'Node9: Remote Command Not Shown',
+        reason: 'What runs on the other machine is not written in this command',
+        ruleDescription:
+          'The AI runs a command or a script on another machine, and its text is not in this command: it comes from a file, from another program or from a variable. What runs there may differ from what is shown here.',
+        tier: 3,
+        checkId: 'commands.eval-dynamic',
+      });
+    } else if (remoteEval) {
+      consider('commands.eval-dynamic', {
+        decision: 'review',
+        blockedByLabel: 'Node9: Eval Dynamic Content',
+        reason: 'The command for the other machine builds or decodes code there and runs it',
+        ruleDescription:
+          'The AI runs a command on another machine that builds, decodes or pipes code into a shell there. What runs may differ from what is shown here.',
         tier: 3,
         checkId: 'commands.eval-dynamic',
       });

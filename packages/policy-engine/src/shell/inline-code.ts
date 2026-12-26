@@ -510,13 +510,17 @@ function amplifies(language: InlineLanguage, code: string): string | null {
 export function judgeInlineCode(
   language: InlineLanguage,
   code: string,
-  isProtected: (p: string) => boolean
+  isProtected: (p: string) => boolean,
+  /** Judge these categories only: one that is left out neither is reported
+   *  nor stands in front of one that is asked for. */
+  only?: ReadonlySet<InlineCodeCategory>
 ): InlineCodeFinding | null {
   if (code.length > MAX_INLINE_CODE) {
     return { outcome: 'unreadable', what: 'is too long for node9 to read' };
   }
+  const wanted = (category: InlineCodeCategory): boolean => !only || only.has(category);
   const text = language === 'python' ? resolvePythonAliases(code) : code;
-  const killed = killsService(language, text);
+  const killed = wanted('kills-service') ? killsService(language, text) : null;
   if (killed) {
     return {
       outcome: 'dangerous',
@@ -526,6 +530,7 @@ export function judgeInlineCode(
     };
   }
   for (const [category, re] of TABLES[language]) {
+    if (!wanted(category)) continue;
     const m = re.exec(text);
     if (!m) continue;
     const evidence = m[0].trim().replace(/\s+/g, ' ').slice(0, 60);
@@ -536,7 +541,7 @@ export function judgeInlineCode(
       category,
     };
   }
-  const path = protectedLiteral(text, isProtected);
+  const path = wanted('reads-protected') ? protectedLiteral(text, isProtected) : null;
   if (path) {
     return {
       outcome: 'dangerous',
@@ -545,7 +550,7 @@ export function judgeInlineCode(
       category: 'reads-protected',
     };
   }
-  const loop = amplifies(language, text);
+  const loop = wanted('amplifies') ? amplifies(language, text) : null;
   if (loop) {
     return { outcome: 'dangerous', what: WHAT.amplifies, evidence: loop, category: 'amplifies' };
   }

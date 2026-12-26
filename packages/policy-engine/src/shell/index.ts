@@ -61,9 +61,15 @@ import { readComposeConfig } from './compose-config';
 import { trimTrailingSlashes } from './slashes';
 import { gitContentReads } from './git';
 import {
+  UNSEEN_STDIN,
   mayPassSshOption,
   mayRunRemote,
+  moshLocalCommands,
+  plinkLocalCommands,
+  remoteCodeUnseen,
   remoteCommands,
+  remoteCommandsWithStdin,
+  rsyncLocalCommands,
   scpLocalCommands,
   sshLocalCommands,
 } from './remote-command';
@@ -1518,16 +1524,27 @@ function scanArgsForDynamicExec(args: any[], startIdx: number): 'block' | 'revie
  * Cannot be fooled by quoted strings that happen to contain "eval" or "curl"
  * (e.g. git commit -m "fix eval bypass" → null).
  */
-export function detectDangerousShellExec(command: string, depth = 0): 'block' | 'review' | null {
-  let result = dangerousShellExecOf(command);
+export function detectDangerousShellExec(
+  command: string,
+  depth = 0,
+  /** 'written' leaves out a program named by a variable (`$R get key`) and
+   *  keeps code that is built, decoded or piped into a shell. For a line of
+   *  another machine: its variables are set there and are no sign of hiding. */
+  programs: 'all' | 'written' = 'all'
+): 'block' | 'review' | null {
+  let result = dangerousShellExecOf(command, programs);
   if (depth < MAX_UNWRAP_DEPTH)
     eachStdinScript(command, (code) => {
-      if (result !== 'block') result = detectDangerousShellExec(code, depth + 1) ?? result;
+      if (result !== 'block')
+        result = detectDangerousShellExec(code, depth + 1, programs) ?? result;
     });
   return result;
 }
 
-function dangerousShellExecOf(command: string): 'block' | 'review' | null {
+function dangerousShellExecOf(
+  command: string,
+  programs: 'all' | 'written' = 'all'
+): 'block' | 'review' | null {
   try {
     // One parse per command (fw#410): the shared tree, not a third parse.
     const f = parseShared(command);
@@ -1596,6 +1613,7 @@ function dangerousShellExecOf(command: string): 'block' | 'review' | null {
       // executable as well: `docker exec app $CMD`.
       const handed = handedProgramAt(headWords, head);
       if (
+        programs === 'all' &&
         !lookup &&
         !unboundBody &&
         (opaqueExecutable(args[0], assigned, known) ||
@@ -4578,6 +4596,53 @@ export function inlineExecReview(
     }
   }
   return unreadable;
+}
+
+/** What inline code does that is asked about on another machine as well. Its
+ *  files and addresses are that machine's, so the checks about them are not. */
+const REMOTE_INLINE_CATEGORIES: ReadonlySet<InlineCodeCategory> = new Set<InlineCodeCategory>([
+  'deletes',
+  'kills-service',
+  'permissions',
+  'runs-commands',
+  'builds-code',
+]);
+
+/**
+ * The inline code a command runs on ANOTHER machine that needs a review:
+ * code that deletes, stops a service, opens permissions, starts other
+ * programs or builds code at run time (`ssh HOST 'python3 -c "..."'`, `ssh
+ * HOST python3 <<EOF`), and an interpreter over there fed its program from a
+ * pipe this command does not show (`cat job.py | ssh HOST python3`). Null for
+ * anything else: unreadable code on that machine is not asked about by itself.
+ */
+export function remoteInlineReview(command: string): InlineExecReview | null {
+  if (!mayRunRemote(command)) return null;
+  const fed = remoteCommandsWithStdin(command);
+  for (const line of [...remoteCommands(command), ...fed]) {
+    const calls = inlineExecCalls(line);
+    if (calls === PARSE_FAIL) continue;
+    for (const call of calls) {
+      const language = inlineLanguageOf(call.interp);
+      for (const code of call.code) {
+        if (code === null) {
+          // The interpreter's program is the stdin this command does not hold.
+          if (call.source === 'file' && line.endsWith(UNSEEN_STDIN))
+            return { outcome: 'unreadable', interp: call.interp, what: UNREADABLE_SOURCE.pipe };
+          continue;
+        }
+        if (language === null) continue;
+        // Only the listed categories: one that is left out (a file read, an
+        // address) does not stand in front of a delete in the same code.
+        // The line is the text of a quoted word: a quote escaped inside it
+        // (`node -p "require(\"pkg\")"`) is a plain quote for the program.
+        const written = code.replace(/\\(["\\$`])/g, '$1');
+        const judged = judgeInlineCode(language, written, () => false, REMOTE_INLINE_CATEGORIES);
+        if (judged?.category) return { ...judged, interp: call.interp };
+      }
+    }
+  }
+  return null;
 }
 
 /**
@@ -9302,7 +9367,7 @@ export function handedValues(payload: ShellPayload): Array<[string, string | nul
 
 /** A cheap test for "this text may hold a command slot", before any walk. */
 const COMMAND_SLOT_HINT =
-  /\bgit\b[^\n]*\s-c\s|--compress-p|--checkpoint-a|--to-c|--use-c|--rsh-c|\btar\b[^\n]*\s-I\b|\bsed\b|\bsystem\s*\(|\s-delete\b|\b(?:GIT_SSH_COMMAND|GIT_PAGER|PAGER|GIT_EDITOR|GIT_SEQUENCE_EDITOR|EDITOR|VISUAL|GIT_EXTERNAL_DIFF|BASH_ENV)=/;
+  /\bgit\b[^\n]*\s-c\s|--compress-p|--checkpoint-a|--to-c|--use-c|--rsh-c|\btar\b[^\n]*\s-I\b|\bsed\b|\bsystem\s*\(|\s-delete\b|\brsync\b|--ssh=|-proxycmd\b|\b(?:GIT_SSH_COMMAND|RSYNC_RSH|GIT_PAGER|PAGER|GIT_EDITOR|GIT_SEQUENCE_EDITOR|EDITOR|VISUAL|GIT_EXTERNAL_DIFF|BASH_ENV)=/;
 
 /**
  * A cheap test for "this text may run `cmd /c` or a container's `exec`". It
@@ -9316,6 +9381,7 @@ const mayHandCommandOn = (command: string): boolean =>
 /** Environment variables whose value a program runs as a command line. */
 const ENV_COMMAND_VARS = new Set([
   'GIT_SSH_COMMAND',
+  'RSYNC_RSH',
   'GIT_PAGER',
   'PAGER',
   'GIT_EDITOR',
@@ -9452,7 +9518,8 @@ function containerExecReadings(head: string, rest: (string | null)[]): (string |
  */
 export function handsCommandOn(command: string): boolean {
   // `ssh HOST CMD` hands CMD to the other machine.
-  if (mayRunRemote(command) && remoteCommands(command).length > 0) return true;
+  if (mayRunRemote(command) && (remoteCommands(command).length > 0 || remoteCodeUnseen(command)))
+    return true;
   if (!mayHandCommandOn(command)) return false;
   const f = parseShared(command);
   if (f === PARSE_FAIL) return false;
@@ -9846,8 +9913,13 @@ export function commandSlotPayload(
   out.push(...containerExecLines(head, rest));
   // A command ssh runs on this machine before or after it connects. What it
   // runs on the other machine is not a slot: see remote-command.ts.
-  if (head === 'ssh') out.push(...sshLocalCommands(rest));
+  if (head === 'ssh' || head === 'slogin') out.push(...sshLocalCommands(rest));
+  else if (head === 'autossh') out.push(...sshLocalCommands(rest, true));
   else if (head === 'scp' || head === 'sftp') out.push(...scpLocalCommands(rest));
+  // The program rsync, mosh or plink starts on this machine to connect.
+  else if (head === 'rsync') out.push(...rsyncLocalCommands(rest));
+  else if (head === 'mosh') out.push(...moshLocalCommands(rest));
+  else if (head === 'plink') out.push(...plinkLocalCommands(rest));
 
   if (head === 'git') {
     for (let i = 0; i < rest.length; i++) {
@@ -10099,4 +10171,10 @@ export function analyzeShellCommand(command: string): ShellCommandAnalysis {
   return { actions, paths, allTokens };
 }
 
-export { remoteCommands, remoteLineUnparsed, remoteReadCut } from './remote-command';
+export {
+  remoteCodeUnseen,
+  remoteCommands,
+  remoteCommandsWithStdin,
+  remoteLineUnparsed,
+  remoteReadCut,
+} from './remote-command';

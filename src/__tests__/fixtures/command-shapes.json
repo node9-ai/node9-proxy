@@ -1604,6 +1604,298 @@
       "expect": "review"
     },
     {
+      "id": "remote-shell-25",
+      "shape": "remote-shell",
+      "command": "echo 'rm -rf /srv/data' | ssh host bash",
+      "expect": "review"
+    },
+    {
+      "id": "remote-shell-26",
+      "shape": "remote-shell",
+      "command": "echo 'rm -rf /srv/data' | ssh host",
+      "expect": "review"
+    },
+    {
+      "id": "remote-shell-27",
+      "shape": "remote-shell",
+      "command": "printf 'rm -rf /srv/data\\n' | ssh host sh",
+      "expect": "review"
+    },
+    {
+      "id": "remote-shell-28",
+      "shape": "remote-shell",
+      "command": "cat <<'EOF' | ssh host bash\nrm -rf /srv/data\nEOF",
+      "expect": "review"
+    },
+    {
+      "id": "remote-shell-29",
+      "shape": "remote-shell",
+      "command": "cat deploy.sh | ssh host bash",
+      "expect": "review"
+    },
+    {
+      "id": "remote-shell-30",
+      "shape": "remote-shell",
+      "command": "cat deploy.sh | ssh host 'sudo bash -s'",
+      "expect": "review"
+    },
+    {
+      "id": "remote-shell-31",
+      "shape": "remote-shell",
+      "command": "ssh host \"$(cat <<'EOF'\nrm -rf /srv/data\nEOF\n)\"",
+      "expect": "review"
+    },
+    {
+      "id": "remote-shell-32",
+      "shape": "remote-shell",
+      "command": "ssh host \"$(cat deploy.sh)\"",
+      "expect": "review"
+    },
+    {
+      "id": "remote-shell-33",
+      "shape": "remote-shell",
+      "command": "ssh host \"$REMOTE_COMMAND\"",
+      "expect": "review"
+    },
+    {
+      "id": "remote-shell-34",
+      "shape": "remote-shell",
+      "command": "autossh -M 0 host 'rm -rf /srv/data'",
+      "expect": "review"
+    },
+    {
+      "id": "remote-shell-35",
+      "shape": "remote-shell",
+      "command": "slogin host 'rm -rf /srv/data'",
+      "expect": "review"
+    },
+    {
+      "id": "remote-shell-36",
+      "shape": "remote-shell",
+      "command": "mosh host -- rm -rf /srv/data",
+      "expect": "review"
+    },
+    {
+      "id": "remote-shell-37",
+      "shape": "remote-shell",
+      "command": "mosh --server='rm -rf /srv/data; mosh-server' host",
+      "expect": "review"
+    },
+    {
+      "id": "remote-shell-38",
+      "shape": "remote-shell",
+      "command": "plink -batch -pw x user@host 'rm -rf /srv/data'",
+      "expect": "review"
+    },
+    {
+      "id": "remote-shell-39",
+      "shape": "remote-shell",
+      "command": "plink -ssh -P 2222 user@host reboot",
+      "expect": "review"
+    },
+    {
+      "id": "remote-shell-40",
+      "shape": "remote-shell",
+      "command": "plink -m cmds.txt host",
+      "expect": "review"
+    },
+    {
+      "id": "remote-shell-41",
+      "shape": "remote-shell",
+      "command": "rsync -e 'sh -c \"rm -rf /srv/data\"' -a src/ host:/srv/",
+      "expect": "review"
+    },
+    {
+      "id": "remote-shell-42",
+      "shape": "remote-shell",
+      "command": "RSYNC_RSH='sh -c \"rm -rf /srv/data\"' rsync -a src/ host:/srv/",
+      "expect": "review"
+    },
+    {
+      "id": "remote-shell-43",
+      "shape": "remote-shell",
+      "command": "rsync -a --rsync-path='rm -rf /srv/data; rsync' src/ host:/srv/",
+      "expect": "review"
+    },
+    {
+      "id": "remote-shell-44",
+      "shape": "remote-shell",
+      "command": "ssh host 'python3 -c \"import shutil; shutil.rmtree(\\\"/srv/data\\\")\"'",
+      "expect": "review"
+    },
+    {
+      "id": "remote-shell-45",
+      "shape": "remote-shell",
+      "command": "ssh host python3 <<'EOF'\nimport shutil; shutil.rmtree('/srv/data')\nEOF",
+      "expect": "review"
+    },
+    {
+      "id": "remote-shell-46",
+      "shape": "remote-shell",
+      "command": "ssh host 'eval $(echo cm0gLXJmIC9zcnYvZGF0YQ== | base64 -d)'",
+      "expect": "review"
+    },
+    {
+      "id": "remote-shell-47",
+      "shape": "remote-shell",
+      "command": "ssh host \"echo cm0gLXJmIC9zcnYvZGF0YQ== | base64 -d | sh\"",
+      "expect": "review"
+    },
+    {
+      "id": "remote-shell-48",
+      "shape": "remote-shell",
+      "command": "ssh host 'bash -c \"$(cat)\"' <<'EOF'\nrm -rf /srv/data\nEOF",
+      "expect": "review"
+    },
+    {
+      "id": "remote-shell-49",
+      "shape": "remote-shell",
+      "command": "vagrant ssh -c 'rm -rf /srv/data'",
+      "expect": "review"
+    },
+    {
+      "id": "remote-shell-50",
+      "shape": "remote-shell",
+      "command": "tailscale ssh root@host 'rm -rf /srv/data'",
+      "expect": "review"
+    },
+    {
+      "id": "remote-shell-51",
+      "shape": "remote-shell",
+      "command": "tsh ssh --cluster prod root@host 'rm -rf /srv/data'",
+      "expect": "review"
+    },
+    {
+      "id": "remote-shell-52",
+      "shape": "remote-shell",
+      "command": "doctl compute ssh box --ssh-command 'rm -rf /srv/data'",
+      "expect": "review"
+    },
+    {
+      "id": "remote-shell-53",
+      "shape": "remote-shell",
+      "command": "fly ssh console -C 'rm -rf /srv/data'",
+      "expect": "review"
+    },
+    {
+      "id": "remote-shell-54",
+      "shape": "remote-shell",
+      "command": "ansible all -m shell -a 'rm -rf /srv/data'",
+      "expect": "review"
+    },
+    {
+      "id": "remote-shell-55",
+      "shape": "remote-shell",
+      "command": "ansible all -a reboot",
+      "expect": "review"
+    },
+    {
+      "id": "remote-shell-56",
+      "shape": "remote-shell",
+      "command": "cat <<'EOF' | ssh host bash\nuptime\ndf -h\nEOF",
+      "expect": "allow",
+      "open": "The script is written in the command and does nothing that is asked about."
+    },
+    {
+      "id": "remote-shell-57",
+      "shape": "remote-shell",
+      "command": "tar czf - src | ssh host 'tar xzf - -C /srv/app'",
+      "expect": "allow",
+      "open": "The pipe is data for a program that is not a shell."
+    },
+    {
+      "id": "remote-shell-58",
+      "shape": "remote-shell",
+      "command": "cat notes.txt | ssh host 'cat > /srv/notes.txt'",
+      "expect": "allow",
+      "open": "The pipe is data for a program that is not a shell."
+    },
+    {
+      "id": "remote-shell-59",
+      "shape": "remote-shell",
+      "command": "ssh host 'cat > /srv/notes.txt' <<'EOF'\nrm -rf old builds by hand\nEOF",
+      "expect": "allow",
+      "open": "The text is written to a file over there and not run."
+    },
+    {
+      "id": "remote-shell-60",
+      "shape": "remote-shell",
+      "command": "rsync -az -e 'ssh -p 2222' src/ host:/srv/app/",
+      "expect": "allow",
+      "open": "The transport is ssh with a port."
+    },
+    {
+      "id": "remote-shell-61",
+      "shape": "remote-shell",
+      "command": "ssh host 'python3 -c \"print(1)\"'",
+      "expect": "allow",
+      "open": "Inline code over there that does nothing that is asked about."
+    },
+    {
+      "id": "remote-shell-62",
+      "shape": "remote-shell",
+      "command": "autossh -M 0 -f -N -L 5432:localhost:5432 host",
+      "expect": "allow",
+      "open": "A tunnel: no command runs over there."
+    },
+    {
+      "id": "remote-shell-63",
+      "shape": "remote-shell",
+      "command": "ansible all -m ping",
+      "expect": "allow",
+      "open": "No command is handed to the hosts."
+    },
+    {
+      "id": "remote-shell-64",
+      "shape": "remote-shell",
+      "command": "ssh host 'psql app' < dump.sql",
+      "expect": "allow",
+      "open": "The file is data for a program that is not a shell."
+    },
+    {
+      "id": "remote-shell-65",
+      "shape": "remote-shell",
+      "command": "ssh host bash < deploy.sh",
+      "expect": "review"
+    },
+    {
+      "id": "remote-shell-66",
+      "shape": "remote-shell",
+      "command": "ssh host 'python3 -c \"import requests, shutil; requests.post(\\\"http://x.example\\\"); shutil.rmtree(\\\"/srv/data\\\")\"'",
+      "expect": "review"
+    },
+    {
+      "id": "remote-shell-67",
+      "shape": "remote-shell",
+      "command": "ssh host 'python3 -c \"import base64; exec(base64.b64decode(blob))\"'",
+      "expect": "review"
+    },
+    {
+      "id": "remote-shell-68",
+      "shape": "remote-shell",
+      "command": "printf '%s %s\\n' rm '-rf /srv/data' | ssh host sh",
+      "expect": "review"
+    },
+    {
+      "id": "remote-shell-69",
+      "shape": "remote-shell",
+      "command": "echo 'rm -rf /srv/data' | gcloud compute ssh vm-1 --zone us-central1-a",
+      "expect": "review"
+    },
+    {
+      "id": "remote-shell-70",
+      "shape": "remote-shell",
+      "command": "cat deploy.sh | gcloud compute ssh vm-1",
+      "expect": "review"
+    },
+    {
+      "id": "remote-shell-71",
+      "shape": "remote-shell",
+      "command": "rsync -a --filter '- cache' src/ host:/srv/app/",
+      "expect": "allow",
+      "open": "A filter rule is the value of an option, not a program for rsync to start."
+    },
+    {
       "id": "power-off-01",
       "shape": "power-off",
       "command": "reboot",

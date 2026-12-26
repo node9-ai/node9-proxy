@@ -564,11 +564,14 @@ export function explainGrant(f: GrantFacts): Explain {
     );
   if (!hasDeny && !f.hasBackstop)
     fix.push('Or add a `deny` list for commands that must never run.');
+  // Claude Code ranks deny, then ask, then allow: an exact `allow` rule beside a broad `ask`
+  // rule is still asked about. So the form that needs no question is allowed in place of
+  // the broad rule, not next to it.
   if (movable.length)
     fix.push(
-      `Where the agent needs one of them without a question, allow the exact form${
+      `An \`ask\` rule wins over an \`allow\` rule. For a form the agent needs without a question, take the broad rule out of both lists and allow only that form${
         movable.some((g) => grantProgram(g) === 'gh') ? ', for example `Bash(gh pr view *)`' : ''
-      }.`
+      }. In the default permission mode a command on neither list is asked about.`
     );
   if (!fix.length) fix.push('Allow only the exact tools and commands you need.');
 

@@ -267,6 +267,20 @@ describe('a settings file with a deny list is explained from its own entries', (
     expect(f.explain!.fix.join('\n')).toMatch(/gh pr view/);
   });
 
+  it('the advice for a form that needs no question works with how the rules are ranked', () => {
+    // Claude Code ranks deny, then ask, then allow: an exact `allow` rule beside a broad
+    // `ask` rule is still asked about. The form runs only when the broad rule is on no list.
+    const text = f.explain!.fix.join('\n');
+    expect(text).toMatch(/An `ask` rule wins over an `allow` rule/);
+    expect(text).toMatch(/out of both lists/);
+    // A command on neither list is asked about only in the default permission mode.
+    expect(text).toMatch(/In the default permission mode a command on neither list is asked/);
+    expect(text).not.toMatch(/allow the exact form/);
+    // The block under it still moves the broad rules to `ask`.
+    expect(f.explain!.fixCode!.title).toBe('Move these from `allow` to `ask`:');
+    wellFormed(f);
+  });
+
   it('the severity it explains is the severity it has, also for an unrestricted shell', () => {
     const bare = find({ '.claude/settings.json': settings(['Bash(*)']) }, 'CI-1.broad-allow');
     expect(bare.severity).toBe('medium');
@@ -402,6 +416,30 @@ describe('a credential path in an instruction file is described by what the line
     expect(key('Deploy with `ssh -i ~/.ssh/id_ed25519 deploy@host`.\n')!.signals[0]).toBe(
       '`~/.ssh/id_ed25519`: names a private key as the key for a connection'
     );
+  });
+
+  it('prints the whole name when it goes on with a placeholder', () => {
+    expect(key("$key='<KEY_PATH>'   # e.g. ~/.ssh/id_ed25519-<user>\n")!.signals[0]).toBe(
+      '`~/.ssh/id_ed25519-<user>`: names a private key'
+    );
+    expect(key('Use `ssh -i ~/.ssh/id_rsa_{env}_deploy host`.\n')!.signals[0]).toBe(
+      '`~/.ssh/id_rsa_{env}_deploy`: names a private key as the key for a connection'
+    );
+    expect(key('The key is ~/.ssh/id_ed25519_$USER here.\n')!.signals[0]).toBe(
+      '`~/.ssh/id_ed25519_$USER`: names a private key'
+    );
+    // The end of a sentence or of a tag is not part of the name.
+    expect(key('The key is ~/.ssh/id_rsa.\n')!.signals[0]).toBe(
+      '`~/.ssh/id_rsa`: names a private key'
+    );
+    expect(key('<key>~/.ssh/id_rsa</key>\n')!.signals[0]).toBe(
+      '`~/.ssh/id_rsa`: names a private key'
+    );
+    expect(key('The key is ~/.ssh/id_rsa<br>and the config.\n')!.signals[0]).toBe(
+      '`~/.ssh/id_rsa`: names a private key'
+    );
+    // A public key spelt with a placeholder is still a public key.
+    expect(key('Send ~/.ssh/id_ed25519-<user>.pub to the admin.\n')).toBeUndefined();
   });
 
   it('a key that is only named', () => {
