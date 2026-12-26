@@ -328,7 +328,10 @@ export function gradeBroadGrant(
   // everyday grant of most repos, and calling them catastrophic overclaimed → medium.
   const bareShell = broad.some((a) => /^Bash$|^Bash\(\s*\*/.test(asBash(a)));
   const high = bareShell && !bashBackstop;
-  const signals = [`broad allow(s): ${broad.slice(0, 5).join(', ')}`];
+  const more = broad.length - 5;
+  const signals = [
+    `broad allow(s): ${broad.slice(0, 5).join(', ')}${more > 0 ? ` and ${more} more` : ''}`,
+  ];
   if (high)
     signals.push(
       `unrestricted \`Bash\` with no \`deny\` backstop: any command an injected instruction names runs without a prompt, ${scope}`
@@ -812,7 +815,11 @@ export function analyzeAgentConfig(path: string, content: string, tree?: TreeLis
         : 'Committed agent config pre-authorizes broad tools',
       file: path,
       signals,
-      fix: 'Scope the allow-list to specific read-only subcommands (e.g. `Bash(gh pr view:*)`); avoid bare `Bash`/`git:`/`Write`, or add a `deny` backstop.',
+      // A file that has a deny list is not told to add one.
+      fix:
+        deny.length > 0
+          ? 'Scope the allow-list to specific read-only subcommands (e.g. `Bash(gh pr view:*)`); avoid bare `Bash`/`git:`/`Write`, or move the broad commands to `ask`.'
+          : 'Scope the allow-list to specific read-only subcommands (e.g. `Bash(gh pr view:*)`); avoid bare `Bash`/`git:`/`Write`, or add a `deny` backstop.',
       explain: explainGrant({
         high,
         file: path,
@@ -821,6 +828,7 @@ export function analyzeAgentConfig(path: string, content: string, tree?: TreeLis
         hasBackstop: grade.bareShell
           ? deny.some((d) => /^Bash\b/.test(d))
           : deny.some((d) => /Bash|Write|Edit/.test(d)),
+        deny,
       }),
     });
   }
@@ -852,7 +860,7 @@ export function analyzeAgentConfig(path: string, content: string, tree?: TreeLis
           .slice(0, 5)
           .map((e) => `\`${safeText(e, 80)}\``)
           .join(', ')}`,
-        '`find -exec` and `make -n --eval` run other programs without a prompt',
+        '`find` can run other programs (`-exec`), and so can `make -n` (`--eval`). Older Claude Code versions ran `find -exec` without a prompt under this rule; current ones ask first (checked on 2.1.92 and 2.1.358).',
       ],
       fix: 'Pre-approve the exact command you need (for example `Bash(find . -name *.ts)` or `Bash(make test)`), not every argument.',
     });

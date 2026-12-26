@@ -101,6 +101,20 @@ export const GRANT_RULE = 'CI-1.skill-allowed-tools';
 export const REVIEW_FILES = 10;
 export const REVIEW_LINES_PER_FILE = 3;
 
+/** The family of a check in plain words, shown beside the rule id. The `CI-` prefix of an
+ *  id is a name, not a place: a reader took `CI-1` for "found in a CI run". */
+const FAMILY: Record<string, string> = {
+  'CI-0': 'Scan settings',
+  'CI-1': 'Agent settings',
+  'CI-2': 'CI workflow',
+  'CI-3': 'MCP servers and packages',
+  'CI-4': 'CI workflow',
+  'CI-6': 'Instruction files',
+};
+export function familyOf(check: string): string | undefined {
+  return FAMILY[check];
+}
+
 /** One check question per kind of review item, so a reviewer knows what to look for. The action's
  *  comment.js carries the same wording. */
 export function reviewQuestion(rule: string): string {

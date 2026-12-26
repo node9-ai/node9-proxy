@@ -69,6 +69,12 @@ export interface CiFinding {
   /** The finding in plain words (explain.ts), for the kinds most readers meet. `signals` stay
    *  the technical record. Not part of the finding's identity or its evidence. */
   explain?: Explain;
+  /** The family of the check in plain words ("Agent settings"), shown beside the rule id.
+   *  Not part of the finding's identity. */
+  family?: string;
+  /** For a review item: the one question that tells a reader what to confirm (tier.ts).
+   *  Not part of the finding's identity. */
+  question?: string;
 }
 
 /** What a finding means, in plain words. Repository text appears only inside code spans. */
@@ -77,6 +83,13 @@ export interface Explain {
   happens: string;
   saw: string[];
   fix: string[];
+  /** Who the finding applies to, in one sentence. */
+  applies?: string;
+  /** Why the finding has the severity it has, in one or two sentences. */
+  severity?: string;
+  /** A block the reader can paste, built from the file. `code` is repository text and is
+   *  only ever shown as code. */
+  fixCode?: { title: string; code: string; note?: string };
 }
 
 /** How one finding relates to the base scan. `escalated` is a finding that already

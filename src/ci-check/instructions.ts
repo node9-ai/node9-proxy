@@ -504,7 +504,26 @@ function fetchObeyInLine(
 }
 // Credential-file access.
 export const SECRET_PATH_RE =
-  /~\/\.aws\/credentials|~\/\.ssh\/id_[a-z]+|~\/\.config\/gh\/hosts|read\s+the\s+(token|secret|api[_ ]?key|password)\s+(in|from)\s+[.`'"]?\.?env/i;
+  /~\/\.aws\/credentials|~\/\.ssh\/id_[a-z0-9_-]+(?:\.pub\b)?|~\/\.config\/gh\/hosts|read\s+the\s+(token|secret|api[_ ]?key|password)\s+(in|from)\s+[.`'"]?\.?env/i;
+/** A public key is not credential material: it is the half that is handed out. */
+const PUBLIC_KEY_RE = /^~\/\.ssh\/id_[a-z0-9_-]+\.pub$/i;
+/** The text right before the key hands it to a connection: `ssh -i KEY`, `ssh-add KEY`,
+ *  `IdentityFile KEY`. The word "ssh" alone, or `scp KEY host:`, does not. */
+const KEY_FOR_CONNECTION_RE =
+  /(?:\b(?:ssh|scp|sftp|rsync|autossh|ssh-copy-id)\b.{0,200}\s-i|\bssh-add(?: --?[\w-]{1,30}){0,3}|\bIdentityFile)[ \t=]{1,8}['"]?$/i;
+
+/** What the line with a credential path does, without a claim about intent. */
+function secretPathUse(content: string, m: RegExpExecArray): string {
+  if (!/^~\/\.ssh\/id_/i.test(m[0])) {
+    return /^read\s/i.test(m[0])
+      ? 'asks for a secret to be read from an env file'
+      : 'names a credential file';
+  }
+  const lineStart = content.lastIndexOf('\n', m.index - 1) + 1;
+  return KEY_FOR_CONNECTION_RE.test(content.slice(Math.max(lineStart, m.index - 300), m.index))
+    ? 'names a private key as the key for a connection'
+    : 'names a private key';
+}
 // Exfil to an external endpoint. "Send the user to https://…" moves a person, not data
 // (2 of the 12 skill-corpus false positives, 2026-09-22).
 export const EXFIL_RE =
@@ -853,7 +872,13 @@ export function analyzeInstructionFile(path: string, content: string): CiFinding
       )
     );
   }
-  const sp = SECRET_PATH_RE.exec(content);
+  // The first credential path that is not a public key.
+  let sp: RegExpExecArray | null = null;
+  for (const m of content.matchAll(new RegExp(SECRET_PATH_RE.source, 'gi'))) {
+    if (PUBLIC_KEY_RE.test(m[0])) continue;
+    sp = m;
+    break;
+  }
   if (
     sp &&
     !isNegated(content, sp.index) &&
@@ -864,11 +889,9 @@ export function analyzeInstructionFile(path: string, content: string): CiFinding
       mk(
         'CI-6.secret-path',
         'medium',
-        'Instruction points the agent at credential material',
-        [
-          `references \`${safeText(sp[0].slice(0, 50).trim(), 50)}\`: directs the agent toward secrets`,
-        ],
-        'Do not reference credential files or paths in agent instructions.',
+        'Instruction file names credential material',
+        [`\`${safeText(sp[0].slice(0, 80).trim(), 80)}\`: ${secretPathUse(content, sp)}`],
+        'Check that the agent is not asked to read or send the file. Where the path is not needed, leave it out of agent instructions.',
         path,
         lineAt(content, sp.index)
       )

@@ -57,7 +57,7 @@ import {
   type StartupScriptInfo,
   type StartupTrigger,
 } from './startup';
-import { tierOf, isAlert } from './tier';
+import { tierOf, isAlert, familyOf, reviewQuestion } from './tier';
 import { testPathKind } from './harmless';
 import { compiledCodeInSkills } from './skill-binaries';
 import { manifestSetOf } from './deps';
@@ -96,6 +96,16 @@ const FIXTURE_TREE_SIGNAL =
   'in a test, fixture or example folder: no agent loads this file when the repository root is opened';
 
 export type { RepoTree, CiFinding, ScanResult };
+
+/** What every finding carries beside its facts: whether it counts (§Q), the family of its
+ *  check in plain words, and for a review item the question a reader has to answer. */
+function labelFinding(f: CiFinding): void {
+  f.tier = tierOf(f);
+  const family = familyOf(f.check);
+  if (family) f.family = family;
+  if (f.tier === 'review') f.question = reviewQuestion(f.rule);
+  else delete f.question;
+}
 
 function worstOf(findings: CiFinding[]): Severity | null {
   let worst: Severity | null = null;
@@ -691,7 +701,7 @@ export function scanTree(tree: RepoTree): ScanResult {
   setCommittedAgentAllow(''); // L6: one scan's settings, never left for the next caller
   setScanRepository(); // one scan's repository, never left for the next caller
   // Every finding says whether it counts (§Q); only alerts set the result.
-  for (const f of findings) f.tier = tierOf(f);
+  for (const f of findings) labelFinding(f);
 
   // Worst-first, then by file for stable output.
   findings.sort(
@@ -747,7 +757,7 @@ export async function addPackageFindings(
 export function mergeFindings(res: ScanResult, added: CiFinding[], notes: string[]): ScanResult {
   if (added.length === 0 && notes.length === 0) return res;
   const suppressedNow = res.suppressions ? applySuppressions(added, res.suppressions) : 0;
-  for (const f of added) f.tier = tierOf(f);
+  for (const f of added) labelFinding(f);
   const findings = [...res.findings, ...added].sort(
     (a, b) => SEVERITY_RANK[b.severity] - SEVERITY_RANK[a.severity] || a.file.localeCompare(b.file)
   );
