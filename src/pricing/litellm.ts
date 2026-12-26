@@ -39,19 +39,15 @@ export type PricingTuple = readonly [number, number, number, number];
  * Values are [in, out, cacheWrite, cacheRead] in USD-per-token.
  */
 // Pricing source: LiteLLM (https://github.com/BerriAI/litellm) —
-// direct-Anthropic-API entries, not Bedrock-marked-up. Verified
-// 2026-05-05: bundled values match `~/.node9/model-pricing.json`
-// keys `claude-opus-4-*` / `claude-sonnet-4-*` exactly.
+// direct-Anthropic-API entries, not Bedrock-marked-up.
 //
-// Note: these are LOWER than Anthropic's claude.ai/api website
-// "list price" of $15/$75/M for Opus and $3/$15/M for Sonnet —
-// LiteLLM appears to track the actual API token-pricing tier rather
-// than the website's headline number. Don't "correct" these to
-// match the website without first checking what LiteLLM has.
+// Opus 4 and 4.1 are $15/$75 per million tokens; Opus 4.5 and later are
+// $5/$25 (Anthropic's pricing page, read 2026-12-25). LiteLLM no longer lists
+// the first two under their plain names, so these rows are their only price.
 const BUNDLED_PRICING: Record<string, PricingTuple> = {
   // Anthropic
-  'claude-opus-4': [5e-6, 25e-6, 6.25e-6, 0.5e-6],
-  'claude-opus-4-1': [5e-6, 25e-6, 6.25e-6, 0.5e-6],
+  'claude-opus-4': [15e-6, 75e-6, 18.75e-6, 1.5e-6],
+  'claude-opus-4-1': [15e-6, 75e-6, 18.75e-6, 1.5e-6],
   'claude-opus-4-5': [5e-6, 25e-6, 6.25e-6, 0.5e-6],
   'claude-opus-4-6': [5e-6, 25e-6, 6.25e-6, 0.5e-6],
   'claude-opus-4-7': [5e-6, 25e-6, 6.25e-6, 0.5e-6],
@@ -59,7 +55,26 @@ const BUNDLED_PRICING: Record<string, PricingTuple> = {
   'claude-sonnet-4-5': [3e-6, 15e-6, 3.75e-6, 0.3e-6],
   'claude-sonnet-4-6': [3e-6, 15e-6, 3.75e-6, 0.3e-6],
   'claude-haiku-4': [0.8e-6, 4e-6, 1e-6, 0.08e-6],
-  'claude-haiku-4-5': [0.8e-6, 4e-6, 1e-6, 0.08e-6],
+  'claude-haiku-4-5': [1e-6, 5e-6, 1.25e-6, 0.1e-6],
+  // The 4.8 and 5.x rows: Anthropic's pricing page (base input, output, 5-minute
+  // cache write, cache hit), read 2026-12-24, and equal to the LiteLLM table for
+  // every key LiteLLM carried that day. A first `npx` run has no disk cache, so
+  // a model missing here has no price at all; pricing-disk-cache.unit.test.ts
+  // pins this list. Haiku 5.5 is the price for prompts up to 100,000 tokens.
+  'claude-opus-4-8': [5e-6, 25e-6, 6.25e-6, 0.5e-6],
+  'claude-opus-5': [5e-6, 25e-6, 6.25e-6, 0.5e-6],
+  'claude-opus-5-5': [4e-6, 20e-6, 5e-6, 0.2e-6],
+  'claude-opus-5-6': [4e-6, 20e-6, 5e-6, 0.2e-6],
+  'claude-sonnet-5': [2e-6, 10e-6, 2.5e-6, 0.2e-6],
+  'claude-sonnet-5-5': [2e-6, 10e-6, 2.5e-6, 0.1e-6],
+  'claude-sonnet-5-6': [2e-6, 10e-6, 2.5e-6, 0.1e-6],
+  'claude-haiku-5-5': [0.1e-6, 0.5e-6, 0.125e-6, 0.01e-6],
+  'claude-fable-5': [10e-6, 50e-6, 12.5e-6, 1e-6],
+  'claude-fable-5-1': [10e-6, 50e-6, 12.5e-6, 0.25e-6],
+  'claude-fable-5-2': [8e-6, 40e-6, 10e-6, 0.2e-6],
+  'claude-mythos-5': [10e-6, 50e-6, 12.5e-6, 1e-6],
+  'claude-mythos-5-1': [10e-6, 50e-6, 12.5e-6, 0.25e-6],
+  'claude-mythos-5-2': [8e-6, 40e-6, 10e-6, 0.2e-6],
   'claude-3-7-sonnet': [3e-6, 15e-6, 3.75e-6, 0.3e-6],
   'claude-3-5-sonnet': [3e-6, 15e-6, 3.75e-6, 0.3e-6],
   'claude-3-5-haiku': [0.8e-6, 4e-6, 1e-6, 0.08e-6],
@@ -270,11 +285,10 @@ export async function ensurePricingLoaded(): Promise<void> {
 }
 
 /**
- * Look up pricing for a model. Tries exact match, then longest-prefix
- * match (so `claude-sonnet-4-5-20260101` resolves to `claude-sonnet-4-5`).
- * Falls back to bundled snapshot keys if the in-memory cache lookup
- * misses entirely — covers the case where we've fetched LiteLLM but it
- * doesn't carry a model the proxy is reporting.
+ * Look up pricing for a model. Tries an exact match in the in-memory cache
+ * and then in the bundled snapshot, and only then a longest-prefix match
+ * (so `claude-sonnet-4-5-v2` resolves to `claude-sonnet-4-5`), again cache
+ * first. The bundled snapshot covers a model LiteLLM does not carry yet.
  *
  * Returns null when no match exists in either source. Caller must handle
  * the "unknown model — skip cost calc" path.
@@ -286,6 +300,21 @@ export async function ensurePricingLoaded(): Promise<void> {
  * from ~30 s into ~2 s on a heavy install.
  */
 const lookupCache = new Map<string, PricingTuple | null>();
+
+/**
+ * The keys a normalised model name is looked up by: the name as written, then,
+ * for a Claude name, the same name with its version dots as dashes. Copilot and
+ * Cursor write `claude-haiku-4.5`; both tables key it `claude-haiku-4-5`. Read
+ * only as written, the name prefix-matches the family's first row
+ * (`claude-haiku-4`), which is another model at another price.
+ *
+ * The lookup key only: the name a cost row shows and uploads is not changed.
+ */
+function lookupKeys(norm: string): string[] {
+  if (!norm.startsWith('claude-')) return [norm];
+  const dashed = norm.replace(/(\d)\.(?=\d)/g, '$1-');
+  return dashed === norm ? [norm] : [norm, dashed];
+}
 
 export function pricingFor(model: string, options: { exact?: boolean } = {}): PricingTuple | null {
   const norm = normalizeModel(model);
@@ -321,23 +350,35 @@ export function pricingFor(model: string, options: { exact?: boolean } = {}): Pr
   if (memCache) sources.push(memCache);
   sources.push(BUNDLED_PRICING);
 
-  let resolved: PricingTuple | null = null;
-  for (const source of sources) {
-    const exact = source[norm];
-    if (exact) {
-      resolved = exact;
-      break;
-    }
-    if (options.exact) continue;
-    let best: string | null = null;
-    for (const key of Object.keys(source)) {
-      if (norm.startsWith(key.toLowerCase()) && (best === null || key.length > best.length)) {
-        best = key;
+  // Exact in every source first, prefix second. A prefix hit is a guess at the
+  // family's price (`claude-opus-5-6` read as `claude-opus-5`); a source that
+  // names the model exactly knows better, whichever source it is.
+  const keys = lookupKeys(norm);
+  const exactHit = (): PricingTuple | null => {
+    for (const key of keys) {
+      for (const source of sources) {
+        const hit = source[key];
+        if (hit) return hit;
       }
     }
-    if (best) {
-      resolved = source[best]!;
-      break;
+    return null;
+  };
+  let resolved = exactHit();
+  if (!resolved && !options.exact) {
+    // The dashed form when there is one: a dotted name has no family prefix of
+    // its own (`claude-opus-4.5` would land on `claude-opus-4`).
+    const name = keys[keys.length - 1]!;
+    for (const source of sources) {
+      let best: string | null = null;
+      for (const key of Object.keys(source)) {
+        if (name.startsWith(key.toLowerCase()) && (best === null || key.length > best.length)) {
+          best = key;
+        }
+      }
+      if (best) {
+        resolved = source[best]!;
+        break;
+      }
     }
   }
   lookupCache.set(lookupKey, resolved);

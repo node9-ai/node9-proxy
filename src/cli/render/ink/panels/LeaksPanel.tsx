@@ -1,7 +1,8 @@
 // src/cli/render/ink/panels/LeaksPanel.tsx
 //
-// First panel under the "Critical" band. Lists the top-N credential
-// leaks found in agent history with relative-date framing.
+// First panel under the "Critical" band. Lists the top-N secrets found in
+// agent history (a prompt, a tool call, a tool result) with relative-date
+// framing. The title says where they were seen, which is all the scan knows.
 //
 // Returns null entirely when there are no leaks — the design decision
 // is to hide empty bands rather than show "0 leaks" placeholders.
@@ -38,7 +39,7 @@ export function LeaksPanel({ summary, width, now = new Date() }: Props): React.R
   return (
     <Box borderStyle="round" borderColor="red" paddingX={1} flexDirection="column" width={width}>
       <Text bold color="red">
-        CREDENTIAL LEAKS
+        SECRETS IN AGENT HISTORY
         <Text dimColor>{topOf(Math.min(leaks.length, ROW_LIMIT), leaks.length)}</Text>
       </Text>
 

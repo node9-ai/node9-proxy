@@ -948,6 +948,46 @@ export const LONG_OUTPUT_THRESHOLD_BYTES = 100 * 1024;
 // reported like the same read in a command that parses. Histories scanned
 // under v57 re-read.
 export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v58';
+// 2026-12-25, hash bumped with NO version bump: the shell path rule reads
+// gcloud's other login stores (`access_tokens.db`, `legacy_credentials`) as
+// credential files, and a file held with its folder (`.kube/config`,
+// `.docker/config.json`, gcloud's stores) is also held when a pattern in the
+// folder, a listing of it fed to a reader, or a recursive verb on the folder
+// reaches it. Measured on all 119,456 distinct real commands: 0 changed a jail
+// verdict or a pipe risk, and 0 of the 2,546 that name those folders, a find
+// by name or xargs changed a finding, so histories are not read again for it.
+// 2026-12-24, hash bumped with NO version bump: the shell path rule reads
+// gcloud's `credentials.db` as the credential file it is, `sqlite3` is a reader
+// of the database it is given, and the file-tool path list gained `.netrc`
+// (which the extractor does not read). Measured on the real commands that name
+// netrc, gcloud, credentials or sqlite3: 0 of 2,450 changed a jail verdict, and
+// 0 of the 355 distinct ones naming netrc, gcloud or sqlite3 changed a finding,
+// so histories are not read again for it.
+// 2026-12-24, hash bumped with NO version bump: the command handed on by
+// `cmd /c`, `docker exec`, `docker compose exec`, `podman exec` and `kubectl
+// exec` is read as a command of its own, `py` is read as python, and a
+// program built at run time is seen where one of these hands it on. The
+// extractor meets this in the jail and in every reader that names a program.
+// A file `tee` writes by name from a heredoc counts as a script the command
+// wrote (git.ts). Measured on every real command that names cmd, a container
+// front-end, py, exec or tee: 0 of 12,316 changed a finding, so histories are
+// not read again for it.
+// 2026-12-24, hash bumped with NO version bump: a program in its Windows
+// spelling (`cat.exe`, a drive path, `npm.cmd`) is read by its plain name, and
+// `winpty` and `wsl` are stepped over as the wrappers they are. The extractor
+// meets this in every reader that names a program. Measured on the same
+// 8,582 real commands as the note below: 0 changed a finding, so histories
+// are not read again for it. The same day, same measure and same result:
+// a drive path with no ending, wsl's and winpty's own options, and the word
+// after `--` as the command behind any wrapper.
+// 2026-12-23, hash bumped with NO version bump: shell-program.ts reads
+// PowerShell's own switches and shell/index.ts reads the line behind `cmd /c`
+// for the inline-code reading. The extractor meets both in the jail: the code
+// switch of a PowerShell payload is now also read in a shortened or slash
+// spelling (`pwsh -com CODE`, `pwsh /c CODE`), and inline code behind `cmd /c`
+// is read for the files it opens. Measured on every real command that names
+// PowerShell or cmd plus a one-in-25 sample of the rest: 0 of 8,582 commands
+// changed a finding, so histories are not read again for it.
 // 2026-12-19, hash bumped with NO version bump: shell/index.ts's destination
 // readers (extractShellDestinations, extractShellDestTokens) follow a command
 // handed to another program as text (`sh -c 'curl HOST'`). Only the live
@@ -1042,7 +1082,7 @@ export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v58';
  * files changed, this hash must change too, and you must consciously
  * decide whether to bump CANONICAL_EXTRACTOR_VERSION."
  */
-export const CANONICAL_EXTRACTOR_HASH = '0bea120648027eb0';
+export const CANONICAL_EXTRACTOR_HASH = 'ae2e411773b6ad93';
 
 // Dedupe key length cap — match what scan.ts:502 uses today.
 const DEDUPE_PREVIEW_LEN = 120;

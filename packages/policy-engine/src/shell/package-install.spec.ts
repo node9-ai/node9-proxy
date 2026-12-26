@@ -141,6 +141,80 @@ describe('extractPackageInstalls — PyPI', () => {
   });
 });
 
+describe('extractPackageInstalls — a PyPI version pinned with @', () => {
+  // uv's own spelling of a pin (`uvx ruff@0.3.0`, `uv tool install ruff@0.3.0`)
+  // and Poetry's (`poetry add rich@13.7.0`) name the same version `==` does.
+  it.each([
+    ['uvx example-py@0.18.1 serve', 'uvx', 'example-py', '0.18.1'],
+    ['uvx example-py==0.18.1 serve', 'uvx', 'example-py', '0.18.1'],
+    ['uv tool run example-py@0.18.1', 'uvx', 'example-py', '0.18.1'],
+    ['uvx example-py@3.0.6', 'uvx', 'example-py', '3.0.6'],
+    ['uvx --from example-py@0.18.1 example-cmd serve', 'uvx', 'example-py', '0.18.1'],
+    ['uvx --from=example-py@0.18.1 example-cmd', 'uvx', 'example-py', '0.18.1'],
+    ['uv tool run --from example-py@0.18.1 example-cmd', 'uvx', 'example-py', '0.18.1'],
+    ['uv tool install example-py@0.18.1', 'uv tool', 'example-py', '0.18.1'],
+    ['poetry add example-py@13.7.0', 'poetry', 'example-py', '13.7.0'],
+    ["uvx 'example-py[cli]@1.2.3' run", 'uvx', 'example-py', '1.2.3'],
+    ['uvx Example_Py@v1.2.3', 'uvx', 'example-py', '1.2.3'],
+    ['uvx example-py@1.0.0rc1', 'uvx', 'example-py', '1.0.0rc1'],
+    ['uvx example-py@2024.5', 'uvx', 'example-py', '2024.5'],
+    ['sudo -E uvx example-py@0.18.1', 'uvx', 'example-py', '0.18.1'],
+    ["bash -lc 'uvx example-py@0.18.1 serve'", 'uvx', 'example-py', '0.18.1'],
+  ])('%s', (cmd, manager, name, version) => {
+    const r = one(cmd);
+    expect(r.ecosystem).toBe('PyPI');
+    expect(r.manager).toBe(manager);
+    expect(r.name).toBe(name);
+    expect(r.version).toBe(version);
+  });
+  it('--with carries its own pin beside the tool', () => {
+    expect(
+      extractPackageInstalls('uvx --with extra-py@2.0.0 example-py@1.0.0').map((r) => [
+        r.name,
+        r.version,
+      ])
+    ).toEqual([
+      ['example-py', '1.0.0'],
+      ['extra-py', '2.0.0'],
+    ]);
+  });
+  it.each([
+    // The registry names the version these resolve to: not a pin.
+    ['uvx example-py@latest', undefined],
+    ['poetry add example-py@^2.0.5', undefined],
+    ['poetry add example-py@~2.0.5', undefined],
+    ['poetry add "example-py@>=2.0,<3"', undefined],
+    ['uvx example-py@', undefined],
+    ['uvx example-py@1.2.3@4', undefined],
+    ['uvx "example-py@1.2.3 extra"', undefined],
+  ])('not an exact pin: %s', (cmd, version) => {
+    const r = one(cmd);
+    expect(r.name).toBe('example-py');
+    expect(r.version).toBe(version);
+  });
+  it('a direct reference is still not a registry package', () => {
+    expect(names('pip install "example-py @ https://x.test/p.whl"')).toEqual([]);
+    expect(names('uvx example-py@https://x.test/p.whl')).toEqual([]);
+    expect(names('uvx --from git+https://x.test/o/r@v1.2.3 example-cmd')).toEqual([]);
+  });
+  it('an npm runner pin was already read, and still is', () => {
+    for (const cmd of [
+      'npx example-js@1.3.0',
+      'npx -y example-js@1.3.0 arg',
+      'npx --package=example-js@1.3.0 cmd',
+      'pnpm dlx example-js@1.3.0',
+      'pnpx example-js@1.3.0',
+      'bunx example-js@1.3.0',
+      'bun x example-js@1.3.0',
+      'yarn dlx example-js@1.3.0',
+      'npm exec example-js@1.3.0',
+      'npx @example/js@1.3.0',
+    ]) {
+      expect(one(cmd).version, cmd).toBe('1.3.0');
+    }
+  });
+});
+
 describe('extractPackageInstalls — shell structure', () => {
   it('finds installs behind wrappers, in pipelines, lists and subshells', () => {
     expect(names('sudo npm i -g left-pad')).toEqual(['left-pad']);

@@ -142,7 +142,7 @@ function assertBuiltinShieldRegexesAreSafe(): void {
         if (cond.op !== 'matches' && cond.op !== 'notMatches') continue;
         const pattern = cond.value;
         if (!pattern) continue;
-        const problem = validateRegex(pattern);
+        const problem = validateRegex(pattern, cond.flags ?? '');
         if (problem) {
           throw new Error(
             `[node9 engine] Shield '${shield.name}' rule '${rule.name ?? rule.tool}' has a regex the runtime refuses (${problem}): ${pattern}`

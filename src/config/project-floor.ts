@@ -488,6 +488,8 @@ export function floorProjectLayer(
             }
           );
           if (nonEmpty(k.allow)) ignored.push('policy.packageCheck.allow');
+          // Marking a name as the company's own takes checks away from it.
+          if (nonEmpty(k.internal)) ignored.push('policy.packageCheck.internal');
           for (const key2 of Object.keys(k))
             if (
               ![
@@ -501,6 +503,7 @@ export function floorProjectLayer(
                 'maxAgeHours',
                 'onlineFallback',
                 'allow',
+                'internal',
               ].includes(key2)
             )
               ignored.push(`policy.packageCheck.${key2}`);

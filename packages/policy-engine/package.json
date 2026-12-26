@@ -47,6 +47,7 @@
   "dependencies": {
     "mvdan-sh": "^0.10.1",
     "picomatch": "^4.0.3",
+    "ret": "~0.5.0",
     "safe-regex2": "^5.1.0"
   },
   "devDependencies": {

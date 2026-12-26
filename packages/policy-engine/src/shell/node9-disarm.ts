@@ -143,7 +143,12 @@ function sourceText(bytes: Uint8Array, pos: unknown, end: unknown): string {
   return new TextDecoder().decode(bytes.subarray(pos, end));
 }
 
-const base = (w: string | null): string => (w ?? '').split(/[\\/]/).pop()?.toLowerCase() ?? '';
+const base = (w: string | null): string =>
+  (w ?? '')
+    .split(/[\\/]/)
+    .pop()
+    ?.toLowerCase()
+    .replace(/\.(?:exe|cmd)$/, '') ?? '';
 
 /** The first operand after `from` that is not a flag. */
 function nextOperand(words: (string | null)[], from: number): number {

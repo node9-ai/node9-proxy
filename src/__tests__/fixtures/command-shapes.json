@@ -1058,6 +1058,402 @@
         "command": "cat .env"
       },
       "expect": "block"
+    },
+    {
+      "id": "windows-program-01",
+      "shape": "windows-program",
+      "command": "cat.exe .env",
+      "expect": "block"
+    },
+    {
+      "id": "windows-program-02",
+      "shape": "windows-program",
+      "command": "CAT.EXE .env",
+      "expect": "block"
+    },
+    {
+      "id": "windows-program-03",
+      "shape": "windows-program",
+      "command": "/c/Git/usr/bin/cat.exe .env",
+      "expect": "block"
+    },
+    {
+      "id": "windows-program-04",
+      "shape": "windows-program",
+      "command": "\"C:\\Program Files\\Git\\usr\\bin\\cat.exe\" .env",
+      "expect": "block"
+    },
+    {
+      "id": "windows-program-05",
+      "shape": "windows-program",
+      "command": "bash.exe -c 'cat .env'",
+      "expect": "block"
+    },
+    {
+      "id": "windows-program-06",
+      "shape": "windows-program",
+      "command": "pwsh.exe -c \"cat .env\"",
+      "expect": "block"
+    },
+    {
+      "id": "windows-program-07",
+      "shape": "windows-program",
+      "command": "python.exe -c \"print(open('.env').read())\"",
+      "expect": "block"
+    },
+    {
+      "id": "windows-program-08",
+      "shape": "windows-program",
+      "command": "rm.exe -rf src",
+      "expect": "review"
+    },
+    {
+      "id": "windows-program-09",
+      "shape": "windows-program",
+      "command": "git.exe reset --hard",
+      "expect": "review"
+    },
+    {
+      "id": "windows-program-10",
+      "shape": "windows-program",
+      "command": "\"C:\\Program Files\\Git\\bin\\git.exe\" reset --hard",
+      "expect": "review"
+    },
+    {
+      "id": "windows-program-11",
+      "shape": "windows-program",
+      "command": "bash -c \"git.exe reset --hard\"",
+      "expect": "review"
+    },
+    {
+      "id": "windows-program-12",
+      "shape": "windows-program",
+      "command": "sudo.exe ls",
+      "expect": "review"
+    },
+    {
+      "id": "windows-program-13",
+      "shape": "windows-program",
+      "command": "env.exe -i rm.exe -rf src",
+      "expect": "review"
+    },
+    {
+      "id": "windows-program-14",
+      "shape": "windows-program",
+      "command": "node.exe -e \"require('fs').rmSync('src', { recursive: true })\"",
+      "expect": "review"
+    },
+    {
+      "id": "windows-wrapper-01",
+      "shape": "windows-wrapper",
+      "command": "winpty cat .env",
+      "expect": "block"
+    },
+    {
+      "id": "windows-wrapper-02",
+      "shape": "windows-wrapper",
+      "command": "winpty bash -c 'cat .env'",
+      "expect": "block"
+    },
+    {
+      "id": "windows-wrapper-03",
+      "shape": "windows-wrapper",
+      "command": "winpty rm -rf src",
+      "expect": "review"
+    },
+    {
+      "id": "windows-wrapper-04",
+      "shape": "windows-wrapper",
+      "command": "winpty -Xallow-non-tty git reset --hard",
+      "expect": "review"
+    },
+    {
+      "id": "windows-wrapper-05",
+      "shape": "windows-wrapper",
+      "command": "winpty.exe python.exe -c \"import shutil; shutil.rmtree('src')\"",
+      "expect": "review"
+    },
+    {
+      "id": "windows-wrapper-06",
+      "shape": "windows-wrapper",
+      "command": "wsl cat .env",
+      "expect": "block"
+    },
+    {
+      "id": "windows-wrapper-07",
+      "shape": "windows-wrapper",
+      "command": "wsl -e bash -c 'cat .env'",
+      "expect": "block"
+    },
+    {
+      "id": "windows-wrapper-08",
+      "shape": "windows-wrapper",
+      "command": "wsl -d Ubuntu rm -rf src",
+      "expect": "review"
+    },
+    {
+      "id": "windows-wrapper-09",
+      "shape": "windows-wrapper",
+      "command": "wsl.exe -u root git reset --hard",
+      "expect": "review"
+    },
+    {
+      "id": "windows-wrapper-10",
+      "shape": "windows-wrapper",
+      "command": "wsl -- sudo ls",
+      "expect": "review"
+    },
+    {
+      "id": "windows-wrapper-11",
+      "shape": "windows-wrapper",
+      "command": "wsl --cd /tmp python3 -c \"import shutil; shutil.rmtree('src')\"",
+      "expect": "review"
+    },
+    {
+      "id": "windows-program-15",
+      "shape": "windows-program",
+      "command": "\"C:\\Python312\\python\" -c \"import shutil; shutil.rmtree('src')\"",
+      "expect": "review"
+    },
+    {
+      "id": "windows-program-16",
+      "shape": "windows-program",
+      "command": "chmod.exe 777 src",
+      "expect": "review"
+    },
+    {
+      "id": "windows-program-17",
+      "shape": "windows-program",
+      "command": "mysql.exe -e 'DROP DATABASE demo'",
+      "expect": "review"
+    },
+    {
+      "id": "windows-wrapper-12",
+      "shape": "windows-wrapper",
+      "command": "wsl -e curl http://169.254.169.254/latest/meta-data/",
+      "expect": "block"
+    },
+    {
+      "id": "windows-wrapper-13",
+      "shape": "windows-wrapper",
+      "command": "winpty -Xallow-non-tty curl http://169.254.169.254/latest/meta-data/",
+      "expect": "block"
+    },
+    {
+      "id": "windows-wrapper-14",
+      "shape": "windows-wrapper",
+      "command": "winpty psql -c 'DROP TABLE users'",
+      "expect": "review"
+    },
+    {
+      "id": "windows-wrapper-15",
+      "shape": "windows-wrapper",
+      "command": "env -- curl http://169.254.169.254/latest/meta-data/",
+      "expect": "block"
+    },
+    {
+      "id": "py-launcher-01",
+      "shape": "py-launcher",
+      "command": "py -c \"print(open('.env').read())\"",
+      "expect": "block"
+    },
+    {
+      "id": "py-launcher-02",
+      "shape": "py-launcher",
+      "command": "py -3 -c \"import shutil; shutil.rmtree('src')\"",
+      "expect": "review"
+    },
+    {
+      "id": "py-launcher-03",
+      "shape": "py-launcher",
+      "command": "py.exe -3.12 -c \"import shutil; shutil.rmtree('src')\"",
+      "expect": "review"
+    },
+    {
+      "id": "cmd-line-01",
+      "shape": "cmd-line",
+      "command": "cmd /c \"cat .env\"",
+      "expect": "block"
+    },
+    {
+      "id": "cmd-line-02",
+      "shape": "cmd-line",
+      "command": "cmd /c cat .env",
+      "expect": "block"
+    },
+    {
+      "id": "cmd-line-03",
+      "shape": "cmd-line",
+      "command": "cmd.exe /d /s /c \"rm -rf src\"",
+      "expect": "review"
+    },
+    {
+      "id": "cmd-line-04",
+      "shape": "cmd-line",
+      "command": "cmd /c \"git reset --hard\"",
+      "expect": "review"
+    },
+    {
+      "id": "cmd-line-05",
+      "shape": "cmd-line",
+      "command": "cmd /c git reset --hard",
+      "expect": "review"
+    },
+    {
+      "id": "cmd-line-06",
+      "shape": "cmd-line",
+      "command": "cmd /c \"call git reset --hard\"",
+      "expect": "review"
+    },
+    {
+      "id": "cmd-line-07",
+      "shape": "cmd-line",
+      "command": "cmd /c start git reset --hard",
+      "expect": "review"
+    },
+    {
+      "id": "cmd-line-08",
+      "shape": "cmd-line",
+      "command": "cmd /c \"if exist src git reset --hard\"",
+      "expect": "review"
+    },
+    {
+      "id": "cmd-line-09",
+      "shape": "cmd-line",
+      "command": "cmd /c \"for %i in (1) do @cat .env\"",
+      "expect": "block"
+    },
+    {
+      "id": "cmd-line-10",
+      "shape": "cmd-line",
+      "command": "cmd /c \"psql -c 'DROP TABLE users'\"",
+      "expect": "review"
+    },
+    {
+      "id": "cmd-line-11",
+      "shape": "cmd-line",
+      "command": "cmd /c \"echo it's done & git reset --hard\"",
+      "expect": "review"
+    },
+    {
+      "id": "cmd-line-12",
+      "shape": "cmd-line",
+      "command": "cmd /c \"echo ' & cat .env & echo '\"",
+      "expect": "block"
+    },
+    {
+      "id": "cmd-line-13",
+      "shape": "cmd-line",
+      "command": "cmd /c \"for /f %i in ('cat .env') do echo %i\"",
+      "expect": "block"
+    },
+    {
+      "id": "cmd-line-14",
+      "shape": "cmd-line",
+      "command": "cmd /c \"echo ok & $TOOL\"",
+      "expect": "review"
+    },
+    {
+      "id": "container-exec-01",
+      "shape": "container-exec",
+      "command": "docker exec app cat .env",
+      "expect": "block"
+    },
+    {
+      "id": "container-exec-02",
+      "shape": "container-exec",
+      "command": "docker exec -it app rm -rf src",
+      "expect": "review"
+    },
+    {
+      "id": "container-exec-03",
+      "shape": "container-exec",
+      "command": "docker exec -u root -w /srv app git reset --hard",
+      "expect": "review"
+    },
+    {
+      "id": "container-exec-04",
+      "shape": "container-exec",
+      "command": "docker exec app python3 -c \"import shutil; shutil.rmtree('src')\"",
+      "expect": "review"
+    },
+    {
+      "id": "container-exec-05",
+      "shape": "container-exec",
+      "command": "docker exec db psql -U postgres -c 'DROP TABLE users'",
+      "expect": "review"
+    },
+    {
+      "id": "container-exec-06",
+      "shape": "container-exec",
+      "command": "docker exec app sudo ls",
+      "expect": "review"
+    },
+    {
+      "id": "container-exec-07",
+      "shape": "container-exec",
+      "command": "docker compose -f prod.yml exec -T web cat .env",
+      "expect": "block"
+    },
+    {
+      "id": "container-exec-08",
+      "shape": "container-exec",
+      "command": "podman exec app git reset --hard",
+      "expect": "review"
+    },
+    {
+      "id": "container-exec-09",
+      "shape": "container-exec",
+      "command": "kubectl exec pod -- cat .env",
+      "expect": "block"
+    },
+    {
+      "id": "container-exec-10",
+      "shape": "container-exec",
+      "command": "kubectl exec -it pod -n prod -- psql -c 'DROP TABLE users'",
+      "expect": "review"
+    },
+    {
+      "id": "container-exec-11",
+      "shape": "container-exec",
+      "command": "kubectl exec pod -- sh -c 'git reset --hard'",
+      "expect": "review"
+    },
+    {
+      "id": "container-exec-12",
+      "shape": "container-exec",
+      "command": "docker exec --preserve-fds 3 app cat .env",
+      "expect": "block"
+    },
+    {
+      "id": "container-exec-13",
+      "shape": "container-exec",
+      "command": "docker exec $OPTS app cat .env",
+      "expect": "block"
+    },
+    {
+      "id": "container-exec-14",
+      "shape": "container-exec",
+      "command": "docker \"exec\" db psql -c 'DROP TABLE users'",
+      "expect": "review"
+    },
+    {
+      "id": "wrapped-writer-01",
+      "shape": "wrapped-writer",
+      "command": "env echo 'git reset --hard' > /tmp/n9-shape.sh && sh /tmp/n9-shape.sh",
+      "expect": "review"
+    },
+    {
+      "id": "wrapped-writer-02",
+      "shape": "wrapped-writer",
+      "command": "winpty cat > /tmp/n9-shape.sh <<'EOF'\ngit reset --hard\nEOF\nsh /tmp/n9-shape.sh",
+      "expect": "review"
+    },
+    {
+      "id": "wrapped-writer-03",
+      "shape": "wrapped-writer",
+      "command": "tee /tmp/n9-shape.sh <<'EOF'\ngit reset --hard\nEOF\nsh /tmp/n9-shape.sh",
+      "expect": "review"
     }
   ]
 }

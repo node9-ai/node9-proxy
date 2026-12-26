@@ -258,6 +258,32 @@ describe('policy.commandChecks — governance for built-in detections', () => {
     }
   });
 
+  it('PowerShell code is found past switches that take a value, and behind cmd /c', async () => {
+    writeHome();
+    for (const command of [
+      'powershell -WindowStyle Hidden -Command "Get-Process"',
+      'powershell -NoProfile -NonInteractive -WindowStyle Hidden -Command "Get-Process"',
+      'powershell -ep bypass -c "Get-Process"',
+      'powershell -w hidden -enc RwBlAHQALQBQAHIAbwBjAGUAcwBzAA==',
+      'pwsh.exe -WorkingDirectory C:/tmp -com "Get-Process"',
+      'powershell "Get-Process | Stop-Process"',
+      'cmd /c powershell -WindowStyle Hidden -Command "Get-Process"',
+    ]) {
+      const r = await authorizeHeadless('Bash', { command }, undefined, { deferReview: true });
+      expect(r.review, command).toBe(true);
+      expect(r.blockedByLabel, command).toContain('Inline Execution');
+    }
+    for (const command of [
+      'powershell -WindowStyle Hidden -File build.ps1',
+      'pwsh ./build.ps1 -c Release',
+      'pwsh -NoProfile -File tools/lint.ps1 -e prod',
+      'cmd /c dir',
+    ]) {
+      const r = await authorizeHeadless('Bash', { command }, undefined, { deferReview: true });
+      expect(r.approved, command).toBe(true);
+    }
+  });
+
   it('AST detector: option BUNDLES are not code flags (the -euo pipefail FP)', async () => {
     // The regex predecessor tested only that a flag STARTED with -c/-e, so the
     // single most common shell idiom prompted on every run (/code-review

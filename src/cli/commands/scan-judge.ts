@@ -14,12 +14,14 @@ import { DEFAULT_CONFIG, getConfig, type Config } from '../../config';
 import type { SmartRule } from '@node9/policy-engine';
 import { SHIELDS } from '../../shields';
 import { forecastDecision, type ForecastVerdict } from '../../auth/forecast';
+import type { OnlineQuery } from '../../supply-chain/osv-online';
 import { ForecastSessionState } from '../../auth/forecast-state';
 import { toolRole } from '../../exposure/roles';
 import { shellFetch } from '../../exposure/shell-fetch';
 import { extractContentDestinations } from '@node9/policy-engine';
 import { configHashOf } from './scan-cache';
 import { scanArgs, DLP_SCAN_LIMITS } from '../../dlp';
+import { scrubLocalDefaultDbUrls } from '../../local-default-db-url';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -50,6 +52,33 @@ export interface HistoricalCall {
    *  credential beside it (tool-result-dlp T6). */
   scrubbed?: Record<string, unknown>;
 }
+
+/**
+ * An install in history the local malicious-package index could not settle.
+ * Kept on the per-file result (and so in the scan cache) for the one query
+ * the scan makes after the walk (scan-packages.ts), and judged again with the
+ * answer. A call whose content the scan does not store (a file write, a call
+ * that carried a credential) has no `input`: it is counted, never re-read.
+ */
+export interface PendingPackageCall {
+  queries: OnlineQuery[];
+  /** No name of the call may belong to a private registry. */
+  publicOnly: boolean;
+  /** The names that may (`heldKey`), so the others can still be asked about.
+   *  Absent on an entry cached before names were told apart: with
+   *  `publicOnly` false, nothing of that call is sent. */
+  heldBack?: string[];
+  /** The folder the session was started in, when the transcript said. */
+  sessionRoot?: string;
+  call: Pick<
+    HistoricalCall,
+    'agent' | 'toolName' | 'timestamp' | 'sessionId' | 'project' | 'cwd'
+  > & { input?: Record<string, unknown> };
+}
+
+/** A package name as `heldBack` lists it. */
+export const heldKey = (q: Pick<OnlineQuery, 'ecosystem' | 'name'>): string =>
+  `${q.ecosystem}\0${q.name}`;
 
 export interface JudgedCall {
   verdict: ForecastVerdict;
@@ -199,9 +228,14 @@ export class HistoryJudge {
     // can be fed; the other agents' state-dependent layers run blind and the
     // verdict says so (`session-state` in `unknown`).
     const session = this.session(call.sessionId, { blind: call.agent !== 'claude' });
+    // A database URL for this machine with a default password is not counted
+    // as a secret in the history report (local-default-db-url.ts). The call is
+    // judged without it, so the rest of it is still read: a real credential
+    // beside the URL is a leak, and a rule the command meets is a finding.
+    const judged = scrubLocalDefaultDbUrls(call.input);
     const verdict = await forecastDecision(
       call.toolName,
-      call.input,
+      judged,
       { agent: call.agent, sessionId: call.sessionId },
       {
         cwd: call.cwd,
@@ -248,7 +282,7 @@ export class HistoryJudge {
     // real credential beside the decoy is still a leak (an observation, not a
     // second verdict; design 4.1).
     if (verdict.layer === 'canary' && call.scrubbed) {
-      const m = scanArgs(call.scrubbed);
+      const m = scanArgs(scrubLocalDefaultDbUrls(call.scrubbed));
       if (m) {
         dlpMatched = true;
         const k = `${m.patternName}|${m.redactedSample}|${call.project}|${dayKey(call.timestamp || undefined)}`;
@@ -270,36 +304,126 @@ export class HistoryJudge {
 
     // Everything the gate would have stopped or recorded, except the leaks
     // and decoys above, which have their own lists.
-    if (verdict.decision !== 'allow' && verdict.layer !== 'dlp' && verdict.layer !== 'canary') {
-      const source = ruleSourceFor(verdict, call.toolName, config);
+    const { decision } = verdict;
+    if (decision !== 'allow' && verdict.layer !== 'dlp' && verdict.layer !== 'canary') {
+      const finding = findingOf({ ...verdict, decision }, call, config, where);
       // The same command in two repositories is two findings (fw#404).
       // Per day per file: the merge dedups across days, after the window
       // has picked the days it keeps (fw#406 review).
-      const k = `${source.rule.name ?? '<unnamed>'}|${preview(call.input)}|${call.project}|${repo ?? ''}|${dayKey(call.timestamp || undefined)}`;
+      const k = `${finding.source.rule.name ?? '<unnamed>'}|${preview(call.input)}|${call.project}|${repo ?? ''}|${dayKey(call.timestamp || undefined)}`;
       if (!dedup.findingsKeys.has(k)) {
         dedup.findingsKeys.add(k);
-        result.findings.push({
-          source,
-          toolName: call.toolName,
-          // The report shows the command, the query or the path; file contents
-          // and edit bodies are not kept (the per-file cache persists findings).
-          input: reportInput(call.input),
-          timestamp: call.timestamp,
-          project: call.project,
-          sessionId: call.sessionId,
-          agent: call.agent,
-          checkId: verdict.checkId,
-          decision: verdict.decision,
-          enforced: verdict.enforced,
-          ...(verdict.notEnforcedBecause && { notEnforcedBecause: verdict.notEnforcedBecause }),
-          ...(verdict.redirect && { redirect: true as const }),
-          layer: verdict.layer,
-          unknown: verdict.unknown,
-          ...where,
-        });
+        result.findings.push(finding);
       }
     }
+
+    // An install the local index could not settle: kept for the one query the
+    // scan makes after the walk. The input is left out of a call that carried
+    // a credential (its command is not stored a second time) and of a file
+    // write (its content is not kept): those are only counted as not checked.
+    if (verdict.unansweredPackages?.length) {
+      const storable =
+        !dlpMatched &&
+        verdict.layer !== 'dlp' &&
+        verdict.layer !== 'canary' &&
+        Object.keys(judged).every((k) => !CONTENT_FIELDS.has(k));
+      const heldBack = verdict.unansweredPackages
+        .filter((u) => !u.publicOnly)
+        .flatMap((u) => u.queries.map(heldKey));
+      result.pendingPackages ??= [];
+      result.pendingPackages.push({
+        queries: verdict.unansweredPackages.flatMap((u) => u.queries),
+        publicOnly: heldBack.length === 0,
+        ...(heldBack.length > 0 && { heldBack }),
+        ...(this.roots.get(call.sessionId) && { sessionRoot: this.roots.get(call.sessionId) }),
+        call: {
+          agent: call.agent,
+          toolName: call.toolName,
+          ...(storable && { input: judged }),
+          timestamp: call.timestamp,
+          sessionId: call.sessionId,
+          project: call.project,
+          ...(call.cwd && { cwd: call.cwd }),
+        },
+      });
+    }
     return { verdict, dlpMatched };
+  }
+
+  /**
+   * Judge a pending install again, now that the advisory service was asked
+   * (or the local index arrived since the file was cached). Only the package
+   * check's own verdict is taken: every other layer already had its say on
+   * the first reading, with the session state of that moment.
+   *
+   * One call is one row: a package verdict takes the place of the row the
+   * first reading gave the call, as it does when the index is there from the
+   * start. A row that blocked is not replaced by one that only asks.
+   *
+   * `seen`: the run-wide keys of the findings `result` already holds.
+   */
+  async rejudgePackages(
+    pending: PendingPackageCall,
+    answers: (query: OnlineQuery) => string[] | undefined,
+    result: ScanResult,
+    seen: Set<string>
+  ): Promise<{ found: boolean; unknown: boolean }> {
+    const { call } = pending;
+    if (!call.input) return { found: false, unknown: true };
+    const input = call.input;
+    const config = this.configFor(call.cwd);
+    const verdict = await forecastDecision(
+      call.toolName,
+      input,
+      { agent: call.agent, sessionId: call.sessionId },
+      {
+        cwd: call.cwd,
+        sessionRoot: pending.sessionRoot,
+        config,
+        // A state of its own: the replayed session has moved on, and a second
+        // reading must not count as a second call (loops, taint).
+        session: new ForecastSessionState(call.sessionId, { blind: true }),
+        at: clockOf(call.timestamp),
+        packageAnswers: answers,
+      }
+    );
+    let found = false;
+    const { decision } = verdict;
+    if (verdict.layer === 'package' && decision !== 'allow') {
+      const repo = this.repoOf(call.cwd);
+      const finding = findingOf(
+        // The blind state of this reading is not a caveat of the finding.
+        { ...verdict, decision, unknown: verdict.unknown.filter((u) => u !== 'session-state') },
+        { ...call, input },
+        config,
+        call.cwd ? { cwd: call.cwd, ...(repo && { repo }) } : {}
+      );
+      // The first reading's rows of this call, or of the same command in the
+      // same place (one row stands for its repeats).
+      const text = JSON.stringify(finding.input);
+      const isSame = (f: Finding): boolean =>
+        f.layer !== 'package' &&
+        f.toolName === finding.toolName &&
+        f.project === finding.project &&
+        f.repo === finding.repo &&
+        ((f.sessionId === finding.sessionId &&
+          !!f.timestamp &&
+          f.timestamp === finding.timestamp &&
+          preview(f.input) === preview(finding.input)) ||
+          JSON.stringify(f.input) === text);
+      const stronger =
+        decision !== 'block' && result.findings.some((f) => isSame(f) && f.decision === 'block');
+      if (!stronger) {
+        result.findings = result.findings.filter((f) => !isSame(f));
+        const k = findingDedupKey(finding);
+        if (!seen.has(k)) {
+          seen.add(k);
+          result.findings.push(finding);
+        }
+      }
+      found = true;
+    }
+    return { found, unknown: verdict.unknown.includes('package-registry') };
   }
 
   policy(unknownInputs: Record<string, number> = {}): ScanPolicy {
@@ -313,6 +437,37 @@ export class HistoryJudge {
       unknownInputs: { ...unknownInputs },
     };
   }
+}
+
+/** The report row of a call the gate would have stopped or recorded. */
+function findingOf(
+  verdict: ForecastVerdict & { decision: Exclude<ForecastVerdict['decision'], 'allow'> },
+  call: Pick<
+    HistoricalCall,
+    'agent' | 'toolName' | 'input' | 'timestamp' | 'sessionId' | 'project'
+  >,
+  config: Config,
+  where: { cwd?: string; repo?: string }
+): Finding {
+  return {
+    source: ruleSourceFor(verdict, call.toolName, config),
+    toolName: call.toolName,
+    // The report shows the command, the query or the path; file contents
+    // and edit bodies are not kept (the per-file cache persists findings).
+    input: reportInput(call.input),
+    timestamp: call.timestamp,
+    project: call.project,
+    sessionId: call.sessionId,
+    agent: call.agent,
+    checkId: verdict.checkId,
+    decision: verdict.decision,
+    enforced: verdict.enforced,
+    ...(verdict.notEnforcedBecause && { notEnforcedBecause: verdict.notEnforcedBecause }),
+    ...(verdict.redirect && { redirect: true as const }),
+    layer: verdict.layer,
+    unknown: verdict.unknown,
+    ...where,
+  };
 }
 
 /** The run-wide key of a rule finding: the same command in the same project

@@ -109,6 +109,34 @@ describe.skipIf(process.platform === 'win32')(
       expect(r.reason).toContain('mksh');
     });
 
+    it('stops such a command without a question when the check is set to block', () => {
+      fs.writeFileSync(
+        path.join(home, '.node9/config.json'),
+        JSON.stringify({
+          version: '2',
+          level: 'standard',
+          checks: { 'commands.unreadable': 'block' },
+        })
+      );
+      const r = check('ls -la; echo ${ x}');
+      expect(r.status).toBe(2);
+      expect(r.stdout).toContain('not shell syntax node9 can read');
+    });
+
+    it('keeps asking when the file tries to turn the check off', () => {
+      fs.writeFileSync(
+        path.join(home, '.node9/config.json'),
+        JSON.stringify({
+          version: '2',
+          level: 'standard',
+          checks: { 'commands.unreadable': 'off' },
+        })
+      );
+      const r = check('ls -la; echo ${ x}');
+      expect(r.status).toBe(0);
+      expect(r.decision).toBe('ask');
+    });
+
     it.each([
       'cat <<EOF\nhello',
       'ls -la; cat <<EOF',

@@ -13,6 +13,8 @@
 import type { ScanResult } from '../commands/scan';
 import type { ScanSummary } from '../../scan-summary';
 import type { BlastResult } from '../commands/blast';
+import type { AddonStanding } from '../../addons/standing-report';
+import type { HistoryPackages } from '../commands/scan-packages';
 
 /**
  * Wire schema for `node9 scan --json`. schemaVersion is locked at 1;
@@ -41,12 +43,22 @@ export interface ScanJsonOutput {
     reachable: BlastResult['reachable'];
     envFindings: BlastResult['envFindings'];
   };
+  /** The add-ons installed now, what the add-on checks found for them and
+   *  what nobody checked (addons/standing-report.ts). Not from the history.
+   *  Additive; absent when the caller has no reading of them. */
+  addons?: AddonStanding;
+  /** Installs in history the local malicious-package index could not settle:
+   *  how many, how many distinct packages the advisory service answered for,
+   *  and how many calls stayed unchecked. Absent when history had none. */
+  packageInstalls?: HistoryPackages;
 }
 
 export interface BuildScanJsonInput {
   scan: ScanResult;
   summary: ScanSummary;
   blast: BlastResult;
+  addons?: AddonStanding;
+  packageInstalls?: HistoryPackages;
   isWired: boolean;
   /** ISO 8601. Injected for testability. */
   generatedAt: string;
@@ -71,5 +83,7 @@ export function buildScanJson(input: BuildScanJsonInput): ScanJsonOutput {
       reachable: blast.reachable,
       envFindings: blast.envFindings,
     },
+    ...(input.addons ? { addons: input.addons } : {}),
+    ...(input.packageInstalls ? { packageInstalls: input.packageInstalls } : {}),
   };
 }

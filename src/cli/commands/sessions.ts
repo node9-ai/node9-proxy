@@ -76,8 +76,7 @@ interface JournalLine {
 // ---------------------------------------------------------------------------
 // Pricing — single-sourced from `pricingFor` (LiteLLM), the SAME table the
 // upload path uses, so `node9 sessions`, `node9 report`, and cloud Report
-// agree on price. (Was a hardcoded copy where claude-opus-4 drifted to $15/M
-// vs the authoritative $5/M.)
+// agree on price. (Was a hardcoded copy, and the two tables drifted apart.)
 // ---------------------------------------------------------------------------
 
 function modelPrice(model: string): { i: number; o: number; cw: number; cr: number } | null {

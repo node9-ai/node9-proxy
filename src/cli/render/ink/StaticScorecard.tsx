@@ -37,6 +37,7 @@ import { ReviewQueuePanel } from './panels/ReviewQueuePanel.js';
 import { AgentLoopsPanel } from './panels/AgentLoopsPanel.js';
 import { ShieldsPanel } from './panels/ShieldsPanel.js';
 import { computeLoopWaste } from '../scan-derive.js';
+import { agentLoops } from '../../../agent-loops.js';
 
 interface Props {
   input: CompactInput;
@@ -86,7 +87,9 @@ export function StaticScorecard({ input, rangeLabel, now }: Props): React.ReactE
       parts.push(`${decoyCount} decoy${decoyCount !== 1 ? 's' : ''} tripped`);
     }
     if (leakCount > 0) {
-      parts.push(`${leakCount} secret${leakCount !== 1 ? 's' : ''} leaked`);
+      // "in agent history", not "leaked": the scan knows the secret was in the
+      // agent's conversation. It does not know that it went anywhere else.
+      parts.push(`${leakCount} secret${leakCount !== 1 ? 's' : ''} in agent history`);
     }
     if (blockedCount > 0) {
       // "would be blocked", never "blocked": the panel beneath is WOULD HAVE
@@ -152,19 +155,17 @@ export function StaticScorecard({ input, rangeLabel, now }: Props): React.ReactE
 
       {(() => {
         const reviewCount = input.reviewCount;
-        const loopCount = input.scan.loopFindings.length;
+        // Sustained work on one file (kind: long-iteration) is not a loop: the
+        // band and the panel count repeats only.
+        const loops = agentLoops(input.scan.loopFindings);
+        const loopCount = loops.length;
         if (reviewCount === 0 && loopCount === 0) return null;
-        const { wastePct, wastedCalls } = computeLoopWaste(
-          input.scan.loopFindings,
-          input.scan.totalToolCalls
-        );
+        const { wastePct, wastedCalls } = computeLoopWaste(loops, input.scan.totalToolCalls);
         const parts: string[] = [];
         if (reviewCount > 0) parts.push(`${reviewCount} op${reviewCount !== 1 ? 's' : ''} flagged`);
         if (loopCount > 0)
-          // loops = repeated PATTERNS; repeat calls = the repeats inside them,
-          // NOT a waste claim: this list is unfiltered, so sustained work on one
-          // file (kind: long-iteration) is counted here too. The
-          // % is a share of ALL TOOL CALLS — never render it as a cost share.
+          // loops = repeated PATTERNS; repeat calls = the repeats inside them.
+          // The % is a share of ALL TOOL CALLS: never render it as a cost share.
           parts.push(
             `${loopCount} loop${loopCount !== 1 ? 's' : ''}${
               wastedCalls > 0 ? ` · ${wastedCalls} repeat calls (${wastePct}% of all calls)` : ''
@@ -179,7 +180,7 @@ export function StaticScorecard({ input, rangeLabel, now }: Props): React.ReactE
                 width={halfWidth}
                 enabledShields={input.enabledShields}
               />
-              <AgentLoopsPanel loopFindings={input.scan.loopFindings} width={halfWidth} />
+              <AgentLoopsPanel loopFindings={loops} width={halfWidth} />
             </Box>
           </>
         );

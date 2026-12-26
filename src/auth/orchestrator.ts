@@ -2040,6 +2040,15 @@ export async function _authorizeHeadlessCore(
             // A forecast reads a call long after it ran: the file on disk now
             // is not the file the call met.
             fileUnknown: !!forecast,
+            // And it asks the advisory service itself, once for the whole
+            // history: what the index cannot settle is handed back to it.
+            ...(forecast && {
+              history: {
+                answers: forecast.packageAnswers,
+                unanswered: (queries, publicOnly) =>
+                  (forecast.unansweredPackages ??= []).push({ queries, publicOnly }),
+              },
+            }),
           })
         : Promise.resolve(null),
   });

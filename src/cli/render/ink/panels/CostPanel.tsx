@@ -17,7 +17,7 @@ import { Box, Text } from 'ink';
 
 import type { ScanSummary } from '../../../../scan-summary.js';
 import { formatCost } from '../../../../tui/dashboard/format.js';
-import { COST_LABEL, costNoteLines } from './cost-note.js';
+import { COST_LABEL, NOT_PRICED, costNoteLines, unpricedLines } from './cost-note.js';
 
 interface Props {
   summary: ScanSummary;
@@ -32,6 +32,10 @@ const LABEL_W = 16;
 
 export function CostPanel({ summary, width, keyed }: Props): React.ReactElement {
   const total = summary.stats.totalCostUSD;
+  // Tokens no table prices are not in the total. $0 beside real usage reads
+  // as "this cost nothing", so the row says what it is and two lines name the
+  // model and the size.
+  const unpriced = unpricedLines(summary.stats.unpricedTokens);
   return (
     <Box borderStyle="round" borderColor="gray" paddingX={1} flexDirection="column" width={width}>
       {/* "based on API value", not "spend": this is tokens x list price. A
@@ -45,7 +49,7 @@ export function CostPanel({ summary, width, keyed }: Props): React.ReactElement 
         <Box width={LABEL_W}>
           <Text>Total</Text>
         </Box>
-        <Text bold>{formatCost(total)}</Text>
+        <Text bold>{total === 0 && unpriced ? NOT_PRICED : formatCost(total)}</Text>
       </Box>
 
       {summary.byAgent.map((agent) => (
@@ -53,8 +57,18 @@ export function CostPanel({ summary, width, keyed }: Props): React.ReactElement 
           <Box width={LABEL_W}>
             <Text>{agent.label}</Text>
           </Box>
-          <Text>{formatCost(agent.costUSD)}</Text>
+          <Text>
+            {agent.costUSD === 0 && (agent.unpricedTokens ?? 0) > 0
+              ? NOT_PRICED
+              : formatCost(agent.costUSD)}
+          </Text>
         </Box>
+      ))}
+
+      {(unpriced ?? []).map((line) => (
+        <Text key={line} dimColor wrap="truncate-end">
+          {line}
+        </Text>
       ))}
 
       {summary.loopWastedUSD > 0 ? (

@@ -9,6 +9,7 @@ import { spawnSync } from 'child_process';
 import { beginAnalysisBudget, parseShared, parseSharedWhole, unreadSyntaxOf } from './index';
 import { collectFileAccesses } from '../files/protected-access';
 import { evaluatePolicy, type PolicyConfig } from '../policy';
+import { configurableValues } from '../catalog-knobs';
 
 const failed = (tree: unknown): boolean => typeof tree === 'symbol';
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -328,6 +329,10 @@ describe('the verdict of a command read in part', () => {
       context
     );
     expect(v.decision).toBe('block');
+  });
+
+  it('can be set to review or block from a file or a workspace, and to nothing weaker', () => {
+    expect(configurableValues('commands.unreadable')).toEqual(['review', 'block']);
   });
 
   it('follows the check: block stops it, and a top-level zsh glob is asked about', async () => {

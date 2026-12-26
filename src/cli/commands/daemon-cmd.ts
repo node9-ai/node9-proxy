@@ -20,6 +20,7 @@ import {
 } from '../../daemon/service';
 import { getConfig } from '../../config';
 import { describeRefresh, runDaemonRefresh } from '../../daemon/refresh';
+import { restartThroughLaunchd } from '../../daemon/restart';
 const VALID_ACTIONS = 'start | stop | restart | refresh | status | install | uninstall';
 
 export function registerDaemonCommand(program: Command): void {
@@ -76,7 +77,19 @@ export function registerDaemonCommand(program: Command): void {
 
         // ── restart ───────────────────────────────────────────────────────────
         if (cmd === 'restart') {
-          stopDaemon();
+          const launchd = await restartThroughLaunchd(stopDaemon);
+          if (launchd === 'service') {
+            console.log(chalk.green('✓ Daemon restarted by the background service'));
+            console.log(chalk.gray('   Confirm with: node9 status'));
+            process.exit(0);
+          }
+          if (launchd === 'failed') {
+            console.error(
+              chalk.red('✗ launchd did not restart the daemon. Run: node9 daemon install')
+            );
+            process.exit(1);
+          }
+          if (launchd === 'not-loaded') stopDaemon();
           // Task #18: wait for the port to actually free (bounded ~3s), not a
           // fixed 500ms — else the fresh daemon can hit EADDRINUSE on the dying
           // holder, adopt it, exit… and the holder then dies: zero daemons.
@@ -87,8 +100,10 @@ export function registerDaemonCommand(program: Command): void {
           // An installed service owns the daemon (fw#409): re-enable it if it
           // was disabled, and restart through it, so the new process survives
           // a reboot and is the one the service manager supervises.
-          ensureAutostartHealthy(getConfig().settings.autoStartDaemon !== false);
-          if (restartDaemonService()) {
+          if (launchd === 'not-loaded') {
+            ensureAutostartHealthy(getConfig().settings.autoStartDaemon !== false);
+          }
+          if (launchd === 'not-loaded' && restartDaemonService()) {
             // systemctl returns 0 for a unit whose ExecStart then fails (a node
             // path that moved): confirm the daemon answers before saying so,
             // and fall back to the plain spawn when it does not (fw#409 review).

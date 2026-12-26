@@ -27,6 +27,7 @@
 // unwrapCommandHead; `sh -c '...'`, `bash -c` payloads are parsed in turn.
 
 import {
+  baseWord,
   parseShared,
   resolveWordLiteral,
   resolveWordPrefix,
@@ -334,9 +335,9 @@ function callWords(call: unknown): {
   const prefixes = raw.map((a) => resolveWordPrefix(a).prefix);
   // `npm`, `yarn`, `cargo` are runners to unwrapCommandHead (`npm exec x`);
   // here they are the binaries themselves, so they are read before unwrapping.
-  const first = (words[0] || '').toLowerCase().split('/').pop() ?? '';
+  const first = baseWord(words[0]);
   const at = OWN_HEADS.has(first) ? 0 : unwrapCommandHead(words);
-  const head = (words[at] || '').toLowerCase().split('/').pop() ?? '';
+  const head = baseWord(words[at]);
   if (!head) return null;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const assigns: any[] = (call as any).Assigns || [];
@@ -943,7 +944,7 @@ function isPlainCommand(f: any): boolean {
           plain = false;
           return false;
         }
-        const heads = [first.toLowerCase().split('/').pop() ?? '', c.head];
+        const heads = [baseWord(first), c.head];
         if (heads.some((h) => OPAQUE_HEADS.has(h))) plain = false;
         // `printf -v NAME` sets a variable.
         if (c.head === 'printf' && (c.args[0] === null || c.args.includes('-v'))) plain = false;

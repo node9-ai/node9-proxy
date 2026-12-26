@@ -128,6 +128,23 @@ describe('mcpConfigInstalls: whole writes', () => {
     ).toEqual(['PyPI:httpx@0.27.0']);
   });
 
+  it('reads a uvx server pinned with @', () => {
+    expect(
+      names('Write', {
+        file_path: path.join(dir, '.mcp.json'),
+        content:
+          '{ "mcpServers": { "s": { "command": "uvx", "args": ["httpx@0.27.0", "serve"] } } }',
+      })
+    ).toEqual(['PyPI:httpx@0.27.0']);
+    expect(
+      names('Write', {
+        file_path: path.join(dir, '.mcp.json'),
+        content:
+          '{ "mcpServers": { "s": { "command": "uv", "args": ["tool", "run", "--from", "httpx@0.27.0", "httpx"] } } }',
+      })
+    ).toEqual(['PyPI:httpx@0.27.0']);
+  });
+
   it('falls back to the written text when the document does not parse', () => {
     const broken = '{ "mcpServers": { "s": { "command": "npx", "args": ["-y", "a@1.0.0"] } '; // unclosed
     expect(names('Write', { file_path: path.join(dir, '.mcp.json'), content: broken })).toEqual([
@@ -953,18 +970,36 @@ describe('mcpShellInstalls: a config file written by a shell command', () => {
   });
 
   it('is linear on a hostile command that reaches the scanners', () => {
-    const big =
-      'a/'.repeat(100_000) +
-      ' .json mcpServers ' +
-      '{"command": "npx", "args": ["-y", "zz"], "n":'.repeat(15_000);
-    const command = `python3 -c '${big} open(".mcp.json")'`;
-    mcpShellInstalls(`echo warm > .mcp.json; ${command}`, dir); // the shared parse, not timed
-    const t0 = Date.now();
-    const got = mcpShellInstalls(command, dir);
-    expect(Date.now() - t0).toBeLessThan(3000);
-    // It did reach them: the launches were found.
-    expect(got.requests.map((r) => r.name)).toEqual(['zz']);
-  });
+    // `size` 1 is about 875,000 characters, under the 1 MB the scanners read.
+    // The spaces keep each command new, so no run is served from a cache.
+    const hostile = (size: number, run: number) => {
+      const big =
+        'a/'.repeat(100_000 * size) +
+        ' .json mcpServers ' +
+        '{"command": "npx", "args": ["-y", "zz"], "n":'.repeat(15_000 * size);
+      return `python3 -c '${big} open(".mcp.json")'${' '.repeat(run)}`;
+    };
+    const time = (size: number, run: number): number => {
+      const command = hostile(size, run);
+      const t0 = performance.now();
+      const got = mcpShellInstalls(command, dir);
+      const took = performance.now() - t0;
+      // It did reach them: the launches were found.
+      expect(got.requests.map((r) => r.name)).toEqual(['zz']);
+      return took;
+    };
+    time(0.25, 0); // loads the parser, not counted
+    // The growth is judged, not the seconds: a slow or busy machine slows both
+    // sizes. The fastest of three runs drops a pause that hit only one of them.
+    const small: number[] = [];
+    const large: number[] = [];
+    for (const run of [1, 2, 3]) {
+      small.push(time(0.25, run));
+      large.push(time(1, run));
+    }
+    // Four times the text: about 4 times the work when linear, 16 when quadratic.
+    expect(Math.min(...large) / Math.min(...small)).toBeLessThan(9);
+  }, 60_000);
 });
 
 // Review of the shell reader (2026-12-15): each row was allowed with no request

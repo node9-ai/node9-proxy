@@ -10,6 +10,7 @@ import { spawnSync } from 'child_process';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import { indexKey, shardOf, writeMeta, writeShard } from '../supply-chain/osv-index';
 
 const CLI = path.resolve(__dirname, '../../dist/cli.js');
 
@@ -33,6 +34,11 @@ function runPosture(args: string[], home: string, cwd = home): RunResult {
       NODE9_TESTING: '1',
       HOME: home,
       USERPROFILE: home,
+      // Windows reads the Claude Desktop config under APPDATA, not under the
+      // home folder. Left as the runner's own, a test file running beside this
+      // one that wires the app there makes this bare home look wired.
+      APPDATA: path.join(home, 'AppData', 'Roaming'),
+      LOCALAPPDATA: path.join(home, 'AppData', 'Local'),
     },
   });
   if (result.status === null) {
@@ -61,6 +67,39 @@ describe('node9 posture (integration)', () => {
     expect(r.status).not.toBeNull();
     expect(r.stdout).toContain('Node9 Posture');
     expect(r.stdout).toMatch(/Score: \d+\/100/);
+  });
+
+  it('a Docker config that only names a credential helper is not a credential finding', () => {
+    fs.mkdirSync(path.join(home, '.docker'));
+    fs.writeFileSync(
+      path.join(home, '.docker', 'config.json'),
+      JSON.stringify({ auths: {}, credsStore: 'desktop' })
+    );
+    const r = runPosture(['--json'], home);
+    expect(r.status).not.toBeNull();
+    const parsed = JSON.parse(r.stdout) as { findings: Array<{ title: string }> };
+    expect(parsed.findings.some((f) => /credential file/.test(f.title))).toBe(false);
+    const text = runPosture([], home).stdout;
+    expect(text).not.toContain('credential file');
+    expect(text).not.toContain('read the credentials');
+  });
+
+  it('a Docker config with a stored login is reported in its own words', () => {
+    fs.mkdirSync(path.join(home, '.docker'));
+    fs.writeFileSync(
+      path.join(home, '.docker', 'config.json'),
+      JSON.stringify({ auths: { 'registry.example.test': { auth: 'Zml4dHVyZTpmaXh0dXJl' } } })
+    );
+    const r = runPosture(['--json'], home);
+    expect(r.status).not.toBeNull();
+    const parsed = JSON.parse(r.stdout) as {
+      findings: Array<{ title: string; what?: string; fix?: string }>;
+    };
+    const row = parsed.findings.find((f) => /credential file/.test(f.title));
+    expect(row?.title).toBe('1 credential file readable by the agent');
+    expect(row?.what).toBe('Your Docker registry login can be read by programs you run.');
+    expect(row?.fix).toContain('the agent then needs your approval to read this file');
+    expect(row?.fix).not.toContain('blocks');
   });
 
   it('emits valid JSON with --json containing score, findings, and all checks', () => {
@@ -107,5 +146,78 @@ describe('node9 posture (integration)', () => {
     expect(r.stderr).toMatch(/node9 login/i);
     // --ship is best-effort and never changes the exit semantics.
     expect(r.status).toBe(2);
+  });
+
+  // The add-on checks as posture rows (installed-addons-in-reports-design).
+  describe('an MCP server that runs a package on the malicious-package list', () => {
+    const PKG = 'evil-tools';
+
+    function server(): void {
+      fs.writeFileSync(
+        path.join(home, '.claude.json'),
+        JSON.stringify({ mcpServers: { tools: { command: 'uvx', args: [`${PKG}==1.4.0`] } } })
+      );
+    }
+
+    /** A local malicious-package index in `home` that lists the package. */
+    function indexMalicious(): void {
+      const prevHome = process.env.HOME;
+      const prevProfile = process.env.USERPROFILE;
+      process.env.HOME = home;
+      process.env.USERPROFILE = home;
+      try {
+        const key = indexKey('PyPI', PKG);
+        writeShard('PyPI', shardOf(key), { [key]: [{ id: 'MAL-2026-1', versions: ['1.4.0'] }] });
+        writeMeta('PyPI', {
+          syncedAt: new Date().toISOString(),
+          lastModifiedMs: Date.now(),
+          records: 1,
+          mode: 'full',
+        });
+      } finally {
+        process.env.HOME = prevHome;
+        process.env.USERPROFILE = prevProfile;
+      }
+    }
+
+    interface Parsed {
+      findings: Array<{ category: string; severity: string; title: string; detail: string[] }>;
+      passedCategories: string[];
+      headline: { risk: string; action: string } | null;
+    }
+
+    it('is a critical Supply chain row naming the server, the package and the advisory, and leads the headline', () => {
+      server();
+      indexMalicious();
+      const r = runPosture(['--json'], home);
+      expect(r.status).not.toBeNull();
+      const parsed = JSON.parse(r.stdout) as Parsed;
+      const row = parsed.findings.find((f) => f.title.includes('malicious-package list'));
+      expect(row).toMatchObject({
+        category: 'Supply chain',
+        severity: 'critical',
+        title: '1 MCP server runs a package on the malicious-package list',
+        detail: ['tools (Claude Code): PyPI evil-tools@1.4.0, MAL-2026-1'],
+      });
+      expect(parsed.headline?.risk).toContain('malicious-package list');
+      expect(parsed.headline?.action).toMatch(/^Remove the server/);
+      const text = runPosture([], home).stdout;
+      expect(text).toContain('runs a package on the malicious-package list');
+      expect(text).toContain('MAL-2026-1');
+    });
+
+    it('with no index on the machine the row says "not checked": the category does not pass', () => {
+      server();
+      const r = runPosture(['--json'], home);
+      expect(r.status).not.toBeNull();
+      const parsed = JSON.parse(r.stdout) as Parsed;
+      const row = parsed.findings.find((f) => f.title.includes('not checked against'));
+      expect(row).toMatchObject({
+        category: 'Supply chain',
+        severity: 'advisory',
+        detail: ['tools'],
+      });
+      expect(parsed.passedCategories).not.toContain('Supply chain');
+    });
   });
 });

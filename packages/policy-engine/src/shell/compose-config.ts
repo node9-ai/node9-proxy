@@ -18,7 +18,11 @@
 import { trimTrailingSlashes } from './slashes';
 
 const base = (w: string | null | undefined): string =>
-  (w ?? '').split(/[\\/]/).pop()?.toLowerCase() ?? '';
+  (w ?? '')
+    .split(/[\\/]/)
+    .pop()
+    ?.toLowerCase()
+    .replace(/\.(?:exe|cmd)$/, '') ?? '';
 
 /** docker's own global options that take the next word as their value. */
 const DOCKER_VALUE_OPTIONS = new Set([

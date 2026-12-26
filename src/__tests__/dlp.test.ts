@@ -1,5 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import fs from 'fs';
+import os from 'os';
+import path from 'path';
 import { scanArgs, scanFilePath, scanText, DLP_PATTERNS } from '../dlp.js';
 import { FAKE_GH_TOKEN, FAKE_GHO_TOKEN, FAKE_GH_LOOKALIKE } from './helpers/github-token';
 
@@ -513,6 +515,60 @@ describe('scanFilePath — sensitive path blocking', () => {
     // In that case native() would succeed and return the sensitive resolved path
     // This test confirms: if file is deleted mid-race, we don't block unnecessarily
     expect(scanFilePath('/project/harmless-config.ts', '/project')).toBeNull();
+  });
+});
+
+// A search tool is handed a folder, not a file. Real files: the check asks
+// whether the held file is there.
+describe('scanFilePath: a folder that holds a credential file', () => {
+  let home: string;
+  const at = (...rel: string[]) => path.join(home, ...rel);
+  const plant = (...rel: string[]) => {
+    fs.mkdirSync(path.dirname(at(...rel)), { recursive: true });
+    fs.writeFileSync(at(...rel), 'placeholder\n');
+  };
+
+  beforeEach(() => {
+    home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'node9-dlp-folder-')));
+  });
+
+  afterEach(() => {
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+
+  it.each([
+    ['.kube', 'config'],
+    ['.docker', 'config.json'],
+  ])('%s holding %s is held like the file', (dir, file) => {
+    plant(dir, file);
+    expect(scanFilePath(at(dir), home)?.severity).toBe('block');
+    expect(scanFilePath(at(dir) + path.sep, home)?.severity).toBe('block');
+    expect(scanFilePath(dir, home), 'relative to cwd').not.toBeNull();
+  });
+
+  it('the gcloud folder is held with or without a trailing separator', () => {
+    fs.mkdirSync(at('.config', 'gcloud'), { recursive: true });
+    expect(scanFilePath(at('.config', 'gcloud'), home)).not.toBeNull();
+    expect(scanFilePath(at('.config', 'gcloud') + path.sep, home)).not.toBeNull();
+  });
+
+  it('a folder of that name without the file is not held', () => {
+    plant('project', '.docker', 'nginx.conf');
+    fs.mkdirSync(at('.kube', 'cache'), { recursive: true });
+    expect(scanFilePath(at('project', '.docker'), home)).toBeNull();
+    expect(scanFilePath(at('.kube'), home)).toBeNull();
+    expect(scanFilePath(at('.kube', 'cache'), home)).toBeNull();
+  });
+
+  it('an ordinary folder that holds a file of that name is not held', () => {
+    plant('project', 'config.json');
+    plant('project', 'config');
+    expect(scanFilePath(at('project'), home)).toBeNull();
+  });
+
+  it('a folder named like the file is not the file', () => {
+    fs.mkdirSync(at('.docker', 'config.json'), { recursive: true });
+    expect(scanFilePath(at('.docker'), home)).toBeNull();
   });
 });
 

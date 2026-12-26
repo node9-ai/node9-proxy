@@ -491,6 +491,8 @@ describe('a project node9.config.json may only add protection', () => {
             maxAgeHours: 0,
             onlineFallback: false,
             allow: ['*'],
+            // Marking names as the company's own takes the lookups away.
+            internal: ['node9-canary-*'],
           },
         },
       });
@@ -504,6 +506,7 @@ describe('a project node9.config.json may only add protection', () => {
           'policy.packageCheck.registrySignals',
           'policy.packageCheck.maxAgeHours',
           'policy.packageCheck.allow',
+          'policy.packageCheck.internal',
         ])
       );
     });

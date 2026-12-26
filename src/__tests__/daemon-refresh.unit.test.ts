@@ -218,20 +218,33 @@ describe('pidFileLacksToken', () => {
 
 describe('refreshPlan', () => {
   it.each([
-    ['linux', true, true, 'service'],
-    ['linux', true, false, 'spawn'],
-    ['linux', false, true, 'spawn'],
-    ['linux', false, false, 'spawn'],
-    ['darwin', true, true, 'service'],
+    ['linux', true, 'this', 'service'],
+    ['linux', true, 'other', 'spawn'],
+    ['linux', false, 'this', 'spawn'],
+    ['linux', false, 'other', 'spawn'],
+    ['darwin', true, 'this', 'service'],
     // launchd restarts its own job every 10 s against a daemon it did not start.
-    ['darwin', true, false, 'leave'],
-    ['darwin', false, true, 'spawn'],
-    ['darwin', false, false, 'spawn'],
+    ['darwin', true, 'other', 'leave'],
+    ['darwin', true, 'none', 'leave'],
+    ['darwin', false, 'this', 'spawn'],
+    ['darwin', false, 'other', 'spawn'],
+    // The unit names a node9 that is gone.
+    ['darwin', true, 'stale', 'repoint'],
+    ['linux', true, 'stale', 'repoint'],
+    ['darwin', false, 'stale', 'spawn'],
+    ['linux', false, 'stale', 'spawn'],
     // The Windows startup entry cannot be restarted through a service manager.
-    ['win32', true, true, 'spawn'],
-    ['freebsd', true, true, 'spawn'],
-  ] as const)('%s enabled=%s unit-names-this-install=%s -> %s', (platform, on, names, plan) => {
-    expect(refreshPlan({ platform, serviceEnabled: on, unitNamesThisInstall: names })).toBe(plan);
+    ['win32', true, 'this', 'spawn'],
+    ['win32', true, 'stale', 'spawn'],
+    ['freebsd', true, 'this', 'spawn'],
+  ] as const)('%s enabled=%s unit=%s -> %s', (platform, on, target, plan) => {
+    expect(refreshPlan({ platform, serviceEnabled: on, target, lasting: true })).toBe(plan);
+  });
+
+  it('a copy that will not stay never becomes the target of the login service', () => {
+    const stale = { serviceEnabled: true, target: 'stale', lasting: false } as const;
+    expect(refreshPlan({ platform: 'darwin', ...stale })).toBe('leave');
+    expect(refreshPlan({ platform: 'linux', ...stale })).toBe('spawn');
   });
 });
 

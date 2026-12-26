@@ -3,7 +3,7 @@
 // Section divider with centered title used to anchor the redesigned
 // `node9 scan` panel scorecard. Renders as:
 //
-//   ━━━━━━━━━━━━ Critical (5 secrets leaked) ━━━━━━━━━━━━━
+//   ━━━━━━━━━━━━ Critical (5 secrets in agent history) ━━━━━━━━━━━━━
 //
 // The title sits centered with balanced ━ dashes on each side. One
 // band per logical group (spend & activity, critical, high, medium,
@@ -17,7 +17,7 @@ import React from 'react';
 import { Box, Text } from 'ink';
 
 interface Props {
-  /** Heading text, e.g. "Critical (5 secrets leaked + 2 ops blocked)". */
+  /** Heading text, e.g. "Critical (5 secrets in agent history + 2 ops would be blocked)". */
   label: string;
   /** Total band width in columns — caller passes scorecard's renderWidth. */
   width: number;

@@ -1267,7 +1267,7 @@ const DLP_PATTERNS_GLOBAL: Array<{ pattern: DlpPattern; globalRegex: RegExp }> =
 const SENSITIVE_PATH_PATTERNS: RegExp[] = [
   /[/\\]\.ssh([/\\]|$)/i,
   /[/\\]\.aws([/\\]|$)/i,
-  /[/\\]\.config[/\\]gcloud[/\\]/i,
+  /[/\\]\.config[/\\]gcloud([/\\]|$)/i,
   /[/\\]\.azure[/\\]/i,
   /[/\\]\.kube[/\\]config$/i,
   // ⚠️ ONE SEMANTIC, FOUR COPIES. This is the AST tier's `.env` rule verbatim
@@ -1291,6 +1291,7 @@ const SENSITIVE_PATH_PATTERNS: RegExp[] = [
   // bypass: `cp .env .env.sample`, then read the copy.
   /[/\\]\.env(?![\w-])(?:[\w.-]*\.local$|(?!\.(?:example|sample|template)\b)(?!\.test$)[\w.-]*$)/i, // .env + any suffix chain; fixtures exempt unless .local
   /[/\\]\.git-credentials$/i,
+  /[/\\]\.netrc$/i,
   /[/\\]\.npmrc$/i,
   /[/\\]\.docker[/\\]config\.json$/i,
   /[/\\][^/\\]+\.pem$/i,

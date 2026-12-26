@@ -16,9 +16,23 @@
 // dotnet tool install, nuget install), Maven (mvn dependency:get), Packagist
 // (composer require / create-project) and VS Code extensions from either
 // marketplace (code, codium and their siblings, --install-extension).
-import { COMMAND_WRAPPERS, functionCommands, parseShared, resolveWordLiteral } from './index';
+import {
+  COMMAND_WRAPPERS,
+  WSL_VALUE_OPTIONS,
+  baseWord,
+  commandSlotPayload,
+  functionCommands,
+  parseShared,
+  resolveWordLiteral,
+} from './index';
 import { walk } from './plain-tree';
-import { POSIX_SHELLS, POWERSHELL_VALUE_FLAGS, shellCodeAt } from './shell-program';
+import {
+  POSIX_SHELLS,
+  cmdCommandWords,
+  powershellSwitch,
+  powershellTakesValue,
+  shellCodeAt,
+} from './shell-program';
 
 /**
  * The OSV ecosystem name, verbatim: it is the index directory, the bucket path
@@ -386,6 +400,11 @@ const LINE_BREAK_RE = /[\n\r\u2028\u2029]/;
 // digit: `\d+(?:\.\d+)*[...]*` matched the same words and backtracked
 // quadratically on a long pin that fails at its last character.
 const PY_EXACT_RE = /^===?\s*v?(\d[a-zA-Z0-9.+!-]*)$/;
+// `name@1.2.3`: the pin uv (`uvx`, `uv tool run`, `uv tool install`) and
+// Poetry (`poetry add`) write with `@`. Only a version counts: `@latest`, a
+// Poetry range (`@^2.0`) and a URL are resolved by the registry or are not
+// registry packages at all. Same one-class shape as PY_EXACT_RE.
+const PY_AT_EXACT_RE = /^@\s*v?(\d[a-zA-Z0-9.+!-]*)$/;
 /** PEP 503 normalisation: lowercase, runs of `-_.` collapse to `-`. */
 export function normalizePyPiName(name: string): string {
   return name.toLowerCase().replace(/[-_.]+/g, '-');
@@ -398,7 +417,8 @@ function parsePySpec(raw: string): { name: string; version?: string } | null {
   const spec = splitPySpec(raw.trim());
   if (!spec) return null;
   const name = normalizePyPiName(spec.name);
-  const exact = PY_EXACT_RE.exec(spec.rest.trim());
+  const rest = spec.rest.trim();
+  const exact = PY_EXACT_RE.exec(rest) ?? PY_AT_EXACT_RE.exec(rest);
   return { name, version: exact ? exact[1] : undefined };
 }
 
@@ -830,7 +850,7 @@ function editorExtensions(
 // ── Command walk ────────────────────────────────────────────────────────────
 
 function basename(w: string | null): string {
-  return (w ?? '').toLowerCase().split('/').pop() ?? '';
+  return baseWord(w);
 }
 
 const MANAGER_HEADS = new Set([
@@ -1367,8 +1387,6 @@ function launchHead(command: string): string {
   return command.replace(/\\/g, '/').replace(/\.(?:exe|cmd|bat|ps1)$/i, '');
 }
 
-const WSL_VALUE_FLAGS = new Set(['-d', '--distribution', '-u', '--user', '--cd']);
-
 /**
  * Step over one launcher in front of the real command, the ones MCP configs on
  * Windows use: `cmd [/d /s] /c …`, `wsl [-d distro] [-e] …`, and
@@ -1377,20 +1395,13 @@ const WSL_VALUE_FLAGS = new Set(['-d', '--distribution', '-u', '--user', '--cd']
  */
 function stepOverLauncher(words: (string | null)[]): (string | null)[] | null {
   const head = basename(words[0]);
-  if (head === 'cmd') {
-    for (let i = 1; i < words.length; i++) {
-      const w = words[i];
-      if (w === null || !/^\/[a-z]$/i.test(w)) return null;
-      if (/^\/[ck]$/i.test(w)) return words.slice(i + 1);
-    }
-    return null;
-  }
+  if (head === 'cmd') return cmdCommandWords(words.slice(1));
   if (head === 'wsl') {
     let i = 1;
     for (; i < words.length; i++) {
       const w = words[i];
       if (w === null || !w.startsWith('-')) break;
-      if (WSL_VALUE_FLAGS.has(w)) i++;
+      if (WSL_VALUE_OPTIONS.has(w)) i++;
     }
     return i < words.length ? words.slice(i) : null;
   }
@@ -1398,14 +1409,16 @@ function stepOverLauncher(words: (string | null)[]): (string | null)[] | null {
     let i = 1;
     for (; i < words.length; i++) {
       const w = words[i];
-      if (w === null || !w.startsWith('-')) break;
-      const flag = w.slice(1).toLowerCase();
-      if (flag === 'file' || flag === 'f' || flag === 'encodedcommand' || flag === 'e') return null;
-      if (flag === 'command' || flag === 'c') {
+      // PowerShell's own reading of the word (shell-program.ts): `-c`, `-com`
+      // and `/c` are one switch, and so are `-e` and `-enc`.
+      const kind = w === null ? null : powershellSwitch(w);
+      if (kind === null) break;
+      if (kind === 'file' || kind === 'encoded') return null;
+      if (kind === 'code') {
         i++;
         break;
       }
-      if (POWERSHELL_VALUE_FLAGS.has(flag)) i++;
+      if (powershellTakesValue(head, w as string)) i++;
     }
     const rest = words.slice(i);
     if (rest.length === 0 || rest.some((w) => w === null)) return null;
@@ -1748,6 +1761,10 @@ function collect(command: string, out: PackageInstallRequest[], depth: number): 
       const words = ((node.Args as any[]) || []).map((a) => resolveWordLiteral(a));
       const start = out.length;
       if (words.length > 0) fromCall(words, out, depth);
+      // A command handed on to another program is read as well: the line of
+      // `cmd /c`, what `docker exec` runs in the container, a git pager.
+      const handed = depth < MAX_NESTING ? commandSlotPayload(words, node.Assigns) : null;
+      if (handed !== null) collect(handed, out, depth + 1);
       const steps = contexts.get(node.pos);
       for (let i = start; i < out.length; i++) {
         // A user-wide MCP server starts somewhere this command does not name.

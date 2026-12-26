@@ -16,6 +16,7 @@
 import { AsyncLocalStorage } from 'async_hooks';
 import type { Config } from '../config';
 import type { ForecastSessionState } from './forecast-state';
+import type { OnlineQuery } from '../supply-chain/osv-online';
 
 /** One audit row the live hook would have written. */
 export interface ForecastRow {
@@ -37,6 +38,13 @@ export interface ForecastRow {
   logged?: boolean;
 }
 
+/** The advisory queries one package needs, and whether its name can only come
+ *  from the public registry (a private name is not for a public service). */
+export interface UnansweredPackage {
+  queries: OnlineQuery[];
+  publicOnly: boolean;
+}
+
 export interface ForecastRun {
   /** Rows in the order the gate produced them. */
   rows: ForecastRow[];
@@ -55,6 +63,12 @@ export interface ForecastRun {
    *  --online-packages`), whose package cases need the lookup to agree with
    *  the hook. */
   onlinePackages?: boolean;
+  /** Advisory ids the caller already holds for a package (`node9 scan` asks
+   *  the advisory service once for a whole history). Undefined = never asked. */
+  packageAnswers?: (query: OnlineQuery) => string[] | undefined;
+  /** What the package check could settle neither from the local index nor
+   *  from `packageAnswers`, one entry per package. */
+  unansweredPackages?: UnansweredPackage[];
   /** The call is replayed from the start of its session: nothing was spent,
    *  so the cost ceiling judges nothing and the cost state is known (the
    *  benchmark replay, `forecast-cases`). Absent, the gate reads the machine's

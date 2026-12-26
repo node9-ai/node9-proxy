@@ -576,7 +576,11 @@ describe('checkSupplyChain', () => {
         },
       })
     );
-    expect(checkSupplyChain({ home, cwd: home })).toEqual([]);
+    // The wrapped upstream runs a registry package and this home has no
+    // malicious-package index, so its "not checked" advisory is the one row.
+    const findings = checkSupplyChain({ home, cwd: home });
+    expect(findings.filter((f) => f.severity !== 'advisory')).toEqual([]);
+    expect(findings.some((f) => f.title.includes('run outside node9'))).toBe(false);
   });
 
   // One reading with the inventory (mcp-entry.ts): the hook shim used as an

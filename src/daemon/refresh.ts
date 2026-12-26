@@ -21,19 +21,26 @@ import {
   pidFileLacksToken,
 } from './refresh-stamp';
 import {
+  type ServiceTarget,
   isDaemonServiceEnabled,
+  mayOwnLoginService,
+  mayUseServiceManager,
+  repointDaemonService,
   resolveNode9Binary,
   restartDaemonService,
-  serviceUnitNamesBinary,
+  serviceTarget,
+  unloadDaemonService,
 } from './service';
 import { DAEMON_STARTUP_LOG, openStartupLogFd, recordStartupState } from './startup-log';
 
 /** How the daemon is replaced.
  *  service: the login service restarts its own unit (the new daemon is the one
  *           systemd / launchd supervises).
+ *  repoint: the login service names a node9 that is gone: its unit is pointed
+ *           at this install first, then the service manager restarts it.
  *  spawn:   a plain new daemon, which takes the port over through /shutdown.
  *  leave:   nothing safe to do. */
-export type RefreshPlan = 'service' | 'spawn' | 'leave';
+export type RefreshPlan = 'service' | 'repoint' | 'spawn' | 'leave';
 
 /**
  * Pure. An enabled service whose unit starts THIS install restarts through
@@ -43,15 +50,23 @@ export type RefreshPlan = 'service' | 'spawn' | 'leave';
  * goes inactive until the next login). On macOS the plist has KeepAlive, so
  * launchd would start its own job every 10 s against a daemon it did not
  * start: there the daemon is left alone and the user is told.
+ *
+ * A unit whose node9 is no longer on disk belongs to no install. Homebrew
+ * leaves one at every upgrade: the unit named the old version's folder, which
+ * the upgrade deleted. It is repointed at this install, unless this is a copy
+ * that will not stay (`npx`, a temporary folder) or a working checkout.
  */
 export function refreshPlan(opts: {
   platform: NodeJS.Platform;
   serviceEnabled: boolean;
-  unitNamesThisInstall: boolean;
+  target: ServiceTarget;
+  /** mayOwnLoginService of this node9. */
+  lasting: boolean;
 }): RefreshPlan {
   if (opts.platform !== 'linux' && opts.platform !== 'darwin') return 'spawn';
   if (!opts.serviceEnabled) return 'spawn';
-  if (opts.unitNamesThisInstall) return 'service';
+  if (opts.target === 'this') return 'service';
+  if (opts.target === 'stale' && opts.lasting) return 'repoint';
   return opts.platform === 'darwin' ? 'leave' : 'spawn';
 }
 
@@ -119,9 +134,10 @@ function spawnDaemon(autoStarted: boolean): boolean {
   }
 }
 
-/** Longer than one helper can run (probe, service restart, two verify
- *  windows): a lock older than this was left by a helper that was killed. */
-const LOCK_STALE_MS = 90_000;
+/** Longer than one helper can run (probe, a service repointed and reloaded,
+ *  two verify windows): a lock older than this was left by a helper that was
+ *  killed. */
+const LOCK_STALE_MS = 180_000;
 
 /**
  * One helper at a time per HOME. Parallel tool calls can each find the stamp
@@ -204,22 +220,28 @@ async function refreshUnderLock(): Promise<RefreshResult> {
     return { outcome: 'deferred', openCards: holder.openCards };
   }
 
-  // Never through a real service manager under test: HOME is a temp dir there,
-  // but systemctl and launchctl answer for the real user.
-  const useService = process.env.NODE9_TESTING !== '1';
+  const useService = mayUseServiceManager();
   const binary = resolveNode9Binary();
-  const unitNamesThisInstall = useService && binary !== null && serviceUnitNamesBinary(binary);
+  const target = useService && binary !== null ? serviceTarget(binary) : 'none';
   // `systemctl is-enabled` blocks for up to 3 s: asked once, and not at all
   // where the answer cannot change the plan (Linux with a unit of another
   // install, Windows).
   const serviceEnabled =
     useService &&
-    (process.platform === 'darwin' || (process.platform === 'linux' && unitNamesThisInstall)) &&
+    (process.platform === 'darwin' ||
+      (process.platform === 'linux' && (target === 'this' || target === 'stale'))) &&
     isDaemonServiceEnabled();
-  const plan = refreshPlan({ platform: process.platform, serviceEnabled, unitNamesThisInstall });
+  const plan = refreshPlan({
+    platform: process.platform,
+    serviceEnabled,
+    target,
+    lasting: binary !== null && mayOwnLoginService(binary),
+  });
   if (plan === 'leave') {
     return fail(
-      'the login service starts another node9 install, so it cannot bring up this build; run: node9 daemon install'
+      target === 'stale'
+        ? 'the login service starts a node9 that is gone, and this copy of node9 is not an installed one; from the installed node9 run: node9 daemon install'
+        : 'the login service starts another node9 install, so it cannot bring up this build; run: node9 daemon install'
     );
   }
   const autoStarted = holder.autoStarted !== false;
@@ -231,10 +253,28 @@ async function refreshUnderLock(): Promise<RefreshResult> {
       return fail('launchctl could not restart the login service; run: node9 daemon restart');
     }
   }
+  // Repointing stops the service's daemon before it starts the new one, so a
+  // failure half way can leave the port free.
+  let portFree = false;
+  if (plan === 'repoint' && binary !== null) {
+    const moved = repointDaemonService(binary, CURRENT_BUILD.version);
+    if (moved.ok) {
+      via = 'service';
+      logRefresh('the login service named a node9 that is gone; it now starts this install');
+    } else {
+      logRefresh(`login service not repointed: ${moved.reason}`);
+      portFree = !(await probePortHolder(key, DAEMON_HOST, DAEMON_PORT)).answered;
+      // No plain daemon next to a launchd job that is still loaded, unless
+      // nothing serves: that job names a path it cannot start.
+      if (process.platform === 'darwin' && !moved.serviceStopped && !portFree) {
+        return fail(`${moved.reason}; run: node9 daemon install`);
+      }
+    }
+  }
   // A new daemon takes the port over with the token in the pid file. With
   // none (an adopted orphan) it would yield, and this would wait the whole
   // verify window for nothing (fw#572).
-  if (via === 'spawn' && pidFileLacksToken(home)) {
+  if (via === 'spawn' && !portFree && pidFileLacksToken(home)) {
     return fail(
       `the daemon on :${DAEMON_PORT} (${from}) was adopted without its takeover key, so a new build cannot replace it; run: node9 daemon restart`
     );
@@ -273,6 +313,22 @@ async function refreshUnderLock(): Promise<RefreshResult> {
     // directly in this case, and so does this: never leave no daemon behind.
     logRefresh('the login service brought no daemon up; starting one directly');
     if (spawnDaemon(autoStarted)) {
+      via = 'spawn';
+      seen = await verify();
+    }
+  }
+  if (
+    seen.build === null &&
+    plan === 'repoint' &&
+    via === 'service' &&
+    !seen.answered &&
+    process.platform === 'darwin'
+  ) {
+    // The same on macOS, after this helper stopped the old daemon. launchd's
+    // job goes first, or it would start its own daemon next to the plain one
+    // every 10 s; the plist stays for the next login.
+    logRefresh('the repointed login service brought no daemon up; starting one directly');
+    if (unloadDaemonService() && spawnDaemon(autoStarted)) {
       via = 'spawn';
       seen = await verify();
     }

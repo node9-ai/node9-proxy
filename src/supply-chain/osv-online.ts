@@ -17,7 +17,12 @@ const TIMEOUT_MS = 2500;
  * asked (no endpoint, timeout, error). With a version, OSV answers for that
  * version; without one, for any version of the package.
  */
-export async function queryOsvMalicious(queries: OnlineQuery[]): Promise<string[][] | null> {
+export async function queryOsvMalicious(
+  queries: OnlineQuery[],
+  /** The hook's own limits by default. A scan of history asks for hundreds
+   *  of names in one request and waits longer for it (scan-packages.ts). */
+  limits: { timeoutMs?: number; maxBytes?: number } = {}
+): Promise<string[][] | null> {
   const base = endpoints().osvApi;
   if (!base || queries.length === 0) return null;
   const body = JSON.stringify({
@@ -27,8 +32,8 @@ export async function queryOsvMalicious(queries: OnlineQuery[]): Promise<string[
     })),
   });
   const res = (await fetchJson(`${base}/v1/querybatch`, {
-    timeoutMs: TIMEOUT_MS,
-    maxBytes: 1024 * 1024,
+    timeoutMs: limits.timeoutMs ?? TIMEOUT_MS,
+    maxBytes: limits.maxBytes ?? 1024 * 1024,
     body,
   })) as { results?: Array<{ vulns?: Array<{ id?: unknown }> }> } | null;
   if (!res || !Array.isArray(res.results) || res.results.length !== queries.length) return null;

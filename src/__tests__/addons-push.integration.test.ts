@@ -124,6 +124,58 @@ describe('node9 policy push ships add-ons (integration)', () => {
     }
   });
 
+  it('sends the sign-in kind of a server reached by URL, and nothing else of its entry', async () => {
+    const home = seededHome();
+    fs.writeFileSync(
+      path.join(home, '.claude.json'),
+      JSON.stringify({
+        mcpServers: {
+          keyed: {
+            type: 'http',
+            url: 'https://keyed.example.com/mcp?team=hunter2',
+            headers: { 'X-Acme-Key': 'hunter2' },
+          },
+          open: { type: 'http', url: 'https://open.example.com/mcp' },
+        },
+      })
+    );
+    fs.mkdirSync(path.join(home, '.codex'), { recursive: true });
+    fs.writeFileSync(
+      path.join(home, '.codex', 'config.toml'),
+      [
+        '[mcp_servers.signin]',
+        'url = "https://signin.example.com/mcp"',
+        'scopes = ["acme.read"]',
+        '',
+        '[mcp_servers.token]',
+        'url = "http://127.0.0.1:8931/mcp"',
+        'bearer_token_env_var = "ACME_TOKEN_NAME"',
+        '',
+      ].join('\n')
+    );
+    const srv = await listener(() => 200);
+    try {
+      const r = await run(home, srv.url);
+      expect(r.code, r.out).toBe(0);
+      expect(srv.bodies).toHaveLength(1);
+      const mcp = (srv.bodies[0].addons as { mcp: Array<Record<string, unknown>> }).mcp;
+      const rows = mcp.filter((m) => m.state === 'remote');
+      expect(rows.map((m) => [m.name, m.identity, m.auth]).sort()).toEqual([
+        ['keyed', 'url:keyed.example.com', 'header'],
+        ['open', 'url:open.example.com', 'none'],
+        ['signin', 'url:signin.example.com', 'oauth'],
+        ['token', 'url:127.0.0.1', 'header'],
+      ]);
+      // The add-ons part only: the rest of the body carries clock values and
+      // ids, where four digits can turn up by chance.
+      const wire = JSON.stringify(srv.bodies[0].addons);
+      for (const text of ['hunter2', 'X-Acme-Key', 'ACME_TOKEN_NAME', 'acme.read', '8931'])
+        expect(wire, text).not.toContain(text);
+    } finally {
+      srv.close();
+    }
+  });
+
   it('sends an AI chat extension by its id and sites, and nothing about the other extensions', async () => {
     const home = seededHome();
     // Where Chrome keeps a profile's extensions on this platform.
