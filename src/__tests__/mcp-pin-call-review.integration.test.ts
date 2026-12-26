@@ -106,7 +106,10 @@ const server = http.createServer((req, res) => {
   });
 });
 server.listen(0, '127.0.0.1', () => {
-  fs.writeFileSync(portFile, String(server.address().port));
+  // Written aside and renamed: the test reads the file as soon as it exists,
+  // and must never find it empty (port 0, so no request ever arrives).
+  fs.writeFileSync(portFile + '.tmp', String(server.address().port));
+  fs.renameSync(portFile + '.tmp', portFile);
 });
 `
   );
@@ -116,7 +119,7 @@ afterAll(() => {
   fs.rmSync(scriptDir, { recursive: true, force: true });
 });
 
-type Saas = { proc: ChildProcess; port: number; logFile: string };
+type Saas = { proc: ChildProcess; port: number; logFile: string; mode: Mode };
 type Mode = 'pending-approve' | 'pending-deny' | 'immediate-allow' | 'gated-approve';
 let saasCount = 0;
 
@@ -134,7 +137,7 @@ async function startSaas(mode: Mode): Promise<Saas> {
     }
     await new Promise((r) => setTimeout(r, 25));
   }
-  return { proc, port: Number(fs.readFileSync(portFile, 'utf-8')), logFile };
+  return { proc, port: Number(fs.readFileSync(portFile, 'utf-8')), logFile, mode };
 }
 
 /** The cards the SaaS was asked to show: one entry per intercept request. */
@@ -157,6 +160,9 @@ interface HomeOpts {
 }
 /** A HOME whose only approver is the cloud one, pointed at the fake SaaS. */
 function makeHome(saas: Saas, opts: HomeOpts = {}): string {
+  // Only a run nobody answers ends by the timeout, so only that one is short:
+  // the answer of a person must win on a slow machine too.
+  const answered = (opts.cloud ?? true) && saas.mode !== 'immediate-allow';
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'node9-gw-callreview-home-'));
   homes.push(home);
   const dir = path.join(home, '.node9');
@@ -167,7 +173,7 @@ function makeHome(saas: Saas, opts: HomeOpts = {}): string {
       settings: {
         mode: opts.mode ?? 'standard',
         autoStartDaemon: false,
-        approvalTimeoutMs: 2500,
+        approvalTimeoutMs: answered ? 15_000 : 2500,
         approvers: { native: false, browser: false, cloud: opts.cloud ?? true, terminal: false },
       },
       policy: {
