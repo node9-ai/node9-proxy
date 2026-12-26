@@ -40,7 +40,7 @@ const OPS = lazy(() => {
 /** What stands in a script for a part known only at run time. Inside single
  *  quotes it is plain text there, so a reader of names must not take it for one
  *  (holdsUnresolved). */
-const UNRESOLVED_PART = '$N9_UNRESOLVED';
+export const UNRESOLVED_PART = '$N9_UNRESOLVED';
 
 /** True when a name read from a script holds a part that is not known. */
 export function holdsUnresolved(name: string): boolean {
@@ -238,7 +238,9 @@ export function textWithUnknowns(word: any, read: ReadWord = resolveWordLiteral)
  * are on (`{ bash; } <<EOF`, `(cd x && bash) <<EOF`). Empty for a shell that
  * names its own program (`bash x.sh <<EOF`, `-c CODE`: stdin is its data), a
  * program that is not a shell (`cat <<EOF`), and a shell another program
- * starts elsewhere (`ssh HOST bash <<EOF`, `docker exec -i C sh <<EOF`).
+ * starts elsewhere (`ssh HOST bash <<EOF`, `docker exec -i C sh <<EOF`). The
+ * script of a shell on the machine ssh reaches is read apart from these, by
+ * the checks about what a command does (remote-command.ts).
  */
 export function stdinShellScripts(stmt: any, read: ReadWord = resolveWordLiteral): ShellPayload[] {
   // Nothing on this statement: an enclosing one that has a heredoc finds it.

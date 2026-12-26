@@ -947,7 +947,13 @@ export const LONG_OUTPUT_THRESHOLD_BYTES = 100 * 1024;
 // a credential read written before or after the rejected construct is
 // reported like the same read in a command that parses. Histories scanned
 // under v57 re-read.
-export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v58';
+// canonical-v59 (2026-12-26): the command line `ssh HOST CMD` runs on the other
+// machine (also behind `sshpass`, as a script on a remote shell's stdin, and
+// in `gcloud compute ssh --command`) is read by the rules about what a
+// command does: the text rules, a delete of a home directory, destructive SQL,
+// destructive git and chmod 777. A command in ssh's `-o ProxyCommand=` is read
+// like a local one. Histories scanned under v58 re-read.
+export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v59';
 // 2026-12-25, hash bumped with NO version bump: the shell path rule reads
 // gcloud's other login stores (`access_tokens.db`, `legacy_credentials`) as
 // credential files, and a file held with its folder (`.kube/config`,
@@ -1082,7 +1088,7 @@ export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v58';
  * files changed, this hash must change too, and you must consciously
  * decide whether to bump CANONICAL_EXTRACTOR_VERSION."
  */
-export const CANONICAL_EXTRACTOR_HASH = 'ae2e411773b6ad93';
+export const CANONICAL_EXTRACTOR_HASH = 'f89f0bf3be73ebad';
 
 // Dedupe key length cap — match what scan.ts:502 uses today.
 const DEDUPE_PREVIEW_LEN = 120;

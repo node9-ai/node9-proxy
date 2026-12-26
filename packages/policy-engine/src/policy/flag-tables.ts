@@ -9,6 +9,9 @@ function basename(p: string): string {
   return segments[segments.length - 1] || '';
 }
 
+/** ssh's option letters that take a value (ssh(1)); every other letter stands
+ *  alone. One list for the destination reader and the remote command reader. */
+export const SSH_VALUE_OPTION_LETTERS = 'BbcDEeFIiJLlmOoPpQRSWw';
 export const FLAGS_WITH_VALUES: Record<string, Set<string>> = {
   curl: new Set([
     '-H',
@@ -52,24 +55,7 @@ export const FLAGS_WITH_VALUES: Record<string, Set<string>> = {
   nc: new Set(['-x', '-p', '-s', '-w', '-W', '-I', '-O']),
   ncat: new Set(['-x', '-p', '-s', '--proxy', '--proxy-auth', '-w', '--wait']),
   netcat: new Set(['-x', '-p', '-s', '-w']),
-  ssh: new Set([
-    '-i',
-    '-l',
-    '-p',
-    '-o',
-    '-E',
-    '-F',
-    '-J',
-    '-L',
-    '-R',
-    '-W',
-    '-b',
-    '-c',
-    '-D',
-    '-e',
-    '-I',
-    '-S',
-  ]),
+  ssh: new Set([...SSH_VALUE_OPTION_LETTERS].map((letter) => `-${letter}`)),
   scp: new Set(['-i', '-o', '-P', '-S']),
   rsync: new Set(['-e', '--rsh', '--rsync-path', '--password-file', '--log-file']),
   socat: new Set([]), // socat uses address syntax, not flags — no value-flags

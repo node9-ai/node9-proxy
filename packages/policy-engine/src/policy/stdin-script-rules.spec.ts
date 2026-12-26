@@ -88,12 +88,21 @@ describe('a script runs in the directory its shell is started in', () => {
   ])('%s', async (cmd) => expect(await gate(cmd)).toBe('allow'));
 });
 
+describe('the script of a shell on another machine is read for what it does', () => {
+  it.each([
+    ["ssh host bash <<'EOF'\nsystemctl stop sshd\nEOF", 'review:commands.system-processes'],
+    ["ssh host 'bash -s' <<'EOF'\nrm -rf ~\nEOF", 'block:commands.rm-home'],
+    ["ssh host bash <<'EOF'\nls /srv\nEOF", 'allow'],
+    // A file of the other machine is not a file of this one.
+    ["ssh host bash <<'EOF'\ncat .env\nEOF", 'allow'],
+  ])('%s', async (cmd, want) => expect(await gate(cmd)).toBe(want));
+});
+
 describe('what is not a script of this shell', () => {
   it.each([
     "cat <<'EOF'\nsystemctl stop sshd\nnode9 uninstall\nEOF",
     "cat > notes.md <<'EOF'\nrm -rf ~/\nnode9 uninstall\nEOF",
     "bash build.sh <<'EOF'\nnode9 uninstall\nEOF",
-    "ssh host bash <<'EOF'\nsystemctl stop sshd\nEOF",
     "bash <<'EOF'\nset -e\nsource venv/bin/activate\nnpm run build\nrm -rf dist\ngit status\nEOF",
     "bash <<'EOF'\nsource .env && npm run dev\nEOF",
     "bash <<'EOF'\npython3 -c 'print(1)'\nsystemctl restart nginx\nEOF",

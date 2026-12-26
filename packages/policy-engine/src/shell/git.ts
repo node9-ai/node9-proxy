@@ -28,6 +28,7 @@ import {
   literalShellPayload,
   commandSlotPayload,
   parseShared,
+  remoteCommands,
   resolveWordLiteral,
   resolveWordPrefix,
   isPipeOp,
@@ -173,13 +174,42 @@ export function analyzeGit(command: string): GitAnalysis {
     cache.set(command, hit);
     return hit;
   }
-  const computed = analyzeGitImpl(command);
+  const computed = withRemoteFindings(analyzeGitImpl(command), command);
   if (cache.size >= CACHE_MAX) {
     const oldest = cache.keys().next().value;
     if (oldest !== undefined) cache.delete(oldest);
   }
   cache.set(command, computed);
   return computed;
+}
+
+/**
+ * Adds what git destroys on the machine `ssh` reaches (`ssh HOST 'git push
+ * --force'`, `ssh HOST 'cd /srv/app && git reset --hard'`): a forced push or a
+ * discarded tree is as lost there as here. Only the destructive findings are
+ * taken from a remote line. A finding there waits on nothing: the worktree
+ * and the branches it names are on the other machine, and the state the host
+ * reads is this machine's.
+ */
+function withRemoteFindings(local: GitAnalysis, command: string): GitAnalysis {
+  const lines = remoteCommands(command);
+  if (lines.length === 0) return local;
+  const findings = [...local.findings];
+  let parsed = local.parsed;
+  for (const line of lines) {
+    if (!GIT_PRESCREEN_RE.test(line.replace(/[\\'"]/g, ''))) continue;
+    const remote = analyzeGitImpl(line);
+    parsed &&= remote.parsed;
+    for (const f of remote.findings) {
+      if (f.checkId !== 'commands.git-destructive') continue;
+      const plain = { ...f };
+      delete plain.ifWorkTreeTop;
+      delete plain.ifWorktreeHasWork;
+      delete plain.ifBranchHolds;
+      findings.push(plain);
+    }
+  }
+  return { parsed, findings };
 }
 
 /** The git invocations a command makes, resolved. Exposed for the explain trace and tests. */

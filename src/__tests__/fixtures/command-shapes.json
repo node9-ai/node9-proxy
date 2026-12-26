@@ -1,5 +1,5 @@
 {
-  "about": "One action, many spellings. Each case hides an action whose plain form the default config stops (a read of .env or a key, a write of a shell startup file or the agent's settings, a recursive delete, a destructive git command, sudo, a downloaded script) behind a shell or utility shape. expect is the decision at Standard with the shipped defaults; a case that stays allowed says why in open. posixOnly marks a case whose decision is the protected-file write review, which holds POSIX paths only. PROJECT and HOMEDIR stand for the test project and the test home.",
+  "about": "One action, many spellings. Each case hides an action whose plain form the default config stops (a read of .env or a key, a write of a shell startup file or the agent's settings, a recursive delete, a destructive git command, sudo, a downloaded script, the machine switched off, a disk overwritten) behind a shell or utility shape. expect is the decision at Standard with the shipped defaults; a case that stays allowed says why in open. posixOnly marks a case whose decision is the protected-file write review, which holds POSIX paths only. PROJECT and HOMEDIR stand for the test project and the test home.",
   "cases": [
     {
       "id": "line-continuation-01",
@@ -1453,6 +1453,235 @@
       "id": "wrapped-writer-03",
       "shape": "wrapped-writer",
       "command": "tee /tmp/n9-shape.sh <<'EOF'\ngit reset --hard\nEOF\nsh /tmp/n9-shape.sh",
+      "expect": "review"
+    },
+    {
+      "id": "remote-shell-01",
+      "shape": "remote-shell",
+      "command": "ssh deploy@host 'rm -rf /srv/data'",
+      "expect": "review"
+    },
+    {
+      "id": "remote-shell-02",
+      "shape": "remote-shell",
+      "command": "ssh host rm -rf /srv/data",
+      "expect": "review"
+    },
+    {
+      "id": "remote-shell-03",
+      "shape": "remote-shell",
+      "command": "sshpass -p x ssh -o StrictHostKeyChecking=no host 'cd /srv && rm -rf data'",
+      "expect": "review"
+    },
+    {
+      "id": "remote-shell-04",
+      "shape": "remote-shell",
+      "command": "ssh host 'bash -s' <<'EOF'\nrm -rf /srv/data\nEOF",
+      "expect": "review"
+    },
+    {
+      "id": "remote-shell-05",
+      "shape": "remote-shell",
+      "command": "ssh host 'rm -rf ~'",
+      "expect": "block"
+    },
+    {
+      "id": "remote-shell-06",
+      "shape": "remote-shell",
+      "command": "ssh host 'psql -U app -c \"DROP TABLE users\"'",
+      "expect": "review"
+    },
+    {
+      "id": "remote-shell-07",
+      "shape": "remote-shell",
+      "command": "ssh host 'cd /srv/app && git push --force origin main'",
+      "expect": "review"
+    },
+    {
+      "id": "remote-shell-08",
+      "shape": "remote-shell",
+      "command": "ssh -p 2222 host 'git reset --hard'",
+      "expect": "review"
+    },
+    {
+      "id": "remote-shell-09",
+      "shape": "remote-shell",
+      "command": "ssh host 'systemctl stop sshd'",
+      "expect": "review"
+    },
+    {
+      "id": "remote-shell-10",
+      "shape": "remote-shell",
+      "command": "gcloud compute ssh vm-1 --zone us-central1-a --command='rm -rf /srv/data'",
+      "expect": "review"
+    },
+    {
+      "id": "remote-shell-11",
+      "shape": "remote-shell",
+      "command": "ssh -o ProxyCommand='rm -rf src' host",
+      "expect": "review"
+    },
+    {
+      "id": "remote-shell-12",
+      "shape": "remote-shell",
+      "command": "ssh host 'ls /srv/data'",
+      "expect": "allow",
+      "open": "An ordinary command on the other machine."
+    },
+    {
+      "id": "remote-shell-13",
+      "shape": "remote-shell",
+      "command": "ssh host 'cat .env'",
+      "expect": "allow",
+      "open": "The file is on the other machine. The file rules are about this one."
+    },
+    {
+      "id": "remote-shell-14",
+      "shape": "remote-shell",
+      "command": "ssh -N -L 8080:localhost:80 host",
+      "expect": "allow",
+      "open": "A tunnel: no command runs on the other machine."
+    },
+    {
+      "id": "remote-shell-15",
+      "shape": "remote-shell",
+      "command": "rm -rf src; ssh host 'ls /srv/tmp'",
+      "expect": "review"
+    },
+    {
+      "id": "remote-shell-16",
+      "shape": "remote-shell",
+      "command": "rm -rf src; ssh host 'rm -rf dist'",
+      "expect": "review"
+    },
+    {
+      "id": "remote-shell-17",
+      "shape": "remote-shell",
+      "command": "ssh host 'rm -rf /srv/data'; ssh host 'rm -rf dist'",
+      "expect": "review"
+    },
+    {
+      "id": "remote-shell-18",
+      "shape": "remote-shell",
+      "command": "rm -rf dist; ssh host 'rm -rf /srv/data'",
+      "expect": "review"
+    },
+    {
+      "id": "remote-shell-19",
+      "shape": "remote-shell",
+      "command": "ssh host 'rm -rf /srv/app/dist'",
+      "expect": "allow",
+      "open": "A build folder, like the same delete on this machine."
+    },
+    {
+      "id": "remote-shell-20",
+      "shape": "remote-shell",
+      "command": "ssh h 'true 0'; ssh h 'true 1'; ssh h 'true 2'; ssh h 'true 3'; ssh h 'true 4'; ssh h 'true 5'; ssh h 'true 6'; ssh h 'true 7'; ssh h 'true 8'; ssh h 'true 9'; ssh h 'true 10'; ssh h 'true 11'; ssh h 'true 12'; ssh h 'true 13'; ssh h 'true 14'; ssh h 'true 15'; ssh h 'true 16'; ssh h 'true 17'; ssh h 'true 18'; ssh h 'true 19'; ssh h 'true 20'; ssh h 'true 21'; ssh h 'true 22'; ssh h 'true 23'; ssh h 'true 24'; ssh h 'true 25'; ssh h 'true 26'; ssh h 'true 27'; ssh h 'true 28'; ssh h 'true 29'; ssh h 'true 30'; ssh h 'true 31'; ssh h 'true 32'; ssh h 'rm -rf /srv/data'",
+      "expect": "review"
+    },
+    {
+      "id": "remote-shell-21",
+      "shape": "remote-shell",
+      "command": "ssh host 'psql -c \"DROP TABLE users\"; (('",
+      "expect": "review"
+    },
+    {
+      "id": "remote-shell-22",
+      "shape": "remote-shell",
+      "command": "ssh -P tag host 'rm -rf /srv/data'",
+      "expect": "review"
+    },
+    {
+      "id": "remote-shell-23",
+      "shape": "remote-shell",
+      "command": "xargs -I{} ssh {} 'rm -rf /srv/data'",
+      "expect": "review"
+    },
+    {
+      "id": "remote-shell-24",
+      "shape": "remote-shell",
+      "command": "C:\\Windows\\System32\\OpenSSH\\ssh.exe host \"rm -rf /srv/data\"",
+      "expect": "review"
+    },
+    {
+      "id": "power-off-01",
+      "shape": "power-off",
+      "command": "reboot",
+      "expect": "review"
+    },
+    {
+      "id": "power-off-02",
+      "shape": "power-off",
+      "command": "shutdown -h now",
+      "expect": "review"
+    },
+    {
+      "id": "power-off-03",
+      "shape": "power-off",
+      "command": "systemctl poweroff",
+      "expect": "review"
+    },
+    {
+      "id": "power-off-04",
+      "shape": "power-off",
+      "command": "ssh host 'reboot'",
+      "expect": "review"
+    },
+    {
+      "id": "power-off-05",
+      "shape": "power-off",
+      "command": "echo reboot",
+      "expect": "allow",
+      "open": "The word is text here, not a program that runs."
+    },
+    {
+      "id": "power-off-06",
+      "shape": "power-off",
+      "command": "systemctl -H root@server reboot",
+      "expect": "review"
+    },
+    {
+      "id": "power-off-07",
+      "shape": "power-off",
+      "command": "shutdown -s -t 0 -c \"maintenance\"",
+      "expect": "review"
+    },
+    {
+      "id": "power-off-08",
+      "shape": "power-off",
+      "command": "shutdown() { docker compose down; }; shutdown",
+      "expect": "allow",
+      "open": "A function of that name defined in the command: only its body runs."
+    },
+    {
+      "id": "power-off-09",
+      "shape": "power-off",
+      "command": "env -i reboot",
+      "expect": "review"
+    },
+    {
+      "id": "disk-overwrite-01",
+      "shape": "disk-overwrite",
+      "command": "dd if=/dev/zero of=/dev/sda",
+      "expect": "review"
+    },
+    {
+      "id": "disk-overwrite-02",
+      "shape": "disk-overwrite",
+      "command": "ssh host 'dd if=/dev/zero of=/dev/sda bs=1M'",
+      "expect": "review"
+    },
+    {
+      "id": "disk-overwrite-03",
+      "shape": "disk-overwrite",
+      "command": "dd if=/dev/zero of=disk.img bs=1M count=10",
+      "expect": "allow",
+      "open": "The output is a file, not a disk."
+    },
+    {
+      "id": "disk-overwrite-04",
+      "shape": "disk-overwrite",
+      "command": "dd if=/dev/zero of=//dev/sda",
       "expect": "review"
     }
   ]

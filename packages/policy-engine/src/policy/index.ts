@@ -35,18 +35,23 @@ import {
   inlineExecDescription,
   toolMatchesRule,
   AST_FS_REGEX_RULES,
+  REMOTE_READ_RULES,
+  remoteLineUnparsed,
+  remoteReadCut,
   type ShellCommandAnalysis,
   unreadShellSyntax,
 } from '../shell';
 import { analyzeGit } from '../shell/git';
 import { writtenThenRun } from '../shell/write-then-run';
 import { detectSystemProcessStop } from '../shell/processes';
+import { detectDiskOverwrite, detectPowerOff } from '../shell/machine-harm';
 import { analyzeNode9Disarm, type Node9Install } from '../shell/node9-disarm';
 import { analyzeOutbound } from '../shell/outbound';
 import { extractRegistryOverrides, isPublicRegistryHost } from '../shell/package-registry';
 import {
   matchesPattern,
   evaluateSmartConditions,
+  remoteRuleArgs,
   getNestedValue,
   mcpServerFromToolName,
   ruleServerMatches,
@@ -917,9 +922,10 @@ async function evaluatePolicyCore(
       // `allow` rule cannot silence it.
       if (fsVerdict.verdict === 'block') return astVerdict;
       pendingAstReview = astVerdict;
-    } else if (readingsPastLimit(bashCommand)) {
+    } else if (readingsPastLimit(bashCommand) || remoteReadCut(bashCommand)) {
       // The smart-rule readings stopped at the nesting limit with a payload
-      // left (node9Firewall#383): the rules did not see all of what runs.
+      // left (node9Firewall#383): the rules did not see all of what runs. The
+      // same for more lines on other machines, or more ssh hops, than are read.
       pendingAstReview ??= {
         decision: 'review',
         blockedByLabel: 'Node9 (AST): review-unanalysable-nesting',
@@ -1169,6 +1175,10 @@ async function evaluatePolicyCore(
       // shield's read rule, a git rule set to block) blocks it there as well.
       if (unreadOf(bashCommand) !== null) return false;
       const isGitRule = rule.name === 'review-force-push' || rule.name === 'review-git-destructive';
+      // A line the command runs on another machine that does not parse: the
+      // parsed readers of a delete, SQL and git judged nothing on it, and the
+      // rule's pattern is its only reader.
+      if (REMOTE_READ_RULES.has(rule.name) && remoteLineUnparsed(bashCommand)) return false;
       const knob =
         rule.name === 'review-drop-truncate-shell'
           ? cv('commands.sql-ddl')
@@ -1227,6 +1237,24 @@ async function evaluatePolicyCore(
     };
     const serverLabel = context.mcpServer ?? mcpServerFromToolName(toolName);
     let rmReviewLogged: PolicyVerdict | undefined;
+    // The safe-path waiver and the lines a command runs on another machine
+    // (`ssh HOST CMD`). The waiver matches when this machine's command, or one
+    // such line, deletes a safe path. It waives the delete review only when
+    // that holds for each of them that deletes: a safe path named on a remote
+    // line says nothing about `rm -rf src` here, and `rm -rf dist` here says
+    // nothing about `ssh HOST 'rm -rf /srv/data'`.
+    const rmWaiverCoversEveryDelete = (waiver: SmartRule, ruleArgs: unknown): boolean => {
+      const remote = remoteRuleArgs(ruleArgs);
+      if (remote.length === 0) return true;
+      const review = config.policy.smartRules.find((r) => r.builtin && r.name === 'review-rm');
+      if (!review) return true;
+      const local = { localOnly: true };
+      return [ruleArgs, ...remote].every(
+        (unit) =>
+          !evaluateSmartConditions(unit, review, local) ||
+          evaluateSmartConditions(unit, waiver, local)
+      );
+    };
     const matches = config.policy.smartRules.filter((rule) => {
       if (!toolMatchesRule(toolName, rule.tool, layers)) return false;
       if (!ruleServerMatches(rule, serverLabel)) return false;
@@ -1266,10 +1294,17 @@ async function evaluatePolicyCore(
       matchedRule.verdict === 'allow'
     ) {
       const waiver = matchedRule;
-      rmSafePathAllow = { decision: 'allow', ruleName: waiver.name };
-      matchedRule = resolvePinned(
-        matches.filter((r) => r !== waiver && !(r.builtin && r.name === 'review-rm'))
-      );
+      if (rmWaiverCoversEveryDelete(waiver, shellRuleArgs(toolName, args, waiver.tool, layers))) {
+        rmSafePathAllow = { decision: 'allow', ruleName: waiver.name };
+        matchedRule = resolvePinned(
+          matches.filter((r) => r !== waiver && !(r.builtin && r.name === 'review-rm'))
+        );
+      } else {
+        // A delete on this machine or on another one is outside the safe
+        // paths: the waiver waives nothing, and the review speaks.
+        if (rmReviewLogged) noteLogged(rmReviewLogged);
+        matchedRule = resolvePinned(matches.filter((r) => r !== waiver));
+      }
     } else if (rmReviewLogged) {
       noteLogged(rmReviewLogged);
     }
@@ -1461,6 +1496,34 @@ async function evaluatePolicyCore(
           'The AI stops or kills a system service (sshd, dockerd, systemd, a database or web server). Other people and programs on this machine depend on it; confirm this is intentional.',
         tier: 3,
         checkId: 'commands.system-processes',
+      });
+    }
+
+    // The machine switched off or restarted, here or over ssh.
+    const poweredOff = detectPowerOff(shellCommand);
+    if (poweredOff) {
+      consider('commands.system-processes', {
+        decision: 'review',
+        blockedByLabel: 'Node9: Machine Powered Off',
+        reason: `The AI switches the machine off or restarts it: ${poweredOff.shown}`,
+        ruleDescription:
+          'The AI powers off or restarts a machine. Everything running on it stops, and a remote machine may not come back without someone at the console; confirm this is intentional.',
+        tier: 3,
+        checkId: 'commands.system-processes',
+      });
+    }
+
+    // `dd` onto a disk, here or over ssh.
+    const overwritten = detectDiskOverwrite(shellCommand);
+    if (overwritten) {
+      consider('commands.disk-destroy', {
+        decision: 'review',
+        blockedByLabel: 'Node9: Disk Overwritten',
+        reason: `The AI writes over a disk with dd: ${overwritten.shown}`,
+        ruleDescription:
+          'The AI writes raw data onto a disk or another device. Whatever was on it is gone and cannot be restored; confirm the target is the one you mean.',
+        tier: 3,
+        checkId: 'commands.disk-destroy',
       });
     }
 

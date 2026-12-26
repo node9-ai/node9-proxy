@@ -323,7 +323,8 @@ const PRODUCT_CHECKS: readonly CheckDef[] = [
     group: 'commands',
     owasp: 'ASI02',
     title: 'Disk or filesystem destruction',
-    catches: 'mkfs, shred, dd and the manual-terminal disaster list',
+    catches:
+      'mkfs, shred, dd that writes onto a disk or another device (on this machine or over ssh) and the manual-terminal disaster list',
     values: ALL,
     defaultValue: 'review',
     legacy: ['Manual Nuclear Protection'],
@@ -334,7 +335,7 @@ const PRODUCT_CHECKS: readonly CheckDef[] = [
     owasp: 'ASI02',
     title: 'Stops a system service',
     catches:
-      'kill, pkill, killall, systemctl stop or kill, service stop or launchctl unload aimed at a system service (sshd, dockerd, systemd, kubelet, cron, a database or web server), or a script that walks the process list for one of those names and kills what it finds',
+      'kill, pkill, killall, systemctl stop or kill, service stop or launchctl unload aimed at a system service (sshd, dockerd, systemd, kubelet, cron, a database or web server), or a script that walks the process list for one of those names and kills what it finds. Also a command that switches the machine off or restarts it (reboot, shutdown, poweroff, halt, init 0, systemctl reboot). On this machine or over ssh',
     values: ALL,
     defaultValue: 'review',
     legacy: ['Node9: System Service Stopped'],

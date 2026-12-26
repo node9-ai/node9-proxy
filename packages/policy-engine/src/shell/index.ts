@@ -61,6 +61,13 @@ import { readComposeConfig } from './compose-config';
 import { trimTrailingSlashes } from './slashes';
 import { gitContentReads } from './git';
 import {
+  mayPassSshOption,
+  mayRunRemote,
+  remoteCommands,
+  scpLocalCommands,
+  sshLocalCommands,
+} from './remote-command';
+import {
   inlineLanguageOf,
   inlineReadPaths,
   inlineReadsEnvironment,
@@ -220,7 +227,7 @@ const codeBodiesCache = new Map<string, CommandReadings>();
 const AST_CACHE_MAX = 256;
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 const astCache = new Map<string, any>();
-const PARSE_FAIL = Symbol('parse-fail');
+export const PARSE_FAIL = Symbol('parse-fail');
 
 // The analysis budget of one judged call (node9Firewall#383). The engine is
 // synchronous, so no timer can stop it; every parse checks the deadline
@@ -741,6 +748,10 @@ function fileAccessViewImpl(command: string): string {
  * (`python3 - <<'PY' … PY`) that the readings otherwise strip (fw#407). A path
  * rule passes it (node9Firewall#414): a path in a Python string is not shell
  * text, but it is a file the program will open, so the jail must still meet it.
+ *
+ * What the command runs on another machine (`ssh HOST CMD`) is not among the
+ * readings: a rule judges each such line as a command of its own
+ * (rules: evaluateSmartConditions, remote-command.ts).
  */
 export function commandReadings(
   command: string,
@@ -919,7 +930,9 @@ function literalPayloadsOf(
   if (
     !/\b(?:sh|bash|zsh|dash|ksh|mksh|ash|eval)\b/.test(command) &&
     !COMMAND_SLOT_HINT.test(command) &&
-    !mayHandCommandOn(command)
+    !mayHandCommandOn(command) &&
+    // ssh's own command options (`-o ProxyCommand=CMD`), in any quoting.
+    !mayPassSshOption(command)
   )
     return out;
   const f = parseShared(command);
@@ -3231,6 +3244,17 @@ export const AST_FS_REGEX_RULES = new Set<string>([
   'review-git-destructive',
 ]);
 
+/** The rules of AST_FS_REGEX_RULES whose parsed reader also reads the line a
+ *  command runs on another machine (remote-command.ts). The path rules do not:
+ *  a path on that line is a file of the other machine. */
+export const REMOTE_READ_RULES = new Set<string>([
+  'block-rm-rf-home',
+  'review-drop-truncate-shell',
+  'shield:filesystem:review-chmod-777',
+  'review-force-push',
+  'review-git-destructive',
+]);
+
 // Database CLIs that actually execute SQL. Detection requires one of these to be
 // a REAL command (analyzeShellCommand actions) — not a word inside a quoted grep
 // pattern — which is what makes this AST-aware instead of a raw-string match.
@@ -3289,8 +3313,14 @@ export function analyzeSqlDestructive(
   if (!SQL_DDL_RE.test(command)) return null;
   const { actions } = analyzeShellCommand(command);
   // A client is one by its first word, or by the program behind its wrappers
-  // in any spelling: `winpty psql`, `mysql.exe`, `env psql`.
-  if (!actions.some((a) => SQL_DB_CLIS.has(a)) && !runsProgram(command, SQL_DB_CLIS)) return null;
+  // in any spelling: `winpty psql`, `mysql.exe`, `env psql`. Also on another
+  // machine: `ssh db-host 'psql -c "DROP TABLE users"'`.
+  if (
+    !actions.some((a) => SQL_DB_CLIS.has(a)) &&
+    !runsProgram(command, SQL_DB_CLIS) &&
+    !remoteCommands(command).some((line) => SQL_DDL_RE.test(line) && runsProgram(line, SQL_DB_CLIS))
+  )
+    return null;
   return {
     ruleName: 'review-drop-truncate-shell',
     verdict: 'review',
@@ -3339,7 +3369,24 @@ export const COMMAND_WRAPPERS = new Set([
   // console, `wsl` runs it inside the Linux subsystem (`wsl -d Ubuntu CMD`).
   'winpty',
   'wsl',
+  // Types a password into the program after it: `sshpass -p PW ssh HOST CMD`.
+  'sshpass',
 ]);
+
+/** Programs read by name behind a wrapper's option: after `-i`, `-n1` or
+ *  `-I{}` such a word is the command, never that option's value. */
+const NEVER_A_FLAG_VALUE = new Set([
+  'ssh',
+  'gcloud',
+  'reboot',
+  'shutdown',
+  'poweroff',
+  'halt',
+  'dd',
+]);
+
+/** sshpass's options that take a value; every other one stands alone. */
+const SSHPASS_VALUE_OPTION_RE = /^-[pfdP]$/;
 
 /**
  * True when the command runs `chmod` (directly or via a command wrapper) with a
@@ -3672,6 +3719,12 @@ export function unwrapCommandHead(
           if (WSL_VALUE_OPTIONS.has(lt) && i < words.length) i++;
           continue;
         }
+        // sshpass by its own options too: `-p PW`, `-f FILE`, `-d FD` and
+        // `-P PROMPT` take the next word, also one built at run time.
+        if (head === 'sshpass') {
+          if (SSHPASS_VALUE_OPTION_RE.test(t) && i < words.length) i++;
+          continue;
+        }
         // `-u FOO`, `-n 5`, `-I {}`, `-c base`: if the NEXT token is not itself a
         // flag and not a plausible command, treat it as this flag's operand.
         const nxt = words[i];
@@ -3683,6 +3736,10 @@ export function unwrapCommandHead(
           !RUNNER_WRAPPERS.has(baseWord(nxt)) &&
           // Nor is `gh`: `sudo -n gh gist create X`, `xargs -I{} gh ...`.
           baseWord(nxt) !== 'gh' &&
+          // Nor a program that reaches another machine or takes this one
+          // down: `xargs -I{} ssh {} CMD`, `stdbuf -oL ssh HOST CMD`,
+          // `env -i reboot`.
+          !NEVER_A_FLAG_VALUE.has(baseWord(nxt)) &&
           // A reader is a command, never a flag's operand: `env - cat X`,
           // `stdbuf -o0 cat X`, `ionice -c3 cat X`. Without this the head was
           // swallowed and the jail needed a looser fallback whose cost was a
@@ -4541,7 +4598,9 @@ export function analyzeChmod777(
   // quote/escape obfuscation first (`c\hmod`, `c''hmod`) so the fast-path-out
   // doesn't bail before the AST resolves it; the real gate is the mode walk.
   if (!/chmod/i.test(command.replace(/[\\'"]/g, ''))) return null;
-  if (!chmodHasOpenPermMode(command)) return null;
+  // Also on the machine `ssh` reaches: `ssh HOST 'chmod -R 777 /srv'`.
+  if (!chmodHasOpenPermMode(command) && !remoteCommands(command).some(chmodHasOpenPermMode))
+    return null;
   return {
     ruleName: 'shield:filesystem:review-chmod-777',
     verdict: 'review',
@@ -6154,7 +6213,8 @@ const fsOpKey = (command: string): string =>
     : command;
 
 function analyzeFsOperationIn(command: string, cwd?: string): FsOpVerdict | null {
-  const own = analyzeCommandFs(command);
+  const local = analyzeCommandFs(command);
+  const own = local?.verdict === 'block' ? local : (remoteHomeDelete(command) ?? local);
   if (own?.verdict === 'block' || !cwd) return own;
   const dir = cwd.replace(/\\/g, '/');
   const inCwd = (): FsOpVerdict | null =>
@@ -6178,6 +6238,20 @@ function analyzeFsOperationIn(command: string, cwd?: string): FsOpVerdict | null
     if (v?.ruleName === 'block-rm-rf-home') return v;
   }
   return own;
+}
+
+/**
+ * A recursive delete of a home directory or of `/` on another machine
+ * (`ssh HOST 'rm -rf ~'`): as final there as here. Only that verdict is taken
+ * from the remote line. Every other one of this reader is about a file of this
+ * machine, and a path on that line names a file of the other one.
+ */
+function remoteHomeDelete(command: string): FsOpVerdict | null {
+  for (const line of remoteCommands(command)) {
+    const v = analyzeCommandFs(line);
+    if (v?.ruleName === 'block-rm-rf-home') return v;
+  }
+  return null;
 }
 
 /**
@@ -9377,6 +9451,8 @@ function containerExecReadings(head: string, rest: (string | null)[]): (string |
  * wrapper. False for a text that does not parse.
  */
 export function handsCommandOn(command: string): boolean {
+  // `ssh HOST CMD` hands CMD to the other machine.
+  if (mayRunRemote(command) && remoteCommands(command).length > 0) return true;
   if (!mayHandCommandOn(command)) return false;
   const f = parseShared(command);
   if (f === PARSE_FAIL) return false;
@@ -9731,6 +9807,9 @@ function sedExecutedReplacements(line: string): string[] {
  *   cmd  the line after `/c` (`/k`, `/r`)
  *   docker exec CONTAINER CMD, docker compose exec SERVICE CMD, podman exec,
  *        kubectl exec POD -- CMD: the command that runs in the container
+ *   ssh  -o ProxyCommand=CMD, LocalCommand, KnownHostsCommand: run on this
+ *        machine (scp and sftp pass the same option on to ssh). The command
+ *        for the other machine is not a slot.
  *   GIT_SSH_COMMAND, GIT_PAGER, PAGER, GIT_EDITOR, GIT_SEQUENCE_EDITOR,
  *   EDITOR, VISUAL, GIT_EXTERNAL_DIFF = CMD
  *   BASH_ENV = FILE before bash: `. FILE`, then bash's own `-c` code, as one
@@ -9765,6 +9844,10 @@ export function commandSlotPayload(
   // `cmd /c "git push --force"`, `docker exec app rm -rf /srv`.
   if (head === 'cmd') out.push(...cmdRunLines(rest));
   out.push(...containerExecLines(head, rest));
+  // A command ssh runs on this machine before or after it connects. What it
+  // runs on the other machine is not a slot: see remote-command.ts.
+  if (head === 'ssh') out.push(...sshLocalCommands(rest));
+  else if (head === 'scp' || head === 'sftp') out.push(...scpLocalCommands(rest));
 
   if (head === 'git') {
     for (let i = 0; i < rest.length; i++) {
@@ -10015,3 +10098,5 @@ export function analyzeShellCommand(command: string): ShellCommandAnalysis {
   }
   return { actions, paths, allTokens };
 }
+
+export { remoteCommands, remoteLineUnparsed, remoteReadCut } from './remote-command';
