@@ -122,7 +122,10 @@ const server = http.createServer((req, res) => {
   });
 });
 server.listen(0, '127.0.0.1', () => {
-  fs.writeFileSync(portFile, String(server.address().port));
+  // Written aside and renamed: the test reads the file as soon as it exists,
+  // and must never find it empty (port 0, so no request ever arrives).
+  fs.writeFileSync(portFile + '.tmp', String(server.address().port));
+  fs.renameSync(portFile + '.tmp', portFile);
 });
 `
   );
@@ -156,8 +159,9 @@ async function startSaas(mode: string, dir: string): Promise<SaasHandle> {
  *  `localOnly` keeps the machine on its local config (the `node9 login
  *  --local` shape), so these settings are the ones that apply. A short
  *  approval timeout lets a refused cloud answer resolve as a deny instead of
- *  waiting for an approver that does not exist. */
-function makeHome(port: number): string {
+ *  waiting for an approver that does not exist; where a person answers, the
+ *  timeout is long, so that the answer wins on a slow machine too. */
+function makeHome(port: number, mode: string): string {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'node9-gw-dlp-home-'));
   const dir = path.join(home, '.node9');
   fs.mkdirSync(dir, { recursive: true });
@@ -167,7 +171,7 @@ function makeHome(port: number): string {
       settings: {
         mode: 'standard',
         autoStartDaemon: false,
-        approvalTimeoutMs: 2500,
+        approvalTimeoutMs: mode === 'immediate-allow' ? 2500 : 15_000,
         approvers: { native: false, browser: false, cloud: true, terminal: false },
       },
       policy: { dlp: { enabled: true, scanIgnoredTools: true } },
@@ -282,7 +286,7 @@ const auditRows = (home: string): Array<Record<string, unknown>> => {
 describe('mcp-gateway: a DLP credential review reaches a human, at the real gate', () => {
   async function scenario(mode: string) {
     const saas = await startSaas(mode, scriptDir);
-    const home = makeHome(saas.port);
+    const home = makeHome(saas.port, mode);
     const countFile = path.join(home, 'executions.log');
     try {
       const r = runGateway(home, countFile);

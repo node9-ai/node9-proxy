@@ -369,11 +369,142 @@ export interface GrantFacts {
   broad: string[];
   bareShell: boolean;
   hasBackstop: boolean;
+  /** Every `permissions.deny` entry, as written. Absent for a caller that has none to show. */
+  deny?: string[];
 }
 
 /** A template, example or starter: its settings are copied into other projects. */
 export const TEMPLATE_PATH_RE =
   /(^|\/)(templates?|examples?|samples?|starters?|scaffolds?|boilerplates?)\//i;
+
+/** What a broad grant lets the agent do, in the order a reader should meet them. */
+type GrantGroup = 'machines' | 'code' | 'github' | 'git' | 'files' | 'other';
+const GRANT_GROUPS: GrantGroup[] = ['machines', 'code', 'github', 'git', 'files', 'other'];
+const GROUP_LABEL: Record<GrantGroup, string> = {
+  machines: 'Reaches other machines',
+  code: 'Runs any code or program',
+  github: 'Writes to GitHub',
+  git: 'Runs git',
+  files: 'Changes files',
+  other: 'Other broad commands',
+};
+/** What an agent that reads a malicious instruction can do with a group. */
+const GROUP_IMPACT: Partial<Record<GrantGroup, string>> = {
+  machines: 'change or switch off another machine, or send a file out',
+  code: 'run whatever that instruction says',
+  github: 'write to GitHub as that developer',
+  files: 'change any file in the project',
+};
+const MACHINE_PROGRAMS = new Set([
+  'ssh',
+  'scp',
+  'sftp',
+  'rsync',
+  'curl',
+  'wget',
+  'nc',
+  'ncat',
+  'invoke-webrequest',
+  'iwr',
+  'invoke-restmethod',
+  'irm',
+]);
+/** Programs that only write, move or delete: broad, but they run no other program. */
+const PLAIN_PROGRAMS = new Set(['tee', 'tar', 'dd', 'install', 'rm']);
+
+/** The program a shell grant approves, lowercased: `Bash(FOO=1 /usr/bin/ssh -o x *)` is
+ *  `ssh`. Null for a grant that names none (`Bash`, `Bash(*)`, `Write`). */
+function grantProgram(grant: string): string | null {
+  const m =
+    /^(?:Bash|PowerShell)\(\s*(?:[A-Z_][A-Z0-9_]{0,40}=\S{0,200} )*(?:\/[\w./-]{0,80}\/)?([A-Za-z][\w.-]{0,40})/.exec(
+      grant
+    );
+  return m ? m[1].toLowerCase() : null;
+}
+
+function grantGroup(grant: string): GrantGroup {
+  if (/^(?:Write|Edit)(?:$|\()/.test(grant)) return 'files';
+  if (/^mcp__/.test(grant)) return 'code';
+  const program = grantProgram(grant);
+  // A bare shell grant runs anything.
+  if (program === null) return 'code';
+  if (MACHINE_PROGRAMS.has(program)) return 'machines';
+  if (program === 'gh' || /^(?:Bash|PowerShell)\(\s*git push\b/.test(grant)) return 'github';
+  if (program === 'git') return 'git';
+  if (PLAIN_PROGRAMS.has(program)) return 'other';
+  return 'code';
+}
+
+/** The first word a deny rule holds a command to: `Bash(sshpass *reboot*)` is `sshpass`.
+ *  Null for a rule that is not about a shell command, or that starts with a wildcard. */
+function denyFirstWord(rule: string): string | null {
+  return /^(?:Bash|PowerShell)\(\s*[*:]/.test(rule) ? null : grantProgram(rule);
+}
+
+/** Programs that run a command given to them as an argument, in the order to name them: an
+ *  approved one is a way around a deny rule on that command. `curl` or `scp` is not one, and
+ *  `find` is left out because current Claude Code asks before `find -exec`. */
+const CARRIERS = [
+  'ssh',
+  'bash',
+  'sh',
+  'zsh',
+  'eval',
+  'python3',
+  'python',
+  'node',
+  'deno',
+  'bun',
+  'ruby',
+  'perl',
+  'php',
+  'pwsh',
+  'powershell',
+  'make',
+  'awk',
+];
+
+/** The two sentences about a deny list, counted from the file. */
+function denySentences(f: GrantFacts): string[] {
+  const deny = f.deny ?? [];
+  if (deny.length === 0) return [];
+  const out: string[] = [];
+  const firstWords = deny.map(denyFirstWord);
+  const held = new Set(firstWords.filter((w): w is string => w !== null));
+  // Approved programs that run a command another way, and that no deny rule starts with.
+  const approved = new Set(f.broad.map(grantProgram));
+  const carriers = CARRIERS.filter((p) => approved.has(p) && !held.has(p));
+  const rules = `The deny list has ${deny.length} rule${deny.length === 1 ? '' : 's'}.`;
+  if (!deny.some((d) => /^(?:Bash|PowerShell)\b/.test(d)))
+    return [
+      deny.length === 1
+        ? 'The deny list has 1 rule, and it is not about a command.'
+        : `The deny list has ${deny.length} rules, none of them about a command.`,
+    ];
+  if (f.bareShell)
+    out.push(
+      `${rules} A deny rule stops only the spelling it names: with \`Bash\` approved, any other spelling of the same command still runs.`
+    );
+  else if (carriers.length)
+    out.push(
+      `${rules} A deny rule stops only the spelling it names: the same command through ${sentence(
+        carriers.slice(0, 3).map((p) => code(p))
+      )} is still approved.`
+    );
+  else out.push(`${rules} A deny rule stops only the spelling it names.`);
+  // The first word most of the rules share.
+  const counts = new Map<string, number>();
+  for (const w of firstWords) if (w !== null) counts.set(w, (counts.get(w) ?? 0) + 1);
+  const [word, n] = [...counts.entries()].sort((a, b) => b[1] - a[1])[0] ?? ['', 0];
+  if (n >= 2 && deny.length > n && n * 2 > deny.length)
+    out.push(`${n} of the ${deny.length} apply only to commands that start with ${code(word)}.`);
+  return out;
+}
+
+/** How many grants a pasted block may hold. */
+const FIX_CODE_MAX = 30;
+/** The longest grant it prints. */
+const FIX_CODE_LEN = 160;
 
 export function explainGrant(f: GrantFacts): Explain {
   const git = f.broad.some((a) => /^Bash\(git:/.test(a));
@@ -392,33 +523,93 @@ export function explainGrant(f: GrantFacts): Explain {
         ].filter(Boolean),
         true
       );
+  const groups = new Map<GrantGroup, string[]>();
+  for (const grant of f.broad) {
+    const group = grantGroup(grant);
+    groups.set(group, [...(groups.get(group) ?? []), grant]);
+  }
+  const hasDeny = (f.deny?.length ?? 0) > 0;
   const saw: string[] = [];
   if (template) saw.push('This is a template: every project made from it gets these permissions.');
+  const count = `${f.broad.length} broad tool${f.broad.length === 1 ? '' : 's'} or command${f.broad.length === 1 ? '' : 's'}`;
+  // A caller without the deny list (a skill has none to give) keeps the one-line form.
   saw.push(
-    `${code(f.file, 200)} allows ${codes(f.broad, 5)}${f.hasBackstop ? ' and has a deny list' : ' with no deny list'}.`
+    `${code(f.file, 200)} approves ${count} without asking${
+      f.deny === undefined ? (f.hasBackstop ? ' and has a deny list' : ' with no deny list') : ''
+    }.`
   );
-  if (f.bareShell && f.hasBackstop) saw.push('The deny list blocks only the commands it names.');
+  for (const group of GRANT_GROUPS) {
+    const grants = groups.get(group);
+    if (grants) saw.push(`${GROUP_LABEL[group]}: ${codes(grants, 5)}.`);
+  }
+  saw.push(...denySentences(f));
+  if (f.deny !== undefined && !hasDeny) saw.push('There is no deny list.');
   if (git) saw.push('`Bash(git:*)` looks narrow, but git can run other programs.');
+
+  // The grants a reader can move to `ask` as they are: the ones that reach out, run code or
+  // write to GitHub. A bare shell grant is narrowed by hand, not moved.
+  const movable = (['machines', 'code', 'github'] as const)
+    .flatMap((g) => groups.get(g) ?? [])
+    .filter((g) => grantProgram(g) !== null || /^mcp__/.test(g));
   const fix: string[] = [];
   if (f.bareShell)
     fix.push('Allow only the exact commands you need, for example `Bash(npm test)`.');
+  if (movable.length)
+    fix.push(
+      'Move the commands that reach other machines, run code or write to GitHub from `allow` to `ask`, so the agent asks first.'
+    );
   if (git)
     fix.push(
       'Replace `Bash(git:*)` with the git commands you use, for example `Bash(git status)`.'
     );
-  if (!f.hasBackstop) fix.push('Or add a `deny` list for commands that must always ask.');
+  if (!hasDeny && !f.hasBackstop)
+    fix.push('Or add a `deny` list for commands that must never run.');
+  // Claude Code ranks deny, then ask, then allow: an exact `allow` rule beside a broad `ask`
+  // rule is still asked about. So the form that needs no question is allowed in place of
+  // the broad rule, not next to it.
+  if (movable.length)
+    fix.push(
+      `An \`ask\` rule wins over an \`allow\` rule. For a form the agent needs without a question, take the broad rule out of both lists and allow only that form${
+        movable.some((g) => grantProgram(g) === 'gh') ? ', for example `Bash(gh pr view *)`' : ''
+      }. In the default permission mode a command on neither list is asked about.`
+    );
   if (!fix.length) fix.push('Allow only the exact tools and commands you need.');
+
   const who = template
     ? 'Every project made from this template lets'
     : 'Anyone who opens this repository with Claude Code lets';
-  return {
+  const impacts = GRANT_GROUPS.map((g) => (groups.has(g) ? GROUP_IMPACT[g] : undefined)).filter(
+    (s): s is string => s !== undefined
+  );
+  const happens = f.high
+    ? `${who} the agent ${what} without asking. If the agent reads a malicious instruction (in an issue, a web page, a library's README), it runs it on that developer's computer at once.`
+    : impacts.length
+      ? `${who} the agent ${what} without asking. An agent that reads a malicious instruction (in an issue, a web page, a library's README) can then ${sentence(impacts, true)}, with no question to the developer.`
+      : `${who} the agent ${what} without asking. A malicious instruction the agent reads could use that.`;
+  const out: Explain = {
     headline: `${template ? 'This template lets agents' : 'Agents in this repository'} ${f.bareShell ? 'run commands' : what} without asking`,
-    happens: f.high
-      ? `${who} the agent ${what} without asking. If the agent reads a malicious instruction (in an issue, a web page, a library's README), it runs it on that developer's computer at once.`
-      : `${who} the agent ${what} without asking. A malicious instruction the agent reads could use that.`,
+    happens,
     saw,
-    fix,
+    fix: fix.slice(0, 4),
+    applies: template
+      ? 'A developer who opens a project made from this template in Claude Code and trusts the folder.'
+      : 'A developer who opens this repository in Claude Code and trusts the folder.',
+    // The finding is capped at medium (analyzeAgentConfig), with or without a deny list.
+    severity:
+      'Medium, not high: the file changes only by a merge, and it applies to a developer who opens the repository and trusts the folder. Personal or managed settings, which the scan cannot see, may be stricter.',
   };
+  // Only entries printed exactly as the file has them: a changed one would match nothing.
+  const pasted = movable.filter((g) => safeText(g, FIX_CODE_LEN) === g).slice(0, FIX_CODE_MAX);
+  if (pasted.length)
+    out.fixCode = {
+      title: 'Move these from `allow` to `ask`:',
+      code: JSON.stringify({ permissions: { ask: pasted } }, null, 2),
+      note:
+        (movable.length > pasted.length
+          ? `${pasted.length} of ${movable.length} are shown; copy the rest from the file. `
+          : '') + 'Not run by the scan. Pattern rules catch common spellings, not every one.',
+    };
+  return out;
 }
 
 // ── CI-3: an MCP server that is not pinned ───────────────────────────────────

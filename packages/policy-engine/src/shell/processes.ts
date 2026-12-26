@@ -22,6 +22,7 @@ import {
   literalShellPayload,
   commandSlotPayload,
   readStdinScripts,
+  remoteCommands,
   unwrapCommandHead,
   walkCommandScope,
 } from './index';
@@ -184,6 +185,13 @@ export function detectSystemProcessStop(command: string, depth = 0): SystemProce
   if (direct) return direct;
   if (dynamicKill !== null && named) {
     return { service: named, how: 'kills the processes of', shown: dynamicKill };
+  }
+  // The same on the machine `ssh` reaches: `ssh HOST 'systemctl stop sshd'`.
+  if (depth === 0) {
+    for (const line of remoteCommands(command)) {
+      const remote = detectSystemProcessStop(line, 1);
+      if (remote) return remote;
+    }
   }
   return null;
 }

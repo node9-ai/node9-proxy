@@ -38,13 +38,8 @@ let transcript: string;
 const comparable = (r: Awaited<ReturnType<typeof scanClaudeHistory>>) =>
   JSON.parse(JSON.stringify(r));
 
-beforeEach(() => {
-  fs.rmSync(path.join(home(), '.node9'), { recursive: true, force: true });
-  fs.rmSync(path.join(home(), '.claude'), { recursive: true, force: true });
-  writeConfig();
-  const proj = path.join(home(), '.claude', 'projects', '-tmp-proj');
-  fs.mkdirSync(proj, { recursive: true });
-  transcript = path.join(proj, 'sess-1.jsonl');
+/** The rows every test starts from, dated one hour before the clock reads now. */
+function writeTranscript(): void {
   fs.writeFileSync(
     transcript,
     [
@@ -63,6 +58,16 @@ beforeEach(() => {
       }),
     ].join('\n') + '\n'
   );
+}
+
+beforeEach(() => {
+  fs.rmSync(path.join(home(), '.node9'), { recursive: true, force: true });
+  fs.rmSync(path.join(home(), '.claude'), { recursive: true, force: true });
+  writeConfig();
+  const proj = path.join(home(), '.claude', 'projects', '-tmp-proj');
+  fs.mkdirSync(proj, { recursive: true });
+  transcript = path.join(proj, 'sess-1.jsonl');
+  writeTranscript();
 });
 
 describe('the incremental scan', () => {
@@ -140,6 +145,8 @@ describe('the incremental scan', () => {
     floor.setHours(2, 0, 0, 0);
     vi.useFakeTimers({ now: Math.max(Date.now(), floor.getTime()), toFake: ['Date'] });
     try {
+      // The rows of beforeEach were dated by the real clock.
+      writeTranscript();
       const other = path.join(path.dirname(transcript), 'sess-2.jsonl');
       const yesterday = new Date(Date.now() - 36 * 3600_000).toISOString();
       fs.writeFileSync(

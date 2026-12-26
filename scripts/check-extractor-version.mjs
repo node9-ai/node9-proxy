@@ -94,6 +94,13 @@ const SOURCES = [
   // canonical.ts runs analyzeOutbound (node9Firewall#415): the reverse-shell
   // and environment-sent-out findings.
   'packages/policy-engine/src/shell/outbound.ts',
+  // The line a command runs on another machine (`ssh HOST CMD`): the text
+  // rules, git, SQL, chmod and the home-delete readers all ask it.
+  'packages/policy-engine/src/shell/remote-command.ts',
+  // It reads the script a command wrote to a file before handing it to a
+  // remote shell (`cat > job.sh <<EOF ... ; ssh HOST bash < job.sh`).
+  'packages/policy-engine/src/shell/text-writes.ts',
+  'packages/policy-engine/src/shell/derived-writes.ts',
 ];
 
 const VERSION_FILE = path.join(ROOT, 'packages/policy-engine/src/scan/canonical.ts');

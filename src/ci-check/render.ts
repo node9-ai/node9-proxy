@@ -6,7 +6,7 @@
 import chalk from 'chalk';
 import { safeText } from './suppress';
 import { groupReview, isAlert, reviewQuestion, REVIEW_FILES, REVIEW_LINES_PER_FILE } from './tier';
-import type { ScanResult, CiFinding, ScanDiff, Severity } from './types';
+import type { ScanResult, CiFinding, Explain, ScanDiff, Severity } from './types';
 
 /** What the report lists as findings: alerts and notes. Review items go to "Worth a look" (§Q). */
 const listed = (fs: CiFinding[]): CiFinding[] => fs.filter((f) => f.tier !== 'review');
@@ -185,20 +185,40 @@ export function mdLine(v: unknown): string {
     );
 }
 
+/** The block to paste, as a fenced block. Its text comes from the repository: inside a
+ *  fence nothing in it is markdown, and without a backtick no line can close the fence. */
+function fixCodeMd(block: NonNullable<Explain['fixCode']>): string[] {
+  const code = block.code.replace(/`/g, "'");
+  return [
+    '',
+    mdLine(block.title),
+    '',
+    '```json',
+    code,
+    '```',
+    ...(block.note ? ['', `_${mdLine(block.note)}_`] : []),
+  ];
+}
+
 function findingMd(f: CiFinding, L: string[]): void {
   const ex = f.explain;
   L.push(
     `**${ICON[f.severity]} ${f.severity.toUpperCase()}: ${mdLine(ex ? ex.headline : f.title)}**` +
       (f.suppressed ? ` _(suppressed: \`${safeText(f.suppressed.reason, 200)}\`)_` : '')
   );
-  L.push(`\`${safeText(f.file, 300)}${f.line ? ':' + Number(f.line) : ''}\`  ·  ${f.rule}`);
+  L.push(
+    `\`${safeText(f.file, 300)}${f.line ? ':' + Number(f.line) : ''}\`  ·  ${f.family ? `${mdLine(f.family)}  ·  ` : ''}${f.rule}`
+  );
   L.push('');
   if (ex) {
     // Plain words first (design R); the check's own record follows, collapsed.
     L.push(mdLine(ex.happens), '', '**What we saw:**');
     for (const s of ex.saw) L.push(`- ${mdLine(s)}`);
+    if (ex.applies) L.push('', `**Who it applies to:** ${mdLine(ex.applies)}`);
+    if (ex.severity) L.push('', `**Why this severity:** ${mdLine(ex.severity)}`);
     L.push('', '**✅ How to fix:**');
     ex.fix.forEach((x, i) => L.push(`${i + 1}. ${mdLine(x)}`));
+    if (ex.fixCode) L.push(...fixCodeMd(ex.fixCode));
     L.push('', '<details><summary>Technical details</summary>', '');
   }
   for (const s of f.signals) L.push(`- ${mdLine(s)}`);
@@ -299,12 +319,23 @@ export function renderScan(res: ScanResult, diff?: ScanDiff): string {
     L.push(
       `${ICON[f.severity]} ${COLOR[f.severity](f.severity.toUpperCase())}  ${chalk.bold(ex ? ex.headline : f.title)}`
     );
-    L.push(chalk.gray(`   ${f.file}${f.line ? ':' + f.line : ''}  ·  ${f.check}`));
+    L.push(
+      chalk.gray(
+        `   ${f.file}${f.line ? ':' + f.line : ''}  ·  ${f.family ? `${f.family} (${f.rule})` : f.check}`
+      )
+    );
     if (ex) {
       // Plain words (design R): what can happen, what was seen, how to fix.
       L.push(`     ${ex.happens}`);
       for (const s of ex.saw) L.push(`     • ${s}`);
+      if (ex.applies) L.push(`     Who it applies to: ${ex.applies}`);
+      if (ex.severity) L.push(`     Why this severity: ${ex.severity}`);
       ex.fix.forEach((x, i) => L.push(chalk.cyan(`     ${i + 1}. ${x}`)));
+      if (ex.fixCode) {
+        L.push(chalk.cyan(`     ${ex.fixCode.title}`));
+        for (const line of ex.fixCode.code.split('\n')) L.push(`       ${line}`);
+        if (ex.fixCode.note) L.push(chalk.gray(`     ${ex.fixCode.note}`));
+      }
     } else {
       for (const s of f.signals) L.push(`     • ${s}`);
       if (f.mitigations?.length)

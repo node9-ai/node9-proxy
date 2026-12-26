@@ -35,18 +35,26 @@ import {
   inlineExecDescription,
   toolMatchesRule,
   AST_FS_REGEX_RULES,
+  REMOTE_READ_RULES,
+  remoteCodeUnseen,
+  remoteCommands,
+  remoteInlineReview,
+  remoteLineUnparsed,
+  remoteReadCut,
   type ShellCommandAnalysis,
   unreadShellSyntax,
 } from '../shell';
 import { analyzeGit } from '../shell/git';
 import { writtenThenRun } from '../shell/write-then-run';
 import { detectSystemProcessStop } from '../shell/processes';
+import { detectDiskOverwrite, detectPowerOff } from '../shell/machine-harm';
 import { analyzeNode9Disarm, type Node9Install } from '../shell/node9-disarm';
 import { analyzeOutbound } from '../shell/outbound';
 import { extractRegistryOverrides, isPublicRegistryHost } from '../shell/package-registry';
 import {
   matchesPattern,
   evaluateSmartConditions,
+  remoteRuleArgs,
   getNestedValue,
   mcpServerFromToolName,
   ruleServerMatches,
@@ -917,9 +925,10 @@ async function evaluatePolicyCore(
       // `allow` rule cannot silence it.
       if (fsVerdict.verdict === 'block') return astVerdict;
       pendingAstReview = astVerdict;
-    } else if (readingsPastLimit(bashCommand)) {
+    } else if (readingsPastLimit(bashCommand) || remoteReadCut(bashCommand)) {
       // The smart-rule readings stopped at the nesting limit with a payload
-      // left (node9Firewall#383): the rules did not see all of what runs.
+      // left (node9Firewall#383): the rules did not see all of what runs. The
+      // same for more lines on other machines, or more ssh hops, than are read.
       pendingAstReview ??= {
         decision: 'review',
         blockedByLabel: 'Node9 (AST): review-unanalysable-nesting',
@@ -1169,6 +1178,10 @@ async function evaluatePolicyCore(
       // shield's read rule, a git rule set to block) blocks it there as well.
       if (unreadOf(bashCommand) !== null) return false;
       const isGitRule = rule.name === 'review-force-push' || rule.name === 'review-git-destructive';
+      // A line the command runs on another machine that does not parse: the
+      // parsed readers of a delete, SQL and git judged nothing on it, and the
+      // rule's pattern is its only reader.
+      if (REMOTE_READ_RULES.has(rule.name) && remoteLineUnparsed(bashCommand)) return false;
       const knob =
         rule.name === 'review-drop-truncate-shell'
           ? cv('commands.sql-ddl')
@@ -1227,6 +1240,24 @@ async function evaluatePolicyCore(
     };
     const serverLabel = context.mcpServer ?? mcpServerFromToolName(toolName);
     let rmReviewLogged: PolicyVerdict | undefined;
+    // The safe-path waiver and the lines a command runs on another machine
+    // (`ssh HOST CMD`). The waiver matches when this machine's command, or one
+    // such line, deletes a safe path. It waives the delete review only when
+    // that holds for each of them that deletes: a safe path named on a remote
+    // line says nothing about `rm -rf src` here, and `rm -rf dist` here says
+    // nothing about `ssh HOST 'rm -rf /srv/data'`.
+    const rmWaiverCoversEveryDelete = (waiver: SmartRule, ruleArgs: unknown): boolean => {
+      const remote = remoteRuleArgs(ruleArgs);
+      if (remote.length === 0) return true;
+      const review = config.policy.smartRules.find((r) => r.builtin && r.name === 'review-rm');
+      if (!review) return true;
+      const local = { localOnly: true };
+      return [ruleArgs, ...remote].every(
+        (unit) =>
+          !evaluateSmartConditions(unit, review, local) ||
+          evaluateSmartConditions(unit, waiver, local)
+      );
+    };
     const matches = config.policy.smartRules.filter((rule) => {
       if (!toolMatchesRule(toolName, rule.tool, layers)) return false;
       if (!ruleServerMatches(rule, serverLabel)) return false;
@@ -1266,10 +1297,17 @@ async function evaluatePolicyCore(
       matchedRule.verdict === 'allow'
     ) {
       const waiver = matchedRule;
-      rmSafePathAllow = { decision: 'allow', ruleName: waiver.name };
-      matchedRule = resolvePinned(
-        matches.filter((r) => r !== waiver && !(r.builtin && r.name === 'review-rm'))
-      );
+      if (rmWaiverCoversEveryDelete(waiver, shellRuleArgs(toolName, args, waiver.tool, layers))) {
+        rmSafePathAllow = { decision: 'allow', ruleName: waiver.name };
+        matchedRule = resolvePinned(
+          matches.filter((r) => r !== waiver && !(r.builtin && r.name === 'review-rm'))
+        );
+      } else {
+        // A delete on this machine or on another one is outside the safe
+        // paths: the waiver waives nothing, and the review speaks.
+        if (rmReviewLogged) noteLogged(rmReviewLogged);
+        matchedRule = resolvePinned(matches.filter((r) => r !== waiver));
+      }
     } else if (rmReviewLogged) {
       noteLogged(rmReviewLogged);
     }
@@ -1357,7 +1395,16 @@ async function evaluatePolicyCore(
 
     // Eval-remote — Class A, no knob. Kept as an immediate return: it is the
     // one built-in that can never be softened, so nothing later can raise it.
-    const evalVerdict = detectDangerousShellExec(shellCommand);
+    let evalVerdict = detectDangerousShellExec(shellCommand);
+    // The same on a line the command runs on another machine: code that is
+    // downloaded, decoded or built there and run. A program named by one of
+    // that machine's variables is not such code.
+    let remoteEval = false;
+    for (const line of remoteCommands(shellCommand)) {
+      const v = detectDangerousShellExec(line, 0, 'written');
+      if (v === 'block') evalVerdict = 'block';
+      else if (v === 'review') remoteEval = true;
+    }
     if (evalVerdict === 'block') {
       return {
         decision: 'block',
@@ -1396,11 +1443,14 @@ async function evaluatePolicyCore(
     // Inline execution (node9Firewall#385). Strict and Block all ask on every
     // inline call; every other level reads the code and asks when it does
     // something dangerous or cannot be read.
-    const inline = reviewsEveryInline(config.settings.mode)
+    const localInline = reviewsEveryInline(config.settings.mode)
       ? detectInlineExec(shellCommand)
         ? undefined
         : null
       : inlineExecReview(shellCommand, config.policy.jailPaths);
+    // Inline code on a line for another machine is asked about at every level
+    // when it deletes, stops a service or starts other programs.
+    const inline = localInline === null ? remoteInlineReview(shellCommand) : localInline;
     if (inline !== null) {
       consider('commands.inline-exec', {
         decision: 'review',
@@ -1424,6 +1474,28 @@ async function evaluatePolicyCore(
           fileRun !== null
             ? 'The AI writes a file and runs it as a script in the same command. What the file contains is not shown in the command (it is decoded, downloaded or copied), so what runs may differ from what is shown here.'
             : 'The AI is running a command that includes a variable or subshell expansion. The actual command executed at runtime may differ from what is shown here.',
+        tier: 3,
+        checkId: 'commands.eval-dynamic',
+      });
+    } else if (remoteCodeUnseen(shellCommand)) {
+      // A command or a script for another machine that this command does not
+      // hold: it comes out of a file, another program or a variable.
+      consider('commands.eval-dynamic', {
+        decision: 'review',
+        blockedByLabel: 'Node9: Remote Command Not Shown',
+        reason: 'What runs on the other machine is not written in this command',
+        ruleDescription:
+          'The AI runs a command or a script on another machine, and its text is not in this command: it comes from a file, from another program or from a variable. What runs there may differ from what is shown here.',
+        tier: 3,
+        checkId: 'commands.eval-dynamic',
+      });
+    } else if (remoteEval) {
+      consider('commands.eval-dynamic', {
+        decision: 'review',
+        blockedByLabel: 'Node9: Eval Dynamic Content',
+        reason: 'The command for the other machine builds or decodes code there and runs it',
+        ruleDescription:
+          'The AI runs a command on another machine that builds, decodes or pipes code into a shell there. What runs may differ from what is shown here.',
         tier: 3,
         checkId: 'commands.eval-dynamic',
       });
@@ -1461,6 +1533,34 @@ async function evaluatePolicyCore(
           'The AI stops or kills a system service (sshd, dockerd, systemd, a database or web server). Other people and programs on this machine depend on it; confirm this is intentional.',
         tier: 3,
         checkId: 'commands.system-processes',
+      });
+    }
+
+    // The machine switched off or restarted, here or over ssh.
+    const poweredOff = detectPowerOff(shellCommand);
+    if (poweredOff) {
+      consider('commands.system-processes', {
+        decision: 'review',
+        blockedByLabel: 'Node9: Machine Powered Off',
+        reason: `The AI switches the machine off or restarts it: ${poweredOff.shown}`,
+        ruleDescription:
+          'The AI powers off or restarts a machine. Everything running on it stops, and a remote machine may not come back without someone at the console; confirm this is intentional.',
+        tier: 3,
+        checkId: 'commands.system-processes',
+      });
+    }
+
+    // `dd` onto a disk, here or over ssh.
+    const overwritten = detectDiskOverwrite(shellCommand);
+    if (overwritten) {
+      consider('commands.disk-destroy', {
+        decision: 'review',
+        blockedByLabel: 'Node9: Disk Overwritten',
+        reason: `The AI writes over a disk with dd: ${overwritten.shown}`,
+        ruleDescription:
+          'The AI writes raw data onto a disk or another device. Whatever was on it is gone and cannot be restored; confirm the target is the one you mean.',
+        tier: 3,
+        checkId: 'commands.disk-destroy',
       });
     }
 

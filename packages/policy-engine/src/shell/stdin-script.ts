@@ -40,7 +40,7 @@ const OPS = lazy(() => {
 /** What stands in a script for a part known only at run time. Inside single
  *  quotes it is plain text there, so a reader of names must not take it for one
  *  (holdsUnresolved). */
-const UNRESOLVED_PART = '$N9_UNRESOLVED';
+export const UNRESOLVED_PART = '$N9_UNRESOLVED';
 
 /** True when a name read from a script holds a part that is not known. */
 export function holdsUnresolved(name: string): boolean {
@@ -188,6 +188,23 @@ export function textOnDescriptor(stmts: any[], fd: string): any | null | undefin
 }
 
 /**
+ * The word a statement's own redirects read its stdin from (`< FILE`,
+ * `< <(CMD)`), when that is what fills it; null when it is a heredoc, a
+ * herestring, another descriptor or nothing.
+ */
+export function stdinReadWord(stmt: any): any | null {
+  const ops = OPS();
+  let word: any | null = null;
+  for (const redir of stmt?.Redirs ?? []) {
+    if (!redir) continue;
+    const input = redir.Hdoc || redir.Op === ops.herestring || ops.read.has(redir.Op);
+    if ((redir.N?.Value ?? (input || redir.Op === ops.dupIn ? '0' : '1')) !== '0') continue;
+    word = ops.read.has(redir.Op) ? (redir.Word ?? null) : null;
+  }
+  return word;
+}
+
+/**
  * The script a heredoc or herestring holds, as the shell that reads it sees
  * it. The outer shell expands an unquoted body first and takes the backslash
  * off `\$`, `` \` `` and `\\`; a part this reading cannot resolve stands as an
@@ -238,7 +255,9 @@ export function textWithUnknowns(word: any, read: ReadWord = resolveWordLiteral)
  * are on (`{ bash; } <<EOF`, `(cd x && bash) <<EOF`). Empty for a shell that
  * names its own program (`bash x.sh <<EOF`, `-c CODE`: stdin is its data), a
  * program that is not a shell (`cat <<EOF`), and a shell another program
- * starts elsewhere (`ssh HOST bash <<EOF`, `docker exec -i C sh <<EOF`).
+ * starts elsewhere (`ssh HOST bash <<EOF`, `docker exec -i C sh <<EOF`). The
+ * script of a shell on the machine ssh reaches is read apart from these, by
+ * the checks about what a command does (remote-command.ts).
  */
 export function stdinShellScripts(stmt: any, read: ReadWord = resolveWordLiteral): ShellPayload[] {
   // Nothing on this statement: an enclosing one that has a heredoc finds it.

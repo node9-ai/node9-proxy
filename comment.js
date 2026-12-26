@@ -411,8 +411,18 @@ function renderExplain(f, L) {
   L.push(`**${mdLine(ex.headline)}**`, '', mdLine(ex.happens), '');
   L.push(`**What we saw** in \`${safeInline(f.file)}${f.line ? ':' + Number(f.line) : ''}\`:`);
   for (const s of ex.saw) L.push(`- ${mdLine(s)}`);
+  if (typeof ex.applies === 'string') L.push('', `**Who it applies to:** ${mdLine(ex.applies)}`);
+  if (typeof ex.severity === 'string') L.push('', `**Why this severity:** ${mdLine(ex.severity)}`);
   L.push('', '**✅ How to fix:**');
   ex.fix.forEach((x, i) => L.push(`${i + 1}. ${mdLine(x)}`));
+  const block = ex.fixCode;
+  if (block && typeof block.title === 'string' && typeof block.code === 'string') {
+    // Repository text: inside a fence nothing in it is markdown, and without a backtick
+    // no line of it can close the fence.
+    const code = block.code.replace(/`/g, "'").slice(0, 8000);
+    L.push('', mdLine(block.title), '', '```json', code, '```');
+    if (typeof block.note === 'string') L.push('', `_${mdLine(block.note)}_`);
+  }
 }
 
 /** The collapsed fact-list — the previous renderComment body, kept verbatim for power users. */
@@ -422,7 +432,7 @@ function renderDetail(result) {
   );
   const L = [];
   L.push(
-    `<details><summary>${findings.length} finding(s) · ${[...new Set(findings.map((f) => f.check))].join(', ')} · technical details</summary>`
+    `<details><summary>${findings.length} finding(s) · ${[...new Set(findings.map((f) => (typeof f.family === 'string' ? `${mdLine(f.family)} (${f.check})` : f.check)))].join(', ')} · technical details</summary>`
   );
   L.push('');
   for (const f of findings) {
@@ -430,7 +440,9 @@ function renderDetail(result) {
       `**${ICON[f.severity] ?? '•'} ${String(f.severity).toUpperCase()}: ${mdLine(f.title)}**` +
         (f.suppressed ? ` _(suppressed: \`${safeInline(f.suppressed.reason)}\`)_` : '')
     );
-    L.push(`\`${safeInline(f.file)}${f.line ? ':' + Number(f.line) : ''}\` · ${f.check}`);
+    L.push(
+      `\`${safeInline(f.file)}${f.line ? ':' + Number(f.line) : ''}\` · ${typeof f.family === 'string' ? `${mdLine(f.family)} · ` : ''}${f.check}`
+    );
     for (const s of f.signals ?? []) L.push(`- ${mdLine(s)}`);
     if (f.mitigations?.length) L.push(`- _mitigated:_ ${mdLine(f.mitigations.join('; '))}`);
     if (f.fix) L.push(`- → **Fix:** ${f.fix}`);

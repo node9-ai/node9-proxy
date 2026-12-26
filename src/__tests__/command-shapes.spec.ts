@@ -61,6 +61,16 @@ describe('command shapes: Bash cases at Standard, shipped defaults', () => {
     expect(`${v.decision}  <-  ${c.command}`).toBe(`${c.expect}  <-  ${c.command}`);
   });
 
+  it('inline code for another machine is asked about at Strict as it is at Standard', async () => {
+    const strict = { ...config, settings: { ...config.settings, mode: 'strict' as const } };
+    const command = `ssh host 'python3 -c "import shutil; shutil.rmtree(\\"/srv/data\\")"'`;
+    for (const c of [config, strict]) {
+      const v = await evaluatePolicy('Bash', { command }, 'claude', project, { config: c });
+      expect(v.decision, c.settings.mode).toBe('review');
+      expect(v.checkId, c.settings.mode).toBe('commands.inline-exec');
+    }
+  });
+
   it('runs in a home that is not the developer own', () => {
     expect(os.homedir()).toContain('node9-test-home-');
   });

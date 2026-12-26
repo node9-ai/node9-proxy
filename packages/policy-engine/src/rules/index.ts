@@ -9,7 +9,7 @@ import pm from 'picomatch';
 import type { SmartRule } from '../types';
 import { normalizeCommandForPolicy } from '../shell';
 import { getCompiledRegex } from '../utils/regex';
-import { commandReadings, fileAccessView } from '../shell';
+import { commandReadings, fileAccessView, remoteCommands } from '../shell';
 
 /**
  * Glob match a tool name against one pattern or a list, with case-insensitive
@@ -117,7 +117,48 @@ function walkPath(obj: unknown, segments: string[]): unknown {
  * + notMatchesGlob return false (an attacker cannot satisfy an allow-rule
  * by omitting a field).
  */
-export function evaluateSmartConditions(args: unknown, rule: SmartRule): boolean {
+export function evaluateSmartConditions(
+  args: unknown,
+  rule: SmartRule,
+  opts: { localOnly?: boolean } = {}
+): boolean {
+  if (!rule.conditions || rule.conditions.length === 0) return true;
+  if (evaluateConditionsOn(args, rule)) return true;
+  if (opts.localOnly || !readsRemoteLines(rule)) return false;
+  // Each line the command runs on another machine (`ssh HOST CMD`) is judged
+  // as a command of its own: every condition of the rule is tested on that
+  // line alone. A rule can so match a remote line, and no text of a remote
+  // line can satisfy or defeat a condition for what runs on this machine.
+  return remoteRuleArgs(args).some((unit) => evaluateConditionsOn(unit, rule));
+}
+
+/**
+ * Does the rule read the lines a command runs on another machine? A path rule
+ * (the jail's `access` reading) does not: a path on that line is a file of the
+ * other machine. Neither does an allow rule a person or a pack wrote: `allow
+ * docker ps` is about this machine's docker, and it ends the evaluation, so
+ * matched through `ssh HOST 'docker ps'` it would also wave through what the
+ * ssh command itself does here. The product's own waiver (a delete of `dist`)
+ * reads the line like the review it waives; the policy decides what it waives.
+ */
+function readsRemoteLines(rule: SmartRule): boolean {
+  if (rule.verdict === 'allow' && !rule.builtin) return false;
+  const onCommand = (rule.conditions ?? []).filter((c) => c.field === 'command');
+  return onCommand.length > 0 && !onCommand.some((c) => c.reading === 'access');
+}
+
+/**
+ * The same call once per line the command runs on another machine, with that
+ * line in place of the command. Empty for a call that runs nothing elsewhere.
+ */
+export function remoteRuleArgs(args: unknown): unknown[] {
+  const raw = getNestedValue(args, 'command');
+  if (typeof raw !== 'string' || typeof args !== 'object' || args === null) return [];
+  return remoteCommands(raw).map((line) => ({ ...(args as object), command: line }));
+}
+
+/** The rule's conditions on one command: this machine's, or one remote line. */
+function evaluateConditionsOn(args: unknown, rule: SmartRule): boolean {
   if (!rule.conditions || rule.conditions.length === 0) return true;
   const mode = rule.conditionMode ?? 'all';
 
