@@ -1456,7 +1456,9 @@ function matchedBroadTools(blob: string): string[] {
 // T.7 (2026-10-11): the PR head also arrives by `refs/pull/<n>/head|merge`, by `gh pr checkout`,
 // and by fetching `pull/<n>/head` and checking it out in a run step.
 const GH_PR_CHECKOUT_RE = /\bgh\s+pr\s+checkout\b/;
-const FETCH_PULL_RE = /\bgit\s+fetch\b[^\n]{0,200}\bpull\/[^\s/]{1,80}\/(?:head|merge)\b/;
+// The number may be an expression (`pull/${{ github.event.pull_request.number }}/head`).
+const FETCH_PULL_RE =
+  /\bgit\s+fetch\b[^\n]{0,200}\bpull\/(?:\$\{\{[^{}\n]{0,200}\}\}|[^\s/]{1,80})\/(?:head|merge)\b/;
 const GIT_CHECKOUT_RE = /\bgit\s+(?:checkout|switch)\b/;
 /** Linear (the one-regex form was quadratic on a run of newlines, review round 2). */
 function runChecksOutHead(run: string): boolean {
@@ -1470,25 +1472,339 @@ const HEAD_REF_TEXT_RE =
 const CHECKOUT_STEP_OUTPUT_RE =
   /^\s*\$\{\{\s*steps\.([\w-]{1,100})\.outputs\.([\w-]{1,100})\s*\}\}\s*$/;
 
+/** The step a `${{ steps.<id>.outputs.<name> }}` value reads, and the output's name. */
+function stepOutputSource(ref: string, all: Step[]): { src: Step; name: string } | null {
+  const m = CHECKOUT_STEP_OUTPUT_RE.exec(ref);
+  if (!m) return null;
+  const src = all.find((st) => str(st.id) === m[1]);
+  return src ? { src, name: m[2] } : null;
+}
+
+/** The variables of a step's `env:` filled into a line of its script. */
+function fillStepEnv(src: Step, v: string): string {
+  const env = (src.env ?? {}) as Record<string, unknown>;
+  return v.replace(/\$\{?([A-Za-z_]\w{0,100})\}?/g, (all0, k: string) =>
+    typeof env[k] === 'string' ? (env[k] as string) : all0
+  );
+}
+
+/** What a `run:` step writes to the output `name` in `$GITHUB_OUTPUT`, one entry per write,
+ *  with the variables of its `env:` filled in. */
+function runOutputValues(src: Step, name: string): string[] {
+  if (typeof src.run !== 'string') return [];
+  // A step that writes outputs at all (`echo x=1 >> "$GITHUB_OUTPUT"`, or a `{ ... }` block
+  // redirected once): read every `<name>=` it sets. The name must stand alone (`ref=` is not
+  // `head_ref=`). The name is `[\w-]`, so it needs no escaping in the pattern.
+  if (!/GITHUB_OUTPUT/.test(src.run)) return [];
+  const set = new RegExp(`(?:^|[^\\w-])${name}=([^\\n]*)`, 'g');
+  return [...src.run.matchAll(set)].map((x) => fillStepEnv(src, x[1]));
+}
+
 /** A checkout `ref: ${{ steps.<id>.outputs.<name> }}`: what the step `<id>` writes to
  *  `<name>` in `$GITHUB_OUTPUT`, with the variables of its `env:` filled in. Empty when the
  *  ref is not a step output or the step is not in the job. */
 function stepOutputText(ref: string, all: Step[]): string {
-  const m = CHECKOUT_STEP_OUTPUT_RE.exec(ref);
-  if (!m) return '';
-  const src = all.find((st) => str(st.id) === m[1]);
-  if (!src || typeof src.run !== 'string') return '';
-  const env = (src.env ?? {}) as Record<string, unknown>;
-  const fill = (v: string) =>
-    v.replace(/\$\{?([A-Za-z_]\w{0,100})\}?/g, (all0, k: string) =>
-      typeof env[k] === 'string' ? (env[k] as string) : all0
-    );
-  // A step that writes outputs at all (`echo x=1 >> "$GITHUB_OUTPUT"`, or a `{ ... }` block
-  // redirected once): read every `<name>=` it sets. The name must stand alone (`ref=` is not
-  // `head_ref=`). The name is `[\w-]`, so it needs no escaping in the pattern.
-  if (!/GITHUB_OUTPUT/.test(src.run)) return '';
-  const set = new RegExp(`(?:^|[^\\w-])${m[2]}=([^\\n]*)`, 'g');
-  return [...src.run.matchAll(set)].map((x) => fill(x[1])).join('\n');
+  const out = stepOutputSource(ref, all);
+  return out ? runOutputValues(out.src, out.name).join('\n') : '';
+}
+
+// A branch name is not fork code (2026-12-27). `actions/checkout` looks its `ref` up in the
+// repository its `repository:` input names, and that input defaults to the repository the
+// workflow runs in. A ref that is the pull request's head branch NAME, with no head repository
+// beside it, is a branch of the base repository: a fork's branch name is not found there (or
+// resolves to a base branch of that name), and no file of the fork arrives.
+//
+// The test below answers "is this ref a branch name and nothing else?" and says yes only on
+// positive evidence. Everything it cannot classify keeps the old reading (a head checkout).
+type RefKind = 'name' | 'base' | 'unsure';
+
+// One operand of a `${{ a || b }}` ref: the pull request's branch name...
+const NAME_OPERAND_RE =
+  /^(?:github\.event\.(?:issue\.)?pull_request\.head\.ref|github\.head_ref|github\.event\.workflow_run\.head_branch)$/;
+// ...or a ref of the base, which the head test never matched on its own.
+const BASE_OPERAND_RE =
+  /^(?:github\.(?:ref|ref_name|sha|base_ref|event\.repository\.default_branch|event\.pull_request\.base\.(?:ref|sha))|'[\w./-]{0,200}')$/;
+// Anything that carries the head's content: a commit, or the pull request's own ref.
+const HEAD_CONTENT_SPELLING_RE =
+  /refs\/pull\/|\bpull\/[^\s/]{1,80}\/(?:head|merge)\b|head[._-]?sha|head_commit|headRefOid|merge_commit_sha|\boid\b/i;
+// A command that prints the branch name: `gh pr view --json headRefName`, `gh api ... --jq
+// .head.ref`, `jq -r .headRefName pr.json`. Only `gh` and `jq`: a `git` command given the name
+// (`git ls-remote`, `git rev-parse`) prints a commit, and a fork's commit can be checked out.
+const NAME_COMMAND_RE = /^(?:\$\(|`)\s*(?:gh|jq)\s[^\n]*(?:\bheadRefName\b|\.head\.ref\b)/;
+const NOT_A_NAME_COMMAND_RE = /\bgit\b|\bsha\b|\bcommit/i;
+// `repository:` values that are the repository the workflow runs in, or one the workflow's
+// author fixed. Anything else (the head repository, an input, an output) may be the fork.
+const BASE_REPOSITORY_RE =
+  /^(?:\$\{\{\s*(?:github\.repository|env\.GITHUB_REPOSITORY|github\.event\.repository\.full_name)\s*\}\}|[\w.-]{1,100}\/[\w.-]{1,100})$/;
+const REF_EXPRESSION_RE = /\$\{\{([^{}]{0,500})\}\}/g;
+const SHELL_VAR_RE = /\$\{?([A-Za-z_]\w{0,100})\}?/g;
+/** The most shell variables of one step that the name test looks up. */
+const MAX_NAME_REF_VARS = 20;
+/** The longest script the name test reads, and the longest single value in it; a longer one
+ *  keeps the old reading. */
+const MAX_NAME_REF_TEXT = 100_000;
+const MAX_NAME_REF_VALUE = 2_000;
+
+/** `${{ a || b }}`: a name when every operand is the branch name or a base ref. */
+function expressionKind(body: string): RefKind {
+  let named = false;
+  for (const part of body.split('||').map((x) => x.trim())) {
+    if (NAME_OPERAND_RE.test(part)) named = true;
+    else if (!BASE_OPERAND_RE.test(part)) return 'unsure';
+  }
+  return named ? 'name' : 'base';
+}
+
+/** A shell word with its `$( ... )` and backtick commands cut out: `top` is what is left,
+ *  `commands` what they run. null when a command is not closed. One pass over the text. */
+function splitCommands(value: string): { top: string; commands: string[] } | null {
+  const commands: string[] = [];
+  let top = '';
+  let i = 0;
+  while (i < value.length) {
+    const tick = value[i] === '`';
+    if (!tick && !(value[i] === '$' && value[i + 1] === '(')) {
+      top += value[i++];
+      continue;
+    }
+    let j = tick ? i + 1 : i + 2;
+    let depth = 1;
+    for (; j < value.length && depth > 0; j++) {
+      if (tick) {
+        if (value[j] === '`') depth = 0;
+      } else if (value[j] === '(') depth++;
+      else if (value[j] === ')') depth--;
+    }
+    if (depth > 0) return null;
+    commands.push(value.slice(i, j));
+    top += ' ';
+    i = j;
+  }
+  return { top, commands };
+}
+
+const OUTPUT_REDIRECT_RE = /^(?:>>?|\|\s*tee(?:\s+-a)?\s)\s*["']?\$\{?GITHUB_OUTPUT\}?["']?\s*$/;
+
+/** A written value with the shell wrapping taken off: the redirect or `tee` that follows it,
+ *  and the quotes around it. The redirect is looked for at the last `>>` or `|` only, so the
+ *  work is linear in the value. */
+function bareShellValue(v: string): string {
+  let out = v;
+  for (const mark of ['>>', '>', '|']) {
+    const at = out.lastIndexOf(mark);
+    if (at >= 0 && OUTPUT_REDIRECT_RE.test(out.slice(at))) {
+      out = out.slice(0, at);
+      break;
+    }
+  }
+  return out.trim().replace(/^["']|["']$/g, '');
+}
+
+/** What the name test knows of one `run:` step: its script, the env it sees, and the shell
+ *  variables already looked up. One scope per step, so the budget of lookups is per step however
+ *  many outputs and checkouts ask. */
+interface NameScope {
+  /** The script, a line continued with a backslash joined into one. */
+  run: string;
+  env: Record<string, unknown>;
+  looked: Map<string, RefKind>;
+}
+const CONTINUED_LINE_RE = /\\\r?\n/g;
+const NAME_SCOPES = new WeakMap<Step, NameScope>();
+function nameScopeOf(src: Step): NameScope {
+  let scope = NAME_SCOPES.get(src);
+  if (!scope) {
+    scope = {
+      run: (src.run as string).replace(CONTINUED_LINE_RE, ' '),
+      env: { ...(src.scopeEnv ?? {}), ...((src.env ?? {}) as Record<string, unknown>) },
+      looked: new Map(),
+    };
+    NAME_SCOPES.set(src, scope);
+  }
+  return scope;
+}
+
+/** What the step gives the shell variable `name`: its `env:` value and what the script assigns
+ *  to it, each read with no further variable followed. Unsure when the step gives it nothing
+ *  the scan sees, when the script also fills it another way (`read`, a `for` loop), or when the
+ *  budget is spent. Each variable is read once. */
+function shellVarKind(scope: NameScope, name: string): RefKind {
+  const known = scope.looked.get(name);
+  if (known) return known;
+  if (scope.looked.size >= MAX_NAME_REF_VARS) return 'unsure';
+  // `name=` at a command start: the start of a line, or after a space, `;`, `&`, `|`, `(`, `{`.
+  // An output written as `echo "name=..."` has a quote before it and is not an assignment.
+  const set = new RegExp(`(?:^|[\\s;&|({])${name}=([^\\n]*)`, 'g');
+  const values = [...scope.run.matchAll(set)].map((x) => x[1]);
+  if (typeof scope.env[name] === 'string') values.push(scope.env[name] as string);
+  // Filled another way: a command that reads into it (`read`, `mapfile`, `printf -v`), a `for`
+  // loop over it, or an append (`name+=`). The reading command must start a command: the same
+  // word inside the text of an `echo` is prose.
+  const filledElsewhere = new RegExp(
+    `(?:^|[\\n;&|(])[ \\t]*(?:(?:while|until|if|then|do|else)[ \\t]+)?(?:IFS=\\S*[ \\t]+)?` +
+      `(?:read|mapfile|readarray|getopts|printf[ \\t]+-v)[ \\t][^\\n]{0,200}?\\b${name}\\b` +
+      `|\\bfor[ \\t]+${name}\\b` +
+      `|(?:^|[\\s;&|({])${name}\\+=`
+  ).test(scope.run);
+  let kind: RefKind = values.length && !filledElsewhere ? 'base' : 'unsure';
+  if (kind !== 'unsure')
+    for (const v of values) {
+      const k = shellValueKind(v, null);
+      if (k === 'unsure') {
+        kind = 'unsure';
+        break;
+      }
+      if (k === 'name') kind = 'name';
+    }
+  scope.looked.set(name, kind);
+  return kind;
+}
+
+/** One value a script may hand to the checkout. `scope`: where its shell variables are looked
+ *  up, one level deep; with no scope a variable is not followed (unsure). */
+function shellValueKind(raw: string, scope: NameScope | null): RefKind {
+  if (raw.length > MAX_NAME_REF_VALUE || HEAD_CONTENT_SPELLING_RE.test(raw)) return 'unsure';
+  const split = splitCommands(bareShellValue(raw));
+  if (!split) return 'unsure';
+  let named = false;
+  // A command is free in what it reads (`gh pr view "$num"`); it must print the branch name.
+  for (const cmd of split.commands) {
+    if (!NAME_COMMAND_RE.test(cmd) || NOT_A_NAME_COMMAND_RE.test(cmd)) return 'unsure';
+    named = true;
+  }
+  let unsure = false;
+  let rest = split.top.replace(REF_EXPRESSION_RE, (_all, body: string) => {
+    const kind = expressionKind(body);
+    if (kind === 'unsure') unsure = true;
+    else if (kind === 'name') named = true;
+    return ' ';
+  });
+  rest = rest.replace(SHELL_VAR_RE, (_all, name: string) => {
+    if (name === 'GITHUB_HEAD_REF') {
+      named = true;
+      return ' ';
+    }
+    const kind = scope ? shellVarKind(scope, name) : 'unsure';
+    if (kind === 'unsure') unsure = true;
+    else if (kind === 'name') named = true;
+    return ' ';
+  });
+  // What is left is literal text of a ref (`refs/heads/`), or the scan does not know it.
+  if (unsure || !/^[\w./\s"'-]*$/.test(rest)) return 'unsure';
+  return named ? 'name' : 'base';
+}
+
+const KEYED_OUTPUT_WRITE_RE = /\b(?:echo|printf)\s+(?:-[A-Za-z]{1,10}\s+){0,5}["']?[\w-]{1,100}=/;
+
+const KEYED_OUTPUT_LINE_RE = /^(?:echo|printf)\s+(?:-[A-Za-z]{1,10}\s+){0,5}["']?[\w-]{1,100}=/;
+const OUTPUT_GROUP_CLOSE_RE = /^\s*\}\s*(?:>>?|\|)/;
+const MAX_OUTPUT_GROUP_LINES = 200;
+
+/** A group of lines sent to the output file at once (`{ echo "a=1"; ... } >> "$GITHUB_OUTPUT"`,
+ *  one command per line): is every line from its `{` to the closing line `close` a keyed write? */
+function outputGroupIsKeyed(lines: string[], close: number): boolean {
+  for (let j = close - 1; j >= 0 && close - j <= MAX_OUTPUT_GROUP_LINES; j--) {
+    const line = lines[j].trim();
+    if (line === '{') return true;
+    if (line === '' || line.startsWith('#')) continue;
+    if (!KEYED_OUTPUT_LINE_RE.test(line)) return false;
+  }
+  return false;
+}
+
+/** Is every write to `$GITHUB_OUTPUT` an `echo` or `printf` of a `key=` the scan can read: on
+ *  the line that names the file, or in the group that line closes? `run`: the script with its
+ *  continued lines joined. */
+function everyOutputWriteIsKeyed(run: string): boolean {
+  const lines = run.split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    const at = lines[i].indexOf('GITHUB_OUTPUT');
+    if (at < 0) continue;
+    const before = lines[i].slice(0, at);
+    if (KEYED_OUTPUT_WRITE_RE.test(before)) continue;
+    if (!OUTPUT_GROUP_CLOSE_RE.test(before) || !outputGroupIsKeyed(lines, i)) return false;
+  }
+  return true;
+}
+
+/** Does a `run:` step write only branch names (and base refs) to this output? */
+function runWritesOnlyNames(src: Step, name: string): boolean {
+  if ((src.run as string).length > MAX_NAME_REF_TEXT) return false;
+  const scope = nameScopeOf(src);
+  const run = scope.run;
+  if (!run.includes('GITHUB_OUTPUT')) return false;
+  // The multi-line form (`name<<EOF`, the value on the next lines) is not read: unsure.
+  if (new RegExp(`(?:^|[^\\w-])${name}<<`).test(run)) return false;
+  // Every write to the output file must be one the scan can put a name on. The old
+  // `::set-output` command, a program or a file sent to `$GITHUB_OUTPUT`, and a key held in a
+  // variable may all write this output too: unsure.
+  if (run.includes('::set-output') || !everyOutputWriteIsKeyed(run)) return false;
+  const set = new RegExp(`(?:^|[^\\w-])${name}=([^\\n]*)`, 'g');
+  let named = false;
+  for (const m of run.matchAll(set)) {
+    const kind = shellValueKind(m[1], scope);
+    if (kind === 'unsure') return false;
+    if (kind === 'name') named = true;
+  }
+  return named;
+}
+
+const SCRIPT_SET_OUTPUT_RE = /\bsetOutput\(\s*(?:(['"`])([\w-]{1,100})\1\s*,([^\n]*))?/g;
+// The whole value is one member path that ends in the branch name: `pr.head.ref`.
+const SCRIPT_NAME_VALUE_RE =
+  /^\s*[A-Za-z_$][\w$]{0,60}(?:\??\.[A-Za-z_$][\w$]{0,60}){0,8}\??\.head\??\.ref\s*\)\s*;?\s*$/;
+
+const SCRIPT_OUTPUT_ELSEWHERE_RE = /\brequire\s*\(|\bimport\s*\(|\bcore\b(?!\s*\??\.)/;
+
+/** Does an `actions/github-script` step set this output only from the branch name? A script
+ *  value is an expression, so every write must be the name itself, and no write may pick its
+ *  output's name at run time. */
+function scriptWritesOnlyNames(src: Step, name: string): boolean {
+  if (!/actions\/github-script@/.test(str(src.uses))) return false;
+  const script = str(src.with?.['script']);
+  if (script.length > MAX_NAME_REF_TEXT) return false;
+  // Code the scan cannot see may set any output: another file the script loads, or `core`
+  // handed on or renamed.
+  if (SCRIPT_OUTPUT_ELSEWHERE_RE.test(script)) return false;
+  let named = false;
+  for (const m of script.matchAll(SCRIPT_SET_OUTPUT_RE)) {
+    if (m[2] === undefined) return false;
+    if (m[2] !== name) continue;
+    if (!SCRIPT_NAME_VALUE_RE.test(m[3])) return false;
+    named = true;
+  }
+  return named;
+}
+
+/** The answer per step and output name: the head test asks once per caller and per step. */
+const NAME_ONLY_OUTPUTS = new WeakMap<Step, Map<string, boolean>>();
+
+/** Is a checkout ref that the head test matched only the pull request's branch NAME? */
+function refIsHeadNameOnly(ref: string, all: Step[]): boolean {
+  if (ref.length > MAX_NAME_REF_VALUE) return false;
+  if (!CHECKOUT_STEP_OUTPUT_RE.test(ref)) return shellValueKind(ref, null) === 'name';
+  // A step output: its name says nothing, what the step writes decides.
+  const out = stepOutputSource(ref, all);
+  if (!out) return false;
+  let known = NAME_ONLY_OUTPUTS.get(out.src);
+  if (!known) NAME_ONLY_OUTPUTS.set(out.src, (known = new Map()));
+  let only = known.get(out.name);
+  if (only === undefined) {
+    only =
+      typeof out.src.run === 'string'
+        ? runWritesOnlyNames(out.src, out.name)
+        : scriptWritesOnlyNames(out.src, out.name);
+    known.set(out.name, only);
+  }
+  return only;
+}
+
+/** Does this checkout step look its ref up in the repository the workflow runs in (or in one
+ *  the workflow fixes), not in the pull request's head repository? */
+function checkoutInBaseRepository(step: Step): boolean {
+  const repository = step.with?.['repository'];
+  if (repository == null || repository === '') return true;
+  return typeof repository === 'string' && BASE_REPOSITORY_RE.test(repository.trim());
 }
 
 /** `all`: the job's steps, where a step-output ref is looked up (defaults to `steps`). */
@@ -1503,7 +1819,11 @@ function untrustedHeadCheckout(steps: Step[], all: Step[] = steps): 'root' | 'su
     if (/refs\/pull\//.test(text)) return step.with?.['path'] ? 'subdir' : 'root';
     // Also catch reusable-workflow inputs that carry the fork head
     // (inputs.expected_head_sha / inputs.head_ref), not just github.event.*.
-    if (HEAD_REF_TEXT_RE.test(text)) return step.with?.['path'] ? 'subdir' : 'root';
+    if (!HEAD_REF_TEXT_RE.test(text)) continue;
+    // A branch name looked up in this repository is not the fork's code. Anything the scan
+    // cannot classify keeps the old reading.
+    if (checkoutInBaseRepository(step) && refIsHeadNameOnly(ref, all)) continue;
+    return step.with?.['path'] ? 'subdir' : 'root';
   }
   return null;
 }
