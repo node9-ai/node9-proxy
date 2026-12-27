@@ -5,12 +5,17 @@
 // | Signal                                   | Auto-run | Text   | Rule                    |
 // | OSV MAL- covers the version              | critical | high   | CI-3.package-malicious  |
 // | OSV MAL- exists, version unknown         | review   | review | CI-3.package-malicious  |
-// | name not on the registry (claimable)     | high     | review | CI-3.package-absent     |
+// | name not on the registry today           | high     | review | CI-3.package-absent     |
+// |   ...and the registry refuses the name   | medium   | review | CI-3.package-absent     |
 // | npm removed it as malicious (holding pkg)| medium   | review | CI-3.package-removed    |
 // | look-alike of a popular name             | high     | review | CI-3.package-lookalike  |
 //
 // Age, install scripts and provenance are left to the gate, which checks them when the agent
 // runs the command (§4.3). Never throws; a failed lookup is a note, never a finding or a clean.
+//
+// Every name is asked, inside a time budget (missing-package-check-cap-and-wording-design.md):
+// a count cap of 100 left most of a skills catalog unasked. When names are still left out, the
+// summary, a note and every renderer say how many and why.
 
 import crypto from 'crypto';
 import dns from 'dns';
@@ -20,6 +25,7 @@ import os from 'os';
 import path from 'path';
 import type { PackageInstallRequest } from '@node9/policy-engine';
 import { checkPackageNames, type NameCheck } from '../supply-chain/check';
+import type { NameClaim } from '../supply-chain/similar-name';
 import { endpoints, fetchJson } from '../supply-chain/net';
 import { binProvidedBy, type PackageRef } from './packages';
 import type { DeclaredDep, ManifestSet } from './deps';
@@ -30,17 +36,30 @@ export interface PackageSummary {
   names: number;
   /** How many of them were asked of a registry (live or from the cache). */
   checked: number;
-  /** Over the per-scan cap: checked against the local OSV index only. */
+  /** Not asked of a registry: checked against the local OSV index only. */
   capped: number;
   /** Names whose lookup failed (not graded). */
   failed: number;
+  /** Why names were left out, when the scan meant to ask them: the time budget ran out, the
+   *  registry failed five names in a row, or the scan is over the lookup ceiling. Absent when
+   *  every name was asked and on an offline run. */
+  stopped?: 'time' | 'failures' | 'limit';
 }
 
 export interface PackageCheckOptions {
   /** No request leaves the machine (tests, the A/B over local clones). */
   offline?: boolean;
-  /** Registry lookups per scan; auto-run surfaces first, then the most named packages. */
+  /** The ceiling on registry lookups per scan (a safety limit; the time budget is the real
+   *  bound). Auto-run surfaces first, then the most named packages. */
   networkCap?: number;
+  /** Epoch ms after which no lookup starts. Default: `packageDeadline()` from now. One
+   *  deadline is shared by the head scan, the added dependencies and the base scan of a run. */
+  deadline?: number;
+  /** Lookups at once. */
+  concurrency?: number;
+  /** PR mode: the base scan's references. A name the head has and the base has not is one this
+   *  change adds, and is asked right after the auto-run ones. */
+  base?: readonly PackageRef[];
   /** The disk cache directory; null turns it off. Default ~/.node9/cache/packages. */
   cacheDir?: string | null;
   /** Packages the repository declares (root manifests): a doc's `npx X` may run their bin. */
@@ -49,7 +68,65 @@ export interface PackageCheckOptions {
   memo?: Map<string, NameCheck>;
 }
 
-export const DEFAULT_NETWORK_CAP = 100;
+/** A safety ceiling, not the working limit: the largest of 2,429 measured repositories names
+ *  750 packages (2026-12-27). */
+export const DEFAULT_NETWORK_CAP = 2000;
+/** The package step's own time: at 16 lookups at once about 1,700 names (measured 29 a second). */
+const PACKAGE_STEP_BUDGET_MS = 60_000;
+/** No lookup starts after the process has run this long: the hosted scan engine stops the CLI
+ *  at 120 s (node9Firewall scan.service.ts), and a result cut off there is no result. */
+const SCAN_WALL_BUDGET_MS = 100_000;
+/** What the step gets however long the repository took to read. */
+const MIN_STEP_BUDGET_MS = 10_000;
+const SCAN_CONCURRENCY = 16;
+
+/**
+ * When the package step stops starting lookups (epoch ms). With no budget given: 60 s from now,
+ * less when the process is already far into the 100 s it has, never under 10 s. A budget given
+ * by hand (`--package-check-seconds`) is taken as given.
+ */
+export function packageDeadline(
+  seconds?: number,
+  now: number = Date.now(),
+  uptimeMs: number = process.uptime() * 1000
+): number {
+  if (seconds !== undefined && Number.isFinite(seconds) && seconds >= 0)
+    return now + seconds * 1000;
+  const left = SCAN_WALL_BUDGET_MS - uptimeMs;
+  return now + Math.max(MIN_STEP_BUDGET_MS, Math.min(PACKAGE_STEP_BUDGET_MS, left));
+}
+
+type Stopped = NonNullable<PackageSummary['stopped']>;
+
+/** Why names were left out, from the names themselves: time before failures before the ceiling. */
+function stoppedBy(checks: NameCheck[]): Stopped | undefined {
+  const why = new Set(checks.map((c) => c.notAsked));
+  return why.has('time')
+    ? 'time'
+    : why.has('failures')
+      ? 'failures'
+      : why.has('limit')
+        ? 'limit'
+        : undefined;
+}
+
+/** A package name as a note may print it: the characters of a registry name, bounded. */
+const PRINTABLE_NAME_RE = /^[@a-z0-9][a-z0-9._/-]{0,79}$/i;
+
+/** "a, b, c and 207 more" for the names left out, the first five. */
+function leftOutList(names: string[]): string {
+  const shown = names.filter((n) => PRINTABLE_NAME_RE.test(n)).slice(0, 5);
+  const more = names.length - shown.length;
+  if (shown.length === 0) return '';
+  return ` Not asked: ${shown.join(', ')}${more > 0 ? ` and ${more} more` : ''}.`;
+}
+
+const STOP_REASON: Record<Stopped, (cap: number, seconds: number) => string> = {
+  time: (_cap, seconds) =>
+    `the lookups stopped at the time limit (${seconds} s); auto-run commands and commands in agent instructions were asked first, and --package-check-seconds raises the limit`,
+  failures: () => 'the registry stopped answering (5 lookups in a row failed)',
+  limit: (cap) => `they were over the limit of ${cap} registry lookups a scan`,
+};
 const CACHE_TTL_MS = 12 * 3_600_000;
 
 const keyOf = (r: Pick<PackageRef, 'ecosystem' | 'name' | 'version'>) =>
@@ -59,8 +136,15 @@ function defaultCacheDir(): string {
   return path.join(os.homedir(), '.node9', 'cache', 'packages');
 }
 
+/** Part of every cache key: an answer stored by an engine that knew less about a missing name
+ *  (no `claim`) is not read back as today's. */
+const CACHE_VERSION = 'v2';
+
 function cachePath(dir: string, key: string): string {
-  return path.join(dir, `${crypto.createHash('sha1').update(key).digest('hex')}.json`);
+  return path.join(
+    dir,
+    `${crypto.createHash('sha1').update(`${CACHE_VERSION}\u0000${key}`).digest('hex')}.json`
+  );
 }
 
 function readCache<T>(dir: string | null, key: string): T | undefined {
@@ -178,6 +262,52 @@ const NPX_LIKE = new Set(['npx', 'bunx', 'npm exec', 'pnpm dlx', 'yarn dlx']);
 
 const registryOf = (r: PackageRef) => (r.ecosystem === 'npm' ? 'npm' : 'PyPI');
 
+/** Whether the registry refuses the name, as far as its public data shows: nobody can take it
+ *  while that holds, so the reference is broken rather than open to a takeover. */
+const refused = (claim?: NameClaim) =>
+  claim?.state === 'similar-exists' || claim?.state === 'stdlib';
+
+/**
+ * What a missing name's finding says, from what is known about the name
+ * (supply-chain/similar-name.ts). A 404 proves that no project has the name today; it does not
+ * prove anyone can register it, so no text here says so.
+ */
+function absentText(
+  name: string,
+  reg: 'npm' | 'PyPI',
+  claim: NameClaim | undefined
+): { signal: string; fix: string } {
+  if (claim?.state === 'stdlib')
+    return {
+      signal: `${name} is a module of the Python standard library, not a PyPI project. PyPI does not allow a project by that name, so nothing can be registered under it: the command fails`,
+      fix: `Remove ${name} from the install command: it ships with Python.`,
+    };
+  if (claim?.state === 'similar-exists')
+    return {
+      signal:
+        reg === 'PyPI'
+          ? `${name} is not on PyPI, and ${claim.similar} is. PyPI treats the two names as the same (they differ only by separators or look-alike characters) and refuses a new project that close to an existing one, so nobody can register ${name} while ${claim.similar} exists: the command fails`
+          : `${name} is not on npm, and ${claim.similar} is. The names differ only by punctuation, and npm refuses a new unscoped name that close to an existing one: the command fails`,
+      fix: `If ${claim.similar} is the package you meant, write that name. Check it first: a similar name is not proof that it is the right package.`,
+    };
+  if (claim?.state === 'no-release')
+    return {
+      signal: `${name} is on PyPI's project list, so the name is taken, but PyPI has no release of it to install: the command fails today, and whoever holds the name decides what it installs once they publish`,
+      fix: 'Use the published package name (it may be scoped, or the tool may be installed another way). If the project is yours, publish a release and pin a version.',
+    };
+  const fix =
+    'Use the published package name (it may be scoped, or the tool may be installed another way). If the package is yours, publish it and pin a version.';
+  if (claim?.state === 'open')
+    return {
+      signal: `${name} is not on PyPI, and no PyPI project has a name close enough for PyPI to refuse it (checked against the full project list). Whoever registers the name first decides what this command installs. PyPI's own list of blocked names is not public and was not checked`,
+      fix,
+    };
+  return {
+    signal: `${name} is not on ${reg} today: the command fails now, and if the name is registered later it fetches whatever was published under it`,
+    fix,
+  };
+}
+
 function finding(
   r: PackageRef,
   rule: string,
@@ -245,16 +375,19 @@ async function findingsFor(
           if (owned !== false) break; // owned, or unknown: only the owner can publish there
         }
         if (!r.autoRun && NPX_LIKE.has(r.manager) && binProvidedBy(r.name, declared)) break;
+        const text = absentText(r.name, reg, f.claim);
         out.push(
           finding(
             r,
             'CI-3.package-absent',
-            r.autoRun ? 'high' : 'advisory',
+            // Started by itself: high while the name may be taken, medium when the registry
+            // refuses it (the launch is broken, nobody can register the name).
+            r.autoRun ? (refused(f.claim) ? 'medium' : 'high') : 'advisory',
             r.autoRun
-              ? `Unregistered package started by itself: ${r.name}`
+              ? `Package started by itself is not on ${reg}: ${r.name}`
               : `Instructions name a package that is not on ${reg}: ${r.name}`,
-            `${r.name} does not exist on ${reg}: anyone can register the name, and the next run fetches their code`,
-            `Use the published package name (it may be scoped, or the tool may be installed another way), or publish and pin your own. Until then nobody owns \`${r.name}\`.`
+            text.signal,
+            text.fix
           )
         );
         break;
@@ -301,6 +434,8 @@ export async function checkPackageRefs(
 ): Promise<{ findings: CiFinding[]; notes: string[]; summary: PackageSummary }> {
   const cacheDir = opts.cacheDir === undefined ? defaultCacheDir() : opts.cacheDir;
   const cap = opts.networkCap ?? DEFAULT_NETWORK_CAP;
+  const startedAt = Date.now();
+  const deadline = opts.deadline ?? packageDeadline(undefined, startedAt);
   // No network: one note, nothing asked, nothing graded, no wait on timeouts.
   if (!opts.offline && refs.length > 0 && !(await registryReachable())) {
     const names = new Set(refs.map(keyOf)).size;
@@ -315,10 +450,12 @@ export async function checkPackageRefs(
   const memo = opts.memo ?? new Map<string, NameCheck>();
   const declared = opts.declared ?? new Set<string>();
 
-  // Distinct packages, auto-run ones first, then names an agent is told to run (a doc, a
-  // script), then names only a skill's dependency list holds, each by how often it is named. A
-  // skill collection's lists name hundreds of packages (430 in one repository, 2026-12-12): they
-  // must not use up the lookups that the commands an agent runs need.
+  // Distinct packages, auto-run ones first, then (PR mode) names this change adds, then names
+  // an agent is told to run (a doc, a script), then names only a skill's dependency list holds,
+  // each by how often it is named. A skill collection's lists name hundreds of packages (430 in
+  // one repository, 2026-12-12): they must not use up the time that the commands an agent runs
+  // need. A name a change adds is used once, so by use alone it would be asked last.
+  const inBase = opts.base ? new Set(opts.base.map(keyOf)) : null;
   const groups = new Map<
     string,
     { req: PackageRef; autoRun: boolean; listOnly: boolean; count: number }
@@ -333,9 +470,11 @@ export async function checkPackageRefs(
       g.listOnly &&= listOnly;
     } else groups.set(k, { req: r, autoRun: r.autoRun, listOnly, count: 1 });
   }
+  const added = (k: string) => (inBase && !inBase.has(k) ? 1 : 0);
   const order = [...groups.entries()].sort(
-    ([, a], [, b]) =>
+    ([ka, a], [kb, b]) =>
       Number(b.autoRun) - Number(a.autoRun) ||
+      added(kb) - added(ka) ||
       Number(a.listOnly) - Number(b.listOnly) ||
       b.count - a.count
   );
@@ -356,7 +495,13 @@ export async function checkPackageRefs(
       ...(r.version ? { version: r.version } : {}),
       raw: r.version ? `${r.name}@${r.version}` : r.name,
     })),
-    { networkCap: Math.max(0, cap), offline: opts.offline }
+    {
+      networkCap: Math.max(0, cap),
+      deadline,
+      offline: opts.offline,
+      concurrency: opts.concurrency ?? SCAN_CONCURRENCY,
+      similar: 'index',
+    }
   );
   todo.forEach(([k], i) => {
     const c = asked[i];
@@ -414,17 +559,22 @@ export async function checkPackageRefs(
 
   const capped = asked.filter((c) => !c.registryAsked).length;
   const failed = [...results.values()].filter((c) => c.registryAsked && c.misses.length > 0).length;
+  const stopped = opts.offline ? undefined : stoppedBy(asked);
   const summary: PackageSummary = {
     names: groups.size,
     checked: already + asked.filter((c) => c.registryAsked).length,
     capped,
     failed,
+    ...(stopped ? { stopped } : {}),
   };
   const notes: string[] = [];
-  if (groups.size > 0 && !opts.offline && capped > 0)
+  if (stopped) {
+    const leftOut = todo.filter((_, i) => asked[i].notAsked).map(([, r]) => r.name);
+    const seconds = Math.max(0, Math.round((deadline - startedAt) / 1000));
     notes.push(
-      `packages: ${capped} of ${groups.size} package names were over the per-scan limit of ${cap} registry lookups; they were not asked of npm or PyPI (only a local malicious-package index, where one exists)`
+      `packages: ${capped} of ${groups.size} package names were not asked of npm or PyPI: ${STOP_REASON[stopped](cap, seconds)}.${leftOutList(leftOut)} Names not asked were compared with the local malicious-package index only, where one exists.`
     );
+  }
   if (failed > 0)
     notes.push(
       `packages: the registry lookup failed for ${failed} package name(s); those are not graded`
@@ -442,7 +592,7 @@ const NEW_PACKAGE_MS = 7 * 24 * 3_600_000;
 export async function checkAddedDeps(
   added: DeclaredDep[],
   head: Pick<ManifestSet, 'privateNpm' | 'privatePy'>,
-  opts: Pick<PackageCheckOptions, 'offline' | 'cacheDir' | 'networkCap'> = {}
+  opts: Pick<PackageCheckOptions, 'offline' | 'cacheDir' | 'networkCap' | 'deadline'> = {}
 ): Promise<{ findings: CiFinding[]; notes: string[] }> {
   if (added.length === 0) return { findings: [], notes: [] };
   if (!opts.offline && !(await registryReachable()))
@@ -465,7 +615,13 @@ export async function checkAddedDeps(
       ...(d.version ? { version: d.version } : {}),
       raw: d.version ? `${d.name}@${d.version}` : d.name,
     })),
-    { networkCap: opts.networkCap ?? DEFAULT_NETWORK_CAP, offline: opts.offline, created: true }
+    {
+      networkCap: opts.networkCap ?? DEFAULT_NETWORK_CAP,
+      deadline: opts.deadline ?? packageDeadline(),
+      offline: opts.offline,
+      created: true,
+      similar: 'index',
+    }
   );
   const scopeMemo = new Map<string, boolean | null>();
   const findings: CiFinding[] = [];
@@ -513,13 +669,39 @@ export async function checkAddedDeps(
           const owned = await scopeOwned(d.name.slice(1, d.name.indexOf('/')), cacheDir, scopeMemo);
           if (owned !== false) continue;
         }
-        make(
-          'absent',
-          'high',
-          `Added dependency does not exist on ${reg}: ${d.name}`,
-          `${d.name} is not on ${reg}: the install fails today, and anyone can register the name before this merges (a package name an AI model invented is the usual source)`,
-          'Find the real package name before merging; do not register the name yourself to make the install pass.'
-        );
+        if (f.claim?.state === 'similar-exists')
+          make(
+            'absent',
+            'medium',
+            `Added dependency does not exist on ${reg}: ${d.name}`,
+            `${d.name} is not on ${reg}, and ${f.claim.similar} is: the registry refuses a new name that close to an existing one, so the install fails. ${f.claim.similar} may be the package that was meant`,
+            `If ${f.claim.similar} is the package you meant, write that name. Check it first: a similar name is not proof that it is the right package.`
+          );
+        else if (f.claim?.state === 'stdlib') {
+          const text = absentText(d.name, reg, f.claim);
+          make(
+            'absent',
+            'medium',
+            `Added dependency does not exist on ${reg}: ${d.name}`,
+            text.signal.replace(/the command fails$/, 'the install fails'),
+            'Remove it from the dependency list: it ships with Python.'
+          );
+        } else if (f.claim?.state === 'no-release')
+          make(
+            'absent',
+            'high',
+            `Added dependency has no release on ${reg}: ${d.name}`,
+            `${d.name} is on PyPI's project list but has no release: the install fails today, and whoever holds the name decides what it installs once they publish`,
+            'Find the real package name before merging. If the project is yours, publish a release and pin it.'
+          );
+        else
+          make(
+            'absent',
+            'high',
+            `Added dependency does not exist on ${reg}: ${d.name}`,
+            `${d.name} is not on ${reg}: the install fails today, and if someone registers the name it installs their code (a package name an AI model invented is the usual source)`,
+            'Find the real package name before merging; do not register the name yourself to make the install pass.'
+          );
       } else if (f.kind === 'placeholder')
         make(
           'removed',
@@ -558,5 +740,18 @@ export async function checkAddedDeps(
           `dependencies: the registry lookup failed for ${failed} added dependency name(s); those are not graded`,
         ]
       : [];
+  const stopped = opts.offline ? undefined : stoppedBy(checks);
+  if (stopped) {
+    const leftOut = added.filter((_, i) => checks[i].notAsked).map((d) => d.name);
+    notes.push(
+      `dependencies: ${leftOut.length} added dependency name(s) were not asked of npm or PyPI: ${
+        stopped === 'time'
+          ? 'the lookups stopped at the time limit'
+          : stopped === 'failures'
+            ? 'the registry stopped answering'
+            : 'they were over the lookup limit of a scan'
+      }.${leftOutList(leftOut)}`
+    );
+  }
   return { findings, notes };
 }

@@ -244,7 +244,10 @@ describe('the network budget', () => {
       { cacheDir: null, networkCap: 1 }
     );
     const pypi = asked.filter((u) => u.startsWith(`${PYPI}/pypi/`));
-    expect(pypi).toEqual([`${PYPI}/pypi/n9-canary-doc/json`]);
+    // The one lookup goes to the doc's name. What follows it are guesses at a similar existing
+    // name for that same missing package, never a name from the list.
+    expect(pypi[0]).toBe(`${PYPI}/pypi/n9-canary-doc/json`);
+    expect(pypi.filter((u) => u.includes('n9-canary-list'))).toEqual([]);
     expect(pkg(res).map((f) => f.locator)).toEqual(['PyPI:n9-canary-doc']);
     expect(res.packages?.capped).toBe(5);
   });

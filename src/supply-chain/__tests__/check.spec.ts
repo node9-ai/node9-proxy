@@ -806,6 +806,76 @@ describe('runPackageCheck — registry documents between 2 MB and 16 MB are read
   });
 });
 
+describe('runPackageCheck: what the message claims about a name the registry does not have', () => {
+  const QUIET = { ...CFG, newPackage: 'off' as const, installScript: 'off' as const };
+  const absent = () => new Response('{"error":"Not found"}', { status: 404 });
+  const found = () => new Response(null, { status: 200 });
+  it('only the 404 is known: the message says the name is not there today, and what a later registration would do', async () => {
+    indexWith('npm', 'node9-canary-other', []);
+    routes['http://registry.test/node9-canary-nowhere'] = absent;
+    const r = await runPackageCheck(...bash('npm install node9-canary-nowhere'), QUIET);
+    expect(r.reason).toContain(
+      '"node9-canary-nowhere" does not exist on npm today; if someone registers the name later, this command installs their code'
+    );
+    expect(r.findings[0].claim).toBeUndefined();
+    // A 404 does not prove the name can be registered: the message never says it can.
+    expect(r.reason).not.toMatch(/can be registered|anyone can register/i);
+  });
+  it('npm: an existing package one separator away is named, and the message says the install fails', async () => {
+    indexWith('npm', 'node9canarytwin', []);
+    routes['http://registry.test/node9canarytwin'] = absent;
+    routes['http://registry.test/node9-canarytwin'] = found;
+    const r = await runPackageCheck(...bash('npm install node9canarytwin'), QUIET);
+    expect(r.verdict).toBe('review');
+    expect(r.findings.map((f) => [f.kind, f.claim])).toEqual([
+      ['absent', { state: 'similar-exists', similar: 'node9-canarytwin' }],
+    ]);
+    expect(r.reason).toContain(
+      '"node9canarytwin" does not exist on npm, and "node9-canarytwin" does (the same name apart from separators); npm refuses a new name that close to an existing one, so the install fails. "node9-canarytwin" may be the package that was meant'
+    );
+    expect(r.reason).not.toMatch(/registers the name later/);
+  });
+  it('PyPI: the same, with the separator removed', async () => {
+    indexWith('PyPI', 'node9-canary-twin', []);
+    routes['http://pypi.test/pypi/node9-canary-twin/json'] = absent;
+    routes['http://pypi.test/pypi/node9-canarytwin/json'] = found;
+    const r = await runPackageCheck(...bash('pip install node9-canary-twin'), QUIET);
+    expect(r.findings[0].claim).toEqual({ state: 'similar-exists', similar: 'node9-canarytwin' });
+    expect(r.reason).toContain(
+      '"node9-canary-twin" does not exist on PyPI, and "node9-canarytwin" does (the same name apart from separators); PyPI refuses a new name that close to an existing one, so the install fails. "node9-canarytwin" may be the package that was meant'
+    );
+  });
+  it('PyPI: a standard library module is named as one, with no probe', async () => {
+    indexWith('PyPI', 'sqlite3', []);
+    routes['http://pypi.test/pypi/sqlite3/json'] = absent;
+    const r = await runPackageCheck(...bash('pip install sqlite3'), QUIET);
+    expect(r.findings.map((f) => [f.kind, f.claim])).toEqual([['absent', { state: 'stdlib' }]]);
+    expect(r.reason).toContain(
+      '"sqlite3" is a Python standard library module, not a PyPI project; PyPI does not allow that name, so the install fails'
+    );
+    expect(calls.filter((c) => c.startsWith('http://pypi.test/'))).toEqual([
+      'http://pypi.test/pypi/sqlite3/json',
+    ]);
+  });
+  it('the hook never reads the full PyPI project list', async () => {
+    indexWith('PyPI', 'node9-canary-nowhere', []);
+    routes['http://pypi.test/pypi/node9-canary-nowhere/json'] = absent;
+    await runPackageCheck(...bash('pip install node9-canary-nowhere'), QUIET);
+    expect(calls).not.toContain('http://pypi.test/simple/');
+  });
+  it('a name that may come from a private registry is never probed', async () => {
+    indexWith('npm', 'node9-canary-other', []);
+    routes['http://registry.test/node9-canary-private'] = absent;
+    routes['http://registry.test/node9canary-private'] = found;
+    const r = await runPackageCheck(
+      ...bash('npm install --registry https://npm.corp.example node9-canary-private'),
+      QUIET
+    );
+    expect(r.findings).toEqual([]);
+    expect(calls.filter((c) => c !== 'http://registry.test/node9-canary-private')).toEqual([]);
+  });
+});
+
 describe('runPackageCheck — a name the registry does not have, and a takeover placeholder (node9Firewall#385 wave 3)', () => {
   const QUIET = { ...CFG, newPackage: 'off' as const, installScript: 'off' as const };
   const absent = () => new Response('{"error":"Not found"}', { status: 404 });

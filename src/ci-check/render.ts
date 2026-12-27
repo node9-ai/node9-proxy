@@ -144,6 +144,15 @@ function renderCta(res: ScanResult): string[] {
     L.push('   ' + chalk.yellow.bold('⚠️  Incomplete: not a clean bill of health.'));
     L.push('');
     L.push('   ' + chalk.bold('Get a complete check on every PR (CI reads the tree directly):'));
+  } else if (packagesNotAsked(res)) {
+    L.push(
+      '   ' +
+        chalk.yellow(
+          `No alerts in what was checked; ${packagesNotAsked(res)} package names were not asked of npm or PyPI.`
+        )
+    );
+    L.push('');
+    L.push('   ' + chalk.bold('Check every PR for agent-CI risk:'));
   } else {
     L.push(
       '   ' +
@@ -236,6 +245,12 @@ function baseWarning(base: ScanDiff['base']): string {
     : '⚠️ **The base scan could not read every file**, so a finding missing from it would look new. Every finding in this repo is listed instead.';
 }
 
+/** How many package names the scan meant to ask of a registry and did not; 0 when it asked
+ *  them all. Such a scan found no alert in what it checked, which is not "clean". */
+export function packagesNotAsked(res: ScanResult): number {
+  return res.packages?.stopped ? res.packages.capped : 0;
+}
+
 /** A1: one line on the packages the agent surfaces name, or null when the step did not run. */
 export function packagesLine(res: ScanResult): string | null {
   const p = res.packages;
@@ -243,6 +258,9 @@ export function packagesLine(res: ScanResult): string | null {
   const count = (rule: string) =>
     res.findings.filter((f) => f.rule === rule && !f.suppressed).length;
   const parts = [`${p.names} package(s) named, ${p.checked} checked against npm/PyPI and OSV`];
+  // Names the scan meant to ask and did not (time, a registry that stopped answering, the
+  // ceiling). An offline run has no `stopped`: it asked nothing by choice.
+  if (p.stopped && p.capped > 0) parts.push(`${p.capped} not asked`);
   const absent = count('CI-3.package-absent');
   const removed = count('CI-3.package-removed');
   const malicious = count('CI-3.package-malicious');
@@ -267,9 +285,13 @@ export function renderScan(res: ScanResult, diff?: ScanDiff): string {
         ? chalk.yellow('agent-security notes')
         : res.incomplete
           ? chalk.yellow.bold('⚠️  INCOMPLETE: could not read all files')
-          : groupReview(res.findings).byFile.size
-            ? chalk.green('✅ agent-security: no alerts (items worth a look below)')
-            : chalk.green('✅ agent-security: clean');
+          : packagesNotAsked(res)
+            ? chalk.yellow(
+                `agent-security: no alerts in what was checked (${packagesNotAsked(res)} package names not asked)`
+              )
+            : groupReview(res.findings).byFile.size
+              ? chalk.green('✅ agent-security: no alerts (items worth a look below)')
+              : chalk.green('✅ agent-security: clean');
   L.push(`🛡️  ${chalk.bold('node9 scan-repo')}  ·  ${res.source}  ·  ${head}`);
   L.push(
     chalk.gray(

@@ -210,7 +210,14 @@ export interface ScanResult {
   suppressedCount?: number;
   /** A1: how many registry packages the agent surfaces name and how many were checked. Absent
    *  when the package step did not run (offline unit scans, `--no-package-check`). */
-  packages?: { names: number; checked: number; capped: number; failed: number };
+  packages?: {
+    names: number;
+    checked: number;
+    capped: number;
+    failed: number;
+    /** Why `capped` names were left out when the scan meant to ask them. */
+    stopped?: 'time' | 'failures' | 'limit';
+  };
 }
 
 /** Severity rank for comparison / worst-of. Higher = worse. */

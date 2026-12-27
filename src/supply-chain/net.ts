@@ -86,3 +86,14 @@ export async function fetchJson(
   }
   return JSON.parse(Buffer.concat(chunks).toString('utf8'));
 }
+
+/**
+ * Whether a registry document exists, asked with HEAD so no body is sent: true for 200, false
+ * for 404. Throws on anything else and on a timeout; callers fail open.
+ */
+export async function headExists(url: string, timeoutMs: number): Promise<boolean> {
+  const res = await fetch(url, { method: 'HEAD', signal: AbortSignal.timeout(timeoutMs) });
+  if (res.status === 404) return false;
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return true;
+}

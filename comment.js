@@ -452,9 +452,40 @@ function renderDetail(result) {
   return L.join('\n');
 }
 
+// ── Package names the scan did not ask about ───────────────────────────────────
+// The scan asks npm and PyPI about every package name inside a time budget. When names were
+// left out, the comment says so under the headline, on the green branch too: "no findings" is
+// then a statement about the names that were asked.
+const NOT_ASKED_WHY = {
+  time: 'the lookups stopped at the time limit',
+  failures: 'the registry stopped answering',
+  limit: 'the scan is over its lookup limit',
+};
+function packagesNotAskedLine(result) {
+  const p = result && result.packages;
+  if (!p || typeof p !== 'object' || !Object.hasOwn(NOT_ASKED_WHY, String(p.stopped))) return null;
+  const capped = Math.trunc(Number(p.capped));
+  const named = Math.trunc(Number(p.names));
+  if (!(capped > 0) || !(named >= capped)) return null;
+  return `<sub>⚠️ ${capped} of ${named} package names were not asked of npm or PyPI (${NOT_ASKED_WHY[p.stopped]}), so a missing or malicious name among them would not show here.</sub>`;
+}
+
+/** The sticky comment, with the line about package names that were not asked (when there is
+ *  one) right under the headline. */
+function renderComment(result) {
+  const body = renderCommentBody(result);
+  const line = packagesNotAskedLine(result);
+  if (!line) return body;
+  const L = body.split('\n');
+  const at = L.findIndex((l) => l.startsWith('### '));
+  if (at === -1) return `${body}\n\n${line}`;
+  L.splice(at + 1, 0, '', line);
+  return L.join('\n');
+}
+
 /** Render the sticky comment: lead with the ATTACK STORY (threat → mechanism → single fix),
  *  raw findings collapsed into <details>. Same ScanResult data, reframed for impact. */
-function renderComment(result) {
+function renderCommentBody(result) {
   const review = renderReview(result);
   const withReview = (L) => {
     if (review) L.push('', review);
