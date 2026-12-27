@@ -4740,7 +4740,7 @@ function analyzeWorkflowInner(
     signals,
     mitigations: mitigations.length ? mitigations : undefined,
     fix: steerRaises
-      ? "Do not hand the agent what an outsider wrote with this much power: give it the diff or the item's text as a file instead of a checkout, take the shell and the write token out of this job, or let it read only comments from people with write access (claude-code-action `include_comments_by_actor`)."
+      ? steeredFix(steered!)
       : head === 'root' && privileged
         ? 'Do not check out the untrusted PR head into the workspace root under a privileged trigger (pull_request_target/workflow_run): check out the base ref, or isolate the head in a subdir (--add-dir). Add an actor gate and scope the agent tools.'
         : head === 'root'
@@ -4783,6 +4783,7 @@ function analyzeWorkflowInner(
             start: STEER_START_TEXT[steered!.start],
             content: STEER_CONTENT_TEXT[steered!.content],
             reach: STEER_REACH_TEXT[steered!.reach],
+            ...(steered!.commentFilter ? { commentFilter: steered!.commentFilter } : {}),
           },
         }
       : {}),
@@ -4824,6 +4825,10 @@ export interface Steered {
   /** What the agent can do with it: a shell, code write, a push to its own branch only, or text
    *  with a write token. */
   reach: 'shell' | 'code' | 'branch' | 'write';
+  /** Where a comment filter would work, when the content is the thread: claude-code-action's
+   *  own `include_comments_by_actor` (tag mode builds the prompt from the thread), or the place
+   *  the agent fetches the comments itself. Absent when the content is not the thread. */
+  commentFilter?: 'action' | 'fetch';
 }
 
 /** How a person with write access starts this job: routine starts first. */
@@ -4961,12 +4966,43 @@ function steeredGrade(job: Job, wf: Workflow, raw: Record<string, unknown>): Ste
   if (!reach) return null;
   const routine = (['comment', 'label', 'assign'] as const).find((s) => starts.includes(s));
   const strong = reach === 'shell' || reach === 'code';
+  // `include_comments_by_actor` is read by the action's tag mode only (claude-code-action v1,
+  // src/modes/tag): with `prompt:` set, or with another agent, it filters nothing.
+  const tagMode = (job.steps ?? []).some((st) => isAgentStep(st) && claudeTagMode(st));
   return {
     severity: routine && strong ? 'high' : 'medium',
     start: routine ?? starts[0],
     content,
     reach,
+    ...(content === 'thread' && (tagMode || readsThreadByFetch(job))
+      ? { commentFilter: tagMode ? 'action' : 'fetch' }
+      : {}),
   };
+}
+
+/** Does the agent fetch the item itself (a read tool, or the item's number in its hands)? Then
+ *  comments are part of what it reads. A prompt built from the item's body or title in an
+ *  earlier step holds no comment to filter. */
+function readsThreadByFetch(job: Job): boolean {
+  const read = jobReadsUntrustedItem(job);
+  return read === 'tool' || read === 'handle';
+}
+
+/** The fix of a steered finding. The third option is a comment filter, named only where one
+ *  works: comments are not what the agent reads when the content is code, a title or a run's
+ *  files. */
+function steeredFix(s: Steered): string {
+  const filter =
+    s.commentFilter === 'action'
+      ? ', or let it read only comments from people with write access (claude-code-action `include_comments_by_actor`)'
+      : s.commentFilter === 'fetch'
+        ? ', or keep only comments from people with write access where they are fetched (the command the prompt or a skill runs, or a step before the agent)'
+        : '';
+  const lead =
+    "Do not hand the agent what an outsider wrote with this much power: give it the diff or the item's text as a file instead of a checkout";
+  return filter
+    ? `${lead}, take the shell and the write token out of this job${filter}.`
+    : `${lead}, or take the shell and the write token out of this job.`;
 }
 
 const STEER_START_TEXT: Record<SteerStart, string> = {

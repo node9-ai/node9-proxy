@@ -56,7 +56,14 @@ export interface WorkflowFacts {
   writesText?: boolean;
   /** Gates round B: a maintainer's action starts the gated agent on an outsider's item, and the
    *  agent then reads what the outsider wrote. Plain-language parts, set when B decided the grade. */
-  steered?: { start: string; content: string; reach: string };
+  steered?: {
+    start: string;
+    content: string;
+    reach: string;
+    /** Where a comment filter works, when what the agent reads is the thread: the action's own
+     *  input (tag mode), or the place the agent fetches the comments. */
+    commentFilter?: 'action' | 'fetch';
+  };
   pat: boolean;
   /** `show_full_output: true`: everything the agent prints is in the public Actions log. */
   publicOutput: boolean;
@@ -161,7 +168,15 @@ export function explainWorkflow(f: WorkflowFacts): Explain {
       fix: [
         "Give the agent the diff or the item's text as a file, not a checkout of the pull request.",
         'Take the shell and the write token out of the job the agent runs in.',
-        'Or let it read only comments from people with write access (`include_comments_by_actor`).',
+        ...(f.steered.commentFilter === 'action'
+          ? [
+              'Or let it read only comments from people with write access (`include_comments_by_actor`).',
+            ]
+          : f.steered.commentFilter === 'fetch'
+            ? [
+                'Or keep only comments from people with write access where they are fetched: the command the prompt or a skill runs, or a step before the agent.',
+              ]
+            : []),
       ],
     };
 
