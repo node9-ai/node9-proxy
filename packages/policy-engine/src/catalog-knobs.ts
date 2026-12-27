@@ -399,6 +399,7 @@ export const MAP_GOVERNED: ReadonlySet<string> = new Set([
   'files.password-hashes',
   'files.system-dirs',
   'files.agent-instructions',
+  'files.git-hooks',
   'commands.inline-exec',
   'commands.eval-dynamic',
   'commands.curl-pipe-shell',

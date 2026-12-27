@@ -100,6 +100,7 @@ const SOFT: Readonly<Record<string, Verdict>> = {
   'files.shell-startup': 'log',
   'files.password-hashes': 'log',
   'files.agent-instructions': 'log',
+  'files.git-hooks': 'log',
   'data.pipe-chain': 'log',
   // node9Firewall#415: the environment sent out, an install from a registry
   // nobody set up.

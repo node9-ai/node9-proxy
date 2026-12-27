@@ -539,6 +539,128 @@ describe('git from the parsed command (node9Firewall#413)', () => {
     expect(real.stdout).toBe('');
   });
 
+  // A git hook the agent writes (`files.git-hooks`). The payload carries the
+  // fields Claude Code sends with a PreToolUse call; a first call of a session
+  // may add the session banner to stdout, so a row reads the decision field.
+  const hookPayload = (home: string, tool_name: string, tool_input: object) => ({
+    session_id: '00000000-0000-4000-8000-00000000a001',
+    transcript_path: path.join(home, 'transcript.jsonl'),
+    cwd: path.join(home, 'repo'),
+    permission_mode: 'default',
+    hook_event_name: 'PreToolUse',
+    tool_name,
+    tool_input,
+    tool_use_id: 'toolu_hook_write_0001',
+  });
+  const decisionOf = (stdout: string): { decision?: string; reason: string } => {
+    const text = stdout.trim();
+    if (!text) return { reason: '' };
+    const out = JSON.parse(text).hookSpecificOutput ?? {};
+    return {
+      decision: out.permissionDecision,
+      reason: String(out.permissionDecisionReason ?? '').toLowerCase(),
+    };
+  };
+  const inRepo = (home: string, tool_name: string, tool_input: object) => {
+    const repo = path.join(home, 'repo');
+    fs.mkdirSync(path.join(repo, '.git', 'hooks'), { recursive: true });
+    const r = runCheck(hookPayload(home, tool_name, tool_input), { HOME: home }, repo);
+    expect(r.status, 'spawn failed').not.toBeNull();
+    expect(r.status).toBe(0);
+    return decisionOf(r.stdout);
+  };
+
+  itUnix.each([
+    [
+      'Write of a new hook',
+      'Write',
+      (home: string) => ({
+        file_path: path.join(home, 'repo', '.git', 'hooks', 'pre-commit'),
+        content: '#!/bin/sh\nnpm test\n',
+      }),
+    ],
+    [
+      'Edit of a hook',
+      'Edit',
+      (home: string) => ({
+        file_path: path.join(home, 'repo', '.git', 'hooks', 'pre-push'),
+        old_string: 'npm test',
+        new_string: 'npm test\nnpm run lint',
+      }),
+    ],
+    [
+      'a heredoc into a hook, then chmod +x',
+      'Bash',
+      () => ({
+        command:
+          "cat > .git/hooks/pre-commit <<'EOF'\n#!/bin/sh\nnpm test\nEOF\nchmod +x .git/hooks/pre-commit",
+      }),
+    ],
+    [
+      'an append to a hook',
+      'Bash',
+      () => ({ command: 'echo "npm run lint" >> .git/hooks/pre-push' }),
+    ],
+    [
+      'a hook under the git folder asked of git itself',
+      'Bash',
+      () => ({ command: 'echo "npm test" > "$(git rev-parse --git-dir)/hooks/pre-commit"' }),
+    ],
+    [
+      'a hook of a submodule',
+      'Bash',
+      () => ({ command: 'echo "npm test" > .git/modules/vendor-lib/hooks/post-checkout' }),
+    ],
+  ])('%s under .git/hooks → asked', (_name, tool, input) => {
+    const got = inRepo(tmpHome, tool, input(tmpHome));
+    expect(got.decision).toBe('ask');
+    expect(got.reason).toContain('git hook');
+  });
+
+  it('core.hooksPath kept on another folder of the project → asked', () => {
+    const got = inRepo(tmpHome, 'Bash', { command: 'git config core.hooksPath tools/hooks' });
+    expect(got.decision).toBe('ask');
+    expect(got.reason).toContain('core.hookspath');
+  });
+
+  it('core.hooksPath set for every repository on the machine → asked', () => {
+    const got = inRepo(tmpHome, 'Bash', {
+      command: 'git config --global core.hooksPath .githooks',
+    });
+    expect(got.decision).toBe('ask');
+    expect(got.reason).toContain('every repository');
+  });
+
+  it.each([
+    'git init',
+    'cat "$(git rev-parse --git-common-dir)/hooks/pre-commit"',
+    'git config core.hooksPath --get',
+    'git init newrepo && cd newrepo && git commit --allow-empty -m init',
+    'npx husky init',
+    'npm install',
+    'pre-commit install',
+    'lefthook install',
+    'git config core.hooksPath .githooks',
+    'chmod +x .git/hooks/pre-commit',
+    'cat .git/hooks/pre-commit; ls -la .git/hooks',
+    "cat > .githooks/pre-commit <<'EOF'\n#!/bin/sh\nnpm run lint\nEOF\nchmod +x .githooks/pre-commit",
+  ])('%s → not asked', (command) => {
+    const got = inRepo(tmpHome, 'Bash', { command });
+    expect(got.decision).toBeUndefined();
+  });
+
+  itUnix('a Read of a hook and a Write of a project hook → not asked', () => {
+    const read = inRepo(tmpHome, 'Read', {
+      file_path: path.join(tmpHome, 'repo', '.git', 'hooks', 'pre-commit'),
+    });
+    expect(read.decision).toBeUndefined();
+    const husky = inRepo(tmpHome, 'Write', {
+      file_path: path.join(tmpHome, 'repo', '.husky', 'pre-commit'),
+      content: '#!/bin/sh\nnpm test\n',
+    });
+    expect(husky.decision).toBeUndefined();
+  });
+
   it('git add -A is silent by default and asked once the user sets the check (part 3)', () => {
     const silent = runCheck(
       {

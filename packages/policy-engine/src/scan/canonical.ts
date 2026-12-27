@@ -958,7 +958,16 @@ export const LONG_OUTPUT_THRESHOLD_BYTES = 100 * 1024;
 // shell, and `rsync --rsync-path`; the program `rsync -e`, `RSYNC_RSH`, `mosh
 // --ssh` or `plink -proxycmd` starts is read like a local one. Histories
 // scanned under v58 re-read.
-export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v59';
+// canonical-v60 (2026-12-27): a file tool that writes or edits a git hook
+// where no diff shows it (`.git/hooks`, a submodule's or a bare repository's
+// hooks, husky's generated `.husky/_`) reports review-git-hook-write, and
+// `git config core.hooksPath <folder>` kept on a folder of the project that
+// is not the one it keeps its hooks in reports review-git-hooks-path, as does
+// any relative folder set with `--global` or `--system`. `git config set`
+// and `unset` are read with their own options before the key, an option
+// after the key is not its value, and `$(git rev-parse --git-dir)` in a path
+// is read as `.git`. Histories scanned under v59 re-read.
+export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v60';
 // 2026-12-25, hash bumped with NO version bump: the shell path rule reads
 // gcloud's other login stores (`access_tokens.db`, `legacy_credentials`) as
 // credential files, and a file held with its folder (`.kube/config`,
@@ -1093,7 +1102,7 @@ export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v59';
  * files changed, this hash must change too, and you must consciously
  * decide whether to bump CANONICAL_EXTRACTOR_VERSION."
  */
-export const CANONICAL_EXTRACTOR_HASH = '36edd77b2fdc6655';
+export const CANONICAL_EXTRACTOR_HASH = '9158be242778efd7';
 
 // Dedupe key length cap — match what scan.ts:502 uses today.
 const DEDUPE_PREVIEW_LEN = 120;

@@ -118,6 +118,10 @@ describe('OWASP risk on every check', () => {
     for (const id of ['commands.node9-disarm', 'commands.git-hooks-bypass'])
       expect(CHECK_BY_ID.get(id)!.owasp, id).toBe('ASI10');
     expect(CHECK_BY_ID.get('files.agent-instructions')!.owasp).toBe('ASI06');
+    // A hook file is a startup file by another name.
+    expect(CHECK_BY_ID.get('files.git-hooks')!.owasp).toBe(
+      CHECK_BY_ID.get('files.shell-startup')!.owasp
+    );
     expect(CHECK_BY_ID.get('behavior.loops')!.owasp).toBe('ASI08');
   });
 

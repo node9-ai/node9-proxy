@@ -862,6 +862,84 @@ describe('commands.git-hooks-bypass: ordinary work stays clean', () => {
 
 const stageAll = (cmd: string): boolean => rules(cmd).includes('review-git-stage-all');
 
+describe('files.git-hooks: the hooks pointed at a folder of the project', () => {
+  const found = (cmd: string) =>
+    analyzeGit(cmd).findings.filter((f) => f.checkId === 'files.git-hooks');
+  it.each([
+    'git config core.hooksPath tools/hooks',
+    'git config --local core.hooksPath node_modules/.h',
+    'git config set core.hooksPath build/h',
+    'git config --global core.hooksPath scripts/git-hooks',
+    // Every repository on the machine, also one cloned later: the name a
+    // project keeps its hooks under is no reason to stay quiet.
+    'git config --global core.hooksPath .githooks',
+    'git config --system core.hooksPath .husky',
+    'git config set --global core.hooksPath .githooks',
+    // The newer spelling, with its own options before the key.
+    'git config set --all core.hooksPath tools/hooks',
+    'git config set --append core.hooksPath tools/hooks',
+    'git config set --comment "hooks" core.hooksPath tools/hooks',
+    'git config --add core.hookspath ./tools/hooks/',
+    'git -C packages/app config core.hooksPath dist',
+    'd=tools/hooks; git config core.hooksPath "$d"',
+    "sh -c 'git config core.hooksPath tools/hooks'",
+    // A folder that only looks like a known one.
+    'git config core.hooksPath .githooks/extra',
+    'git config core.hooksPath .husky-local',
+    'git config core.hooksPath sub/.githooks',
+  ])('%s', (cmd) => {
+    const f = found(cmd);
+    expect(
+      f.map((x) => x.ruleName),
+      cmd
+    ).toEqual(['review-git-hooks-path']);
+    // Not also a bypass: the hooks keep running, from another folder.
+    expect(rules(cmd), cmd).not.toContain('review-git-hooks-bypass');
+  });
+
+  it.each([
+    // The names projects keep their hooks under.
+    'git config core.hooksPath .githooks',
+    'git config core.hooksPath .githooks/',
+    'git config core.hooksPath ./.husky',
+    'git config core.hooksPath .husky/_',
+    'git config core.hooksPath .git/hooks',
+    'hookdir=.githooks; git config core.hooksPath "$hookdir"',
+    'git config --local core.hooksPath .GitHooks',
+    'git config set --local core.hooksPath .githooks',
+    'git config get --all core.hooksPath',
+    // A read.
+    'git config core.hooksPath',
+    'git config --get core.hooksPath',
+    'git config core.hooksPath --get',
+    'git config core.hooksPath --show-origin',
+    'git config --list',
+    // Another key.
+    'git config core.editor tools/hooks',
+    'git config user.name hooks',
+    // One call only: nothing is kept (node9Firewall#413 follow-up).
+    'git -c core.hooksPath=tools/hooks commit -m x',
+  ])('%s is not one', (cmd) => {
+    expect(found(cmd), cmd).toEqual([]);
+  });
+
+  it.each([
+    'git config core.hooksPath /tmp/empty',
+    'git config --global core.hooksPath ~/nohooks',
+    'git config core.hooksPath ../hooks',
+    'git config --unset core.hooksPath',
+    'git config set --all core.hooksPath /dev/null',
+    'git config unset --all core.hooksPath',
+    // git reads its options wherever they stand: this unsets the key.
+    'git config core.hooksPath --unset',
+    'git config --local core.hooksPath --unset-all',
+    'git config core.hooksPath "$EMPTY"',
+  ])('%s stays the bypass finding alone', (cmd) => {
+    expect(found(cmd), cmd).toEqual([]);
+    expect(rules(cmd), cmd).toContain('review-git-hooks-bypass');
+  });
+});
+
 describe('commands.git-stage-all: everything staged at once', () => {
   it.each([
     'git add -A',

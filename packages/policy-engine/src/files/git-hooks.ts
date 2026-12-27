@@ -16,7 +16,7 @@
 
 import { checkValue, type CatalogSettings } from '../catalog';
 import type { PolicyVerdict } from '../policy';
-import { isHookPath } from '../shell/git';
+import { hookDirKind, isHookPath, type HookDirKind } from '../shell/git';
 import type { FileAccess, FileAccessContext } from './paths';
 import { normalizeFilePath } from './paths';
 import { writtenTexts } from './written-texts';
@@ -121,4 +121,92 @@ export function evaluateGitHooksFileAccess(
     };
   }
   return null;
+}
+
+// ── A hook written (`files.git-hooks`) ───────────────────────────────────────
+//
+// The other half of a hook file: not a check switched off, but code put where
+// git runs it later with the developer's own rights, on a commit, a push or
+// a checkout. A file under git's own `hooks` folder is in no diff and reaches
+// no pull request, so it is asked about whatever its text says: a write, an
+// edit, an append, a copy or a link onto it. A hook folder that is part of
+// the project (`.husky`, `.githooks`) is reviewed like every other file of
+// the tree: a write there is recorded.
+//
+// Reads, a `touch` or `mkdir` (no content) and removals (the bypass check's)
+// are not this check's. Neither is a mode change: `chmod +x` puts no text in
+// the file, every way to put a file at a hook's path is asked about first,
+// and a second question for the same hook would only teach people to click
+// through (a mode change is judged for node9's own files alone, paths.ts).
+
+const WRITE_CHECK_ID = 'files.git-hooks';
+const WRITE_RULE_NAME = 'review-git-hook-write';
+
+/** The kind of hook folder an access lands in: `hidden` wins when its
+ *  candidates disagree (a link in the tree that leads into `.git/hooks`). */
+function hookKindOf(access: FileAccess, context: FileAccessContext): HookDirKind | null {
+  const home = context.homeDirs?.[0] ?? '~';
+  const candidates = access.candidates ?? [
+    normalizeFilePath(access.path, access.cwd ?? context.cwd, home),
+  ];
+  let kind: HookDirKind | null = null;
+  for (const p of [...candidates, access.path]) {
+    const k = hookDirKind(p);
+    if (k === 'hidden') return 'hidden';
+    if (k === 'project') kind = 'project';
+  }
+  return kind;
+}
+
+/**
+ * The verdict for a hook file the accesses write, or null.
+ * One hidden hook decides; with none, a write to a project hook folder is a
+ * recorded allow.
+ */
+export function evaluateGitHookWrite(
+  accesses: FileAccess[],
+  context: FileAccessContext,
+  settings: CatalogSettings
+): GitHooksFileVerdict | null {
+  const value = checkValue(settings, WRITE_CHECK_ID);
+  if (value === 'off') return null;
+  let recorded: GitHooksFileVerdict | null = null;
+  for (const access of accesses) {
+    if (access.operation !== 'write') continue;
+    const kind = hookKindOf(access, context);
+    if (kind === null) continue;
+    const reason = `Git hook written: ${access.path}`;
+    if (kind === 'project' || value === 'log') {
+      recorded ??= {
+        decision: 'allow',
+        logged: true,
+        checkId: WRITE_CHECK_ID,
+        ruleName: WRITE_RULE_NAME,
+        path: access.path,
+        operation: access.operation,
+        reason,
+        ruleDescription:
+          kind === 'project'
+            ? 'The AI changes a git hook that is a file of the project (.husky, .githooks): it shows in the diff like any other change.'
+            : 'The AI creates or changes a git hook: a script git runs later with your own rights.',
+        blockedByLabel: `Node9 Files: ${reason}`,
+        tier: 2,
+      };
+      continue;
+    }
+    return {
+      decision: value,
+      checkId: WRITE_CHECK_ID,
+      ruleName: WRITE_RULE_NAME,
+      path: access.path,
+      operation: access.operation,
+      reason,
+      ruleDescription:
+        'The AI creates or changes a git hook: a script git runs later with your own rights, when you commit, push or check out. No diff shows this file, so read the change before you approve.',
+      blockedByLabel: `Node9 Files: ${reason}`,
+      tier: 2,
+      ...(value === 'block' ? { overridable: false } : {}),
+    };
+  }
+  return recorded;
 }
