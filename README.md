@@ -407,9 +407,9 @@ Background reading, written to stand on its own.
 - **[MCP security](https://node9.ai/learn/mcp-security)**: the tool surface an MCP server opens
 - **[OWASP Agentic Top 10](https://node9.ai/learn/owasp-agentic-top-10)**: the list, mapped to real controls
 
-## Enterprise
+## Teams
 
-**node9 Pro** adds governance locking, SAML/SSO, central audit export, and VPC deployment. See [node9.ai](https://node9.ai).
+The node9 CLI is free and complete for one person. For a team, the **Dashboard** gives one policy synced to every machine, approvals in Slack, and one place to approve or block MCP servers, skills and plugins for everyone. Plans are on [node9.ai](https://node9.ai/#pricing).
 
 ## License
 
