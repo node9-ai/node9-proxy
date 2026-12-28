@@ -112,12 +112,17 @@ const SSH_DIR_MAX_ENTRIES = 200;
 const KEY_HEADER_BYTES = 256;
 const PRIVATE_KEY_HEADER = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|^PuTTY-User-Key-File-/m;
 
-/** The file's first bytes hold a private-key header. Never throws. */
+/** Never wait on a FIFO in the folder; 0 where the flag does not exist. */
+const KEY_OPEN_FLAGS = fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0);
+
+/** The file's first bytes hold a private-key header. Never throws. Opened
+ *  once and judged on that handle: a stat by name, then an open by name,
+ *  could look at two different files. */
 function startsLikePrivateKey(file: string): boolean {
   let fd: number | undefined;
   try {
-    if (!fs.statSync(file).isFile()) return false;
-    fd = fs.openSync(file, 'r');
+    fd = fs.openSync(file, KEY_OPEN_FLAGS);
+    if (!fs.fstatSync(fd).isFile()) return false;
     const buf = Buffer.alloc(KEY_HEADER_BYTES);
     const n = fs.readSync(fd, buf, 0, KEY_HEADER_BYTES, 0);
     return PRIVATE_KEY_HEADER.test(buf.subarray(0, n).toString('latin1'));

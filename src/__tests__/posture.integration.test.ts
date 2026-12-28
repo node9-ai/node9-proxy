@@ -196,6 +196,26 @@ describe('node9 posture (integration)', () => {
       expect(r.stdout).not.toContain(FAKE_AWS_KEY);
     });
 
+    // Opening a FIFO nobody writes to blocks for good unless it is opened
+    // without waiting: a pipe in the key folder must not hang the report.
+    it.skipIf(process.platform === 'win32')('a named pipe in ~/.ssh does not hold the run', () => {
+      const ssh = path.join(home, '.ssh');
+      fs.mkdirSync(ssh);
+      const made = spawnSync('mkfifo', [path.join(ssh, 'agent-pipe')]);
+      expect(made.error).toBeUndefined();
+      expect(made.status).toBe(0);
+      fs.writeFileSync(
+        path.join(ssh, 'id_work'),
+        '-----BEGIN OPENSSH ' + 'PRIVATE KEY-----\nplaceholder\n'
+      );
+      const r = runPosture(['--json'], home);
+      expect(r.status).not.toBeNull();
+      const row = (
+        JSON.parse(r.stdout) as { findings: Array<{ title: string; detail: string[] }> }
+      ).findings.find((f) => /credential file/.test(f.title));
+      expect(row?.detail).toEqual([path.join('~', '.ssh', 'id_work')]);
+    });
+
     it('node9 is installed and not set up: the last line says to run it', () => {
       const out = runPosture([], home).stdout;
       expect(out).toContain('node9 is one: run node9 to set it up');
