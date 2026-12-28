@@ -63,6 +63,8 @@ export interface WorkflowFacts {
     /** Where a comment filter works, when what the agent reads is the thread: the action's own
      *  input (tag mode), or the place the agent fetches the comments. */
     commentFilter?: 'action' | 'fetch';
+    /** Team items: the item is the team's own, and what the outsider wrote is a comment on it. */
+    teamItem?: boolean;
   };
   pat: boolean;
   /** `show_full_output: true`: everything the agent prints is in the public Actions log. */
@@ -155,6 +157,18 @@ export function explainWorkflow(f: WorkflowFacts): Explain {
         'Who can reach this agent depends on the workflows that call this one. If a caller runs on pull requests or issues from strangers, they can tell the agent what to do.',
       saw,
       fix: fix.length ? fix : ['Check every workflow that calls this one: only trusted events.'],
+    };
+
+  if (f.steered?.teamItem && (f.severity === 'high' || f.severity === 'medium'))
+    return {
+      headline:
+        "An outsider's comment can steer this repository's AI agent once a team member acts",
+      happens: `The agent runs on the team's own pull requests and issues, and its prompt has it fetch the comments. Anyone can write a comment there. A stranger's comment waits until ${f.steered.start} starts the agent, and instructions hidden in that comment act with ${f.steered.reach}.`,
+      saw,
+      fix: [
+        'Keep only comments from people with write access where they are fetched: the command the prompt or a skill runs, or a step before the agent.',
+        'Or take the shell and the write token out of the job the agent runs in.',
+      ],
     };
 
   if (f.steered && (f.severity === 'high' || f.severity === 'medium'))

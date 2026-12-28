@@ -8,6 +8,7 @@ import {
   analyzeWorkflow,
   analyzeWorkflowSecrets,
   setCommittedAgentAllow,
+  setRepoTextReader,
   setScanRepository,
   analyzeWorkflowPlugins,
   analyzeTrustedReaders,
@@ -215,6 +216,16 @@ const digest12 = (text: string) =>
 
 export function scanTree(tree: RepoTree): ScanResult {
   setCommittedAgentAllow('');
+  // Team items: the text files of this tree, by path, for a workflow that names one. Read on
+  // demand; an unreadable file is not there.
+  const byPath = new Map(tree.files.map((f) => [f.path, f] as const));
+  setRepoTextReader((p) => {
+    try {
+      return byPath.get(p)?.content;
+    } catch {
+      return undefined;
+    }
+  });
   // Gates round C: a job pinned to another repository's name never runs in this one.
   setScanRepository(tree.owner, tree.repo);
   const findings: CiFinding[] = [];
@@ -435,7 +446,8 @@ export function scanTree(tree: RepoTree): ScanResult {
       if (!namedBy(file.path)) continue; // the app's own doc: not graded, not inspected
       route = 'instruction';
     }
-    if (route === 'issue-form' || route === 'manifest') continue; // read above; not agent surface
+    // Read above, or by the workflow that names it; not agent surface.
+    if (route === 'issue-form' || route === 'manifest' || route === 'prompt-file') continue;
     inspected.push(file.path);
     if (file.path === SUPPRESSIONS_FILE) continue;
     // §Q: content under a test, fixture or example tree (see testPathKind): read, and not graded,
@@ -699,6 +711,7 @@ export function scanTree(tree: RepoTree): ScanResult {
   }
 
   setCommittedAgentAllow(''); // L6: one scan's settings, never left for the next caller
+  setRepoTextReader(null); // one scan's files, never left for the next caller
   setScanRepository(); // one scan's repository, never left for the next caller
   // Every finding says whether it counts (§Q); only alerts set the result.
   for (const f of findings) labelFinding(f);

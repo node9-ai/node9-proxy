@@ -4437,11 +4437,17 @@ function analyzeWorkflowInner(
   // The jobs a stranger cannot start themselves: every agent job when no trigger of this file is
   // stranger-firable (a label, a dispatch), else the agent jobs outside injJobs.
   const steerJobs = untrustedTrigger ? agentJobs.filter((j) => !injJobs.includes(j)) : agentJobs;
-  const steered =
+  const outsiderItem =
     steerJobs
       .map((j) => steeredGrade(j, wf, raw))
       .filter((x): x is Steered => x !== null)
       .sort((a, b) => SEVERITY_RANK[b.severity] - SEVERITY_RANK[a.severity])[0] ?? null;
+  // Team items (2026-12-28): every agent job, open ones too. A plain `pull_request` job with no
+  // gate is open to a fork's run, which has no secrets; the team's own pull request has them, and
+  // its comments are anyone's. Asked only when no outsider's item decided: that grade is the
+  // higher or equal one, and its sentence stays.
+  const steered =
+    outsiderItem ?? agentJobs.map((j) => teamItemGrade(j, wf, raw)).find((x) => x !== null) ?? null;
 
   if (score === 0 && !secretExposed && !reusable && !steered) return null;
 
@@ -4585,7 +4591,8 @@ function analyzeWorkflowInner(
   if (textOnly && severity && severity !== 'advisory') severity = 'advisory';
   // Gates round B, after the caps of the open path: they judge what a stranger reaches without
   // a maintainer, which a gated job does not offer. The plain `pull_request` cap (F14b) is not
-  // applied: B never reads a plain `pull_request` start.
+  // applied: an outsider's item is never read on a plain `pull_request` start, and a team item's
+  // run on one has the secrets a fork's run lacks.
   const steerRaises =
     steered !== null && SEVERITY_RANK[steered.severity] > SEVERITY_RANK[severity ?? 'advisory'];
   if (steerRaises) severity = steered!.severity;
@@ -4811,9 +4818,11 @@ function analyzeWorkflowInner(
     );
 
   const title = steerRaises
-    ? severity === 'high'
-      ? "A maintainer's routine action hands an outsider's content to a powerful agent"
-      : 'An outsider can steer the agent once a maintainer acts'
+    ? steered!.content === 'comments'
+      ? "An outsider's comment can steer the agent once a team member acts"
+      : severity === 'high'
+        ? "A maintainer's routine action hands an outsider's content to a powerful agent"
+        : 'An outsider can steer the agent once a maintainer acts'
     : severity === 'critical' || severity === 'high'
       ? 'Injectable agent workflow: untrusted input reaches a tool-using agent with secrets'
       : severity === 'medium'
@@ -4893,10 +4902,13 @@ function analyzeWorkflowInner(
     ...(steerRaises
       ? {
           steered: {
-            start: STEER_START_TEXT[steered!.start],
+            start: (steered!.content === 'comments' ? TEAM_START_TEXT : STEER_START_TEXT)[
+              steered!.start
+            ],
             content: STEER_CONTENT_TEXT[steered!.content],
             reach: STEER_REACH_TEXT[steered!.reach],
             ...(steered!.commentFilter ? { commentFilter: steered!.commentFilter } : {}),
+            ...(steered!.content === 'comments' ? { teamItem: true } : {}),
           },
         }
       : {}),
@@ -4929,8 +4941,20 @@ const MAINTAINER_COMMENT_EVENTS = new Set([
 // The default activity types of `pull_request_target` when `types:` is absent.
 const PR_TARGET_DEFAULT_TYPES = ['opened', 'synchronize', 'reopened'];
 
-type SteerStart = 'comment' | 'label' | 'assign' | 'push' | 'ready' | 'rerun' | 'merge';
-type SteerContent = 'code' | 'thread' | 'text' | 'artifact';
+type SteerStart =
+  | 'comment'
+  | 'label'
+  | 'assign'
+  | 'push'
+  | 'ready'
+  | 'rerun'
+  | 'merge'
+  // Team items only: a plain `pull_request` reopened or edited.
+  | 'reopen'
+  | 'edit';
+// `comments`: the comments on the team's own item (team items, below). The others are an
+// outsider's item.
+type SteerContent = 'code' | 'thread' | 'text' | 'artifact' | 'comments';
 export interface Steered {
   severity: 'high' | 'medium';
   start: SteerStart;
@@ -5009,12 +5033,14 @@ function outsiderContent(job: Job, starts: SteerStart[]): SteerContent | null {
 
 /** The reach of this job's agent: 'shell' or 'code' (strong), 'write' (text or a token behind
  *  narrow tools), or null (read-only, nothing to write with). */
-function steerReach(wf: Workflow, job: Job): Steered['reach'] | null {
+function steerReach(wf: Workflow, job: Job, headCode = true): Steered['reach'] | null {
   const steps = job.steps ?? [];
   const agents = steps.filter(isAgentStep);
   const tools = collectTools(agents) + ' ' + committedGrantsFor(job, agents);
   if (EXFIL_RCE_RE.test(tools)) return 'shell';
-  if (untrustedHeadCheckout(steps) === 'root' && jobRunsHeadScript(job)) return 'shell';
+  // The pull request's own code, run by a step of the job. Not on a team item (`headCode`
+  // false): that code is the team's, and a comment cannot change what a step runs.
+  if (headCode && untrustedHeadCheckout(steps) === 'root' && jobRunsHeadScript(job)) return 'shell';
   const tag = agents.some(claudeTagMode);
   const codeTool = CODE_TOOL_RE.test(tools) || tag;
   const pat = usesPatIn([job]);
@@ -5062,15 +5088,26 @@ function ancestorIfs(job: Job, wf: Workflow): string[] {
   return out;
 }
 
+/** The `if:` of a job and of the gate jobs it needs. */
+function gateIfs(job: Job, wf: Workflow): string[] {
+  const ifs = [str(job.if)];
+  if (!STATUS_FN_RE.test(str(job.if))) ifs.push(...ancestorIfs(job, wf));
+  return ifs;
+}
+
+/** Only the team's own items reach the job: branches of this repository, or an item whose author
+ *  the gate trusts. */
+function teamItemGate(ifs: string[]): boolean {
+  return ifs.some((x) => requiresAtom(x, SAME_REPO_GATE_RE) || requiresTrustedAuthor(x));
+}
+
 /** Gates round B: the grade an outsider can reach through this gated agent job, or null. */
 function steeredGrade(job: Job, wf: Workflow, raw: Record<string, unknown>): Steered | null {
   // Only branches of this repository reach the job, or the gate tests who wrote the item (an
   // author allowlist, the author's association): what the agent reads is not an outsider's. The
   // test may sit on a job this one needs (a gate job): GitHub skips this job when that one is
   // skipped, unless this job's `if:` calls a status function.
-  const ifs = [str(job.if)];
-  if (!STATUS_FN_RE.test(str(job.if))) ifs.push(...ancestorIfs(job, wf));
-  if (ifs.some((x) => requiresAtom(x, SAME_REPO_GATE_RE) || requiresTrustedAuthor(x))) return null;
+  if (teamItemGate(gateIfs(job, wf))) return null;
   const starts = maintainerStarts(job, wf, raw);
   if (!starts.length) return null;
   const content = outsiderContent(job, starts);
@@ -5101,10 +5138,320 @@ function readsThreadByFetch(job: Job): boolean {
   return read === 'tool' || read === 'handle';
 }
 
+// --- Team items: an outsider's comment on the team's own pull request or issue (2026-12-28) ---
+// The steered grade above rests on "when the item is the team's, what the agent reads is the
+// team's". Comments are the exception: on a public repository anyone can comment on any pull
+// request or issue. A review agent whose prompt has it fetch the comments first reads a
+// stranger's text on the team's own pull request, the next time a team member pushes to it.
+//   a comment fetch the agent is told to run + no author filter in that text
+//   + a start a second person makes after the comment exists
+//   + a shell or a code tool with a token                                      = medium.
+// Never more: a stranger cannot start the agent, and a team member has to act after the comment.
+// Read in the agent step's own text and in the repository files a step of its job names (a
+// prompt file an earlier step loads, a command or skill file the prompt starts).
+
+/** One text read for a fetch, and one repository file followed. */
+const TEAM_TEXT_MAX = 400_000;
+/** Repository files followed for one job. */
+const TEAM_FILES_MAX = 8;
+/** Paths one job, and one workflow, may name. */
+const TEAM_PATHS_MAX = 200;
+/** `gh` commands looked at in one text. */
+const TEAM_COMMANDS_MAX = 2000;
+
+/** The repository's files by path, set by scanTree for the length of one scan. Null when a
+ *  workflow is analyzed on its own: then only the workflow's own text is read. */
+let REPO_TEXT: ((path: string) => string | undefined) | null = null;
+export function setRepoTextReader(read: ((path: string) => string | undefined) | null): void {
+  REPO_TEXT = read;
+}
+
+const GH_READ_CMD_G = /\bgh\s+(pr\s+view|issue\s+view|api)\b/gi;
+const NEXT_GH_CMD_RE = /\bgh\s+(?:pr|issue|api)\b/i;
+// `--comments`, or a `--json` field list that names comments or reviews.
+const VIEW_COMMENTS_RE =
+  /--comments\b|--json[=\s]+["']?[\w,]{0,200}?\b(?:comments|reviews|latestReviews)\b/;
+// Both are read in the view's own words (viewWords): `| grep -c` is another command's flag, and
+// a sentence after the command may name a flag only to forbid it.
+const VIEW_SHORT_COMMENTS_RE = /\s-c(?=[\s"'`]|$)/;
+const QUOTED_G = /'[^'\n]{0,2000}'|"[^"\n]{0,2000}"/g;
+
+/** A command up to its first pipe, `;`, `&&` or closing backtick outside quotes. */
+function viewWords(cmd: string): string {
+  const bare = cmd.replace(QUOTED_G, (q) => ' '.repeat(q.length));
+  const end = bare.search(/[|;`]|&&/);
+  return end < 0 ? cmd : cmd.slice(0, end);
+}
+// `/issues/<n>/comments`, `/pulls/<n>/comments`, `/pulls/<n>/reviews`: the number is a literal,
+// a shell variable or an expression.
+const API_COMMENTS_RE =
+  /\/(?:issues|pulls)\/(?:\$\{\{[^}\n]{0,200}\}\}|[^\s/"'`]{1,120})\/(?:comments|reviews)(?![\w/-])/i;
+// A request body from a file: the call posts (API_WRITE_METHOD_RE reads the method and fields).
+const API_INPUT_RE = /\s--input[=\s]/;
+const MCP_COMMENT_TOOL_RE =
+  /\bmcp__github\w{0,40}__(?:get_issue_comments|get_pull_request_comments|get_pull_request_reviews|get_pull_request_review_comments|list_review_comments|get_review_comments)\b/i;
+// The fetch keeps only what the trusted wrote: an association test, a login test, `--author`.
+const AUTHOR_FILTER_RE =
+  /\bauthor_association\b|\bauthorAssociation\b|--author[=\s]|\b(?:user|author)\.login\s*(?:==|\|\s*(?:IN|test|inside|endswith|startswith)\b)|\bviewerDidAuthor\b/;
+const JQ_EXPR_G = /(?:--jq|-q|\bjq)\s+(?:-\w+\s+){0,4}(?:'([^']{0,2000})'|"([^"]{0,2000})")/g;
+// The last stage of a jq filter that yields no text a person wrote: an id, a count, a date.
+const JQ_NO_TEXT_RE =
+  /^\[?\s*(?:\.\[\d*\]\s*)?\.?(?:id|databaseId|node_id|url|html_url|state|length|created_at|updated_at|createdAt|submittedAt|submitted_at)\s*\]?$/;
+
+/** Does this command keep only ids, a count or dates of what it fetched? (A job that looks up
+ *  its own earlier comment to update it.) */
+function keepsNoText(cmd: string): boolean {
+  if (/\|\s*wc\s+-l\b/.test(cmd)) return true;
+  let last: string | null = null;
+  JQ_EXPR_G.lastIndex = 0;
+  for (let m: RegExpExecArray | null; (m = JQ_EXPR_G.exec(cmd));) last = m[1] ?? m[2] ?? '';
+  if (last === null) return false;
+  return JQ_NO_TEXT_RE.test(last.slice(last.lastIndexOf('|') + 1).trim());
+}
+
+/** Does this text tell its reader to fetch an item's comments or reviews, with no author filter
+ *  anywhere in it? */
+function tellsToFetchComments(text: string): boolean {
+  if (!text) return false;
+  const t = text.length > TEAM_TEXT_MAX ? text.slice(0, TEAM_TEXT_MAX) : text;
+  if (!/\bgh\s|mcp__github/i.test(t) || AUTHOR_FILTER_RE.test(t)) return false;
+  if (MCP_COMMENT_TOOL_RE.test(t)) return true;
+  const joined = t.replace(/\\\r?\n[ \t]*/g, ' ');
+  GH_READ_CMD_G.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  for (let n = 0; n < TEAM_COMMANDS_MAX && (m = GH_READ_CMD_G.exec(joined)); n++) {
+    const eol = joined.indexOf('\n', m.index);
+    let cmd = joined.slice(m.index, Math.min(eol < 0 ? joined.length : eol, m.index + 600));
+    // One command: up to the next `gh` call on the line.
+    const next = cmd.slice(m[0].length).search(NEXT_GH_CMD_RE);
+    if (next >= 0) cmd = cmd.slice(0, m[0].length + next);
+    const hit = /api$/i.test(m[1])
+      ? API_COMMENTS_RE.test(cmd) && !API_WRITE_METHOD_RE.test(cmd) && !API_INPUT_RE.test(cmd)
+      : VIEW_COMMENTS_RE.test(viewWords(cmd)) || VIEW_SHORT_COMMENTS_RE.test(viewWords(cmd));
+    if (hit && !keepsNoText(cmd)) return true;
+  }
+  return false;
+}
+
+/** Every string under a step input or an `env:` block, one per line. */
+function textsOf(v: unknown, depth = 0): string {
+  if (typeof v === 'string') return v;
+  if (!v || typeof v !== 'object' || depth > 4) return '';
+  return Object.values(v as Record<string, unknown>)
+    .slice(0, 200)
+    .map((x) => textsOf(x, depth + 1))
+    .join('\n');
+}
+
+/** What the agent of this step is told: its prompt, and for a `run:` agent its script and env. */
+function agentTold(st: Step): string {
+  return [
+    str(st.with?.['prompt']),
+    str(st.with?.['direct_prompt']),
+    isRunAgent(st) ? str(st.run) + '\n' + textsOf(st.env) : '',
+  ].join('\n');
+}
+
+// A repository path to a text file, written from the workspace root: plain, behind `./` or
+// `../`, or behind the workspace variable. Not behind another variable or an absolute folder.
+const PROMPT_PATH_G =
+  /(?<![\w@./$}-])(?:\$\{\{\s*github\.workspace\s*\}\}\/|\$\{?GITHUB_WORKSPACE\}?\/|\.{1,2}\/){0,6}((?:[\w@.-]{1,80}\/){0,12}[\w@.-]{1,80}\.(?:md|mdc|txt|prompt|toml))(?![\w-])/gi;
+// Files every agent loads anyway, documentation, and dependency lists: never a prompt to follow.
+const NOT_A_PROMPT_RE =
+  /^(?:CLAUDE|AGENTS|GEMINI)(?:\.local)?\.md$|^(?:README|CONTRIBUTING|CHANGELOG|LICENSE|NOTICE|SECURITY|CODE_OF_CONDUCT)(?:[._-][\w.-]{0,60})?\.(?:md|mdc|txt)$|^(?:requirements|constraints)(?:[._-][\w.-]{0,60})?\.txt$|^(?:CMakeLists|robots)\.txt$|^(?:pyproject|Cargo)\.toml$/i;
+// `/name` or `/group:name` where a prompt starts a command or a skill.
+const SLASH_COMMAND_G =
+  /(?:^|[\s"'`(])\/([a-z][\w-]{1,60})(?::([a-z][\w-]{1,60}))?(?=[\s"'`).,]|$)/gim;
+
+/** The repository files a slash command of this name may be. */
+function commandFilesOf(name: string, sub?: string): string[] {
+  if (sub)
+    return [
+      `.claude/commands/${name}/${sub}.md`,
+      `.agents/commands/${name}/${sub}.md`,
+      `.gemini/commands/${name}/${sub}.toml`,
+      `.claude/skills/${sub}/SKILL.md`,
+      `.agents/skills/${sub}/SKILL.md`,
+    ];
+  return [
+    `.claude/commands/${name}.md`,
+    `.claude/skills/${name}/SKILL.md`,
+    `.agents/commands/${name}.md`,
+    `.agents/skills/${name}/SKILL.md`,
+    `.cursor/commands/${name}.md`,
+    `.codex/prompts/${name}.md`,
+    `.opencode/command/${name}.md`,
+    `.opencode/commands/${name}.md`,
+    `.gemini/commands/${name}.toml`,
+  ];
+}
+
+const NAMED_PATHS = new WeakMap<Job, string[]>();
+
+/** The repository paths the steps of this agent job name: a text file by path in any step (as
+ *  written, and without one or two leading folders, for a checkout into a folder), and the
+ *  command or skill files a slash command in an agent's prompt may be. Candidates only: the
+ *  caller looks each one up. Bounded. */
+function namedPathsOf(job: Job): string[] {
+  const memo = NAMED_PATHS.get(job);
+  if (memo) return memo;
+  const out = new Set<string>();
+  const add = (p: string) => {
+    if (out.size < TEAM_PATHS_MAX) out.add(p);
+  };
+  const steps = job.steps ?? [];
+  for (const st of steps) {
+    if (isAgentStep(st)) {
+      const told = agentTold(st).slice(0, ITEM_STEP_MAX);
+      SLASH_COMMAND_G.lastIndex = 0;
+      let c: RegExpExecArray | null;
+      for (let n = 0; n < 40 && (c = SLASH_COMMAND_G.exec(told)); n++)
+        commandFilesOf(c[1], c[2]).forEach(add);
+    }
+  }
+  for (const st of steps) {
+    if (out.size >= TEAM_PATHS_MAX) break;
+    const text = (str(st.run) + '\n' + textsOf(st.with) + '\n' + textsOf(st.env)).slice(
+      0,
+      ITEM_STEP_MAX
+    );
+    PROMPT_PATH_G.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while (out.size < TEAM_PATHS_MAX && (m = PROMPT_PATH_G.exec(text))) {
+      const parts = m[1].split('/');
+      if (parts.some((x) => x === '.' || x === '..' || x === '')) continue;
+      const base = parts[parts.length - 1];
+      if (NOT_A_PROMPT_RE.test(base)) continue;
+      if (/\.toml$/i.test(base) && !parts.includes('commands')) continue;
+      add(parts.join('/'));
+      // `trusted/.github/prompts/x.md`: the repository checked out into a folder.
+      for (let drop = 1; drop <= 2 && parts.length - drop >= 2; drop++)
+        add(parts.slice(drop).join('/'));
+    }
+  }
+  const list = [...out];
+  NAMED_PATHS.set(job, list);
+  return list;
+}
+
+/** The repository paths the agent jobs of this workflow name, for a reader to fetch the ones
+ *  that exist (team items). Empty for a file that does not parse. */
+export function promptFilePathsOf(content: string): string[] {
+  let wf: Workflow;
+  try {
+    wf = loadWorkflow(content).wf;
+  } catch {
+    return [];
+  }
+  const out = new Set<string>();
+  for (const job of jobList(wf)) {
+    if (!(job.steps ?? []).some(isAgentStep)) continue;
+    for (const p of namedPathsOf(job)) {
+      if (out.size >= TEAM_PATHS_MAX) return [...out];
+      out.add(p);
+    }
+  }
+  return [...out];
+}
+
+/** Is the agent of this job told to fetch comments, in its own text or in a repository file a
+ *  step of the job names? */
+function fetchesOpenComments(job: Job, agents: Step[]): boolean {
+  if (agents.some((st) => tellsToFetchComments(agentTold(st)))) return true;
+  if (!REPO_TEXT) return false;
+  let read = 0;
+  for (const p of namedPathsOf(job)) {
+    if (read >= TEAM_FILES_MAX) break;
+    const text = REPO_TEXT(p);
+    if (text === undefined || text.length > TEAM_TEXT_MAX) continue;
+    read++;
+    if (tellsToFetchComments(text)) return true;
+  }
+  return false;
+}
+
+const JOB_OFF_RE = /^(?:\$\{\{\s*)?false(?:\s*\}\})?$/i;
+const OPENED_ONLY_ATOM_RE = /^github\.event\.action\s*==\s*'opened'$/i;
+// Only a fork's pull request passes: the team's own never reaches the job.
+const FORK_ONLY_ATOM_RE =
+  /head\.repo\.full_name\s*!=\s*github\.(?:repository\b|event\.(?:pull_request\.base\.repo|repository)\.full_name)|^github\.repository\s*!=\s*github\.event\.pull_request\.head\.repo\.full_name$|head\.repo\.fork(?:\s*==\s*true)?$/i;
+
+/** Does every way through this `if:` hold an atom matching `re`, as written? */
+function requiresRawAtom(src: string, re: RegExp): boolean {
+  const x = parseIf(src);
+  if (!x) return false;
+  const req = (e: IfExpr): boolean => {
+    switch (e.k) {
+      case 'atom':
+        return re.test(e.t.trim());
+      case 'not':
+        return false;
+      case 'and':
+        return e.c.some(req);
+      case 'or':
+        return e.c.every(req);
+    }
+  };
+  return req(x);
+}
+
+/** How a second person starts this job on the team's own item after a comment was written. */
+function teamItemStarts(job: Job, wf: Workflow, raw: Record<string, unknown>): SteerStart[] {
+  const ifs = gateIfs(job, wf);
+  // The item was only just opened: no comment exists yet.
+  if (ifs.some((x) => requiresRawAtom(x, OPENED_ONLY_ATOM_RE))) return [];
+  const out: SteerStart[] = [];
+  const on = onObject(wf, raw) ?? {};
+  const jobIf = parseIf(str(job.if));
+  const keys = triggerKeys(wf, raw).map((k) => k.toLowerCase());
+  if (
+    keys.includes('pull_request') &&
+    (jobIf === null || exprAllowsEvent(jobIf, 'pull_request')) &&
+    !environmentHoldsOn(job, 'pull_request') &&
+    !ifs.some((x) => requiresRawAtom(x, FORK_ONLY_ATOM_RE))
+  ) {
+    const given = activityTypes((on as Record<string, unknown>)['pull_request']);
+    const types = given.length ? given : PR_TARGET_DEFAULT_TYPES;
+    if (types.includes('synchronize')) out.push('push');
+    if (types.includes('ready_for_review')) out.push('ready');
+    if (types.includes('reopened')) out.push('reopen');
+    if (types.includes('labeled')) out.push('label');
+    if (types.includes('edited')) out.push('edit');
+  }
+  // Behind a team-item gate the other events deliver the team's items too.
+  if (teamItemGate(ifs))
+    for (const s of maintainerStarts(job, wf, raw)) if (!out.includes(s)) out.push(s);
+  return out;
+}
+
+/** Team items: the grade an outsider's comment reaches through this agent job, or null. */
+function teamItemGrade(job: Job, wf: Workflow, raw: Record<string, unknown>): Steered | null {
+  const agents = (job.steps ?? []).filter(isAgentStep);
+  if (!agents.length || JOB_OFF_RE.test(str(job.if).trim())) return null;
+  // A generated agentic workflow runs its agent boxed in: it keeps its grade.
+  if (agents.some((st) => isRunAgent(st) && AWF_RE.test(str(st.run).slice(0, ITEM_STEP_MAX))))
+    return null;
+  const starts = teamItemStarts(job, wf, raw);
+  if (!starts.length) return null;
+  // What the agent itself can do: only that is steered by a comment.
+  const reach = steerReach(wf, job, false);
+  if (reach !== 'shell' && reach !== 'code') return null;
+  if (!fetchesOpenComments(job, agents)) return null;
+  return {
+    severity: 'medium',
+    start: starts[0],
+    content: 'comments',
+    reach,
+    commentFilter: 'fetch',
+  };
+}
+
 /** The fix of a steered finding. The third option is a comment filter, named only where one
  *  works: comments are not what the agent reads when the content is code, a title or a run's
  *  files. */
 function steeredFix(s: Steered): string {
+  if (s.content === 'comments')
+    return 'Keep only comments from people with write access where they are fetched (the command the prompt or a skill runs, or a step before the agent), or take the shell and the write token out of this job.';
   const filter =
     s.commentFilter === 'action'
       ? ', or let it read only comments from people with write access (claude-code-action `include_comments_by_actor`)'
@@ -5126,12 +5473,27 @@ const STEER_START_TEXT: Record<SteerStart, string> = {
   ready: 'a maintainer marking the pull request ready for review',
   rerun: "a maintainer's re-run",
   merge: 'a maintainer merging or closing the pull request',
+  reopen: 'a maintainer reopening the pull request',
+  edit: 'an edit of the pull request',
+};
+// The same starts on the team's own item: whoever acts is on the team.
+const TEAM_START_TEXT: Record<SteerStart, string> = {
+  comment: 'a comment command or mention',
+  label: 'a label',
+  assign: 'an assignment',
+  push: "a team member's push to the pull request branch",
+  ready: 'a team member marking the pull request ready for review',
+  rerun: 'a completed run of the workflow this one follows',
+  merge: 'a merge or close of the pull request',
+  reopen: 'a team member reopening the pull request',
+  edit: "an edit of the pull request's title or description",
 };
 const STEER_CONTENT_TEXT: Record<SteerContent, string> = {
   code: "the outsider's pull request code",
   thread: 'the issue or pull request and its comments, which outsiders write',
   text: "the outsider's issue or pull request text",
   artifact: "the files of the outsider's run",
+  comments: 'the comments on it, which anyone can write',
 };
 const STEER_REACH_TEXT: Record<Steered['reach'], string> = {
   shell: 'a shell',
@@ -5144,6 +5506,8 @@ const STEER_REACH_TEXT: Record<Steered['reach'], string> = {
 
 /** The signal line for a steered grade. */
 export function steeredSignal(s: Steered): string {
+  if (s.content === 'comments')
+    return `${TEAM_START_TEXT[s.start]} starts the agent on the team's own pull request or issue; its prompt then has it fetch the comments, which anyone can write, with ${STEER_REACH_TEXT[s.reach]}`;
   return `${STEER_START_TEXT[s.start]} starts the agent on an outsider's issue or pull request; the agent then reads ${STEER_CONTENT_TEXT[s.content]}, with ${STEER_REACH_TEXT[s.reach]}`;
 }
 
