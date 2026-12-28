@@ -333,6 +333,7 @@ export function checkInbound(ctx: CheckContext): Finding[] {
           }
         : { coverageProbe: { kind: 'cantFix' as const } }),
       fix,
+      withoutNode9: { fix: 'Bind each service to 127.0.0.1, or firewall the port.' },
     });
   }
 

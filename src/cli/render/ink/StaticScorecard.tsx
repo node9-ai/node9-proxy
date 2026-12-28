@@ -22,7 +22,7 @@
 // the chalk-based renderPanelScorecard layout instead.
 
 import React from 'react';
-import { Box, renderToString } from 'ink';
+import { Box, Text, renderToString } from 'ink';
 
 import type { CompactInput } from '../../commands/scan.js';
 import { SeverityBand } from './SeverityBand.js';
@@ -38,6 +38,7 @@ import { AgentLoopsPanel } from './panels/AgentLoopsPanel.js';
 import { ShieldsPanel } from './panels/ShieldsPanel.js';
 import { computeLoopWaste } from '../scan-derive.js';
 import { agentLoops } from '../../../agent-loops.js';
+import { notedLine } from '../../../scan-summary.js';
 
 interface Props {
   input: CompactInput;
@@ -185,6 +186,9 @@ export function StaticScorecard({ input, rangeLabel, now }: Props): React.ReactE
           </>
         );
       })()}
+
+      {/* Not reviews: the gate judged these calls and nobody was asked. */}
+      {notedLine(input.summary) ? <Text dimColor>{'·  ' + notedLine(input.summary)}</Text> : null}
 
       <SeverityBand label="Recommended action" width={width} />
       <ShieldsPanel summary={input.summary} width={width} enabledShields={input.enabledShields} />

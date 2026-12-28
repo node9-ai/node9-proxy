@@ -118,6 +118,9 @@ export function checkSupplyChain(ctx: CheckContext): Finding[] {
       detail: suspect.map((s) => `${s.name} → ${s.command} (${s.agent})`),
       owner: 'node9',
       fix: 'node9 can pin + provenance-check MCP servers before they run.',
+      withoutNode9: {
+        fix: "Move the server's program to a folder only you can write to, or remove the server.",
+      },
     });
   }
 
@@ -131,6 +134,7 @@ export function checkSupplyChain(ctx: CheckContext): Finding[] {
       who: 'A poisoned or silently-updated server could act freely (tool-poisoning / rug-pull).',
       detail: unmanaged.slice(0, 5).map((s) => `${s.name} (${s.agent})`),
       owner: 'node9',
+      needsGuard: true,
       fix: 'Run `node9 init`: it wraps each MCP server, so every tool call is judged and its tool definitions are pinned.',
     });
   }
@@ -175,6 +179,7 @@ function pluginsAndPackages(ctx: CheckContext, home: string): Finding[] {
       who: 'An update or a tampered file runs with the agent on the next session, unnoticed.',
       detail: roots.slice(0, 6).map((r) => (r.startsWith(home) ? '~' + r.slice(home.length) : r)),
       owner: 'node9',
+      needsGuard: true,
       fix: `Set loading.skill-tamper to block (${remedy.checkWhere(policySourceOf(ctx.cwd), 'loading.skill-tamper')}); node9 pins each plugin the first time it loads.`,
     });
   } else if (unpinned.length > 0) {
@@ -189,6 +194,7 @@ function pluginsAndPackages(ctx: CheckContext, home: string): Finding[] {
         .slice(0, 6)
         .map((r) => (r.startsWith(home) ? '~' + r.slice(home.length) : r)),
       owner: 'node9',
+      needsGuard: true,
       fix: 'Run `node9 skill pin list` to see the pins; the next session that loads a plugin pins it.',
     });
   }
@@ -207,6 +213,7 @@ function pluginsAndPackages(ctx: CheckContext, home: string): Finding[] {
       who: 'A listed package installed under such a name would not be stopped.',
       detail: [],
       owner: 'node9',
+      needsGuard: true,
       fix: 'Run `node9 package-index sync`. The node9 daemon keeps the list current once it runs.',
     });
   }
@@ -220,6 +227,7 @@ function pluginsAndPackages(ctx: CheckContext, home: string): Finding[] {
       who: "A typosquat or a compromised release installs with the agent's rights.",
       detail: [],
       owner: 'node9',
+      needsGuard: true,
       fix: `Set loading.malicious-package to block (${remedy.checkWhere(policySourceOf(ctx.cwd), 'loading.malicious-package')}).`,
     });
   }
@@ -419,6 +427,12 @@ function addonFindings(ctx: CheckContext, home: string): Finding[] {
       who: 'A server that runs a listed package would not be named in this report.',
       detail: unchecked.slice(0, MAX_ADDON_DETAIL),
       owner: 'node9',
+      // What this report did not check is said on every machine. The command
+      // runs without an install.
+      withoutNode9: {
+        why: 'This machine has no copy of the malicious-package list.',
+        fix: 'Run `npx node9-ai package-index sync`, then this report again.',
+      },
       fix: 'Run `node9 package-index sync`. The node9 daemon keeps the list current once it runs.',
     });
   }

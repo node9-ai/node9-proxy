@@ -171,6 +171,7 @@ describe('S. node9 scan report', () => {
       'canaries',
       'leaks',
       'loops',
+      'noted',
       'review',
     ]);
   });

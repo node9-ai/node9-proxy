@@ -314,6 +314,72 @@ describe('posture and blast agree on the Docker Desktop default', () => {
   });
 });
 
+// A key is found by what the file says, not by its name: on a real machine
+// five of seven private keys had a name outside the standard four.
+describe('SSH private keys with any name', () => {
+  const HEADER = (kind: string) => '-----BEGIN ' + kind + 'PRIVATE KEY-----\nplaceholder\n';
+
+  beforeEach(() => {
+    fs.rmSync(path.join(home(), '.ssh'), { recursive: true, force: true });
+    plant(['.ssh', 'id_work'], HEADER('OPENSSH '));
+    plant(['.ssh', 'google_compute_engine'], HEADER('RSA '));
+    plant(['.ssh', 'id_work.pub'], 'ssh-ed25519 AAAA placeholder');
+    plant(['.ssh', 'known_hosts'], 'example.test ssh-ed25519 AAAA placeholder');
+    plant(['.ssh', 'config'], 'Host example.test\n  IdentityFile ~/.ssh/id_work\n');
+    plant(['.ssh', 'notes.txt'], 'the word PRIVATE KEY in a sentence is not a key');
+  });
+
+  const sshLabels = () =>
+    reachableCredentialFiles(home())
+      .map((c) => c.label)
+      .filter((l) => l.startsWith('~/.ssh/'));
+
+  it('lists the key files and nothing else in the folder', () => {
+    expect(sshLabels().sort()).toEqual(['~/.ssh/google_compute_engine', '~/.ssh/id_work']);
+  });
+
+  it('a standard name is listed once, beside the others', () => {
+    plant(['.ssh', 'id_ed25519'], HEADER('OPENSSH '));
+    expect(sshLabels().sort()).toEqual([
+      '~/.ssh/google_compute_engine',
+      '~/.ssh/id_ed25519',
+      '~/.ssh/id_work',
+    ]);
+  });
+
+  it('posture names them in the credential row', () => {
+    const row = checkSecrets({ home: home(), cwd: home(), env: {} } as CheckContext).find((f) =>
+      f.title.includes('credential file')
+    );
+    expect(row?.title).toBe('2 credential files readable by the agent');
+    expect(row?.what).toBe('Your SSH keys can be read by programs you run.');
+    expect(row?.detail).toEqual(expect.arrayContaining([path.join('~', '.ssh', 'id_work')]));
+  });
+
+  it('the gate and the project-jail shield cover them like the standard names', () => {
+    const rules = BUILTIN_SHIELDS['project-jail'].smartRules.filter((r) => r.tool === '*');
+    for (const c of reachableCredentialFiles(home())) {
+      expect(scanFilePath(c.full), c.label).not.toBeNull();
+      const posix = '/home/u/' + c.label.slice(2);
+      const hit = rules.filter((r) =>
+        (r.conditions ?? []).every(
+          (cond) =>
+            cond.op === 'matches' && new RegExp(String(cond.value), cond.flags ?? '').test(posix)
+        )
+      );
+      expect(
+        hit.map((r) => r.verdict),
+        c.label
+      ).toEqual([c.jail]);
+    }
+  });
+
+  it('no ~/.ssh folder: nothing, and no throw', () => {
+    fs.rmSync(path.join(home(), '.ssh'), { recursive: true, force: true });
+    expect(sshLabels()).toEqual([]);
+  });
+});
+
 describe('the fix line says what project-jail does for the files found', () => {
   const ctx = () => ({ home: home(), cwd: home(), env: {} }) as CheckContext;
   const fix = () => checkSecrets(ctx()).find((f) => f.title.includes('credential file'))?.fix;

@@ -27,6 +27,7 @@ import { scorePosture } from './score';
 import { deriveHeadline } from './headline';
 import { policySourceOf } from './remedy';
 import { annotateCoverage } from './enforcement';
+import { isUnguarded, machineView } from './first-run';
 import type { CheckContext, Finding, PostureCheck, PostureResult } from './types';
 
 export const POSTURE_CHECKS: PostureCheck[] = [
@@ -126,7 +127,20 @@ export async function runPosture(opts: RunPostureOptions = {}): Promise<PostureR
 
   // Drop findings that are open ONLY because node9 isn't enforcing (Coverage
   // already reports that gap) — no double-surfacing.
-  const findings = dropEnforcementRedundant(rawFindings);
+  const guarded = dropEnforcementRedundant(rawFindings);
+  // node9 was never set up here: only the rows that are true without it are
+  // scored and shown (first-run.ts). Everyone else gets the full report.
+  // The key is read from the process too: the daemon passes an empty `env`
+  // for the checks and ships what this returns.
+  const view = isUnguarded(guarded, ctx.home, { ...process.env, ...ctx.env })
+    ? machineView(
+        guarded,
+        passedCategories,
+        POSTURE_CHECKS.map((c) => c.category),
+        ctx.home
+      )
+    : null;
+  const findings = view?.findings ?? guarded;
   // Every finding names its OWASP risk, from the one table the catalog uses
   // (node9Firewall#320): `node9 owasp` and the dashboard group rows by it.
   for (const f of findings) f.owasp ??= postureCategoryOwasp(f.category);
@@ -137,13 +151,14 @@ export async function runPosture(opts: RunPostureOptions = {}): Promise<PostureR
   return {
     agent: opts.agent ? `${opts.agent} on this host` : 'agent on this host',
     findings,
-    passedCategories,
+    passedCategories: view?.passedCategories ?? passedCategories,
     erroredCategories,
     headline: deriveHeadline(findings, policySource),
     score,
     tier,
     checksRun: POSTURE_CHECKS.length,
     policySource,
+    ...(view && { unguarded: view.unguarded }),
   };
 }
 

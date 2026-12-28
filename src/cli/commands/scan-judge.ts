@@ -11,7 +11,7 @@
 // decisions), and the whole-session churn analytics (`detectLoops`).
 
 import { DEFAULT_CONFIG, getConfig, type Config } from '../../config';
-import type { SmartRule } from '@node9/policy-engine';
+import { getCheck, type SmartRule } from '@node9/policy-engine';
 import { SHIELDS } from '../../shields';
 import { forecastDecision, type ForecastVerdict } from '../../auth/forecast';
 import type { OnlineQuery } from '../../supply-chain/osv-online';
@@ -310,10 +310,10 @@ export class HistoryJudge {
       // The same command in two repositories is two findings (fw#404).
       // Per day per file: the merge dedups across days, after the window
       // has picked the days it keeps (fw#406 review).
-      const k = `${finding.source.rule.name ?? '<unnamed>'}|${preview(call.input)}|${call.project}|${repo ?? ''}|${dayKey(call.timestamp || undefined)}`;
+      const k = `${listKey(finding)}${finding.source.rule.name ?? '<unnamed>'}|${preview(call.input)}|${call.project}|${repo ?? ''}|${dayKey(call.timestamp || undefined)}`;
       if (!dedup.findingsKeys.has(k)) {
         dedup.findingsKeys.add(k);
-        result.findings.push(finding);
+        listFor(result, finding).push(finding);
       }
     }
 
@@ -415,10 +415,12 @@ export class HistoryJudge {
         decision !== 'block' && result.findings.some((f) => isSame(f) && f.decision === 'block');
       if (!stronger) {
         result.findings = result.findings.filter((f) => !isSame(f));
+        if (result.notedFindings)
+          result.notedFindings = result.notedFindings.filter((f) => !isSame(f));
         const k = findingDedupKey(finding);
         if (!seen.has(k)) {
           seen.add(k);
-          result.findings.push(finding);
+          listFor(result, finding).push(finding);
         }
       }
       found = true;
@@ -439,6 +441,33 @@ export class HistoryJudge {
   }
 }
 
+/** Where a finding is kept: a call the gate recorded and let through (`log`)
+ *  is not a review, so it never joins the findings the report counts. */
+export function listFor(result: ScanResult, finding: Finding): Finding[] {
+  if (finding.decision !== 'log') return result.findings;
+  return (result.notedFindings ??= []);
+}
+
+/** The sentence for this one call. The verdict's `reason` holds only the
+ *  check's label when the gate put its sentence in `ruleDescription`. */
+function callReason(verdict: ForecastVerdict): string | undefined {
+  const reason =
+    verdict.reason && verdict.reason !== verdict.label ? verdict.reason : verdict.detail;
+  return reason ? withoutWrittenText(reason) : undefined;
+}
+
+// The hook's sentence for a memory write quotes what the call writes, for the
+// person answering at the keyboard. A finding keeps no file content (see
+// `findingOf`), and the per-file cache persists findings: the quote and what
+// follows it are cut.
+const WRITTEN_TEXT_RE =
+  /(\. It writes|\. It repeats text this session read in outside content): "[\s\S]*$/;
+
+/** `reason` without the text of the write it quotes. */
+export function withoutWrittenText(reason: string): string {
+  return reason.replace(WRITTEN_TEXT_RE, '$1 (the text is not kept in this report).');
+}
+
 /** The report row of a call the gate would have stopped or recorded. */
 function findingOf(
   verdict: ForecastVerdict & { decision: Exclude<ForecastVerdict['decision'], 'allow'> },
@@ -449,8 +478,10 @@ function findingOf(
   config: Config,
   where: { cwd?: string; repo?: string }
 ): Finding {
+  const source = ruleSourceFor(verdict, call.toolName, config);
+  const reason = callReason(verdict);
   return {
-    source: ruleSourceFor(verdict, call.toolName, config),
+    source,
     toolName: call.toolName,
     // The report shows the command, the query or the path; file contents
     // and edit bodies are not kept (the per-file cache persists findings).
@@ -461,6 +492,8 @@ function findingOf(
     agent: call.agent,
     checkId: verdict.checkId,
     decision: verdict.decision,
+    // Kept when it says more than the rule's own line does.
+    ...(reason && reason !== source.rule.reason && { reason }),
     enforced: verdict.enforced,
     ...(verdict.notEnforcedBecause && { notEnforcedBecause: verdict.notEnforcedBecause }),
     ...(verdict.redirect && { redirect: true as const }),
@@ -473,7 +506,14 @@ function findingOf(
 /** The run-wide key of a rule finding: the same command in the same project
  *  and repository is one row (fw#404 made the repository part of it). */
 export function findingDedupKey(f: Finding): string {
-  return `${f.source.rule.name ?? '<unnamed>'}|${preview(f.input)}|${f.project}|${f.repo ?? ''}`;
+  return `${listKey(f)}${f.source.rule.name ?? '<unnamed>'}|${preview(f.input)}|${f.project}|${f.repo ?? ''}`;
+}
+
+/** A call that was let through and the same call when it is asked about are
+ *  two rows, in two lists (`listFor`): one check can decide both ways, and
+ *  the first must never stand in for the second. */
+function listKey(f: Finding): string {
+  return f.decision === 'log' ? 'noted|' : '';
 }
 
 /** The run-wide key of a leak: one row per pattern, sample and project. */
@@ -514,12 +554,16 @@ export function ruleSourceFor(
 ): RuleSource {
   const name = verdict.ruleName;
   const ruleVerdict: SmartRule['verdict'] = verdict.decision === 'block' ? 'block' : 'review';
+  // A check without a rule holds many calls, each with its own sentence
+  // (Finding.reason). The group's line is the check's title, never the
+  // sentence of whichever call came first.
+  const title = verdict.checkId ? getCheck(verdict.checkId)?.title : undefined;
   const synthetic = (ruleName: string): SmartRule => ({
     name: ruleName,
     tool: toolName.toLowerCase(),
     conditions: [],
     verdict: ruleVerdict,
-    reason: verdict.reason ?? verdict.label ?? '',
+    reason: title ?? verdict.label ?? verdict.reason ?? '',
   });
 
   if (name?.startsWith('shield:')) {

@@ -154,6 +154,7 @@ export function checkSecrets(ctx: CheckContext): Finding[] {
       // A jail keeps the agent from reading the file; the secret is still in it.
       // The fix that removes the risk comes first (MOVE_SECRET_LEAD).
       fix: `${MOVE_SECRET_LEAD} ${cap(remedy.shield(source, 'project-jail'))} (blocks credential-file reads in-path).`,
+      withoutNode9: { fix: MOVE_SECRET_LEAD },
       // Coverage is decided at the DLP layer — does node9 block the agent
       // reading these? (See enforcement.ts.)
       owner: 'node9',
@@ -185,6 +186,16 @@ export function checkSecrets(ctx: CheckContext): Finding[] {
       who: `An unsandboxed agent could read ${found.length === 1 ? 'it' : 'them'} and act with your access.`,
       detail: credPaths.map((p) => displayPath(p, home)),
       fix: `Fix it now: ${remedy.shield(source, 'project-jail')} (${jailStepEffect(found)}).`,
+      // Named from the files found, like `what`: no passphrase advice for a
+      // machine with no SSH key.
+      withoutNode9: {
+        fix:
+          'Delete the ones you no longer use' +
+          (found.some((c) => c.noun === 'SSH keys')
+            ? ', and put a passphrase on the SSH keys you keep'
+            : '') +
+          '. Any program you run can read the rest.',
+      },
       owner: 'node9',
       coverageProbe: { kind: 'fileRead', paths: credPaths, jailFix: true },
     });

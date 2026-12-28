@@ -156,7 +156,87 @@ export function ranViaNpx(
   return env.npm_command === 'exec' || /[\\/]_npx[\\/]/.test(argv1);
 }
 
+const SEVERITY_ORDER: Record<Severity, number> = { critical: 0, high: 1, medium: 2, advisory: 3 };
+
+/**
+ * The report for a machine where node9 was never set up (first-run.ts): the
+ * rows that are true without it, each with a step that needs no node9, then
+ * one unscored line for the checks that need a runtime guard. node9 is named
+ * once, at the end.
+ */
+function renderFirstRun(result: PostureResult, opts: RenderPostureOptions): string {
+  const lines: string[] = [];
+  const un = result.unguarded!;
+  lines.push('');
+  lines.push(
+    chalk.cyan.bold(`🛡️  Node9 Posture`) +
+      chalk.gray(` · ${result.agent}`) +
+      `        ${chalk.bold(`Score: ${result.score}/100`)}  (${TIER_LABEL[result.tier]})`
+  );
+  const intro =
+    'Scored on what is on this machine today. ' +
+    (un.agentsFound.length === 0
+      ? 'No coding agent was found on it.'
+      : `Agents found: ${un.agentsFound.join(', ')}.`);
+  for (const l of wrap(intro, 76)) lines.push('  ' + chalk.gray(l));
+  lines.push('');
+
+  if (result.headline) {
+    const indent = '     ';
+    lines.push(`  ${chalk.red.bold('🔥 Biggest risk')}`);
+    for (const l of wrap(result.headline.risk, 74)) lines.push(indent + chalk.white(l));
+    const action = wrap(`Do this first: ${result.headline.action}`, 72);
+    action.forEach((l, i) => lines.push(indent + chalk.cyan(i === 0 ? '→ ' + l : '  ' + l)));
+  } else {
+    lines.push(`  ${chalk.green('✅')} ${chalk.bold('Nothing urgent found on this machine.')}`);
+  }
+  lines.push('');
+
+  const rows = [...result.findings].sort(
+    (a, b) => SEVERITY_ORDER[a.severity] - SEVERITY_ORDER[b.severity]
+  );
+  // A weighted row shows the points it gives back when closed.
+  for (const f of rows) lines.push(...renderFinding(f, true));
+  for (const cat of result.passedCategories) {
+    lines.push(
+      `  ${chalk.green('✅')} ${label(cat)}${chalk.gray('no issues found')}${asiTag(postureCategoryOwasp(cat))}`
+    );
+  }
+  for (const cat of result.erroredCategories) {
+    lines.push(`  ${chalk.gray('•')}  ${label(cat)}${chalk.gray('could not be checked')}`);
+  }
+  lines.push('');
+
+  const count = (sev: Severity) => rows.filter((f) => f.severity === sev).length;
+  const parts: string[] = [];
+  if (count('critical')) parts.push(chalk.red(`${count('critical')} critical`));
+  if (count('high')) parts.push(chalk.red(`${count('high')} high`));
+  if (count('medium')) parts.push(chalk.yellow(`${count('medium')} medium`));
+  if (count('advisory')) parts.push(chalk.gray(`${count('advisory')} advisory`));
+  lines.push(`  ${parts.length ? parts.join(' · ') : chalk.green('no findings')}`);
+  lines.push('');
+
+  const n = un.notScored.length;
+  lines.push('  ' + chalk.bold('No runtime guard found on this machine'));
+  const guard =
+    'Nothing checks a tool call before it runs. ' +
+    `${n} check${n === 1 ? '' : 's'} of this report need${n === 1 ? 's' : ''} such a guard ` +
+    `and ${n === 1 ? 'was' : 'were'} left out of the score.`;
+  for (const l of wrap(guard, 76)) lines.push('  ' + chalk.gray(l));
+  // Through npx nothing is installed; otherwise the command is already here.
+  lines.push(
+    '  ' +
+      chalk.gray('node9 is one: ') +
+      (opts.viaNpx
+        ? chalk.cyan('npm install -g node9-ai') + chalk.gray(', then run ') + chalk.cyan('node9')
+        : chalk.gray('run ') + chalk.cyan('node9') + chalk.gray(' to set it up'))
+  );
+  lines.push('');
+  return lines.join('\n');
+}
+
 export function renderPosture(result: PostureResult, opts: RenderPostureOptions = {}): string {
+  if (result.unguarded) return renderFirstRun(result, opts);
   const lines: string[] = [];
   const tier = TIER_LABEL[result.tier];
   lines.push('');

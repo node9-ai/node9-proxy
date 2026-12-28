@@ -99,6 +99,10 @@ export function checkOutsideContent(ctx: CheckContext): Finding[] {
         .slice(0, 8)
         .map(([name, e]) => `${name} (${e.agents.join(', ')}, by ${e.how})`),
       owner: 'node9',
+      withoutNode9: {
+        why: 'Nothing on this machine holds a send that follows outside content.',
+        fix: 'Remove the servers you do not use. For the rest, a runtime guard can hold a send that follows outside content.',
+      },
       // The page is named once: on a workspace-governed machine every step of
       // this fix is on it.
       fix:
