@@ -153,6 +153,8 @@ interface Step {
    *  the file: an earlier step of the job holds a secret (a login step, an auth file), or the job
    *  runs on a self-hosted runner (a login on the machine). Set by normalizeWorkflow. */
   credentialBefore?: boolean;
+  /** An earlier step of the job installs the Cursor CLI. Set by normalizeWorkflow. */
+  cursorBefore?: boolean;
 }
 interface Job {
   if?: string;
@@ -534,6 +536,7 @@ function normalizeWorkflow(raw: Record<string, unknown>): Workflow {
     let cloudAuth = false;
     let fuelExported = false;
     let credential = /self-hosted/i.test(str((job as { 'runs-on'?: unknown })['runs-on']));
+    let cursor = false;
     for (const step of job.steps) {
       if (step == null || typeof step !== 'object') continue;
       step.scopeEnv = scopeEnv;
@@ -541,7 +544,9 @@ function normalizeWorkflow(raw: Record<string, unknown>): Workflow {
       step.cloudAuthBefore = cloudAuth;
       step.fuelExportedBefore = fuelExported;
       step.credentialBefore = credential;
+      step.cursorBefore = cursor;
       if (CLOUD_AUTH_ACTION_RE.test(str(step.uses))) cloudAuth = true;
+      if (!cursor && CURSOR_INSTALL_RE.test(str(step.run).slice(0, 20_000))) cursor = true;
       if (FUEL_EXPORT_RE.test(str(step.run).slice(0, 20_000))) fuelExported = true;
       if (
         !credential &&
@@ -697,6 +702,13 @@ const CLI_PATH = String.raw`["']?(?:[\w.$~{}@-]{1,80}\/){0,10}`;
 const CLAUDE_CLI_SRC = String.raw`(?:^|[\s|;&(])${CLI_PATH}(?:claude|@anthropic-ai/claude-code(?:@[\w.-]{1,40})?)["']?(?=\s)[^\n;&|]{0,300}?\s(?:-p|--print|--continue|--resume)(?=[\s"'=]|$)`;
 const CODEX_CLI_SRC = String.raw`(?:^|[\s|;&(])${CLI_PATH}(?:codex|@openai/codex(?:@[\w.-]{1,40})?)["']?(?=\s)[^\n;&|]{0,300}?\sexec\b`;
 const GEMINI_CLI_SRC = String.raw`(?:^|[\s|;&(])${CLI_PATH}(?:gemini|@google/gemini-cli(?:@[\w.-]{1,40})?)["']?(?=\s)[^\n;&|]{0,300}?\s(?:-p|--prompt)(?=[\s"'=]|$)`;
+// The Cursor CLI (2026-12-28). Its "do work" flags: `-p` / `--print` (one prompt, no terminal)
+// and `-f` / `--force` / `--yolo` (approvals off), which some workflows pass with no `-p`.
+// `cursor-agent mcp list`, `models` and `--version` carry none of them. `-f` followed by a
+// `key=value` word is the field flag of `gh` (`gh workflow run cursor-agent -f pr=1`), not this.
+const CURSOR_BIN_SRC = String.raw`(?:^|[\s|;&(])${CLI_PATH}cursor-agent["']?(?=\s)`;
+const CURSOR_WORK_FLAG_SRC = String.raw`\s(?:-p|--print|--force|--yolo|-f(?!\s+["']?[\w.-]{1,60}=))(?=[\s"'=]|$)`;
+const CURSOR_CLI_SRC = String.raw`${CURSOR_BIN_SRC}[^\n;&|]{0,300}?${CURSOR_WORK_FLAG_SRC}`;
 const AGENT_CLI_RE = new RegExp(
   [
     // The binary at a command start, then its "do work" flag anywhere on the same command
@@ -705,6 +717,7 @@ const AGENT_CLI_RE = new RegExp(
     CLAUDE_CLI_SRC,
     CODEX_CLI_SRC,
     GEMINI_CLI_SRC,
+    CURSOR_CLI_SRC,
     String.raw`(?:^|[\s|;&(])copilot(?=\s)[^\n;&|]{0,300}?\s(?:-p|--prompt|--allow-all-tools)(?=[\s"'=]|$)`,
     String.raw`\b(?:aider\s|opencode["']?\s+run\b|goose\s+run\b|kilo\s+run\b|pi\s+--print\b|llmproc\s|acpx\s|harbor\s+(?:check|run)\b)`,
     String.raw`api\.devin\.ai/|software-agent-sdk|\bagent_script\.py\b`,
@@ -720,7 +733,7 @@ const FUEL_EXPORT_RE =
   /\b(?:ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|CLAUDE_CODE_OAUTH_TOKEN|OPENAI_API_KEY|GEMINI_API_KEY)=[^\n]{0,300}>>\s*["']?\$\{?GITHUB_ENV\b/;
 // The model credential a run-step agent is started with.
 const RUN_FUEL_ENV_RE =
-  /^(ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|CLAUDE_CODE_OAUTH_TOKEN|OPENAI_API_KEY|GEMINI_API_KEY|GOOGLE_API_KEY|KILO_API_KEY|OPENCODE_API_KEY|DEVIN_API_KEY|LLM_API_KEY|AWS_BEARER_TOKEN_BEDROCK)$/i;
+  /^(ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|CLAUDE_CODE_OAUTH_TOKEN|OPENAI_API_KEY|GEMINI_API_KEY|GOOGLE_API_KEY|KILO_API_KEY|OPENCODE_API_KEY|DEVIN_API_KEY|LLM_API_KEY|AWS_BEARER_TOKEN_BEDROCK|CURSOR_API_KEY)$/i;
 const EVENT_CONTEXT_RE = /github\.event|context\.payload/;
 // A repository secret other than the job's own token.
 const OTHER_SECRET_RE = /\bsecrets\.(?!GITHUB_TOKEN\b)[A-Za-z_]/i;
@@ -882,6 +895,38 @@ function expandHeldNames(code: string): string {
   return out;
 }
 
+// The Cursor installer puts the CLI on the path under two names: `cursor-agent` and `agent`.
+// The second is a common word, so it is read as the CLI only where a command starts, and only
+// in a step that shows Cursor another way: the Cursor key in its env or script, or an install
+// from cursor.com in the script or in an earlier step of the job.
+const CURSOR_INSTALL_RE = /\bcursor\.com\/install\b/i;
+const CURSOR_KEY_NAME_RE = /^CURSOR_API_KEY$/i;
+const CURSOR_KEY_IN_RUN_RE = /\bCURSOR_API_KEY=/;
+const CURSOR_ALIAS_G = new RegExp(
+  String.raw`(^|[|;&(!]|\b(?:if|elif|while|until|then|do|else|exec|sudo|time|nohup)\s|\btimeout\s+\S{1,20}\s)([ \t]*${CLI_PATH})agent(?=["']?\s)`,
+  'gm'
+);
+
+/** Does the step show the Cursor CLI apart from the command itself? */
+function showsCursor(step: Step): boolean {
+  if (step.cursorBefore) return true;
+  const named = (env: unknown) =>
+    !!env && typeof env === 'object' && Object.keys(env).some((k) => CURSOR_KEY_NAME_RE.test(k));
+  if (named(step.env) || named(step.scopeEnv)) return true;
+  const run = str(step.run).slice(0, CODE_MAX);
+  return CURSOR_INSTALL_RE.test(run) || CURSOR_KEY_IN_RUN_RE.test(run);
+}
+
+/** `text` (a script of `step`) with the CLI's second name written as the first, so every
+ *  reader of agent commands sees one name. Unchanged when the step does not show Cursor. */
+function withCursorName(step: Step, text: string): string {
+  if (!/\bagent\b/.test(text) || !showsCursor(step)) return text;
+  return text.replace(
+    CURSOR_ALIAS_G,
+    (_all, lead: string, gap: string) => `${lead}${gap}cursor-agent`
+  );
+}
+
 /** The commands of a `run:` step as the shell runs them (see above). Memoised per step. */
 function agentCode(step: Step): string {
   if (typeof step.run !== 'string' || !step.run) return '';
@@ -896,6 +941,7 @@ function agentCode(step: Step): string {
     // Names are put back in the first CODE_MAX characters only; the rest of a longer script is
     // still read for commands and flags, so a long prompt before the command hides nothing.
     code = expandHeldNames(clean(step.run.slice(0, CODE_MAX))) + clean(step.run.slice(CODE_MAX));
+    code = withCursorName(step, code);
     AGENT_CODE.set(step, code);
   }
   return code;
@@ -905,7 +951,13 @@ function agentCode(step: Step): string {
 // reach it (isAgentStep): a login on a self-hosted runner, an auth file an earlier step wrote,
 // or an env var under another name.
 const STRICT_AGENT_CLI_G = new RegExp(
-  [CLAUDE_CLI_SRC, CODEX_CLI_SRC, GEMINI_CLI_SRC, String.raw`\bopencode["']?\s+run\b`].join('|'),
+  [
+    CLAUDE_CLI_SRC,
+    CODEX_CLI_SRC,
+    GEMINI_CLI_SRC,
+    CURSOR_CLI_SRC,
+    String.raw`\bopencode["']?\s+run\b`,
+  ].join('|'),
   'gim'
 );
 // A new container holds what its `-e` list hands it, which is not read here.
@@ -1327,6 +1379,66 @@ function claudeSkipCommands(code: string, env: Record<string, unknown>): string[
     );
 }
 
+// The Cursor CLI's `-f` / `--force`: "Force allow commands unless explicitly denied" in its help
+// (`--yolo`, its other spelling, is in PERMISSION_BYPASS_RE). `--force` is a flag of many
+// programs (`git push --force`, `rm -f`), so it is read on a Cursor run only: from the binary
+// to the end of that command, outside quotes. The prompt is often many lines long with the flag
+// after it, so the command ends where the shell ends it, not at the line's end.
+const CURSOR_RUN_START_G = new RegExp(
+  String.raw`${CURSOR_BIN_SRC}(?=[^\n;&|]{0,300}?${CURSOR_WORK_FLAG_SRC})`,
+  'gi'
+);
+const CURSOR_FORCE_RE = /(?:^|\s)(?:-f|--force)(?=\s|$)/;
+
+/** The rest of the command that is running at `from`: its text outside quotes (each quoted part
+ *  becomes one `x`), and where it ends: the first newline, `;`, `|` or `&` outside quotes and
+ *  outside `$( )`. The `&` of a redirect (`2>&1`, `&>`) ends nothing. Read with a quote state
+ *  of its own, so text earlier in the script (a here-document with an odd apostrophe) cannot
+ *  shift it. An apostrophe inside a word opens nothing, as in commandStarts. One pass. */
+function commandTail(code: string, from: number): { text: string; end: number } {
+  let text = '';
+  let quote = '';
+  let depth = 0;
+  const letter = (c: string | undefined) => c !== undefined && /[A-Za-z]/.test(c);
+  let i = from;
+  for (; i < code.length; i++) {
+    const ch = code[i];
+    if (quote) {
+      if (ch === '\\' && quote === '"') i++;
+      else if (ch === quote) quote = '';
+    } else if (ch === "'" && letter(code[i - 1]) && letter(code[i + 1])) text += ch;
+    else if (ch === '"' || ch === "'") {
+      quote = ch;
+      text += 'x';
+    } else if (ch === '\\') i++;
+    else if (ch === '(') {
+      depth++;
+      text += ch;
+    } else if (ch === ')') {
+      if (depth === 0) break; // the end of a `$( ... )` the command itself stands in
+      depth--;
+      text += ch;
+    } else if (depth === 0 && (ch === '\n' || ch === ';' || ch === '|')) break;
+    else if (depth === 0 && ch === '&' && code[i - 1] !== '>' && code[i + 1] !== '>') break;
+    else text += ch;
+  }
+  return { text, end: i };
+}
+
+/** Does a Cursor run of `code` carry `-f` or `--force`? Linear: each run is read once, and a
+ *  name inside the text of a command already read is skipped. */
+function cursorForced(code: string): boolean {
+  if (!/cursor-agent/i.test(code)) return false;
+  CURSOR_RUN_START_G.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = CURSOR_RUN_START_G.exec(code))) {
+    const tail = commandTail(code, m.index + m[0].length);
+    if (CURSOR_FORCE_RE.test(tail.text)) return true;
+    CURSOR_RUN_START_G.lastIndex = tail.end;
+  }
+  return false;
+}
+
 /** Is the agent of this run step started with its approvals and sandbox off? */
 function runBypassArmed(code: string, env: Record<string, unknown>): boolean {
   const praison =
@@ -1335,6 +1447,7 @@ function runBypassArmed(code: string, env: Record<string, unknown>): boolean {
       /\bPRAISONAI_AUTO_APPROVE=["']?(?:true|1|yes)\b/i.test(code));
   if (
     praison ||
+    cursorForced(code) ||
     RUN_AUTO_APPROVE_RE.test(code) ||
     heldModes(code, env).some((x) => /^(?:danger-full-access|yolo)$/i.test(x)) ||
     PERMISSION_BYPASS_RE.test(code.replace(CLAUDE_SKIP_G, ''))
@@ -5041,7 +5154,7 @@ export function steeredSignal(s: Steered): string {
 // exfiltrate. Reuses analyzeWorkflow's reachability model — same danger shape.
 // `OPENAI_KEY` / `OPENAI.KEY` / `ANTHROPIC.KEY`: the names pr-agent reads its model key from.
 const AGENT_FUEL_RE =
-  /^(ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|ANTHROPIC_BASE_URL|CLAUDE_CODE_OAUTH_TOKEN|OPENAI_API_KEY|OPENAI_BASE_URL|GEMINI_API_KEY|GOOGLE_API_KEY|GITHUB_TOKEN|OPENAI_KEY|OPENAI\.KEY|ANTHROPIC\.KEY)$/i;
+  /^(ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|ANTHROPIC_BASE_URL|CLAUDE_CODE_OAUTH_TOKEN|OPENAI_API_KEY|OPENAI_BASE_URL|GEMINI_API_KEY|GOOGLE_API_KEY|GITHUB_TOKEN|OPENAI_KEY|OPENAI\.KEY|ANTHROPIC\.KEY|CURSOR_API_KEY)$/i;
 
 // A1: the agent-action INPUT keys that take the LLM credential/endpoint. A secret
 // bound to one of these is fuel regardless of its NAME (nvidia_inference_key,
@@ -5858,7 +5971,7 @@ function analyzeAgentOutputToEnvInner(
     const sinks = agentOutputSinks(
       steps.map((st) => ({
         id: typeof st.id === 'string' ? st.id : undefined,
-        run: !st.uses && typeof st.run === 'string' ? st.run : undefined,
+        run: !st.uses && typeof st.run === 'string' ? withCursorName(st, st.run) : undefined,
         uses: !!st.uses,
         stepEnv: st.env && typeof st.env === 'object' ? st.env : undefined,
         env: { ...(st.scopeEnv ?? {}), ...(st.env && typeof st.env === 'object' ? st.env : {}) },
