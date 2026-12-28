@@ -65,6 +65,8 @@ export interface WorkflowFacts {
     commentFilter?: 'action' | 'fetch';
     /** Team items: the item is the team's own, and what the outsider wrote is a comment on it. */
     teamItem?: boolean;
+    /** What the agent reads is the logs or files of the run that started the workflow. */
+    ofRun?: boolean;
   };
   pat: boolean;
   /** `show_full_output: true`: everything the agent prints is in the public Actions log. */
@@ -179,19 +181,24 @@ export function explainWorkflow(f: WorkflowFacts): Explain {
           : "An outsider can steer this repository's AI agent once a maintainer acts",
       happens: `Only people with write access can start the agent, but ${f.steered.start} starts it on an outsider's issue or pull request. The agent then reads ${f.steered.content}, and instructions hidden there act with ${f.steered.reach}.`,
       saw,
-      fix: [
-        "Give the agent the diff or the item's text as a file, not a checkout of the pull request.",
-        'Take the shell and the write token out of the job the agent runs in.',
-        ...(f.steered.commentFilter === 'action'
-          ? [
-              'Or let it read only comments from people with write access (`include_comments_by_actor`).',
-            ]
-          : f.steered.commentFilter === 'fetch'
-            ? [
-                'Or keep only comments from people with write access where they are fetched: the command the prompt or a skill runs, or a step before the agent.',
-              ]
-            : []),
-      ],
+      fix: f.steered.ofRun
+        ? [
+            "Run the job only for runs of this repository's own branches (`github.event.workflow_run.head_repository.full_name == github.repository`).",
+            'Or take the shell and the write token out of the job the agent runs in.',
+          ]
+        : [
+            "Give the agent the diff or the item's text as a file, not a checkout of the pull request.",
+            'Take the shell and the write token out of the job the agent runs in.',
+            ...(f.steered.commentFilter === 'action'
+              ? [
+                  'Or let it read only comments from people with write access (`include_comments_by_actor`).',
+                ]
+              : f.steered.commentFilter === 'fetch'
+                ? [
+                    'Or keep only comments from people with write access where they are fetched: the command the prompt or a skill runs, or a step before the agent.',
+                  ]
+                : []),
+          ],
     };
 
   if (f.severity === 'critical' || f.severity === 'high')

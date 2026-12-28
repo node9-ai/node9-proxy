@@ -155,6 +155,9 @@ interface Step {
   credentialBefore?: boolean;
   /** An earlier step of the job installs the Cursor CLI. Set by normalizeWorkflow. */
   cursorBefore?: boolean;
+  /** `with.prompt` is one expression of dispatch inputs only, in a workflow that also starts on
+   *  another event: on that event the prompt is empty. Set by normalizeWorkflow. */
+  inputOnlyPrompt?: boolean;
 }
 interface Job {
   if?: string;
@@ -505,6 +508,15 @@ function ifNeverTrue(v: unknown): boolean {
   return x !== null && never(x);
 }
 
+// A prompt that is one expression of dispatch inputs and empty strings
+// (`${{ github.event.inputs.prompt || '' }}`). On an event that is not a dispatch or a call every
+// operand is empty, and claude-code-action with an empty prompt runs in tag mode (2026-12-28:
+// 3 files in 2,954 stored clones, each read as agent mode and left with a note).
+const INPUT_OPERAND = String.raw`(?:(?:github\.event\.)?inputs\.[\w-]{1,100}|''|"")`;
+const INPUT_ONLY_PROMPT_RE = new RegExp(
+  String.raw`^\$\{\{\s*${INPUT_OPERAND}(?:\s*\|\|\s*${INPUT_OPERAND}){0,8}\s*\}\}$`
+);
+
 /** T.6: (1) action inputs are case-insensitive, so every `with:` key is lower-cased
  *  (`GITHUB_TOKEN:` under `with:` arms the "*" bypass); (2) `${{ env.X }}` in a
  *  `with:` value is resolved (a common review template passes its prompt and tools that
@@ -514,6 +526,8 @@ function normalizeWorkflow(raw: Record<string, unknown>): Workflow {
   const wfEnv = (raw as { env?: Record<string, unknown> }).env;
   const jobs = wf.jobs;
   if (!jobs || typeof jobs !== 'object') return wf;
+  // An event on which no dispatch input exists: any trigger but a dispatch or a call.
+  const offDispatch = triggerKeys(wf, raw).some((k) => !/^workflow_(?:dispatch|call)$/i.test(k));
   const wfEnvEvent = EVENT_CONTEXT_RE.test(str(wfEnv));
   for (const [name, job] of Object.entries(jobs)) {
     if (job == null || typeof job !== 'object') continue;
@@ -567,6 +581,8 @@ function normalizeWorkflow(raw: Record<string, unknown>): Workflow {
         out[key] = typeof v === 'string' ? resolveEnvRefs(v, [step.env, job.env, wfEnv]) : v;
       }
       step.with = out;
+      if (offDispatch && INPUT_ONLY_PROMPT_RE.test(str(out['prompt']).trim()))
+        step.inputOnlyPrompt = true;
     }
   }
   return wf;
@@ -1992,6 +2008,14 @@ const RUN_ARTIFACT_RE =
  *  one analysis. Artifacts of a run of one of them were not produced by a PR. */
 let TRUSTED_RUN_SOURCES: ReadonlySet<string> = new Set();
 let UPSTREAM_TRUSTED = false;
+/** The workflow being analysed starts on `workflow_run`, after a workflow a stranger can start.
+ *  Set for one analysis, next to UPSTREAM_TRUSTED. */
+let FOLLOWS_OPEN_RUN = false;
+function followsOpenRun(wf: Workflow, raw: Record<string, unknown>): boolean {
+  return (
+    triggerKeys(wf, raw).some((k) => /^workflow_run$/i.test(k)) && !upstreamRunTrusted(wf, raw)
+  );
+}
 
 /** C6-c: which GitHub environments of this repository require a reviewer, when the reader could
  *  ask GitHub (hosted scan, Action). null = not read: the scan cannot see the rule. */
@@ -2177,7 +2201,62 @@ const STEP_OUTPUT_REF_RE = /steps\.([\w-]{1,100})\.outputs\./g;
 const ITEM_TEXT_OUTPUT_REF_RE =
   /steps\.([\w-]{1,100})\.outputs\.(?:body|title|comment|comment[_-]body|request|request_text|(?:issue|pr|pull_request|comment|trigger)_(?:body|text|title))(?![\w-])/gi;
 
-type ItemRead = 'tool' | 'handle' | 'prompt-file' | 'item-file' | 'artifact' | 'step-output';
+type ItemRead =
+  | 'tool'
+  | 'handle'
+  | 'prompt-file'
+  | 'item-file'
+  | 'artifact'
+  | 'run-log'
+  | 'run-download'
+  | 'step-output';
+
+// The logs of a run (2026-12-28). A `workflow_run` handler that fixes or explains a failed CI
+// run reads what that run printed, and on a fork's pull request the fork wrote it: test output,
+// file names, error text. T.4 read the run's artifacts only. Stored clones: 26 workflow files
+// read the logs and got a note; in 12 of them nothing but the scan's blind spot stood between
+// the logs and an agent with a shell.
+//   `gh run view <id> --log` / `--log-failed`; octokit `downloadJobLogsForWorkflowRun`,
+//   `downloadWorkflowRunLogs`, `downloadWorkflowRunAttemptLogs`; REST `/actions/jobs/<id>/logs`
+//   and `/actions/runs/<id>/logs` with the id in any spelling. The `--log` flag is looked for up
+//   to the end of the command (a pipe, a separator, a closing backtick in a prompt).
+const RUN_LOG_RE =
+  /\bgh\s+run\s+view\b[^\n|;&`]{0,300}?--log(?:-failed)?(?![\w-])|\bdownload(?:Job|WorkflowRun|WorkflowRunAttempt)Logs(?:ForWorkflowRun)?\b|\/actions\/(?:jobs|runs)\/[^\s/"'`]{1,160}\/(?:attempts\/[^\s/"'`]{1,40}\/)?logs(?![\w-])/i;
+// A log tool of the GitHub MCP servers, in the prompt or in the tool list.
+const RUN_LOG_TOOL_RE =
+  /\bmcp__github\w{0,40}__(?:download_job_log|get_job_logs|get_workflow_run_logs)\b/i;
+// The agent is told to download the run's files itself.
+const RUN_DOWNLOAD_TOLD_RE = /\bgh\s+run\s+download\b/i;
+// The job runs only when a job it needs says so (`needs.triage.outputs.action == 'fix'`, or the
+// bare output). What that job tested is in its steps, often a script: the scan cannot read it,
+// so it does not claim that a stranger's run gets through.
+const NEEDED_OUTPUT_ATOM_RE = /(?<![\w.])needs\.[\w-]{1,100}\.outputs\.[\w-]{1,100}(?![\w-])/i;
+
+/** Does a plain step fetch the logs of a run? */
+function fetchesRunLogs(st: Step): boolean {
+  if (isAgentStep(st)) return false;
+  return RUN_LOG_RE.test(
+    str(st.run).slice(0, ITEM_STEP_MAX) + ' ' + str(st.with?.['script']).slice(0, ITEM_STEP_MAX)
+  );
+}
+
+/** What of the run that started this `workflow_run` job reaches its agent beyond T.4's artifact
+ *  download: the logs (a step before the agent fetches them, or the agent is told to, or holds a
+ *  log tool), or the files the agent is told to download. Null off `workflow_run`, after
+ *  workflows no stranger can start, and behind a needed job's decision. */
+function runContentRead(job: Job, agents: Step[]): 'run-log' | 'run-download' | null {
+  if (!FOLLOWS_OPEN_RUN || requiresRawAtom(str(job.if), NEEDED_OUTPUT_ATOM_RE)) return null;
+  // A job of the file that another trigger starts has no triggering run.
+  const jobIf = parseIf(str(job.if));
+  if (jobIf !== null && !exprAllowsEvent(jobIf, 'workflow_run')) return null;
+  const steps = job.steps ?? [];
+  const first = steps.findIndex(fetchesRunLogs);
+  if (first >= 0 && steps.slice(first + 1).some(isAgentStep)) return 'run-log';
+  const told = agents.map((st) => agentTold(st).slice(0, ITEM_STEP_MAX)).join('\n');
+  if (RUN_LOG_RE.test(told) || RUN_LOG_TOOL_RE.test(told)) return 'run-log';
+  if (RUN_LOG_TOOL_RE.test(collectTools(agents))) return 'run-log';
+  return RUN_DOWNLOAD_TOLD_RE.test(told) ? 'run-download' : null;
+}
 
 // N5 (2026-12-11): the item's text saved to a file before a run-step agent. A CLI agent is often
 // handed nothing in its command or env: a step before it fetches the issue or pull request (or
@@ -2397,6 +2476,9 @@ function jobReadsUntrustedItem(job: Job): ItemRead | null {
   // T.4: the triggering run's artifacts land in the workspace before an agent step runs.
   const firstDownload = steps.findIndex(downloadsRunArtifacts);
   if (firstDownload >= 0 && steps.slice(firstDownload + 1).some(isAgentStep)) return 'artifact';
+  // The triggering run's logs, or its files fetched by the agent itself.
+  const runRead = runContentRead(job, agent);
+  if (runRead) return runRead;
   // T.4: the prompt is an earlier step's output, and that step handled payload text.
   for (let i = 0; i < steps.length; i++) {
     const st = steps[i];
@@ -3790,7 +3872,11 @@ const CLAUDE_BASE_ACTION_RE = /^\s*anthropics\/claude-code-base-action@\S/i;
  *  edits, allows Read, Glob and Grep, and commits to a branch through its own file tool. */
 function claudeTagMode(st: Step): boolean {
   // `direct_prompt` (beta) still runs in tag mode, with the tracking comment and its tool.
-  return !!claudeActionBuild(st.uses)?.official && !str(st.with?.['prompt']).trim();
+  // A prompt that is only a dispatch input is empty on every other event (inputOnlyPrompt).
+  return (
+    !!claudeActionBuild(st.uses)?.official &&
+    (!str(st.with?.['prompt']).trim() || !!st.inputOnlyPrompt)
+  );
 }
 
 /** Tag mode, or `track_progress: true`: the action grants its own comment tool and the file-read
@@ -4226,6 +4312,7 @@ export function analyzeWorkflow(
     AUTO_LABELS = new Set();
     TRUSTED_RUN_SOURCES = new Set();
     UPSTREAM_TRUSTED = false;
+    FOLLOWS_OPEN_RUN = false;
     ENVIRONMENTS = null;
     STAR_EVENTS_OPEN = null;
   }
@@ -4249,6 +4336,7 @@ function analyzeWorkflowInner(
   else CALLERS.delete(wf);
   useStarEvents(wf, raw);
   UPSTREAM_TRUSTED = upstreamRunTrusted(wf, raw);
+  FOLLOWS_OPEN_RUN = followsOpenRun(wf, raw);
   UNGATED_MEMO = new WeakMap();
   const steps = allSteps(wf).map((s) => s.step);
   const agentSteps = steps.filter(isAgentStep);
@@ -4689,11 +4777,15 @@ function analyzeWorkflowInner(
           ? "a step before the agent saves the issue or pull request text to a file, which the agent's prompt or command reads"
           : itemRead === 'artifact'
             ? 'the job downloads the artifacts of the triggering run (produced by the PR) before the agent runs'
-            : itemRead === 'step-output'
-              ? "the agent's prompt is an earlier step's output, built from untrusted PR/issue text"
-              : itemRead === 'tool'
-                ? 'the agent fetches PR/issue text itself with a read tool (the text never appears in the prompt)'
-                : 'the agent is given the PR/issue number and reads the text itself (the text never appears in the prompt)'
+            : itemRead === 'run-log'
+              ? 'the agent reads the logs of the triggering run (what the PR made it print)'
+              : itemRead === 'run-download'
+                ? 'the agent is told to download the files of the triggering run (produced by the PR)'
+                : itemRead === 'step-output'
+                  ? "the agent's prompt is an earlier step's output, built from untrusted PR/issue text"
+                  : itemRead === 'tool'
+                    ? 'the agent fetches PR/issue text itself with a read tool (the text never appears in the prompt)'
+                    : 'the agent is given the PR/issue number and reads the text itself (the text never appears in the prompt)'
     );
   if (broadTools) {
     // Names embed scanned-file text that flows into the Action's PR comment (render.ts).
@@ -4909,6 +5001,7 @@ function analyzeWorkflowInner(
             reach: STEER_REACH_TEXT[steered!.reach],
             ...(steered!.commentFilter ? { commentFilter: steered!.commentFilter } : {}),
             ...(steered!.content === 'comments' ? { teamItem: true } : {}),
+            ...(ofRun(steered!.content) ? { ofRun: true } : {}),
           },
         }
       : {}),
@@ -4954,7 +5047,10 @@ type SteerStart =
   | 'edit';
 // `comments`: the comments on the team's own item (team items, below). The others are an
 // outsider's item.
-type SteerContent = 'code' | 'thread' | 'text' | 'artifact' | 'comments';
+// `logs` and `run-files`: what the completed run left, which the agent fetches itself or a step
+// fetches for it. They exist on the completed-run start only.
+type SteerContent = 'code' | 'thread' | 'text' | 'artifact' | 'logs' | 'run-files' | 'comments';
+const ofRun = (c: SteerContent): boolean => c === 'logs' || c === 'run-files';
 export interface Steered {
   severity: 'high' | 'medium';
   start: SteerStart;
@@ -5027,6 +5123,9 @@ function outsiderContent(job: Job, starts: SteerStart[]): SteerContent | null {
   }
   const read = jobReadsUntrustedItem(job);
   if (read === 'artifact') return 'artifact';
+  // The run's logs and files exist on the completed-run start only.
+  if (read === 'run-log' || read === 'run-download')
+    return !starts.includes('rerun') ? null : read === 'run-log' ? 'logs' : 'run-files';
   if (read) return 'thread';
   return null;
 }
@@ -5114,14 +5213,18 @@ function steeredGrade(job: Job, wf: Workflow, raw: Record<string, unknown>): Ste
   if (!content) return null;
   const reach = steerReach(wf, job);
   if (!reach) return null;
-  const routine = (['comment', 'label', 'assign'] as const).find((s) => starts.includes(s));
+  // The run's logs and files reach the agent on the completed run only, whatever else starts
+  // the job.
+  const routine = ofRun(content)
+    ? undefined
+    : (['comment', 'label', 'assign'] as const).find((s) => starts.includes(s));
   const strong = reach === 'shell' || reach === 'code';
   // `include_comments_by_actor` is read by the action's tag mode only (claude-code-action v1,
   // src/modes/tag): with `prompt:` set, or with another agent, it filters nothing.
   const tagMode = (job.steps ?? []).some((st) => isAgentStep(st) && claudeTagMode(st));
   return {
     severity: routine && strong ? 'high' : 'medium',
-    start: routine ?? starts[0],
+    start: ofRun(content) ? 'rerun' : (routine ?? starts[0]),
     content,
     reach,
     ...(content === 'thread' && (tagMode || readsThreadByFetch(job))
@@ -5452,6 +5555,8 @@ function teamItemGrade(job: Job, wf: Workflow, raw: Record<string, unknown>): St
 function steeredFix(s: Steered): string {
   if (s.content === 'comments')
     return 'Keep only comments from people with write access where they are fetched (the command the prompt or a skill runs, or a step before the agent), or take the shell and the write token out of this job.';
+  if (ofRun(s.content))
+    return "Run this job only for runs of this repository's own branches (`github.event.workflow_run.head_repository.full_name == github.repository`), or take the shell and the write token out of it.";
   const filter =
     s.commentFilter === 'action'
       ? ', or let it read only comments from people with write access (claude-code-action `include_comments_by_actor`)'
@@ -5493,6 +5598,8 @@ const STEER_CONTENT_TEXT: Record<SteerContent, string> = {
   thread: 'the issue or pull request and its comments, which outsiders write',
   text: "the outsider's issue or pull request text",
   artifact: "the files of the outsider's run",
+  logs: "the logs of the outsider's run",
+  'run-files': "the files of the outsider's run",
   comments: 'the comments on it, which anyone can write',
 };
 const STEER_REACH_TEXT: Record<Steered['reach'], string> = {
@@ -5707,6 +5814,7 @@ export function analyzeWorkflowSecrets(
     AUTO_LABELS = new Set();
     TRUSTED_RUN_SOURCES = new Set();
     UPSTREAM_TRUSTED = false;
+    FOLLOWS_OPEN_RUN = false;
   }
 }
 
@@ -5728,6 +5836,7 @@ function analyzeWorkflowSecretsInner(
   else CALLERS.delete(wf);
   useStarEvents(wf, raw);
   UPSTREAM_TRUSTED = upstreamRunTrusted(wf, raw);
+  FOLLOWS_OPEN_RUN = followsOpenRun(wf, raw);
   UNGATED_MEMO = new WeakMap();
   const all = allSteps(wf);
   if (!all.some((s) => isAgentStep(s.step))) return null;
@@ -6298,6 +6407,7 @@ export function analyzeAgentOutputToEnv(
     AUTO_LABELS = new Set();
     TRUSTED_RUN_SOURCES = new Set();
     UPSTREAM_TRUSTED = false;
+    FOLLOWS_OPEN_RUN = false;
   }
 }
 
@@ -6318,6 +6428,7 @@ function analyzeAgentOutputToEnvInner(
   else CALLERS.delete(wf);
   useStarEvents(wf, raw);
   UPSTREAM_TRUSTED = upstreamRunTrusted(wf, raw);
+  FOLLOWS_OPEN_RUN = followsOpenRun(wf, raw);
   UNGATED_MEMO = new WeakMap();
   const reach = triggerReach(wf, raw);
   const untrustedTrigger = reach.untrusted || reach.reusable;
