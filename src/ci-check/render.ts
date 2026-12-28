@@ -4,6 +4,7 @@
 // finding shows the signals that fired AND the mitigations seen.
 
 import chalk from 'chalk';
+import { incompleteCauses } from './incomplete';
 import { safeText } from './suppress';
 import { groupReview, isAlert, reviewQuestion, REVIEW_FILES, REVIEW_LINES_PER_FILE } from './tier';
 import type { ScanResult, CiFinding, Explain, ScanDiff, Severity } from './types';
@@ -139,11 +140,19 @@ function renderCta(res: ScanResult): string[] {
     L.push('');
     L.push('   ' + chalk.bold('Check every PR for agent-CI risk:'));
   } else if (res.incomplete) {
-    // Couldn't read every file over the API. The Action scans the checked-out
-    // tree in CI (no rate limit), so it's the honest fix for an incomplete scan.
+    // The Action scans the checked-out tree, so it is the honest fix for what the GitHub API
+    // cut short, and for nothing else: a skipped symlink or an oversized file is skipped there too.
+    const remoteOnly = incompleteCauses(res.notes).every((c) => c.remote);
     L.push('   ' + chalk.yellow.bold('⚠️  Incomplete: not a clean bill of health.'));
     L.push('');
-    L.push('   ' + chalk.bold('Get a complete check on every PR (CI reads the tree directly):'));
+    L.push(
+      '   ' +
+        chalk.bold(
+          remoteOnly
+            ? 'Get a complete check on every PR (CI reads the tree directly):'
+            : 'Check every PR for agent-CI risk:'
+        )
+    );
   } else if (packagesNotAsked(res)) {
     L.push(
       '   ' +
@@ -245,6 +254,28 @@ function baseWarning(base: ScanDiff['base']): string {
     : '⚠️ **The base scan could not read every file**, so a finding missing from it would look new. Every finding in this repo is listed instead.';
 }
 
+/** The base scan's own causes; none when the head's list, printed as well, already has them all. */
+function baseUnread(res: ScanResult, diff: ScanDiff): string[] {
+  const notes = diff.baseUnread ?? [];
+  return notes.every((n) => res.notes.includes(n)) ? [] : notes;
+}
+
+/** Base findings the head does not have. A head that was not read whole may just not have seen
+ *  them, so only a complete one may call them fixed. */
+const goneText = (res: ScanResult, n: number): string =>
+  res.incomplete ? `${n} earlier finding(s) not seen in this scan` : `and fixed ${n}`;
+
+const causesTerminal = (notes: string[]): string[] =>
+  incompleteCauses(notes).map((c) =>
+    chalk.yellow(`      • ${safeText(c.text, 400)}${c.advice ? `. ${c.advice}` : ''}`)
+  );
+
+/** File names in a cause are the scanned repository's, so each is an inert code span. */
+const causesMd = (notes: string[]): string[] =>
+  incompleteCauses(notes).map(
+    (c) => `- \`${safeText(c.text, 400)}\`${c.advice ? `. ${c.advice}` : ''}`
+  );
+
 /** How many package names the scan meant to ask of a registry and did not; 0 when it asked
  *  them all. Such a scan found no alert in what it checked, which is not "clean". */
 export function packagesNotAsked(res: ScanResult): number {
@@ -276,15 +307,15 @@ export function renderScan(res: ScanResult, diff?: ScanDiff): string {
   const L: string[] = [];
   const shown = listed(res.findings);
   const n = shown.length;
-  // An incomplete scan (rate limit / network) can never be "clean" — it didn't
-  // read every file. Say so loudly instead of implying a clean bill of health.
+  // An incomplete scan can never be "clean" — it didn't look at everything. Say so loudly
+  // instead of implying a clean bill of health.
   const head =
     res.worst === 'critical' || res.worst === 'high'
       ? chalk.red.bold('⚠️  agent-security risk found')
       : res.worst
         ? chalk.yellow('agent-security notes')
         : res.incomplete
-          ? chalk.yellow.bold('⚠️  INCOMPLETE: could not read all files')
+          ? chalk.yellow.bold('⚠️  INCOMPLETE: not everything was checked')
           : packagesNotAsked(res)
             ? chalk.yellow(
                 `agent-security: no alerts in what was checked (${packagesNotAsked(res)} package names not asked)`
@@ -315,24 +346,20 @@ export function renderScan(res: ScanResult, diff?: ScanDiff): string {
                   ? ` (${diff.escalated.length} by widening an existing one)`
                   : '')
             )
-          : chalk.green(
-              `   ✅ this change introduced nothing` +
+          : (res.incomplete ? chalk.yellow : chalk.green)(
+              (res.incomplete
+                ? `   nothing new in what was read`
+                : `   ✅ this change introduced nothing`) +
                 (diff.unchanged.length ? ` (${diff.unchanged.length} pre-existing)` : '') +
-                (diff.removed.length ? `, and fixed ${diff.removed.length}` : '')
+                (diff.removed.length ? `, ${goneText(res, diff.removed.length)}` : '')
             )
     );
+    L.push(...causesTerminal(baseUnread(res, diff)));
   }
   if (res.incomplete) {
-    // State the ACTUAL cause — a rate limit and a network timeout need different
-    // advice (a token fixes the former, not the latter).
-    const rateLimited = res.notes.some((nt) => /rate limit/i.test(nt));
-    L.push(
-      chalk.yellow.bold(
-        rateLimited
-          ? '   ⚠️  Rate-limited: some files were unread. NOT a clean bill of health; set GITHUB_TOKEN (or run `gh auth login`) and re-run.'
-          : '   ⚠️  A network error left some files unread. NOT a clean bill of health; re-run.'
-      )
-    );
+    // State EVERY actual cause: each needs its own advice, and most need no re-run.
+    L.push(chalk.yellow.bold('   ⚠️  NOT a clean bill of health. Not checked:'));
+    L.push(...causesTerminal(res.notes));
   }
   L.push('');
 
@@ -416,6 +443,10 @@ export function renderScanMarkdown(res: ScanResult, diff?: ScanDiff): string {
   const pkgMd = packagesLine(res);
   if (pkgMd) L.push('', pkgMd.replace(/^packages:/, 'Packages:'));
   L.push('');
+  if (res.incomplete) {
+    L.push('**⚠️ NOT a clean bill of health.** Not checked:', '', ...causesMd(res.notes));
+    L.push('');
+  }
   // CI-5: lead with what THIS change is answerable for. A reviewer cannot act on a repo's
   // accumulated history, and burying the one new finding under twelve old ones is how a
   // gate gets muted. Pre-existing findings stay in the comment — collapsed, not deleted.
@@ -423,8 +454,10 @@ export function renderScanMarkdown(res: ScanResult, diff?: ScanDiff): string {
     const introduced = [...listed(diff.added), ...diff.escalated.map((e) => e.finding)];
     if (introduced.length === 0) {
       L.push(
-        `✅ **This change introduces no agent-security findings.**` +
-          (diff.removed.length ? ` It also fixes ${diff.removed.length}.` : '')
+        (res.incomplete
+          ? '**Nothing new in what was read.**'
+          : `✅ **This change introduces no agent-security findings.**`) +
+          (diff.removed.length && !res.incomplete ? ` It also fixes ${diff.removed.length}.` : '')
       );
       L.push('');
     } else {
@@ -442,7 +475,11 @@ export function renderScanMarkdown(res: ScanResult, diff?: ScanDiff): string {
       }
     }
     if (diff.removed.length) {
-      L.push(`✅ Fixed by this change: ${diff.removed.length} finding(s).`);
+      L.push(
+        res.incomplete
+          ? `${goneText(res, diff.removed.length)}.`
+          : `✅ Fixed by this change: ${diff.removed.length} finding(s).`
+      );
       L.push('');
     }
     if (listed(diff.unchanged).length) {
@@ -462,9 +499,16 @@ export function renderScanMarkdown(res: ScanResult, diff?: ScanDiff): string {
   if (diff) {
     L.push(baseWarning(diff.base));
     L.push('');
+    const why = causesMd(baseUnread(res, diff));
+    if (why.length) L.push('Not read in the base:', '', ...why, '');
   }
   for (const f of shown) findingMd(f, L);
-  if (shown.length === 0) L.push('No committed agent-security issues found.');
+  if (shown.length === 0)
+    L.push(
+      res.incomplete
+        ? 'No agent-security issues in what was read.'
+        : 'No committed agent-security issues found.'
+    );
   L.push(...reviewMd(res.findings));
   // NOTE: intentionally NO Action CTA here. This renders the PR comment posted
   // BY the Action itself — if it's commenting, the Action is already installed,

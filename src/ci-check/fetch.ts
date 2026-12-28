@@ -14,6 +14,7 @@ import { pipeline } from 'node:stream/promises';
 import { request } from 'undici';
 import { trimTrailingSlashes } from '@node9/policy-engine';
 import { TarReader, TarError } from './tar';
+import { INCOMPLETE, NETWORK_NOTE, RATE_LIMIT_NOTE } from './incomplete';
 import type { RepoTree, RepoFile, UnfollowedLink } from './types';
 import { routeOf, type Route, ISSUE_FORM_RE } from './route';
 import {
@@ -336,11 +337,6 @@ async function ghGet(url: string): Promise<{ status: number; json: unknown }> {
   return { status: res.statusCode, json };
 }
 
-const RATE_LIMIT_NOTE =
-  'GitHub rate limit hit: results may be INCOMPLETE (a missing file could be unread, not absent). Set GITHUB_TOKEN or run `gh auth login`.';
-const NETWORK_NOTE =
-  'A network error/timeout occurred: results may be INCOMPLETE (some files were not fetched).';
-
 /** Fetch one file's decoded content, or null if absent. On a 403 (rate limit)
  *  we can't distinguish absent from unread, so we record a note so a partial
  *  scan is never mistaken for a clean one. */
@@ -422,8 +418,6 @@ function kindOfMode(mode: string): Kind {
   if (mode === '040000' || mode === '160000') return 'dir';
   return 'other';
 }
-
-const INCOMPLETE = 'may be INCOMPLETE';
 
 /** One text form for every reader: a checkout written with `eol=crlf` has CRLF where the blob
  *  has LF (a committed install.ps1), and every check reads line by line. Without this, the

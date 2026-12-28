@@ -65,6 +65,7 @@ import { manifestSetOf } from './deps';
 import { analyzeScript } from './scripts';
 import { SUPPRESSIONS_FILE, parseSuppressions, applySuppressions } from './suppress';
 import { assignOrdinals } from './diff';
+import { isIncompleteNote } from './incomplete';
 import {
   codexPackageRefs,
   declaredNpmNames,
@@ -721,10 +722,10 @@ export function scanTree(tree: RepoTree): ScanResult {
     (a, b) => SEVERITY_RANK[b.severity] - SEVERITY_RANK[a.severity] || a.file.localeCompare(b.file)
   );
 
-  // A rate-limit / network note means we could NOT read every file — a null
+  // Any such note (incomplete.ts) means we did NOT look at everything — a null
   // worst is then "we couldn't look", not "clean". Surface it so no caller (CLI
   // header, Action, SaaS) renders a partial scan as a clean bill of health.
-  const incomplete = notes.some((nt) => /may be INCOMPLETE/i.test(nt));
+  const incomplete = notes.some(isIncompleteNote);
   // `worst` is what the gate judges, so it is computed over the UNSUPPRESSED findings only.
   const result: ScanResult = {
     source: tree.source,

@@ -123,6 +123,8 @@ export interface ScanDiff {
    *  about what we read, not about the change — so the third state is carried separately
    *  and no consumer may render an incomplete diff as a pass. */
   incomplete: boolean;
+  /** Why the base scan was incomplete (its own notes); set only when `base` is `incomplete`. */
+  baseUnread?: string[];
   /** Every head finding as the GATE must see it: a suppression added in the same change is
    *  dropped (introduced or escalated findings), and none is honoured when the base could not
    *  be read. The CLI replaces the result's findings with this view. */
@@ -194,8 +196,9 @@ export interface ScanResult {
   notes: string[];
   /** Worst severity present, or null when clean. Drives exit code + headline. */
   worst: Severity | null;
-  /** True when a fetch was rate-limited / errored — the scan could NOT read every
-   *  file, so `worst: null` must NOT be presented as "clean" (false assurance). */
+  /** True when a note says something was not read (a limit, a skipped symlink, a failed
+   *  fetch: see incomplete.ts) — the scan did NOT look at everything, so `worst: null` must
+   *  NOT be presented as "clean" (false assurance). */
   incomplete: boolean;
   /** Active entries from the repo's `.node9-ignore.json`, so a diff can compare them
    *  against the base's. Absent when there was no file. */

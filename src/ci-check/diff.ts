@@ -21,6 +21,7 @@ import type {
 } from './types';
 import { SEVERITY_RANK } from './types';
 import { isAlert } from './tier';
+import { isIncompleteNote } from './incomplete';
 
 /** The stable identity of a finding across two scans.
  *
@@ -124,6 +125,9 @@ export function diffScans(base: ScanResult | null | undefined, head: ScanResult)
       honoured,
       worstAll,
       incomplete: true,
+      ...(base && state === 'incomplete'
+        ? { baseUnread: base.notes.filter(isIncompleteNote) }
+        : {}),
     };
   }
 
