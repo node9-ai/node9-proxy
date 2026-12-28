@@ -101,6 +101,54 @@ describe('A1: package references (offline collection)', () => {
     expect(refs.every((r) => !r.autoRun)).toBe(true);
   });
 
+  describe('docs: an install command that is a comment in a code block', () => {
+    const named = (lang: string, ...lines: string[]) =>
+      textPackageRefs('CLAUDE.md', ['```' + lang, ...lines, '```'].join('\n'), 'doc').map(
+        (r) => `${r.ecosystem}:${r.name}@${r.line}`
+      );
+
+    it.each([
+      ['python', '# Install: uv pip install n9-canary-a', ['PyPI:n9-canary-a@2']],
+      [
+        'python',
+        '    # Requires: pip install n9-canary-a n9-canary-b',
+        ['PyPI:n9-canary-a@2', 'PyPI:n9-canary-b@2'],
+      ],
+      ['python', '# pip install n9-canary-a', ['PyPI:n9-canary-a@2']],
+      ['python', '# pip install n9-canary-a  # optional, for plots', ['PyPI:n9-canary-a@2']],
+      ['python', '# pip install n9-canary-a (for the plots)', ['PyPI:n9-canary-a@2']],
+      ['python', '# pip install n9-canary-a \u2014 maps for plots', ['PyPI:n9-canary-a@2']],
+      ['python', '# Install: pip install n9-canary-a or conda install z', ['PyPI:n9-canary-a@2']],
+      ['typescript', '// Install first: npm install -D @n9/canary', ['npm:@n9/canary@2']],
+      ['js', '// npx n9-canary-tool .', ['npm:n9-canary-tool@2']],
+      ['bash', '# Install: uv pip install n9-canary-a', ['PyPI:n9-canary-a@2']],
+    ])('%s: %s', (lang, line, want) => {
+      expect(named(lang, line)).toEqual(want);
+    });
+
+    it.each(['python', 'bash'])('%s: a line with a long run of spaces costs no time', (lang) => {
+      const started = performance.now();
+      expect(named(lang, `# a${' '.repeat(200_000)}b`, '# pip install n9-canary-a')).toEqual([
+        'PyPI:n9-canary-a@3',
+      ]);
+      expect(performance.now() - started).toBeLessThan(2000);
+    });
+
+    it.each([
+      ['python', '# All pip install commands now check both indexes'],
+      ['python', '# pip install commands now check both indexes'],
+      ['python', '# uvx -p means --python, so only the flags name packages.'],
+      ['yaml', '# npm install then first build and boot'],
+      ['python', 'import x  # pip install n9-canary-a'],
+      ['python', 'os.system("pip install n9-canary-a")'],
+      ['typescript', '// Run: npx n9-canary-tool'],
+      ['python', '# Install: pip install your-package'],
+      ['python', '# Install: see the README'],
+    ])('not read, %s: %s', (lang, line) => {
+      expect(named(lang, line)).toEqual([]);
+    });
+  });
+
   it('scripts: shell scripts are read, other languages are not; a hook script is auto-run', () => {
     expect(textPackageRefs('skills/x/run.sh', 'npx n9-canary-sh\n', 'skill-script')).toHaveLength(
       1

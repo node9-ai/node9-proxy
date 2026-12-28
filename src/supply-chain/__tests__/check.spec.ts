@@ -857,6 +857,23 @@ describe('runPackageCheck: what the message claims about a name the registry doe
       'http://pypi.test/pypi/sqlite3/json',
     ]);
   });
+  it('PyPI: a quarantined project is registered, and the message says so', async () => {
+    indexWith('PyPI', 'node9-canary-other', []);
+    routes['http://pypi.test/pypi/node9-canary-held/json'] = absent;
+    routes['http://pypi.test/simple/node9-canary-held/'] = () =>
+      new Response(JSON.stringify({ files: [], 'project-status': { status: 'quarantined' } }), {
+        status: 200,
+      });
+    const r = await runPackageCheck(...bash('pip install node9-canary-held'), QUIET);
+    expect(r.verdict).toBe('review');
+    expect(r.findings.map((f) => [f.kind, f.claim])).toEqual([
+      ['absent', { state: 'quarantined' }],
+    ]);
+    expect(r.reason).toContain(
+      '"node9-canary-held" is registered on PyPI, and PyPI has quarantined the project, so the install fails today'
+    );
+    expect(r.reason).not.toMatch(/does not exist|registers the name|malicious/);
+  });
   it('the hook never reads the full PyPI project list', async () => {
     indexWith('PyPI', 'node9-canary-nowhere', []);
     routes['http://pypi.test/pypi/node9-canary-nowhere/json'] = absent;

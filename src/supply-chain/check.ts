@@ -58,6 +58,7 @@ import { mcpConfigInstalls, mcpShellInstalls } from './mcp-config';
 import {
   isPythonStdlibName,
   probeSimilar,
+  pypiProjectClaim,
   pypiRefusesAsStdlib,
   pypiSimilarFromIndex,
   type NameClaim,
@@ -155,6 +156,9 @@ export interface PackageFinding {
   /** For `absent`: what public registry data says about registering the name.
    *  Absent when only the 404 is known. */
   claim?: NameClaim;
+  /** The registry's page of the name could not be read: the name may be registered, so it is
+   *  never called open, and the answer is not one to keep. */
+  pageUnread?: true;
 }
 
 export interface PackageCheckResult {
@@ -220,6 +224,8 @@ function absentDetail(p: PackageInstallRequest, claim?: NameClaim): string {
   }
   if (claim?.state === 'no-release')
     return `${label(p)} is a registered ${reg} project with no release, so the install fails today; whoever holds the name decides what a later install fetches`;
+  if (claim?.state === 'quarantined')
+    return `${label(p)} is registered on ${reg}, and ${reg} has quarantined the project, so the install fails today`;
   return `${label(p)} does not exist on ${reg} today; if someone registers the name later, this command installs their code`;
 }
 
@@ -232,12 +238,14 @@ const HOOK_SIMILAR = { mode: 'probe', maxProbes: 16, budgetMs: 1500 } as const;
  *  the answer is left for the PyPI project list (`index` mode). */
 async function claimFor(
   p: PackageInstallRequest,
-  ctx: CheckContext
+  ctx: CheckContext,
+  /** What the lookups before this one already took of the name's budget. */
+  spentMs = 0
 ): Promise<NameClaim | undefined> {
   if (!ctx.similar) return undefined;
   if (ctx.similar.mode === 'index' && p.ecosystem === 'PyPI') return undefined;
   const left = ctx.similar.until !== undefined ? ctx.similar.until - Date.now() : Infinity;
-  const budgetMs = Math.min(ctx.similar.budgetMs ?? Infinity, left);
+  const budgetMs = Math.min((ctx.similar.budgetMs ?? Infinity) - spentMs, left);
   if (budgetMs <= 0) return undefined;
   try {
     const similar = await probeSimilar(p.ecosystem, p.name, {
@@ -485,7 +493,9 @@ async function lookalikeFinding(
   info: RegistryInfo | null,
   absent: boolean,
   ctx: CheckContext,
-  misses: string[]
+  misses: string[],
+  /** For a name that is absent: what the registry's own page of it says. */
+  held?: NameClaim
 ): Promise<PackageFinding | null> {
   const near = await nearMiss(p.ecosystem, p.name);
   if (!near) return null;
@@ -495,7 +505,13 @@ async function lookalikeFinding(
     return {
       pkg: p,
       kind: 'lookalike',
-      detail: `${alike} and does not exist on ${REGISTRY_NAME[p.ecosystem]}`,
+      detail:
+        held?.state === 'quarantined'
+          ? `${alike} and ${REGISTRY_NAME[p.ecosystem]} has quarantined it`
+          : held?.state === 'no-release'
+            ? `${alike} and has no release on ${REGISTRY_NAME[p.ecosystem]}`
+            : `${alike} and does not exist on ${REGISTRY_NAME[p.ecosystem]}`,
+      ...(held ? { claim: held } : {}),
     };
   }
   if (!info) return null;
@@ -814,15 +830,36 @@ async function checkOne(
       p.ecosystem === 'PyPI' &&
       ctx.publicOnly(p) &&
       isPythonStdlibName(p.name);
-    const alike = stdlib ? null : await lookalikeFinding(p, version, info, absent, ctx, misses);
-    if (alike) findings.push(alike);
+    // PyPI answers 404 for a project it quarantined and for one with no release: the name's
+    // own page tells those from a name nobody holds, and is asked before anything is said.
+    const askedAt = Date.now();
+    const page =
+      absent && !stdlib && ctx.similar && p.ecosystem === 'PyPI' && ctx.publicOnly(p)
+        ? await pypiProjectClaim(
+            p.name,
+            Math.min(
+              ctx.similar.budgetMs ?? Infinity,
+              ctx.similar.until !== undefined ? ctx.similar.until - askedAt : Infinity
+            )
+          )
+        : undefined;
+    const held = page && page !== 'unregistered' ? page : undefined;
+    const pageMs = Date.now() - askedAt;
+    const pageUnread = page === null ? { pageUnread: true as const } : {};
+    const alike = stdlib
+      ? null
+      : await lookalikeFinding(p, version, info, absent, ctx, misses, held);
+    if (alike) findings.push({ ...alike, ...pageUnread });
     else if (absent && ctx.publicOnly(p)) {
-      const claim: NameClaim | undefined = stdlib ? { state: 'stdlib' } : await claimFor(p, ctx);
+      const claim: NameClaim | undefined = stdlib
+        ? { state: 'stdlib' }
+        : (held ?? (await claimFor(p, ctx, pageMs)));
       findings.push({
         pkg: p,
         kind: 'absent',
         detail: absentDetail(p, claim),
         ...(claim ? { claim } : {}),
+        ...pageUnread,
       });
     }
   }
@@ -1133,7 +1170,9 @@ async function claimPypiNames(out: NameCheck[], deadline: number | undefined): P
       // The name is taken: nobody else can register it, and its holder can publish.
       else if (registered.has(f.pkg.name)) claim = { state: 'no-release' };
       // A name PyPI refuses on its own (not a valid name, or a standard library module of
-      // some Python version) is not called free, whatever the list holds.
+      // some Python version) is not called free, whatever the list holds. Nor is a name whose
+      // own page could not be read: the list leaves out a project PyPI has quarantined.
+      else if (f.pageUnread) continue;
       else if (PYPI_VALID_NAME_RE.test(f.pkg.name) && !pypiRefusesAsStdlib(f.pkg.name))
         claim = { state: 'open' };
     } else {

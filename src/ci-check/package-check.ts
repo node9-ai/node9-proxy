@@ -7,6 +7,7 @@
 // | OSV MAL- exists, version unknown         | review   | review | CI-3.package-malicious  |
 // | name not on the registry today           | high     | review | CI-3.package-absent     |
 // |   ...and the registry refuses the name   | medium   | review | CI-3.package-absent     |
+// |   ...and PyPI has quarantined it         | high     | review | CI-3.package-absent     |
 // | npm removed it as malicious (holding pkg)| medium   | review | CI-3.package-removed    |
 // | look-alike of a popular name             | high     | review | CI-3.package-lookalike  |
 //
@@ -137,8 +138,8 @@ function defaultCacheDir(): string {
 }
 
 /** Part of every cache key: an answer stored by an engine that knew less about a missing name
- *  (no `claim`) is not read back as today's. */
-const CACHE_VERSION = 'v2';
+ *  (no `claim`, or no check for a quarantine) is not read back as today's. */
+const CACHE_VERSION = 'v3';
 
 function cachePath(dir: string, key: string): string {
   return path.join(
@@ -290,6 +291,11 @@ function absentText(
           : `${name} is not on npm, and ${claim.similar} is. The names differ only by punctuation, and npm refuses a new unscoped name that close to an existing one: the command fails`,
       fix: `If ${claim.similar} is the package you meant, write that name. Check it first: a similar name is not proof that it is the right package.`,
     };
+  if (claim?.state === 'quarantined')
+    return {
+      signal: `${name} is registered on PyPI, and PyPI has quarantined the project, so nothing can be installed from it: the command fails today. The answer PyPI gives here does not say why`,
+      fix: 'Look at its page on PyPI, then replace the package or remove the command.',
+    };
   if (claim?.state === 'no-release')
     return {
       signal: `${name} is on PyPI's project list, so the name is taken, but PyPI has no release of it to install: the command fails today, and whoever holds the name decides what it installs once they publish`,
@@ -383,9 +389,13 @@ async function findingsFor(
             // Started by itself: high while the name may be taken, medium when the registry
             // refuses it (the launch is broken, nobody can register the name).
             r.autoRun ? (refused(f.claim) ? 'medium' : 'high') : 'advisory',
-            r.autoRun
-              ? `Package started by itself is not on ${reg}: ${r.name}`
-              : `Instructions name a package that is not on ${reg}: ${r.name}`,
+            f.claim?.state === 'quarantined'
+              ? r.autoRun
+                ? `Package started by itself is quarantined on ${reg}: ${r.name}`
+                : `Instructions name a package ${reg} has quarantined: ${r.name}`
+              : r.autoRun
+                ? `Package started by itself is not on ${reg}: ${r.name}`
+                : `Instructions name a package that is not on ${reg}: ${r.name}`,
             text.signal,
             text.fix
           )
@@ -507,7 +517,8 @@ export async function checkPackageRefs(
     const c = asked[i];
     results.set(k, c);
     memo.set(k, c);
-    if (c.registryAsked && c.misses.length === 0) writeCache(cacheDir, k, c);
+    if (c.registryAsked && c.misses.length === 0 && !c.findings.some((f) => f.pageUnread))
+      writeCache(cacheDir, k, c);
   });
 
   // One finding per (file, package) on auto-run surfaces. On text surfaces one per package: a
@@ -686,6 +697,15 @@ export async function checkAddedDeps(
             text.signal.replace(/the command fails$/, 'the install fails'),
             'Remove it from the dependency list: it ships with Python.'
           );
+        } else if (f.claim?.state === 'quarantined') {
+          const text = absentText(d.name, reg, f.claim);
+          make(
+            'absent',
+            'high',
+            `Added dependency is quarantined on ${reg}: ${d.name}`,
+            text.signal.replace('the command fails today', 'the install fails today'),
+            'Look at its page on PyPI before merging, then replace the dependency or remove it.'
+          );
         } else if (f.claim?.state === 'no-release')
           make(
             'absent',
@@ -711,7 +731,7 @@ export async function checkAddedDeps(
           'Replace it with the package you meant.'
         );
       else if (f.kind === 'lookalike') {
-        if (priv && /does not exist/.test(f.detail)) continue;
+        if (priv && (f.claim || /does not exist/.test(f.detail))) continue;
         make(
           'lookalike',
           'high',

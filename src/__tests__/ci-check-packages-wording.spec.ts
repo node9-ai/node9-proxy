@@ -39,6 +39,10 @@ const exists = () => new Response(null, { status: 200 });
 const pypiIndex = (names: string[]) => () =>
   json({ meta: { 'api-version': '1.4' }, projects: names.map((name) => ({ name })) });
 
+/** PyPI's page of one project, as the Simple API serves it. */
+const projectPage = (status: string) => () =>
+  json({ meta: { 'api-version': '1.4' }, files: [], versions: [], 'project-status': { status } });
+
 beforeEach(() => {
   home = fs.mkdtempSync(path.join(os.tmpdir(), 'node9-wording-'));
   saved = {
@@ -210,6 +214,59 @@ describe('PyPI: a missing name', () => {
     expect([f.severity, f.tier]).toEqual(['high', 'alert']);
   });
 
+  it('a quarantined name is registered: never called open, nor malicious', async () => {
+    routes[`${PYPI}/simple/`] = pypiIndex(['n9-canary-aaa']);
+    routes[`${PYPI}/simple/n9-canary-held/`] = projectPage('quarantined');
+    const res = await scan({ 'CLAUDE.md': doc('pip install n9-canary-held') });
+    const [f] = absentOf(res);
+    expect(f.severity).toBe('advisory');
+    expect(f.title).toBe('Instructions name a package PyPI has quarantined: n9-canary-held');
+    expect(f.signals.join('\n')).toContain(
+      'n9-canary-held is registered on PyPI, and PyPI has quarantined the project, so nothing can be installed from it: the command fails today'
+    );
+    expect(textOf(f)).not.toMatch(
+      /malicious|close enough|Whoever registers|registered later|is not on PyPI/i
+    );
+    expect(textOf(f)).not.toMatch(OVERCLAIM);
+    // Its state is known, so the full list is not needed.
+    expect(asked(`${PYPI}/simple/`)).toBe(0);
+  });
+
+  it('started by itself, a quarantined name stays high', async () => {
+    routes[`${PYPI}/simple/n9-canary-held/`] = projectPage('quarantined');
+    const [f] = absentOf(await scan({ '.mcp.json': MCP(['uvx', 'n9-canary-held']) }));
+    expect([f.severity, f.tier]).toEqual(['high', 'alert']);
+    expect(f.title).toBe('Package started by itself is quarantined on PyPI: n9-canary-held');
+  });
+
+  it('a quarantined name that looks like a popular one is not said to be missing', async () => {
+    routes[`${PYPI}/simple/reqeusts/`] = projectPage('quarantined');
+    const res = await scan({ 'CLAUDE.md': doc('pip install reqeusts') });
+    const [f] = res.findings.filter((x) => x.rule === 'CI-3.package-lookalike');
+    expect(f.signals.join('\n')).toContain('and PyPI has quarantined it');
+    expect(textOf(f)).not.toMatch(/does not exist/);
+  });
+
+  it('the page of the name cannot be read: never called open, and asked again next time', async () => {
+    routes[`${PYPI}/simple/`] = pypiIndex(['n9-canary-aaa']);
+    routes[`${PYPI}/simple/n9-canary-held/`] = () => new Response('boom', { status: 503 });
+    const cacheDir = path.join(home, 'cache');
+    const files = { 'CLAUDE.md': doc('pip install n9-canary-held') };
+    const [f] = absentOf(await scan(files, { cacheDir }));
+    expect(f.signals.join('\n')).toContain('n9-canary-held is not on PyPI today');
+    expect(textOf(f)).not.toMatch(/close enough|Whoever registers/);
+    routes[`${PYPI}/simple/n9-canary-held/`] = projectPage('quarantined');
+    const [again] = absentOf(await scan(files, { cacheDir }));
+    expect(again.signals.join('\n')).toContain('PyPI has quarantined the project');
+  });
+
+  it('the page of an active project with no release says the name is taken, without the list', async () => {
+    routes[`${PYPI}/simple/n9-canary-norelease/`] = projectPage('active');
+    const [f] = absentOf(await scan({ 'CLAUDE.md': doc('pip install n9-canary-norelease') }));
+    expect(f.signals.join('\n')).toContain('so the name is taken');
+    expect(asked(`${PYPI}/simple/`)).toBe(0);
+  });
+
   it('the list is not read once the time is up, and no variant is probed', async () => {
     const start = Date.parse('2026-06-01T00:00:00Z');
     let now = start;
@@ -348,6 +405,28 @@ describe('PR mode: a dependency the change adds', () => {
       "is on PyPI's project list but has no release"
     );
     expect(textOf(findings[0])).not.toMatch(/registers the name/);
+  });
+
+  it('a quarantined name: high, said to be registered and quarantined', async () => {
+    routes[`${PYPI}/simple/n9-canary-held/`] = projectPage('quarantined');
+    const { findings } = await checkAddedDeps([dep('PyPI', 'n9-canary-held')], none, {
+      cacheDir: null,
+    });
+    expect(findings.map((f) => [f.severity, f.title])).toEqual([
+      ['high', 'Added dependency is quarantined on PyPI: n9-canary-held'],
+    ]);
+    expect(findings[0].signals.join('\n')).toContain('PyPI has quarantined the project');
+    expect(textOf(findings[0])).not.toMatch(/registers the name|is not on PyPI|malicious/i);
+  });
+
+  it('a quarantined look-alike is left out when a private index may serve the name', async () => {
+    routes[`${PYPI}/simple/reqeusts/`] = projectPage('quarantined');
+    const { findings } = await checkAddedDeps(
+      [dep('PyPI', 'reqeusts')],
+      { ...none, privatePy: true },
+      { cacheDir: null }
+    );
+    expect(findings).toEqual([]);
   });
 
   it('a standard library module added as a dependency: medium, said as one', async () => {

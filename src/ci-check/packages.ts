@@ -190,21 +190,59 @@ const ANY_FENCE_RE = /^\s*(?:```|~~~)/;
 // inline code spans are read like the doc's own.
 const MD_FENCE_RE = /^\s*(?:```|~~~)\s*(?:markdown|md|mdx)\s*$/i;
 
+/** The words that introduce an install line in a comment: `# Install: pip install x`. */
+const INSTALL_LABEL_RE =
+  /^(?:install(?:ation)?(?:\s+(?:first|with))?|requires?|requirements?|dependenc(?:y|ies)|prerequisites?|setup)\s*:\s*/i;
+/** Words a sentence has and a command does not: "pip install commands now check both indexes". */
+const SENTENCE_RE =
+  /\w[,;.](?:\s|$)|\s(?:the|an?|in|at|on|is|are|and|for|to|from|with|now|then|when|if|it|its|so|that|this|means|commands?|instead|before|after)(?:\s|$)/i;
+
+/** The command a comment in a code block consists of, or null. `text` is the comment without its
+ *  marker. Measured on 3,086 repositories (missing-package-quarantine-and-comment-installs): a
+ *  comment that is a command, with or without an install label, gave no false alarm; a command
+ *  inside a sentence or after code on the line did, so those are not read. */
+function commentCommand(text: string): string | null {
+  const t = text
+    .replace(INSTALL_LABEL_RE, '')
+    .replace(/^`([^`]*)`.*$/, '$1')
+    .replace(/^\$\s+/, '')
+    // A remark after the command: "x  # note", "x (note)", "x - note", "x or conda install x".
+    .replace(/\s+(?:#|\(|[-\u2013\u2014]\s|\u2192|->|or\s).*$/i, '')
+    .trim();
+  if (t.search(RUNNER_RE) !== 0 || SENTENCE_RE.test(t)) return null;
+  return t;
+}
+
 /** Command lines in a Markdown doc: shell code blocks (and blocks with no language), and inline
- *  code spans that start with a runner. Prose is never read as a command. */
+ *  code spans that start with a runner. In a block of any other language only a comment that is
+ *  itself an install command. Prose is never read as a command. */
 function docCommandLines(content: string): { text: string; line: number }[] {
   const out: { text: string; line: number }[] = [];
   const lines = content.split('\n');
   let fence: 'shell' | 'markdown' | 'other' | null = null;
   for (let i = 0; i < lines.length; i++) {
-    const l = lines[i];
+    // The file is a stranger's: a long run of spaces would make the patterns below quadratic.
+    const l = lines[i].replace(/[^\S\n]{2,}/g, '  ');
     if (ANY_FENCE_RE.test(l)) {
       if (fence) fence = null;
       else fence = SHELL_FENCE_RE.test(l) ? 'shell' : MD_FENCE_RE.test(l) ? 'markdown' : 'other';
       continue;
     }
-    if (fence === 'other') continue;
+    if (fence === 'other') {
+      const comment = /^\s*(?:#|\/\/)\s*(\S.*)$/.exec(l);
+      const t = comment && commentCommand(comment[1]);
+      if (t) out.push({ text: t, line: i + 1 });
+      continue;
+    }
     if (fence === 'shell') {
+      const comment = /^\s*#\s*(\S.*)$/.exec(l);
+      if (comment && INSTALL_LABEL_RE.test(comment[1])) {
+        const labelled = commentCommand(comment[1]);
+        if (labelled) {
+          out.push({ text: labelled, line: i + 1 });
+          continue;
+        }
+      }
       const t = l.replace(/^\s*(?:\$|>|PS>|#)\s+/, '').replace(/\s+#\s.*$/, '');
       if (RUNNER_RE.test(t)) out.push({ text: t, line: i + 1 });
       continue;

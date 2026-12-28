@@ -292,10 +292,10 @@ const ADDON_RULES: Record<string, AddonRuleText> = {
     fix: "Check the name against the package you meant; correct it in the agent's MCP config or remove the server.",
   },
   'mcp.package-absent': {
-    predicate: (n) => runs(n, 'a package that is not on the registry'),
-    what: 'An MCP server starts a package name the registry does not have.',
-    why: 'The name in its launch command was never published, or was taken down.',
-    who: 'If someone publishes under that name later, the agent runs what they publish.',
+    predicate: (n) => runs(n, 'a package the registry has nothing to install for'),
+    what: 'An MCP server starts a package name the registry has nothing to install for.',
+    why: 'The name in its launch command was never published, was taken down, or is quarantined by the registry.',
+    who: 'Whoever holds the name, or registers it later, decides what the agent runs once something is published under it.',
     fix: "Point the server at the package you meant, or remove it from the agent's MCP config.",
   },
   'mcp.package-removed': {

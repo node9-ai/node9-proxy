@@ -21,7 +21,7 @@
 //
 // Every function fails soft: a lookup that fails answers "not found" or null, never throws.
 import type { PackageEcosystem } from '@node9/policy-engine';
-import { endpoints, headExists } from './net';
+import { endpoints, fetchJson, headExists } from './net';
 import { PYPI_STDLIB_REFUSED } from './pypi-stdlib-names';
 
 /** What is known about registering a name that is not on its registry. */
@@ -34,7 +34,11 @@ export type NameClaim =
   | { state: 'open' }
   /** PyPI: the project list holds the name itself, so it is taken, but the project has no
    *  release (PyPI's JSON API answers 404 for such a project). Its holder can publish. */
-  | { state: 'no-release' };
+  | { state: 'no-release' }
+  /** PyPI: the project is registered and PyPI has quarantined it. The JSON API answers 404 and
+   *  the full list leaves it out, so only the project's own page shows it. PyPI does not say
+   *  why there: nothing here may call the project malicious. */
+  | { state: 'quarantined' };
 
 /** warehouse's SQL function `ultranormalize_name`, character for character. */
 export function pypiUltranormalize(name: string): string {
@@ -181,6 +185,38 @@ export async function probeSimilar(
     if (hit !== -1) return batch[hit];
   }
   return null;
+}
+
+/** The page of a project with nothing to install is about 150 bytes; a page over this is a
+ *  project with releases, and its status is not worth megabytes. */
+const PAGE_MAX_BYTES = 256 * 1024;
+const PAGE_TIMEOUT_MS = 2000;
+
+/**
+ * What PyPI's page of one project says about a name its JSON API answers 404 for:
+ *   - a claim: the name is registered, and quarantined or without a release;
+ *   - `unregistered`: PyPI has no such project either;
+ *   - null: the page could not be read, so the name may be registered and must not be called
+ *     open.
+ */
+export async function pypiProjectClaim(
+  name: string,
+  timeoutMs: number = PAGE_TIMEOUT_MS
+): Promise<Extract<NameClaim, { state: 'quarantined' | 'no-release' }> | 'unregistered' | null> {
+  const base = endpoints().pypi;
+  if (!base || timeoutMs <= 0) return null;
+  try {
+    const page = await fetchJson(`${base}/simple/${encodeURIComponent(pypiCanonical(name))}/`, {
+      timeoutMs: Math.min(timeoutMs, PAGE_TIMEOUT_MS),
+      maxBytes: PAGE_MAX_BYTES,
+      headers: { Accept: 'application/vnd.pypi.simple.v1+json' },
+    });
+    if (page === null) return 'unregistered';
+    const status = (page as { 'project-status'?: { status?: unknown } })['project-status']?.status;
+    return { state: status === 'quarantined' ? 'quarantined' : 'no-release' };
+  } catch {
+    return null;
+  }
 }
 
 /** Measured 2026-12-27: 979,684 projects, 10.7 MB on the wire, 48 MB of JSON. */
