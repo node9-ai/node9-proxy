@@ -29,9 +29,13 @@ function runPosture(
   const baseEnv = { ...process.env };
   delete baseEnv.NODE9_API_KEY;
   delete baseEnv.NODE9_API_URL;
-  // `npx vitest` sets this to `exec`, which the report reads as "ran through
-  // npx": a test that depends on it sets it.
-  delete baseEnv.npm_command;
+  // `npx vitest` sets npm_command to `exec`, which the report reads as "ran
+  // through npx": a test that depends on it sets it. Dropped in any letter
+  // case: on Windows vitest adds an upper-case copy of every variable, names
+  // there ignore case, and the copy would win over the value a test sets.
+  for (const name of Object.keys(baseEnv)) {
+    if (name.toLowerCase() === 'npm_command') delete baseEnv[name];
+  }
   const result = spawnSync(process.execPath, [CLI, 'posture', ...args], {
     encoding: 'utf-8',
     timeout: 60000,
