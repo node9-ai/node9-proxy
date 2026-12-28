@@ -683,9 +683,12 @@ function visiblePaths(
     notes.push(
       `directory symlinks expand past ${MAX_EXPANDED} entries: some agent-surface files ${INCOMPLETE}.`
     );
+  // NB: deliberately NO "INCOMPLETE" marker (founder, 2026-12-28). Such a link leads out of the
+  // repository, into a dependency dir (never read by its own path either) or to a folder that
+  // contains it, and sits where no agent configuration is loaded from. One that does is a finding.
   if (elsewhere.length)
     notes.push(
-      `${elsewhere.length} symlink(s) outside the agent folders are not followed (e.g. ${elsewhere.slice(0, 3).join(', ')}): results ${INCOMPLETE}.`
+      `${elsewhere.length} symlink(s) outside the agent folders are not followed (e.g. ${elsewhere.slice(0, 3).join(', ')}): what they lead to was not checked.`
     );
   return { paths: out, complete };
 }

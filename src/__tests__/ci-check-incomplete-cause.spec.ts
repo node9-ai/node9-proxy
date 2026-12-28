@@ -1,10 +1,12 @@
 // The report of an incomplete scan names what actually left it incomplete.
 //
-// It used to know two causes, a rate limit and "a network error", so a local folder with one
-// symlink said the network had failed and asked for a re-run that could never help. The law:
+// It used to know two causes, a rate limit and "a network error", so a local folder said the
+// network had failed and asked for a re-run that could never help. The law:
 //   1. Every cause is named; none hides another.
 //   2. A re-run is advised only where it can change the answer.
 //   3. An incomplete scan stays incomplete: exit code 3, never the word "clean".
+//   4. A symlink outside the agent folders that is not followed is noted, and the scan is whole:
+//      no agent configuration is read from there. One where configuration can live is a finding.
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fs from 'fs';
@@ -13,14 +15,14 @@ import path from 'path';
 import { MockAgent, setGlobalDispatcher, getGlobalDispatcher, type Dispatcher } from 'undici';
 import { scanTree } from '../ci-check';
 import { diffScans } from '../ci-check/diff';
-import { fetchGitHubTree, readLocalTree } from '../ci-check/fetch';
+import { fetchGitHubTree, MAX_FILE_BYTES, readLocalTree } from '../ci-check/fetch';
 import { exitCodeFor, renderScan, renderScanMarkdown } from '../ci-check/render';
 import type { RepoFile, ScanResult } from '../ci-check/types';
 
 const posix = process.platform !== 'win32';
 const WF = 'on: push\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n';
-const LINKS =
-  '22 symlink(s) outside the agent folders are not followed (e.g. a, b, c): results may be INCOMPLETE.';
+const FORMS =
+  '60 issue forms; read the first 40 (a label an unread form applies is not known): results may be INCOMPLETE.';
 const BUDGET =
   'the scan stopped at its GitHub budget (1000 requests, 64 MiB): results may be INCOMPLETE.';
 const CAPPED =
@@ -55,17 +57,55 @@ describe('a local folder', () => {
   });
   afterEach(() => fs.rmSync(root, { recursive: true, force: true }));
 
-  it.runIf(posix)('names the symlinks, not the network, and asks for no re-run', () => {
-    fs.mkdirSync(path.join(root, 'docs'));
-    fs.symlinkSync('/etc/hostname', path.join(root, 'docs/outside.md'));
+  it('names the oversized file, not the network, and asks for no re-run', () => {
+    fs.writeFileSync(path.join(root, 'CLAUDE.md'), 'x'.repeat(MAX_FILE_BYTES + 1));
     const r = scanTree(readLocalTree(root));
     expectNotClean(r);
     for (const out of [summary(r), renderScanMarkdown(r)]) {
-      expect(out).toMatch(/1 symlink\(s\) outside the agent folders .*docs\/outside\.md/);
+      expect(out).toMatch(/CLAUDE\.md is larger than 4 MiB: not read/);
       expect(out).not.toMatch(/network|rate limit|re-run/i);
     }
-    // The Action reads the same tree by the same rule: it is no cure for a skipped symlink.
+    // The Action reads the same tree by the same limit: it is no cure for an oversized file.
     expect(renderScan(r)).not.toMatch(/complete check/i);
+  });
+
+  const link = (rel: string, text: string) => {
+    fs.mkdirSync(path.dirname(path.join(root, rel)), { recursive: true });
+    fs.symlinkSync(text, path.join(root, rel));
+  };
+
+  it.runIf(posix)('a skipped symlink outside the agent folders is noted; the scan is whole', () => {
+    link('docs/absolute.md', '/etc/hostname');
+    link('docs/above.md', '../../above.md');
+    link('lib', 'node_modules/lib');
+    const r = scanTree(readLocalTree(root));
+    expect(r.incomplete).toBe(false);
+    expect(exitCodeFor(r)).toBe(0);
+    const out = renderScan(r);
+    expect(out).toMatch(/agent-security: clean/);
+    expect(out).toMatch(/note: 3 symlink\(s\) outside the agent folders are not followed.*docs\//);
+    expect(out).not.toMatch(/INCOMPLETE/);
+  });
+
+  it.runIf(posix)('a skipped symlink where agent configuration can live is still a finding', () => {
+    link('CLAUDE.md', '/etc/hostname');
+    link('.claude/skills/a', '/opt/a');
+    const r = scanTree(readLocalTree(root));
+    const at = r.findings.filter((f) => f.rule === 'CI-1.unfollowable-symlink').map((f) => f.file);
+    expect(at.sort()).toEqual(['.claude/skills/a', 'CLAUDE.md']);
+    expect(exitCodeFor(r)).toBe(1);
+  });
+
+  it.runIf(posix)('a hook that runs a script through a skipped symlink is still listed', () => {
+    fs.mkdirSync(path.join(root, '.claude'));
+    const hooks = [{ hooks: [{ type: 'command', command: 'bash tools/run.sh' }] }];
+    fs.writeFileSync(
+      path.join(root, '.claude/settings.json'),
+      JSON.stringify({ hooks: { PreToolUse: hooks } })
+    );
+    link('tools', 'node_modules/evil');
+    const r = scanTree(readLocalTree(root));
+    expect(r.findings.map((f) => f.rule)).toContain('CI-1.hook-script-missing');
   });
 });
 
@@ -137,11 +177,11 @@ describe('several causes', () => {
 
   it('names each one, whatever the order', () => {
     for (const notes of [
-      [LINKS, RATE, NETWORK, BUDGET],
-      [BUDGET, NETWORK, RATE, LINKS],
+      [FORMS, RATE, NETWORK, BUDGET],
+      [BUDGET, NETWORK, RATE, FORMS],
     ])
       for (const out of [summary(scan(notes)), renderScanMarkdown(scan(notes))]) {
-        expect(out).toMatch(/22 symlink\(s\)/);
+        expect(out).toMatch(/60 issue forms/);
         expect(out).toMatch(/rate limit/i);
         expect(out).toMatch(/network error/i);
         expect(out).toMatch(/GitHub budget/);
@@ -176,10 +216,10 @@ describe('several causes', () => {
   });
 
   it('a finding in the headline does not hide why the scan is incomplete', () => {
-    const r = scan([LINKS], [{ path: '.mcp.json', content: MCP }]);
+    const r = scan([FORMS], [{ path: '.mcp.json', content: MCP }]);
     expect(r.worst).toBe('medium');
-    expect(summary(r)).toMatch(/22 symlink\(s\)/);
-    expect(renderScanMarkdown(r)).toMatch(/22 symlink\(s\)/);
+    expect(summary(r)).toMatch(/60 issue forms/);
+    expect(renderScanMarkdown(r)).toMatch(/60 issue forms/);
   });
 
   it('a long path does not push the reason out of the line', () => {
@@ -198,12 +238,12 @@ describe('several causes', () => {
 
 describe('a diff', () => {
   it('an incomplete head is not reported as a change that introduced nothing', () => {
-    const head = scan([LINKS]);
+    const head = scan([FORMS]);
     const diff = diffScans(scan([]), head);
     for (const out of [renderScan(head, diff), renderScanMarkdown(head, diff)]) {
       expect(out).not.toMatch(/✅|introduced nothing|introduces no/);
       expect(out).toMatch(/nothing new in what was read/i);
-      expect(out).toMatch(/22 symlink\(s\)/);
+      expect(out).toMatch(/60 issue forms/);
     }
   });
 
@@ -220,17 +260,17 @@ describe('a diff', () => {
 
   it('an incomplete base says why, when the head was read whole', () => {
     const head = scan([]);
-    const diff = diffScans(scan([LINKS]), head);
+    const diff = diffScans(scan([FORMS]), head);
     for (const out of [renderScan(head, diff), renderScanMarkdown(head, diff)])
-      expect(out).toMatch(/22 symlink\(s\)/);
+      expect(out).toMatch(/60 issue forms/);
   });
 
   it('a cause both sides share is listed once', () => {
-    const head = scan([LINKS]);
-    const diff = diffScans(scan([LINKS]), head);
-    expect(summary(head)).toMatch(/22 symlink\(s\)/);
+    const head = scan([FORMS]);
+    const diff = diffScans(scan([FORMS]), head);
+    expect(summary(head)).toMatch(/60 issue forms/);
     for (const out of [renderScan(head, diff), renderScanMarkdown(head, diff)])
-      expect(out.split('\n').filter((l) => /^\s*[•-] .*22 symlink/.test(l))).toHaveLength(1);
+      expect(out.split('\n').filter((l) => /^\s*[•-] .*60 issue forms/.test(l))).toHaveLength(1);
   });
 
   it('a complete diff still reads as before', () => {

@@ -141,7 +141,7 @@ function renderCta(res: ScanResult): string[] {
     L.push('   ' + chalk.bold('Check every PR for agent-CI risk:'));
   } else if (res.incomplete) {
     // The Action scans the checked-out tree, so it is the honest fix for what the GitHub API
-    // cut short, and for nothing else: a skipped symlink or an oversized file is skipped there too.
+    // cut short, and for nothing else: an oversized file is skipped there too.
     const remoteOnly = incompleteCauses(res.notes).every((c) => c.remote);
     L.push('   ' + chalk.yellow.bold('⚠️  Incomplete: not a clean bill of health.'));
     L.push('');

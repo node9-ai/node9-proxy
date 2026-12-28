@@ -196,7 +196,7 @@ export interface ScanResult {
   notes: string[];
   /** Worst severity present, or null when clean. Drives exit code + headline. */
   worst: Severity | null;
-  /** True when a note says something was not read (a limit, a skipped symlink, a failed
+  /** True when a note says something was not read (a limit, an unreadable file, a failed
    *  fetch: see incomplete.ts) — the scan did NOT look at everything, so `worst: null` must
    *  NOT be presented as "clean" (false assurance). */
   incomplete: boolean;
