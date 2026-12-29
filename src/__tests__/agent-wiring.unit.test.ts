@@ -28,6 +28,9 @@ describe('agent-wiring registry', () => {
     home = fs.mkdtempSync(path.join(os.tmpdir(), 'n9-wiring-'));
     delete process.env.HERMES_HOME; // deterministic Hermes path under `home`
     delete process.env.XDG_CONFIG_HOME; // deterministic opencode config path
+    // Windows: Claude Desktop's config goes under APPDATA. Without this the test
+    // wrote a wired config into the real one, and other test files read it.
+    delete process.env.APPDATA;
   });
   afterEach(() => {
     fs.rmSync(home, { recursive: true, force: true });

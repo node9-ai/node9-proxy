@@ -17,6 +17,8 @@ function run(args: string[]): { status: number | null; stdout: string; stderr: s
   delete baseEnv.NODE9_API_KEY;
   delete baseEnv.NODE9_API_URL;
   delete baseEnv.HERMES_HOME;
+  // Windows: Claude Desktop's config is under APPDATA, not HOME.
+  delete baseEnv.APPDATA;
   const r = spawnSync(process.execPath, [CLI, ...args], {
     encoding: 'utf-8',
     timeout: 90_000,
