@@ -126,6 +126,26 @@ function leftOutList(names: string[]): string {
   return ` Not asked: ${shown.join(', ')}${more > 0 ? ` and ${more} more` : ''}.`;
 }
 
+/** The registry's silence is a miss, not a sign of a malicious version: a popular package with
+ *  one bad release long ago would be reported whenever its lookup times out. The name is then
+ *  listed as not checked. */
+const withoutGuess = (c: NameCheck): NameCheck =>
+  c.noAnswer
+    ? {
+        ...c,
+        findings: c.findings.filter((f) => f.kind !== 'malicious-unpinned' || !!f.pkg.version),
+      }
+    : c;
+
+/** " No answer for a, b.": the names whose lookup failed, the first ten. */
+function failedList(names: string[]): string {
+  const all = [...new Set(names)];
+  const shown = all.filter((n) => PRINTABLE_NAME_RE.test(n)).slice(0, 10);
+  if (shown.length === 0) return '';
+  const more = all.length - shown.length;
+  return `. No answer for: ${shown.join(', ')}${more > 0 ? ` and ${more} more` : ''}`;
+}
+
 /** Bounds the JSON; a report shows the first ten and counts the rest. */
 const UNANSWERED_MAX = 500;
 /** Nothing is known about the name: asked with no answer, or left out by a limit. */
@@ -573,7 +593,7 @@ export async function checkPackageRefs(
     else todo.push([k, g.req]);
   }
   const already = results.size;
-  const asked = await checkPackageNames(
+  const answers = await checkPackageNames(
     todo.map(([, r]): PackageInstallRequest => ({
       ecosystem: r.ecosystem,
       manager: r.manager,
@@ -589,6 +609,7 @@ export async function checkPackageRefs(
       similar: 'index',
     }
   );
+  const asked = answers.map(withoutGuess);
   todo.forEach(([k], i) => {
     const c = asked[i];
     results.set(k, c);
@@ -654,7 +675,10 @@ export async function checkPackageRefs(
   }
 
   const capped = asked.filter((c) => !c.registryAsked).length;
-  const failed = [...results.values()].filter((c) => c.registryAsked && c.misses.length > 0).length;
+  const failedNames = [...results.entries()]
+    .filter(([, c]) => c.registryAsked && c.misses.length > 0)
+    .map(([k]) => groups.get(k)!.req.name);
+  const failed = failedNames.length;
   const stopped = opts.offline ? undefined : stoppedBy(asked);
   const unanswered = addedNames(
     refs.filter((r) => !r.elsewhere && !r.alertsOnly && noAnswer(results.get(keyOf(r)))),
@@ -678,7 +702,7 @@ export async function checkPackageRefs(
   }
   if (failed > 0)
     notes.push(
-      `packages: the registry lookup failed for ${failed} package name(s); those are not graded`
+      `packages: the registry lookup failed for ${failed} package name(s); those are not graded${failedList(failedNames)}`
     );
   return { findings, notes, summary };
 }
@@ -710,7 +734,7 @@ export async function checkAddedDeps(
     : opts.cacheDir === undefined
       ? defaultCacheDir()
       : opts.cacheDir;
-  const checks = await checkPackageNames(
+  const answers = await checkPackageNames(
     added.map((d): PackageInstallRequest => ({
       ecosystem: d.ecosystem,
       manager: d.ecosystem === 'npm' ? 'npm' : 'pip',
@@ -726,13 +750,14 @@ export async function checkAddedDeps(
       similar: 'index',
     }
   );
+  const checks = answers.map(withoutGuess);
   const scopeMemo = new Map<string, boolean | null>();
   const findings: CiFinding[] = [];
-  let failed = 0;
+  const failed: string[] = [];
   for (let i = 0; i < added.length; i++) {
     const d = added[i];
     const c = checks[i];
-    if (c.registryAsked && c.misses.length > 0) failed++;
+    if (c.registryAsked && c.misses.length > 0) failed.push(d.name);
     const reg = d.ecosystem === 'npm' ? 'npm' : 'PyPI';
     const priv = isPrivate(d);
     const make = (kind: string, severity: Severity, title: string, signal: string, fix: string) => {
@@ -857,9 +882,9 @@ export async function checkAddedDeps(
       );
   }
   const notes =
-    failed > 0
+    failed.length > 0
       ? [
-          `dependencies: the registry lookup failed for ${failed} added dependency name(s); those are not graded`,
+          `dependencies: the registry lookup failed for ${failed.length} added dependency name(s); those are not graded${failedList(failed)}`,
         ]
       : [];
   const stopped = opts.offline ? undefined : stoppedBy(checks);

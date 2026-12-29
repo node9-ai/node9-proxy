@@ -106,6 +106,9 @@ interface CheckContext {
   /** Told when the registry says the package only holds its name (PyPI). It
    *  is a field of the scan's answer, not a finding: the hook does not judge it. */
   onReserved?: (p: PackageInstallRequest) => void;
+  /** Told when the registry was asked and gave no answer, so an unpinned
+   *  install has no known version. */
+  onNoAnswer?: (p: PackageInstallRequest) => void;
   /** How to learn what is known about a name the registry does not have
    *  (similar-name.ts). `probe`: guessed variants, a few requests, for the hook.
    *  `index`: PyPI names are left for one read of PyPI's project list after
@@ -806,6 +809,7 @@ async function checkOne(
       misses.push(`${label(p, p.version)}: registry ${(err as Error).message}`);
     }
   }
+  if (wantsRegistry && !networkCapped && !absent && !info) ctx.onNoAnswer?.(p);
   if (info?.reserved) ctx.onReserved?.(p);
   const version = p.version ?? info?.version;
 
@@ -1197,6 +1201,8 @@ export interface NameCheck {
   misses: string[];
   /** Whether the registry was asked (false over the network cap or offline). */
   registryAsked: boolean;
+  /** The registry was asked and gave no answer: the version of an unpinned install is unknown. */
+  noAnswer?: true;
   /** Why a public name was not asked: over the count limit, after the caller's deadline, or
    *  after the registry failed five names in a row. Absent for an asked name, an offline run
    *  and a private name. */
@@ -1256,6 +1262,9 @@ export async function checkPackageNames(
     command: '',
     publicOnly: (p) => !privateAt.has(requests.indexOf(p)),
     isPrivate: (p) => privateAt.has(requests.indexOf(p)),
+    onNoAnswer: (p) => {
+      out[requests.indexOf(p)].noAnswer = true;
+    },
     onReserved: (p) => {
       out[requests.indexOf(p)].reserved = true;
     },

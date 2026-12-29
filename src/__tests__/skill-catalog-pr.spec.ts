@@ -10,7 +10,8 @@ import { scanTree, addPackageFindings, packageRefsOf, mergeAddedDeps } from '../
 import { checkAddedDeps } from '../ci-check/package-check';
 import { diffScans } from '../ci-check/diff';
 import { renderScan, renderScanMarkdown } from '../ci-check/render';
-import { runPackageCheck, type PackageCheckConfig } from '../supply-chain/check';
+import { checkPackageNames, runPackageCheck, type PackageCheckConfig } from '../supply-chain/check';
+import { standingFindings } from '../addons/package-standing';
 import type { CiFinding, RepoTree, ScanDiff, ScanResult } from '../ci-check/types';
 import type { NameCheck } from '../supply-chain/check';
 
@@ -302,6 +303,51 @@ describe('a name the change adds is shown, with the fact and the fix', () => {
     expect(c.withPackageNames('success', r)).toBe('neutral');
     const priv = await checkAddedDeps([dep], { privateNpm: false, privatePy: true }, opts);
     expect(priv.unanswered).toBeUndefined();
+  });
+
+  it('a failed lookup does not turn an old malicious version into a warning', async () => {
+    // OSV has a record of some version; without the registry nobody knows which one is installed.
+    const evil = 'n9-canary-evil';
+    const down = () => new Response('no', { status: 503 });
+    routes[`${PYPI}/pypi/${evil}/json`] = down;
+    routes[`${REG}/${evil}`] = down;
+    for (const [file, text] of [
+      [NEW, doc(`pip install ${evil}`)],
+      [NEW, doc(`npm install ${evil}`)],
+      ['.mcp.json', JSON.stringify({ mcpServers: { a: { command: 'uvx', args: [evil] } } })],
+    ]) {
+      const r = await pr({}, { [file]: text });
+      expect(r.findings.filter((f) => f.rule.startsWith('CI-3.package-'))).toEqual([]);
+      expect(r.packages?.unanswered).toEqual([evil]);
+      expect(r.notes.join()).toContain(`not graded. No answer for: ${evil}`);
+      expect(c.renderComment(r)).toContain(`no answer from npm or PyPI for \`${evil}\``);
+    }
+    const dep = { ecosystem: 'PyPI' as const, name: evil, spec: evil, file: 'requirements.txt' };
+    const res = await checkAddedDeps(
+      [dep],
+      { privateNpm: false, privatePy: false },
+      { cacheDir: null }
+    );
+    expect([res.findings, res.unanswered]).toEqual([[], [evil]]);
+    expect(res.notes.join()).toContain(`not graded. No answer for: ${evil}`);
+  });
+
+  it('the shared check keeps the record: what an installed MCP server is known for stays', async () => {
+    routes[`${REG}/n9-canary-evil`] = () => new Response('no', { status: 503 });
+    const [check] = await checkPackageNames(
+      [{ ecosystem: 'npm', manager: 'npx', name: 'n9-canary-evil', raw: 'n9-canary-evil' }],
+      { networkCap: 1 }
+    );
+    expect(check.noAnswer).toBe(true);
+    expect(standingFindings(check, Date.now()).map((f) => f.rule)).toEqual([
+      'mcp.package-malicious-record',
+    ]);
+  });
+
+  it('a failed lookup does not hide a malicious version that is written in the command', async () => {
+    routes[`${PYPI}/pypi/n9-canary-evil/json`] = () => new Response('no', { status: 503 });
+    const { findings } = await scan({ [NEW]: doc('pip install n9-canary-evil==1.0.0') });
+    expect(findings.map((f) => [f.rule, f.severity])).toEqual([['CI-3.package-malicious', 'high']]);
   });
 
   it('a pull request that adds nothing stays green', async () => {
