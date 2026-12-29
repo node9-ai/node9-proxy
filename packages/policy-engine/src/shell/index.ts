@@ -1235,25 +1235,14 @@ const RUNS_TEXT_ELSEWHERE = new Set([
 ]);
 
 /**
- * The byte spans of literal heredoc bodies that are CODE for a stdin code
- * interpreter (`python3 - <<'PY' … PY`), which the regex rules must not read
- * as shell text (fw#407). Narrow on purpose:
- *  - only top-level statements whose command is the interpreter itself, with
- *    flags only (no script, no `-c` / `-e` / `-m`): not inside a pipe, a
- *    process substitution or a command substitution;
- *  - only literal bodies (a heredoc the shell expands keeps its text);
- *  - and none at all when another statement runs a shell, a path, a remote
- *    executor or a database client, or defines a function: the body could
- *    reach a shell through them.
- * The body is still judged as code by the inline-exec check, which reads the
- * raw command.
+ * True when something in the command can run text somewhere else: a shell, a
+ * path, a remote executor or a database client is a command of it, a command
+ * word is a variable or a substitution, or it defines a function. Text the
+ * command holds as data (a heredoc body, a printed line) could then reach a
+ * shell, so no reading may drop it.
  */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-function interpreterHeredocSpans(f: any, at: (byte: number) => number): Array<[number, number]> {
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const stmts: any[] = f?.Stmts || [];
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const candidates: any[] = [];
+function canRunTextElsewhere(f: any): boolean {
   let unsafe = false;
   walk(f, (node: unknown) => {
     if (!node || unsafe) return false;
@@ -1278,6 +1267,30 @@ function interpreterHeredocSpans(f: any, at: (byte: number) => number): Array<[n
     if (RUNS_TEXT_ELSEWHERE.has(name)) unsafe = true;
     return !unsafe;
   });
+  return unsafe;
+}
+
+/**
+ * The byte spans of literal heredoc bodies that are CODE for a stdin code
+ * interpreter (`python3 - <<'PY' … PY`), which the regex rules must not read
+ * as shell text (fw#407). Narrow on purpose:
+ *  - only top-level statements whose command is the interpreter itself, with
+ *    flags only (no script, no `-c` / `-e` / `-m`): not inside a pipe, a
+ *    process substitution or a command substitution;
+ *  - only literal bodies (a heredoc the shell expands keeps its text);
+ *  - and none at all when another statement runs a shell, a path, a remote
+ *    executor or a database client, or defines a function: the body could
+ *    reach a shell through them.
+ * The body is still judged as code by the inline-exec check, which reads the
+ * raw command.
+ */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function interpreterHeredocSpans(f: any, at: (byte: number) => number): Array<[number, number]> {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const stmts: any[] = f?.Stmts || [];
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const candidates: any[] = [];
+  const unsafe = canRunTextElsewhere(f);
   if (unsafe) return [];
   for (const st of stmts) {
     if (!st?.Cmd || st.Cmd.kind !== 'CallExpr') continue;
@@ -1309,6 +1322,248 @@ function interpreterHeredocSpans(f: any, at: (byte: number) => number): Array<[n
     spans.push([hs, he]);
   }
   return spans;
+}
+
+/** Programs whose operands are text they print, search for or store. */
+const TEXT_ONLY_PROGRAMS = new Set([
+  'echo',
+  'printf',
+  'grep',
+  'egrep',
+  'fgrep',
+  'rg',
+  'cat',
+  'tee',
+]);
+/** Of those, the ones whose arguments are that text (`cat` and `tee` name files). */
+const TEXT_ARGUMENT_PROGRAMS = new Set(['echo', 'printf', 'grep', 'egrep', 'fgrep', 'rg']);
+/** Programs that pass their input on, whole or cut down, and run none of it. */
+const PLAIN_FILTERS = new Set(['head', 'tail', 'wc', 'sort', 'uniq', 'cut', 'tr', 'nl', 'column']);
+/**
+ * A file that is run when written: a shell script, a shell startup file, a
+ * hook, a scheduled job, a build or unit file. Text stored there is a command
+ * for later, so the rule still reads it.
+ */
+const RUN_LATER_FILE =
+  /\.(sh|bash|zsh|ksh|fish|command|ps1|psm1|bat|cmd|service|timer)$|(^|\/)\.?(bashrc|bash_profile|bash_login|bash_logout|profile|zshrc|zshenv|zprofile|zlogin|kshrc|envrc)$|(^|\/)(makefile|gnumakefile|justfile|dockerfile|crontab)$|(^|\/)(hooks|cron[^/]*|init\.d|systemd|autostart)\//i;
+/** ripgrep options that name a program for it to run. */
+const RG_RUNS_PROGRAM = /^--(pre|hostname-bin)(=|$)/;
+
+/** Programs that run a file of code, beyond the stdin interpreters. */
+const FILE_CODE_RUNNERS = new Set(['bun', 'deno', 'tsx', 'ts-node', 'parallel']);
+/** Options of a plain filter that write a file or name a program to run. */
+const FILTER_WRITES_OR_RUNS = /^(-o|--output|--compress-program|--files0-from)/;
+
+/**
+ * True when the command can run text it stores, in a way canRunTextElsewhere
+ * does not cover: a shell is named anywhere in it, also as an operand of a
+ * program this engine does not unwrap (`nohup bash x.sh`, `watch sh x.sh`), or
+ * one of its commands is a code interpreter, which can run a file written a
+ * line earlier (`cat > t.py <<'EOF' ... EOF` and then `python3 t.py`).
+ */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function canRunStoredText(f: any): boolean {
+  let found = false;
+  walk(f, (node: unknown) => {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const n = node as any;
+    if (!n || found) return false;
+    if (n.kind !== 'CallExpr') return true;
+    const words: Array<string | null> = (n.Args || []).map(
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (a: any) => resolveWordLiteral(a)
+    );
+    const head = baseWord(words[unwrapCommandHead(words)] ?? '');
+    if (STDIN_CODE_INTERPRETERS.test(head) || FILE_CODE_RUNNERS.has(head)) found = true;
+    if (words.some((w) => w !== null && CODE_SHELLS.has(baseWord(w)))) found = true;
+    return !found;
+  });
+  return found;
+}
+
+/** A word written without a variable or a substitution: plain or quoted text. */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function isLiteralWord(word: any): boolean {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const parts: any[] = word?.Parts ?? [];
+  return (
+    parts.length > 0 &&
+    parts.every(
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (p: any) =>
+        p.kind === 'Lit' ||
+        p.kind === 'SglQuoted' ||
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        (p.kind === 'DblQuoted' && (p.Parts ?? []).every((q: any) => q.kind === 'Lit'))
+    )
+  );
+}
+
+/**
+ * The spans of text a text-only program prints, searches for or stores: the
+ * literal arguments of `echo`, `printf` and the grep family, and a heredoc
+ * body or here-string the shell does not expand, on those and on `cat` and
+ * `tee`. Only for a statement that is one such program, or a stage of a
+ * pipeline in which every later stage is such a program or a plain filter,
+ * each named by its first word, and that is not inside a command or process
+ * substitution: there its output is the text of another command. Not when
+ * the text goes to a file that is run when written (RUN_LATER_FILE).
+ */
+function textOnlySpans(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  f: any,
+  command: string,
+  at: (byte: number) => number
+): Array<[number, number, string]> {
+  const spans: Array<[number, number, string]> = [];
+  const herestring = deriveRedirOp('cat <<< x');
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const wordsOf = (st: any): Array<string | null> =>
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (st.Cmd.Args || []).map((a: any) => resolveWordLiteral(a));
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const stagesOf = (st: any): any[] | null => {
+    const cmd = st?.Cmd;
+    if (!cmd) return null;
+    if (cmd.kind === 'CallExpr') return [st];
+    if (cmd.kind !== 'BinaryCmd' || isListOp(cmd.Op)) return null;
+    const x = stagesOf(cmd.X);
+    const y = stagesOf(cmd.Y);
+    return x && y ? [...x, ...y] : null;
+  };
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const runsNothing = (st: any): boolean => {
+    const words = wordsOf(st);
+    const name = words[0];
+    if (name === null || name === undefined) return false;
+    if (name === 'rg' && words.some((w) => w === null || RG_RUNS_PROGRAM.test(w))) return false;
+    if (TEXT_ONLY_PROGRAMS.has(name)) return true;
+    if (!PLAIN_FILTERS.has(name)) return false;
+    // `sort -o FILE`, `sort --compress-program=PROG`, and the output file
+    // `uniq IN OUT` names: the filter is then more than a filter.
+    if (words.some((w) => w === null || FILTER_WRITES_OR_RUNS.test(w))) return false;
+    return (
+      name !== 'uniq' || words.slice(1).filter((w) => w === '-' || !w?.startsWith('-')).length < 2
+    );
+  };
+  // The files a stage writes: its redirect targets, and what `tee` names.
+  // Read from the source text, so `"$dir/run.sh"` still shows its ending.
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const writesRunLaterFile = (st: any): boolean => {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const targets: any[] = ((st.Redirs || []) as any[])
+      .filter((r) => r?.Word && !r.Hdoc && r.Op !== herestring)
+      .map((r) => r.Word);
+    if (wordsOf(st)[0] === 'tee') targets.push(...(st.Cmd.Args || []).slice(1));
+    return targets.some((w) => {
+      const text = command.slice(at(w.pos), at(w.end)).replace(/["']/g, '');
+      // A target held whole in a variable (`> "$f"`) could be any file.
+      const unknown = resolveWordLiteral(w) === null && !/\.[a-z0-9]{1,8}$/i.test(text);
+      return unknown || RUN_LATER_FILE.test(text);
+    });
+  };
+  const add = (pos: number, end: number, replacement: string): void => {
+    const s = at(pos);
+    const e = at(end);
+    if (s >= 0 && e > s) spans.push([s, e, replacement]);
+  };
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const collect = (st: any): void => {
+    const name = wordsOf(st)[0] ?? '';
+    if (!TEXT_ONLY_PROGRAMS.has(name)) return;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const args: any[] = st.Cmd.Args || [];
+    if (TEXT_ARGUMENT_PROGRAMS.has(name)) {
+      for (const arg of args.slice(1)) if (isLiteralWord(arg)) add(arg.pos, arg.end, '""');
+    }
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    for (const r of (st.Redirs || []) as any[]) {
+      if (r?.Hdoc) {
+        if (heredocText(r.Hdoc) === null) continue;
+        // The parser's span runs through the closing delimiter. That line
+        // stays: without it the commands after the heredoc would read as its
+        // body, and nothing would de-obfuscate or delimit them.
+        const s = at(r.Hdoc.pos);
+        const e = at(r.Hdoc.end);
+        const closing = resolveWordLiteral(r.Word);
+        if (s < 0 || e <= s) continue;
+        const closed = closing !== null && closing !== '' && command.slice(s, e).endsWith(closing);
+        const bodyEnd = closed ? e - closing.length : e;
+        if (bodyEnd > s) spans.push([s, bodyEnd, '']);
+      } else if (r?.Op === herestring && r.Word && isLiteralWord(r.Word)) {
+        add(r.Word.pos, r.Word.end, '""');
+      }
+    }
+  };
+  walk(f, (node: unknown) => {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const n = node as any;
+    if (!n) return false;
+    if (n.kind === 'CmdSubst' || n.kind === 'ProcSubst') return false;
+    if (n.kind !== 'Stmt') return true;
+    const cmd = n.Cmd;
+    if (!cmd) return false;
+    // A list (`a && b`), a block, a loop: each statement inside is its own.
+    if (cmd.kind === 'BinaryCmd' ? isListOp(cmd.Op) : cmd.kind !== 'CallExpr') return true;
+    const stages = stagesOf(n);
+    // Only what comes AFTER a stage reads its output: `npm test | grep -c x`
+    // hands the pattern to nobody, whatever runs before the grep.
+    stages?.forEach((stage, i) => {
+      const rest = stages.slice(i);
+      if (rest.every(runsNothing) && !rest.some(writesRunLaterFile)) collect(stage);
+    });
+    // The stages were judged together: none is visited again on its own.
+    return false;
+  });
+  return spans;
+}
+
+const RUN_VIEW_CACHE_MAX = 256;
+const runViewCache = new Map<string, string>();
+
+/**
+ * The command as a rule about what RUNS reads it (`reading: 'run'`,
+ * node9Firewall#536): the text a text-only program prints, searches for or
+ * stores is blanked (textOnlySpans), so `grep -rn 'sudo ' docs` and a note
+ * written with `cat > notes.md <<'EOF'` do not read as a sudo command.
+ *
+ * The command is returned unchanged, and the rule reads all of it as before,
+ * when it does not parse whole, or when anything in it can run text somewhere
+ * else (canRunTextElsewhere, canRunStoredText): `echo 'sudo ls' | sh`, a
+ * script written and then run by a shell, by its path or by an interpreter,
+ * `ssh`, `eval`, a function, a command word held in a variable.
+ */
+export function runView(command: string): string {
+  const hit = runViewCache.get(command);
+  if (hit !== undefined) return hit;
+  const view = runViewImpl(command);
+  if (runViewCache.size >= RUN_VIEW_CACHE_MAX) {
+    const oldest = runViewCache.keys().next().value;
+    if (oldest !== undefined) runViewCache.delete(oldest);
+  }
+  runViewCache.set(command, view);
+  return view;
+}
+
+function runViewImpl(command: string): string {
+  const f = parseSharedWhole(command);
+  if (f === PARSE_FAIL) return command;
+  try {
+    if (canRunTextElsewhere(f) || canRunStoredText(f)) return command;
+    const toCharIndex = byteOffsetToCharIndex(command);
+    const at = (byteOffset: number): number =>
+      toCharIndex === null ? byteOffset : toCharIndex(byteOffset);
+    const spans = textOnlySpans(f, command, at);
+    if (spans.length === 0) return command;
+    // End to start, so earlier offsets stay valid. The spans are arguments and
+    // redirect bodies of different commands and cannot overlap.
+    spans.sort((a, b) => b[0] - a[0]);
+    let out = command;
+    for (const [s, e, replacement] of spans) out = out.slice(0, s) + replacement + out.slice(e);
+    return out;
+  } catch {
+    return command; // a walker error: the rule reads the whole text
+  }
 }
 
 function normalizeCommandForPolicyImpl(command: string, codeBodies: boolean): CommandReadings {

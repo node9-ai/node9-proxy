@@ -14,6 +14,17 @@ function problems(input: unknown): string[] {
 }
 
 describe('validateSmartRule', () => {
+  it('keeps the run reading of a condition', () => {
+    const rule = {
+      name: 'review-admin',
+      tool: 'bash',
+      conditions: [{ field: 'command', op: 'matches', value: '\\bdoas\\s', reading: 'run' }],
+      verdict: 'review',
+    };
+    const result = validateSmartRule(rule);
+    expect(result.ok && result.rule.conditions?.[0].reading).toBe('run');
+  });
+
   it('accepts a full rule and returns every known field', () => {
     const full = {
       name: 'allow-stripe-read',
@@ -142,7 +153,7 @@ describe('validateSmartRule', () => {
     [
       'an unknown reading',
       { ...base, conditions: [{ ...base.conditions[0], reading: 'raw' }] },
-      'reading may only be access',
+      'reading may only be access or run',
     ],
     ['a long name', { ...base, name: 'n'.repeat(SMART_RULE_LIMITS.name + 1) }, 'name exceeds'],
     ['a non-string reason', { ...base, reason: 7 }, 'reason must be a string'],

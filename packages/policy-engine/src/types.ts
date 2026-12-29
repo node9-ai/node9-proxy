@@ -35,9 +35,11 @@ export interface SmartCondition {
    * a script's interpreter line and with the program each command runs cut to
    * its name (fileAccessView), and with the code body of a stdin interpreter
    * kept (node9Firewall#414). Set by the jail's path rules (fw#385) and the
-   * project-jail shield's bash rules.
+   * project-jail shield's bash rules. 'run': the command without the text a
+   * text-only program prints, searches for or stores (runView): for a rule
+   * about a command that runs, such as the sudo review (node9Firewall#536).
    */
-  reading?: 'access';
+  reading?: 'access' | 'run';
 }
 
 /**

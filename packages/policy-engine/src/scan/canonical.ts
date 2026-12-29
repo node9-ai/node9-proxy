@@ -970,7 +970,13 @@ export const LONG_OUTPUT_THRESHOLD_BYTES = 100 * 1024;
 // canonical-v61 (2026-12-29): digits inside a UUID and a plain list of numbers
 // (pull requests, ids) are no longer read as a payment card (scan/pii.ts,
 // isInsideUuid and isNumberList). Histories scanned under v60 re-read.
-export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v61';
+//
+// canonical-v62 (2026-12-29): the sudo review reads the command's `run`
+// reading (shell/index.ts runView, node9Firewall#536): the word in text a
+// command only prints, searches for or stores (`grep -rn 'sudo ' docs`, a note
+// written with a heredoc) is no longer a finding. A command that runs sudo, or
+// that can run text somewhere else, reads as before.
+export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v62';
 // 2026-12-25, hash bumped with NO version bump: the shell path rule reads
 // gcloud's other login stores (`access_tokens.db`, `legacy_credentials`) as
 // credential files, and a file held with its folder (`.kube/config`,
@@ -1105,7 +1111,7 @@ export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v61';
  * files changed, this hash must change too, and you must consciously
  * decide whether to bump CANONICAL_EXTRACTOR_VERSION."
  */
-export const CANONICAL_EXTRACTOR_HASH = 'e099d8c31189e04a';
+export const CANONICAL_EXTRACTOR_HASH = '54590558e6d4ce72';
 
 // Dedupe key length cap — match what scan.ts:502 uses today.
 const DEDUPE_PREVIEW_LEN = 120;
