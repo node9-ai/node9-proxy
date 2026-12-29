@@ -103,6 +103,9 @@ interface CheckContext {
   ownFromPublic?: (p: PackageInstallRequest) => boolean;
   /** Set when the caller reads history (`node9 scan`). */
   history?: HistoryLookup;
+  /** Told when the registry says the package only holds its name (PyPI). It
+   *  is a field of the scan's answer, not a finding: the hook does not judge it. */
+  onReserved?: (p: PackageInstallRequest) => void;
   /** How to learn what is known about a name the registry does not have
    *  (similar-name.ts). `probe`: guessed variants, a few requests, for the hook.
    *  `index`: PyPI names are left for one read of PyPI's project list after
@@ -803,6 +806,7 @@ async function checkOne(
       misses.push(`${label(p, p.version)}: registry ${(err as Error).message}`);
     }
   }
+  if (info?.reserved) ctx.onReserved?.(p);
   const version = p.version ?? info?.version;
 
   const mal = await maliciousFor(p, version, cfg, misses, networkCapped, ctx);
@@ -1199,6 +1203,8 @@ export interface NameCheck {
   notAsked?: 'limit' | 'time' | 'failures';
   /** When the package was first published (epoch ms), when `created` was asked and readable. */
   createdAtMs?: number;
+  /** PyPI: an empty package that holds the name, by its own description. */
+  reserved?: true;
 }
 
 /**
@@ -1250,6 +1256,9 @@ export async function checkPackageNames(
     command: '',
     publicOnly: (p) => !privateAt.has(requests.indexOf(p)),
     isPrivate: (p) => privateAt.has(requests.indexOf(p)),
+    onReserved: (p) => {
+      out[requests.indexOf(p)].reserved = true;
+    },
     ...(opts.similar && !opts.offline
       ? {
           similar: {

@@ -55,6 +55,9 @@ const isReview = (f) => f.tier === 'review';
 const GRANT_RULE = 'CI-1.skill-allowed-tools';
 const REVIEW_FILES = 10;
 const REVIEW_LINES_PER_FILE = 3;
+/** A finding about one package name: the registry's answer and the fix are on the finding. */
+const PACKAGE_RULE_RE =
+  /^CI-3\.(?:package|dependency-added)-(?:absent|removed|lookalike|malicious|placeholder)$/;
 /** One check question per kind, so a reviewer knows what to look for. */
 function reviewQuestion(rule) {
   if (/fetch-and-obey|remote-exec/.test(rule))
@@ -91,6 +94,7 @@ function reviewQuestion(rule) {
     return 'These MCP servers start with no per-server approval for everyone who trusts the folder. Is each one pinned, and yours?';
   if (/model-endpoint-redirect/.test(rule))
     return 'Prompts, code and the login token go to this host. Is it your own gateway?';
+  if (PACKAGE_RULE_RE.test(rule)) return 'Is this the package that was meant?';
   if (/approve-all-mode|wide-directories/.test(rule))
     return 'Is this line needed? It widens what the agent may do for everyone who opens the repository.';
   if (/unscanned/.test(rule))
@@ -111,8 +115,99 @@ function reviewItems(result) {
   const d = result.diff;
   const source =
     d && d.base === 'ok' ? d.added || [] : Array.isArray(result.findings) ? result.findings : [];
-  return source.filter((f) => !f.suppressed && isReview(f));
+  const shownOpen = new Set(addedPackageItems(result));
+  return source.filter((f) => !f.suppressed && isReview(f) && !shownOpen.has(f));
 }
+// ── Package names a pull request adds ─────────────────────────────────────────
+// A name that is missing, quarantined or an empty placeholder is a fact about the registry, not a
+// pattern that may be harmless. When THIS change adds one, it is shown open, with what the registry
+// says and the fix. It is not counted: it never fails the check (founder decision 2026-12-29).
+const PACKAGE_NAMES_OPEN = 10;
+const PACKAGE_NAMES_LISTED = 100;
+const ADDED_NAME_RE = /^[@a-z0-9][a-z0-9._/-]{0,79}$/i;
+const plural = (n, one) => `${n} ${one}${n === 1 ? '' : 's'}`;
+
+function addedPackageItems(result) {
+  const d = result.diff;
+  if (!d || d.base !== 'ok') return [];
+  return (d.added || []).filter(
+    (f) => isReview(f) && !f.suppressed && PACKAGE_RULE_RE.test(String(f.rule))
+  );
+}
+/** Names this change adds that got no answer from the registry: nothing is known about them. */
+function unansweredNames(result) {
+  const list = (v) => (Array.isArray(v) ? v.map(String) : []);
+  const names = [
+    ...list(result.packages && result.packages.unanswered),
+    ...list(result.unansweredDeps),
+  ];
+  return [...new Set(names)].filter((n) => ADDED_NAME_RE.test(n));
+}
+/** The package name of a finding, from its locator (`PyPI:name`). */
+function packageName(f) {
+  const l = String(f.locator || '');
+  return safeInline(l.slice(l.indexOf(':') + 1) || f.title);
+}
+/** The title with the name it ends with as code. */
+function packageTitle(f) {
+  const name = packageName(f);
+  const title = safeInline(f.title);
+  return title.endsWith(`: ${name}`)
+    ? `${mdLine(title.slice(0, -name.length))}\`${name}\``
+    : mdLine(title);
+}
+/** What the registry says about the name, then the fix. */
+function packageFacts(f) {
+  return [
+    ...(f.signals || []).slice(1).map((s) => mdLine(s)),
+    ...(f.fix ? [`**Fix:** ${mdLine(f.fix)}`] : []),
+  ];
+}
+function renderAddedPackages(result) {
+  const items = addedPackageItems(result);
+  const unanswered = unansweredNames(result);
+  const L = [];
+  if (items.length) {
+    L.push(
+      `**This PR adds ${plural(items.length, 'package name')} that ${items.length === 1 ? 'needs' : 'need'} a look before merging.** ${items.length === 1 ? 'It does' : 'They do'} not fail the check.`,
+      ''
+    );
+    for (const f of items.slice(0, PACKAGE_NAMES_OPEN)) {
+      L.push(
+        `- **${packageTitle(f)}** in \`${safeInline(f.file)}${f.line ? ':' + Number(f.line) : ''}\``
+      );
+      L.push(`  - \`${excerpt(f)}\``);
+      for (const x of packageFacts(f)) L.push(`  - ${x}`);
+    }
+    const rest = items.slice(PACKAGE_NAMES_OPEN);
+    if (rest.length) {
+      const shown = rest.slice(0, PACKAGE_NAMES_LISTED).map((f) => `\`${packageName(f)}\``);
+      const more = rest.length - shown.length;
+      L.push(`- and ${rest.length} more: ${shown.join(', ')}${more ? ` and ${more} more` : ''}`);
+    }
+  }
+  if (unanswered.length) {
+    if (L.length) L.push('');
+    L.push(
+      `**⚠️ Not checked:** there is no answer from npm or PyPI for ${unanswered
+        .slice(0, 10)
+        .map((n) => `\`${n}\``)
+        .join(
+          ', '
+        )}${unanswered.length > 10 ? ` and ${unanswered.length - 10} more` : ''}, so nothing is known about ${unanswered.length === 1 ? 'this name' : 'these names'}. Run the job again.`
+    );
+  }
+  return L.join('\n');
+}
+/** The check-run conclusion with the added names taken into account: they never fail it, and a
+ *  change that adds one has not earned a green check either. */
+function withPackageNames(conclusion, result) {
+  return conclusion === 'success' &&
+    (addedPackageItems(result).length || unansweredNames(result).length)
+    ? 'neutral'
+    : conclusion;
+}
+
 /** "and N items worth a look below", for a headline that has no alert to lead with. */
 function reviewTail(result) {
   const n = reviewItems(result).length;
@@ -144,10 +239,15 @@ function renderReview(result) {
     for (const file of files.slice(0, REVIEW_FILES)) {
       const fs = byFile.get(file);
       L.push(`- \`${safeInline(file)}\``);
-      for (const f of fs.slice(0, REVIEW_LINES_PER_FILE))
+      for (const f of fs.slice(0, REVIEW_LINES_PER_FILE)) {
+        const at = `  - ${f.line ? `line ${Number(f.line)}: ` : ''}\`${excerpt(f)}\`. `;
         L.push(
-          `  - ${f.line ? `line ${Number(f.line)}: ` : ''}\`${excerpt(f)}\`. Check: ${reviewQuestion(f.rule)}`
+          at +
+            (PACKAGE_RULE_RE.test(String(f.rule))
+              ? packageFacts(f).join('. ')
+              : `Check: ${reviewQuestion(f.rule)}`)
         );
+      }
       if (fs.length > REVIEW_LINES_PER_FILE)
         L.push(`  - and ${fs.length - REVIEW_LINES_PER_FILE} similar lines in this file`);
     }
@@ -279,10 +379,20 @@ function annotatable(result) {
  *  real line numbers to the checks upgrades these in place. */
 function annotationLines(result) {
   const level = { critical: 'error', high: 'error', medium: 'warning', advisory: 'notice' };
-  return annotatable(result).map(
-    (f) =>
-      `::${level[f.severity] || 'notice'} file=${escapeCommandProperty(f.file)},line=${Number(f.line) || 1},title=${escapeCommandProperty(`node9 ${f.rule || f.check}`)}::${escapeCommandData(f.title)}`
-  );
+  const line = (kind, f, title, text) =>
+    `::${kind} file=${escapeCommandProperty(f.file)},line=${Number(f.line) || 1},title=${escapeCommandProperty(title)}::${escapeCommandData(text)}`;
+  return [
+    ...annotatable(result).map((f) =>
+      line(level[f.severity] || 'notice', f, `node9 ${f.rule || f.check}`, f.title)
+    ),
+    // The names this change adds. On a pull request from a fork these lines and the job summary are
+    // all a reviewer can get. GitHub keeps 10 warnings a step; the summary has every name.
+    ...addedPackageItems(result)
+      .slice(0, PACKAGE_NAMES_OPEN)
+      .map((f) =>
+        line('warning', f, 'node9: package name to check', `${f.title}. ${f.fix || ''}`.trim())
+      ),
+  ];
 }
 
 // Round 2: rules counted at the lowest level because the risk exists today. The generic
@@ -487,6 +597,8 @@ function renderComment(result) {
  *  raw findings collapsed into <details>. Same ScanResult data, reframed for impact. */
 function renderCommentBody(result) {
   const review = renderReview(result);
+  const packages = renderAddedPackages(result);
+  const packageN = addedPackageItems(result).length;
   const withReview = (L) => {
     if (review) L.push('', review);
     return L.join('\n');
@@ -511,10 +623,20 @@ function renderCommentBody(result) {
   const L = [MARKER];
   // An incomplete scan can never take the green branch, however little it found.
   if (trusted && findings.length === 0 && !d.incomplete && !result.incomplete) {
-    L.push(`### 🛡️ node9 agent-security · ✅${suppressedN ? ` · ${suppressedN} suppressed` : ''}`);
-    L.push('');
+    const state = packageN
+      ? `🟡 ${plural(packageN, 'package name')} to check`
+      : packages
+        ? '⚠️ a package name was not checked'
+        : '✅';
     L.push(
-      `**This PR introduces no agent-security ${reviewItems(result).length ? 'alerts' : 'findings'}.**` +
+      `### 🛡️ node9 agent-security · ${state}${suppressedN ? ` · ${suppressedN} suppressed` : ''}`
+    );
+    L.push('');
+    if (packages) L.push(packages, '');
+    L.push(
+      (packages
+        ? 'No other agent-security alert in this PR.'
+        : `**This PR introduces no agent-security ${reviewItems(result).length ? 'alerts' : 'findings'}.**`) +
         ((d.removed || []).length ? ` It also fixes ${d.removed.length}.` : '') +
         reviewTail(result)
     );
@@ -524,8 +646,8 @@ function renderCommentBody(result) {
         `<sub>${d.unchanged.length} pre-existing finding(s) in this repo were not introduced by this PR.</sub>`
       );
     }
-    L.push('');
-    L.push(renderDetail(result));
+    // Alerts and notes only: with none, the block would be an empty "0 finding(s)".
+    if ((result.findings || []).some((f) => !isReview(f))) L.push('', renderDetail(result));
     return withReview(L);
   }
   const partial = isIncomplete(result);
@@ -543,6 +665,7 @@ function renderCommentBody(result) {
     );
     L.push('');
     L.push(unreadBlock(result));
+    if (packages) L.push('', packages);
     if (suppressedN || notesN) {
       L.push('');
       L.push(renderDetail(result));
@@ -623,6 +746,7 @@ function renderCommentBody(result) {
       for (const fx of fixes) L.push(`- ${fx}`);
     }
   }
+  if (packages) L.push('', packages);
   L.push('');
   L.push(renderDetail(result));
   if (review) L.push('', review);
@@ -639,19 +763,26 @@ function checkSummary(result) {
     (f) => !f.suppressed && isAlert(f)
   ).length;
   const worst = result.worst;
+  const packageN = addedPackageItems(result).length;
+  const packages = renderAddedPackages(result);
+  const tail = packages ? `\n\n${packages}` : '';
   if (isIncomplete(result)) {
     const title = worst
       ? `${n} agent-security finding(s), worst: ${worst} (scan incomplete)`
       : 'node9 could not read everything';
-    return { title, summary: `${title}\n\nNot read:\n${unreadList(result)}` };
+    return { title, summary: `${title}\n\nNot read:\n${unreadList(result)}${tail}` };
   }
   const reviewN = reviewItems(result).length;
   const title = worst
-    ? `${n} agent-security finding(s), worst: ${worst}`
-    : reviewN
-      ? `No agent-security alerts, ${reviewN} item(s) worth a look`
-      : 'No agent-security findings';
-  return { title, summary: title };
+    ? `${n} agent-security finding(s), worst: ${worst}${packageN ? `, ${plural(packageN, 'package name')} to check` : ''}`
+    : packageN
+      ? `${plural(packageN, 'package name')} to check`
+      : packages
+        ? 'A package name was not checked'
+        : reviewN
+          ? `No agent-security alerts, ${reviewN} item(s) worth a look`
+          : 'No agent-security findings';
+  return { title, summary: `${title}${tail}` };
 }
 
 // ── GitHub REST (I/O) ─────────────────────────────────────────────────────────
@@ -671,6 +802,19 @@ function gh(method, path, body) {
   });
 }
 
+/** GitHub answers a refusal, it does not throw: without a line in the log a refused comment looked
+ *  like a posted one. The usual case is a pull request from a fork, whose job token can only read. */
+function refusedLine(what, status, fork, permission) {
+  return (
+    `node9: GitHub refused the ${what} (HTTP ${status}). ` +
+    (fork
+      ? 'A pull request from a fork gets a read-only token, so this is expected. '
+      : `The job may need \`${permission}\`. `) +
+    'The result is in the job summary.'
+  );
+}
+
+/** Returns the refusal's HTTP status, or null when the comment is posted. */
 async function upsertStickyComment(repo, prNumber, markdown) {
   // Find our existing comment (one page of 100 is plenty for a PR).
   const listed = await gh('GET', `/repos/${repo}/issues/${prNumber}/comments?per_page=100`);
@@ -678,21 +822,38 @@ async function upsertStickyComment(repo, prNumber, markdown) {
     const comments = await listed.json();
     const mine = comments.find((c) => typeof c.body === 'string' && c.body.includes(MARKER));
     if (mine) {
-      await gh('PATCH', `/repos/${repo}/issues/comments/${mine.id}`, { body: markdown });
-      return;
+      const r = await gh('PATCH', `/repos/${repo}/issues/comments/${mine.id}`, { body: markdown });
+      return r.ok ? null : r.status;
     }
   }
-  await gh('POST', `/repos/${repo}/issues/${prNumber}/comments`, { body: markdown });
+  const r = await gh('POST', `/repos/${repo}/issues/${prNumber}/comments`, { body: markdown });
+  return r.ok ? null : r.status;
 }
 
 async function postCheckRun(repo, headSha, result, conclusion) {
-  await gh('POST', `/repos/${repo}/check-runs`, {
+  const r = await gh('POST', `/repos/${repo}/check-runs`, {
     name: CHECK_NAME,
     head_sha: headSha,
     status: 'completed',
     conclusion,
     output: checkSummary(result),
   });
+  return r.ok ? null : r.status;
+}
+
+/** GitHub drops a step's summary over 1 MiB; the comment has no such text in practice. */
+const SUMMARY_MAX_BYTES = 1000 * 1000;
+/** The result on the run's own page. The runner writes it, so it needs no permission: on a pull
+ *  request from a fork it is the only full report. */
+function writeJobSummary(markdown, short) {
+  const file = process.env.GITHUB_STEP_SUMMARY;
+  if (!file) return;
+  try {
+    const text = Buffer.byteLength(markdown) > SUMMARY_MAX_BYTES ? short : markdown;
+    fs.appendFileSync(file, `${text}\n`);
+  } catch (e) {
+    console.error(`node9: could not write the job summary (${e.message}), continuing.`);
+  }
 }
 
 // ── Main ──────────────────────────────────────────────────────────────────────
@@ -704,9 +865,13 @@ function readEvent() {
     return {
       prNumber: ev.pull_request?.number,
       headSha: ev.pull_request?.head?.sha || process.env.GITHUB_SHA,
+      // A deleted fork has no `repo` at all; it is still not this repository.
+      fork:
+        !!ev.pull_request &&
+        ev.pull_request.head?.repo?.full_name !== ev.pull_request.base?.repo?.full_name,
     };
   } catch {
-    return { prNumber: undefined, headSha: process.env.GITHUB_SHA };
+    return { prNumber: undefined, headSha: process.env.GITHUB_SHA, fork: false };
   }
 }
 
@@ -718,6 +883,7 @@ async function main() {
     const { prNumber, headSha } = readEvent();
     const why = SKIP_REASONS[skipped] || `the scan was skipped (${skipped}).`;
     console.log(`::warning title=node9 did not scan this PR::${why.replace(/`/g, '')}`);
+    writeJobSummary(renderSkipped(skipped), why);
     if ((process.env.NODE9_COMMENT || 'true') !== 'false' && prNumber) {
       try {
         await upsertStickyComment(repo, prNumber, renderSkipped(skipped));
@@ -755,12 +921,14 @@ async function main() {
   const failOn = (process.env.NODE9_FAIL_ON || 'never').toLowerCase();
   const scope = (process.env.NODE9_FAIL_ON_SCOPE || 'all').toLowerCase();
   const wantComment = (process.env.NODE9_COMMENT || 'true') !== 'false';
-  const { prNumber, headSha } = readEvent();
-  const { fail, conclusion, exitCode } = decide(
+  const { prNumber, headSha, fork } = readEvent();
+  const decision = decide(
     gateWorst(result, scope),
     failOn,
     !!(result.incomplete || (result.diff && result.diff.incomplete))
   );
+  const { fail, exitCode } = decision;
+  const conclusion = withPackageNames(decision.conclusion, result);
 
   const warning = incompleteWarning(result);
   if (warning) console.log(warning);
@@ -771,16 +939,21 @@ async function main() {
     for (const line of annotationLines(result)) console.log(line);
   }
 
+  const comment = renderComment(result);
+  writeJobSummary(comment, checkSummary(result).title);
+
   if (wantComment && prNumber) {
     try {
-      await upsertStickyComment(repo, prNumber, renderComment(result));
+      const refused = await upsertStickyComment(repo, prNumber, comment);
+      if (refused) console.log(refusedLine('comment', refused, fork, 'pull-requests: write'));
     } catch (e) {
       console.error(`node9: comment failed (${e.message}), continuing.`);
     }
   }
   if (headSha) {
     try {
-      await postCheckRun(repo, headSha, result, conclusion);
+      const refused = await postCheckRun(repo, headSha, result, conclusion);
+      if (refused) console.log(refusedLine('check-run', refused, fork, 'checks: write'));
     } catch (e) {
       console.error(`node9: check-run failed (${e.message}), continuing.`);
     }
@@ -790,6 +963,9 @@ async function main() {
     `node9 agent-security: worst=${result.worst ?? 'clean'}` +
       (result.diff
         ? ` · introduced=${result.diff.worstIntroduced ?? 'none'} (base ${result.diff.base})`
+        : '') +
+      (addedPackageItems(result).length
+        ? ` · ${plural(addedPackageItems(result).length, 'package name')} to check`
         : '') +
       ` · fail-on=${failOn}/${scope} · ${fail ? 'FAILING' : conclusion === 'neutral' ? conclusion : 'ok'}`
   );
@@ -1154,4 +1330,5 @@ module.exports = {
   threatLine,
   mechanism,
   renderDetail,
+  withPackageNames,
 };

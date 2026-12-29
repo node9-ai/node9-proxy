@@ -220,7 +220,11 @@ export interface ScanResult {
     failed: number;
     /** Why `capped` names were left out when the scan meant to ask them. */
     stopped?: 'time' | 'failures' | 'limit';
+    /** PR mode: names this change adds that got no answer from the registry. */
+    unanswered?: string[];
   };
+  /** PR mode: dependencies this change adds that got no answer from the registry. */
+  unansweredDeps?: string[];
 }
 
 /** Severity rank for comparison / worst-of. Higher = worse. */

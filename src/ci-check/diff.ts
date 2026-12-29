@@ -48,6 +48,17 @@ export function assignOrdinals(findings: CiFinding[]): CiFinding[] {
   return findings;
 }
 
+/**
+ * A package named in text gives one finding for the whole repository, anchored at the first file
+ * that names it. That file is not part of what the finding says: a change that adds a file sorting
+ * before it, or renames its folder, moves the anchor and nothing else. So a listed (not counted)
+ * package finding is known by its rule and package alone, or an old name would read as introduced
+ * by whoever touched the files. A counted one keeps its file: a name a doc always had is new when
+ * a change starts it from an MCP config.
+ */
+const packageKey = (f: CiFinding): string | null =>
+  f.rule.startsWith('CI-3.package-') && f.locator ? JSON.stringify([f.rule, f.locator]) : null;
+
 function worstOf(severities: Severity[]): Severity | null {
   let worst: Severity | null = null;
   for (const s of severities) {
@@ -138,7 +149,12 @@ export function diffScans(base: ScanResult | null | undefined, head: ScanResult)
   // reviewable commit. A pre-existing finding suppressed by this change is the legitimate
   // workflow and stays honoured.
   const baseByFp = new Map<string, CiFinding>();
-  for (const f of base.findings) baseByFp.set(fingerprintOf(f), f);
+  const baseByPackage = new Map<string, CiFinding>();
+  for (const f of base.findings) {
+    baseByFp.set(fingerprintOf(f), f);
+    const key = packageKey(f);
+    if (key && !baseByPackage.has(key)) baseByPackage.set(key, f);
+  }
 
   const added: CiFinding[] = [];
   const unchanged: CiFinding[] = [];
@@ -147,8 +163,10 @@ export function diffScans(base: ScanResult | null | undefined, head: ScanResult)
   const matched = new Set<string>();
 
   for (const raw of head.findings) {
-    const fp = fingerprintOf(raw);
-    const prior = baseByFp.get(fp);
+    const pkg = packageKey(raw);
+    const prior =
+      baseByFp.get(fingerprintOf(raw)) ??
+      (pkg && !isAlert(raw) ? baseByPackage.get(pkg) : undefined);
     // A finding that already existed and got WORSE is guardrail erosion (a deny backstop
     // deleted, a mitigation removed). It is not new, and calling it "unchanged" would let
     // the removal merge silently — so it is its own class, and it counts as introduced.
@@ -178,13 +196,20 @@ export function diffScans(base: ScanResult | null | undefined, head: ScanResult)
       added.push(f);
       continue;
     }
-    matched.add(fp);
+    matched.add(fingerprintOf(prior));
     if (isEscalation) escalated.push({ finding: f, from: prior.severity, to: f.severity });
     // Equal, or IMPROVED. A de-escalation is a fix in progress, never an introduction.
     else unchanged.push(f);
   }
 
-  const removed = base.findings.filter((f) => !matched.has(fingerprintOf(f)));
+  // A listed package finding is gone only when the head names the package nowhere: one that a
+  // change also starts by itself is reported there, and was not fixed.
+  const headPackages = new Set(head.findings.map(packageKey));
+  const removed = base.findings.filter((f) => {
+    if (matched.has(fingerprintOf(f))) return false;
+    const pkg = packageKey(f);
+    return !(pkg && !isAlert(f) && headPackages.has(pkg));
+  });
 
   return {
     base: state,

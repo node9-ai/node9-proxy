@@ -161,7 +161,13 @@ export function registerScanRepoCommand(program: Command): void {
         if (opts.base) {
           // The added dependencies exist only in the head, so the diff below reports every
           // one of them as introduced.
-          if (addedDepCheck) res = mergeAddedDeps(res, addedDepCheck.findings, addedDepCheck.notes);
+          if (addedDepCheck)
+            res = mergeAddedDeps(
+              res,
+              addedDepCheck.findings,
+              addedDepCheck.notes,
+              addedDepCheck.unanswered
+            );
           // The base gets the same package step, or every package finding would read as new.
           const base = baseScan
             ? packages === false

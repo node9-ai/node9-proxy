@@ -9,6 +9,7 @@
 // |   ...and the registry refuses the name   | medium   | review | CI-3.package-absent     |
 // |   ...and PyPI has quarantined it         | high     | review | CI-3.package-absent     |
 // | npm removed it as malicious (holding pkg)| medium   | review | CI-3.package-removed    |
+// | PyPI has an empty package holding it     | medium   | review | CI-3.package-placeholder|
 // | look-alike of a popular name             | high     | review | CI-3.package-lookalike  |
 //
 // Age, install scripts and provenance are left to the gate, which checks them when the agent
@@ -45,6 +46,9 @@ export interface PackageSummary {
    *  registry failed five names in a row, or the scan is over the lookup ceiling. Absent when
    *  every name was asked and on an offline run. */
   stopped?: 'time' | 'failures' | 'limit';
+  /** PR mode: names this change adds that got no answer (the lookup failed, or was not made), so
+   *  nothing is known about them. A reader of the pull request must not take the silence for an answer. */
+  unanswered?: string[];
 }
 
 export interface PackageCheckOptions {
@@ -122,6 +126,22 @@ function leftOutList(names: string[]): string {
   return ` Not asked: ${shown.join(', ')}${more > 0 ? ` and ${more} more` : ''}.`;
 }
 
+/** Bounds the JSON; a report shows the first ten and counts the rest. */
+const UNANSWERED_MAX = 500;
+/** Nothing is known about the name: asked with no answer, or left out by a limit. */
+const noAnswer = (c: NameCheck | undefined): boolean =>
+  !!c && c.findings.length === 0 && (!!c.notAsked || (c.registryAsked && c.misses.length > 0));
+const printableNames = (names: string[]): string[] =>
+  [...new Set(names.filter((n) => PRINTABLE_NAME_RE.test(n)))].slice(0, UNANSWERED_MAX);
+
+/** The names among `refs` that the base does not have. Empty outside PR mode. */
+function addedNames(refs: readonly PackageRef[], base?: readonly PackageRef[]): string[] {
+  if (!base) return [];
+  const pkg = (r: PackageRef) => `${r.ecosystem}:${r.name}`;
+  const old = new Set(base.map(pkg));
+  return printableNames(refs.filter((r) => !old.has(pkg(r))).map((r) => r.name));
+}
+
 const STOP_REASON: Record<Stopped, (cap: number, seconds: number) => string> = {
   time: (_cap, seconds) =>
     `the lookups stopped at the time limit (${seconds} s); auto-run commands and commands in agent instructions were asked first, and --package-check-seconds raises the limit`,
@@ -138,8 +158,8 @@ function defaultCacheDir(): string {
 }
 
 /** Part of every cache key: an answer stored by an engine that knew less about a missing name
- *  (no `claim`, or no check for a quarantine) is not read back as today's. */
-const CACHE_VERSION = 'v3';
+ *  (no `claim`, or no check for a quarantine) or an empty package is not read back as today's. */
+const CACHE_VERSION = 'v4';
 
 function cachePath(dir: string, key: string): string {
   return path.join(
@@ -314,6 +334,26 @@ function absentText(
   };
 }
 
+/** Missing on PyPI while the command adds another source: it may work today. */
+const otherIndexText = (name: string) => ({
+  signal: `${name} is not on PyPI, and the command adds another source beside it, where the package may be. Both are searched and the higher version is taken, so whoever registers the name on PyPI can decide what this command installs`,
+  fix: 'If the package comes from the other source, keep PyPI out of the search for it (`--index-url` with that index, or `--no-index` with `--find-links`), or register the name on PyPI. If not, correct the name.',
+});
+
+/** What a name held by an empty package means. The package's own summary is not quoted: it is a
+ *  stranger's text, and the report may be a public comment. */
+const placeholderText = (name: string) => ({
+  signal: `${name} is on PyPI, but by its own description its only release is a placeholder: it holds the name, or stands in for a package that is not published there. The command installs no working tool today, and whoever holds the name decides what a later release contains`,
+  fix: 'Find where the real package is published and write that name. If the name is yours, publish a real release first.',
+});
+
+/** An answer that only says what the public registry has under the name: nothing for a command
+ *  that takes the package from somewhere else. A malicious record is not one of these. */
+const aboutThePublicName = (f: NameCheck['findings'][number]): boolean =>
+  f.kind === 'absent' || (f.kind === 'lookalike' && (!!f.claim || /does not exist/.test(f.detail)));
+
+const PUBLIC_NAME_RULES = new Set(['CI-3.package-absent', 'CI-3.package-placeholder']);
+
 function finding(
   r: PackageRef,
   rule: string,
@@ -346,7 +386,23 @@ async function findingsFor(
 ): Promise<CiFinding[]> {
   const out: CiFinding[] = [];
   const reg = registryOf(r);
+  if (check.reserved && !r.elsewhere) {
+    const text = placeholderText(r.name);
+    out.push(
+      finding(
+        r,
+        'CI-3.package-placeholder',
+        r.autoRun ? 'medium' : 'advisory',
+        r.autoRun
+          ? `Package started by itself is an empty placeholder on ${reg}: ${r.name}`
+          : `Instructions name a package that is an empty placeholder on ${reg}: ${r.name}`,
+        text.signal,
+        text.fix
+      )
+    );
+  }
   for (const f of check.findings) {
+    if (r.elsewhere && aboutThePublicName(f)) continue;
     switch (f.kind) {
       case 'malicious':
         out.push(
@@ -381,7 +437,10 @@ async function findingsFor(
           if (owned !== false) break; // owned, or unknown: only the owner can publish there
         }
         if (!r.autoRun && NPX_LIKE.has(r.manager) && binProvidedBy(r.name, declared)) break;
-        const text = absentText(r.name, reg, f.claim);
+        const text =
+          r.alsoOtherIndex && !refused(f.claim)
+            ? otherIndexText(r.name)
+            : absentText(r.name, reg, f.claim);
         out.push(
           finding(
             r,
@@ -449,12 +508,19 @@ export async function checkPackageRefs(
   // No network: one note, nothing asked, nothing graded, no wait on timeouts.
   if (!opts.offline && refs.length > 0 && !(await registryReachable())) {
     const names = new Set(refs.map(keyOf)).size;
+    const unanswered = addedNames(refs, opts.base);
     return {
       findings: [],
       notes: [
         `packages: npm could not be reached, so the ${names} package name(s) the agent surfaces name were not checked`,
       ],
-      summary: { names, checked: 0, capped: 0, failed: names },
+      summary: {
+        names,
+        checked: 0,
+        capped: 0,
+        failed: names,
+        ...(unanswered.length > 0 ? { unanswered } : {}),
+      },
     };
   }
   const memo = opts.memo ?? new Map<string, NameCheck>();
@@ -533,6 +599,7 @@ export async function checkPackageRefs(
     const once = r.autoRun ? `${r.file}\u0000${pkg}` : `text\u0000${pkg}`;
     const entry = byPackage.get(pkg);
     if (!r.autoRun && entry) {
+      if (r.elsewhere && entry.anchor.every((f) => PUBLIC_NAME_RULES.has(f.rule))) continue;
       if (!entry.anchor.some((f) => f.file === r.file)) entry.files.add(r.file);
       continue;
     }
@@ -542,7 +609,11 @@ export async function checkPackageRefs(
     if (!check) continue;
     let found = await findingsFor(r, check, declared, opts.offline ? null : cacheDir, scopeMemo);
     if (r.alertsOnly) found = found.filter((f) => f.severity !== 'advisory');
-    if (found.length === 0) continue;
+    if (found.length === 0) {
+      // Nothing to say about this command; the same name in a plain command is still judged.
+      if (r.elsewhere) seen.delete(once);
+      continue;
+    }
     findings.push(...found);
     if (!entry) byPackage.set(pkg, { anchor: found, files: new Set() });
     else if (r.autoRun && entry.anchor.every((f) => f.severity === 'advisory')) {
@@ -571,12 +642,17 @@ export async function checkPackageRefs(
   const capped = asked.filter((c) => !c.registryAsked).length;
   const failed = [...results.values()].filter((c) => c.registryAsked && c.misses.length > 0).length;
   const stopped = opts.offline ? undefined : stoppedBy(asked);
+  const unanswered = addedNames(
+    refs.filter((r) => !r.elsewhere && !r.alertsOnly && noAnswer(results.get(keyOf(r)))),
+    opts.base
+  );
   const summary: PackageSummary = {
     names: groups.size,
     checked: already + asked.filter((c) => c.registryAsked).length,
     capped,
     failed,
     ...(stopped ? { stopped } : {}),
+    ...(unanswered.length > 0 ? { unanswered } : {}),
   };
   const notes: string[] = [];
   if (stopped) {
@@ -604,7 +680,8 @@ export async function checkAddedDeps(
   added: DeclaredDep[],
   head: Pick<ManifestSet, 'privateNpm' | 'privatePy'>,
   opts: Pick<PackageCheckOptions, 'offline' | 'cacheDir' | 'networkCap' | 'deadline'> = {}
-): Promise<{ findings: CiFinding[]; notes: string[] }> {
+): Promise<{ findings: CiFinding[]; notes: string[]; unanswered?: string[] }> {
+  const isPrivate = (d: DeclaredDep) => (d.ecosystem === 'npm' ? head.privateNpm : head.privatePy);
   if (added.length === 0) return { findings: [], notes: [] };
   if (!opts.offline && !(await registryReachable()))
     return {
@@ -612,6 +689,7 @@ export async function checkAddedDeps(
       notes: [
         `dependencies: npm could not be reached, so the ${added.length} added dependency name(s) were not checked`,
       ],
+      unanswered: printableNames(added.filter((d) => !isPrivate(d)).map((d) => d.name)),
     };
   const cacheDir = opts.offline
     ? null
@@ -642,7 +720,7 @@ export async function checkAddedDeps(
     const c = checks[i];
     if (c.registryAsked && c.misses.length > 0) failed++;
     const reg = d.ecosystem === 'npm' ? 'npm' : 'PyPI';
-    const priv = d.ecosystem === 'npm' ? head.privateNpm : head.privatePy;
+    const priv = isPrivate(d);
     const make = (kind: string, severity: Severity, title: string, signal: string, fix: string) => {
       findings.push({
         check: 'CI-3',
@@ -657,6 +735,16 @@ export async function checkAddedDeps(
         fix,
       });
     };
+    if (c.reserved && !priv) {
+      const text = placeholderText(d.name);
+      make(
+        'placeholder',
+        'advisory',
+        `Added dependency is an empty placeholder on ${reg}: ${d.name}`,
+        text.signal.replace('The command installs', 'It installs'),
+        text.fix
+      );
+    }
     for (const f of c.findings) {
       if (f.kind === 'malicious')
         make(
@@ -773,5 +861,8 @@ export async function checkAddedDeps(
       }.${leftOutList(leftOut)}`
     );
   }
-  return { findings, notes };
+  const unanswered = printableNames(
+    added.filter((d, i) => !isPrivate(d) && noAnswer(checks[i])).map((d) => d.name)
+  );
+  return { findings, notes, ...(unanswered.length > 0 ? { unanswered } : {}) };
 }

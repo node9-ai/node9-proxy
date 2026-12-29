@@ -278,6 +278,15 @@ The workflow file is under [Quick start](#in-a-repository). Every pull request t
 - **A check** that passes or fails at the severity you choose.
 - **One comment** that leads with the worst finding in plain words and how to fix it, updated in place on every push.
 - **Annotations** on the lines that caused them.
+- **The same report in the job summary**, on every run.
+
+A package name the pull request adds that is not on npm or PyPI, is quarantined or is an empty
+placeholder is listed with what the registry says and how to fix it. A name in a skill or another
+instruction file never fails the check.
+
+On a pull request from a fork GitHub gives the job a read-only token, so the comment and the
+separate check cannot be posted. The report is then in the job summary and on the changed lines,
+and `contents: read` is the only permission the job needs.
 
 ### What it looks for
 

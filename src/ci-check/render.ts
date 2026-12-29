@@ -6,7 +6,15 @@
 import chalk from 'chalk';
 import { incompleteCauses } from './incomplete';
 import { safeText } from './suppress';
-import { groupReview, isAlert, reviewQuestion, REVIEW_FILES, REVIEW_LINES_PER_FILE } from './tier';
+import {
+  groupReview,
+  isAlert,
+  isPackageNameRule,
+  isReviewItem,
+  reviewQuestion,
+  REVIEW_FILES,
+  REVIEW_LINES_PER_FILE,
+} from './tier';
 import type { ScanResult, CiFinding, Explain, ScanDiff, Severity } from './types';
 
 /** What the report lists as findings: alerts and notes. Review items go to "Worth a look" (§Q). */
@@ -16,6 +24,70 @@ const listed = (fs: CiFinding[]): CiFinding[] => fs.filter((f) => f.tier !== 're
 function excerpt(f: CiFinding): string {
   const m = /`([^`]+)`/.exec(f.signals[0] ?? '');
   return safeText(m ? m[1] : f.title, 120).replace(/`/g, "'");
+}
+
+/** The package names this change adds that need a look (comment.js shows the same block): a fact
+ *  about the registry, so it is shown open and not under "usually harmless". Never counted. */
+function addedPackages(diff: ScanDiff | undefined): CiFinding[] {
+  if (diff?.base !== 'ok') return [];
+  return diff.added.filter((f) => isReviewItem(f) && isPackageNameRule(f.rule));
+}
+const PACKAGE_NAMES_OPEN = 10;
+const PACKAGE_NAMES_LISTED = 100;
+const names = (n: number): string => `${n} package name${n === 1 ? '' : 's'}`;
+
+/** The package name of a finding, from its locator (`PyPI:name`). */
+const packageName = (f: CiFinding): string => {
+  const l = f.locator ?? '';
+  return safeText(l.slice(l.indexOf(':') + 1) || f.title, 200).replace(/`/g, "'");
+};
+/** What the registry says about the name, then the fix. */
+const packageFactsMd = (f: CiFinding): string[] => [
+  ...f.signals.slice(1).map((s) => mdLine(s)),
+  `**Fix:** ${mdLine(f.fix)}`,
+];
+const notChecked = (res: ScanResult): string[] => [
+  ...new Set([...(res.packages?.unanswered ?? []), ...(res.unansweredDeps ?? [])]),
+];
+/** "a, b and 3 more", the first ten. */
+const nameList = (all: string[], q = ''): string =>
+  all
+    .slice(0, 10)
+    .map((n) => `${q}${n}${q}`)
+    .join(', ') + (all.length > 10 ? ` and ${all.length - 10} more` : '');
+
+function addedPackagesMd(res: ScanResult, items: CiFinding[]): string[] {
+  const L: string[] = [];
+  if (items.length) {
+    const one = items.length === 1;
+    L.push(
+      `**This change adds ${names(items.length)} that ${one ? 'needs' : 'need'} a look before merging.** ${one ? 'It does' : 'They do'} not fail the check.`,
+      ''
+    );
+    for (const f of items.slice(0, PACKAGE_NAMES_OPEN)) {
+      const name = packageName(f);
+      const title = f.title.endsWith(`: ${name}`)
+        ? `${mdLine(f.title.slice(0, -name.length))}\`${name}\``
+        : mdLine(f.title);
+      L.push(`- **${title}** in \`${safeText(f.file, 300)}${f.line ? ':' + Number(f.line) : ''}\``);
+      L.push(`  - \`${excerpt(f)}\``);
+      for (const x of packageFactsMd(f)) L.push(`  - ${x}`);
+    }
+    const rest = items.slice(PACKAGE_NAMES_OPEN);
+    if (rest.length) {
+      const shown = rest.slice(0, PACKAGE_NAMES_LISTED).map((f) => `\`${packageName(f)}\``);
+      const more = rest.length - shown.length;
+      L.push(`- and ${rest.length} more: ${shown.join(', ')}${more ? ` and ${more} more` : ''}`);
+    }
+    L.push('');
+  }
+  const failed = notChecked(res);
+  if (failed.length)
+    L.push(
+      `**⚠️ Not checked:** there is no answer from npm or PyPI for ${nameList(failed, '`')}, so nothing is known about ${failed.length === 1 ? 'this name' : 'these names'}. Run the scan again.`,
+      ''
+    );
+  return L;
 }
 
 /** The "Worth a look" block, as Markdown. Empty when there is nothing to review. */
@@ -34,7 +106,10 @@ function reviewMd(findings: CiFinding[]): string[] {
       L.push(`- \`${safeText(file, 300)}\``);
       for (const f of fs.slice(0, REVIEW_LINES_PER_FILE))
         L.push(
-          `  - ${f.line ? `line ${Number(f.line)}: ` : ''}\`${excerpt(f)}\`. Check: ${reviewQuestion(f.rule)}`
+          `  - ${f.line ? `line ${Number(f.line)}: ` : ''}\`${excerpt(f)}\`. ` +
+            (isPackageNameRule(f.rule)
+              ? packageFactsMd(f).join('. ')
+              : `Check: ${reviewQuestion(f.rule)}`)
         );
       if (fs.length > REVIEW_LINES_PER_FILE)
         L.push(`  - and ${fs.length - REVIEW_LINES_PER_FILE} similar lines in this file`);
@@ -52,6 +127,12 @@ function reviewMd(findings: CiFinding[]): string[] {
   return L;
 }
 
+/** The registry's answer and the fix, for the terminal. */
+const packageTerminal = (f: CiFinding, pad: string): string[] => [
+  ...f.signals.slice(1).map((s) => chalk.gray(`${pad}${safeText(s, 600)}`)),
+  chalk.cyan(`${pad}→ ${safeText(f.fix, 400)}`),
+];
+
 /** The "Worth a look" block for the terminal: one counted line, then the places. */
 function reviewTerminal(findings: CiFinding[]): string[] {
   const { byFile, grants } = groupReview(findings);
@@ -67,8 +148,10 @@ function reviewTerminal(findings: CiFinding[]): string[] {
     for (const file of files.slice(0, REVIEW_FILES)) {
       const fs = byFile.get(file)!;
       L.push(chalk.gray(`   ${file}`));
-      for (const f of fs.slice(0, REVIEW_LINES_PER_FILE))
+      for (const f of fs.slice(0, REVIEW_LINES_PER_FILE)) {
         L.push(`     • ${f.line ? `line ${f.line}: ` : ''}${excerpt(f)}`);
+        if (isPackageNameRule(f.rule)) L.push(...packageTerminal(f, '       '));
+      }
       if (fs.length > REVIEW_LINES_PER_FILE)
         L.push(chalk.gray(`     and ${fs.length - REVIEW_LINES_PER_FILE} similar lines`));
     }
@@ -296,9 +379,11 @@ export function packagesLine(res: ScanResult): string | null {
   const removed = count('CI-3.package-removed');
   const malicious = count('CI-3.package-malicious');
   const alike = count('CI-3.package-lookalike');
+  const empty = count('CI-3.package-placeholder');
   if (malicious) parts.push(`${malicious} malicious`);
   if (absent) parts.push(`${absent} not on the registry`);
   if (removed) parts.push(`${removed} removed as malicious`);
+  if (empty) parts.push(`${empty} empty placeholder${empty === 1 ? '' : 's'}`);
   if (alike) parts.push(`${alike} look-alike`);
   return `packages: ${parts.join(', ')}`;
 }
@@ -334,6 +419,8 @@ export function renderScan(res: ScanResult, diff?: ScanDiff): string {
   if (pkgLine) L.push(chalk.gray(`   ${pkgLine}`));
   if (diff) {
     const introduced = listed(diff.added).length + diff.escalated.length;
+    const toCheck = addedPackages(diff).length;
+    const unknown = diff.base === 'ok' ? notChecked(res) : [];
     L.push(
       diff.base !== 'ok'
         ? chalk.yellow.bold(
@@ -346,14 +433,24 @@ export function renderScan(res: ScanResult, diff?: ScanDiff): string {
                   ? ` (${diff.escalated.length} by widening an existing one)`
                   : '')
             )
-          : (res.incomplete ? chalk.yellow : chalk.green)(
-              (res.incomplete
-                ? `   nothing new in what was read`
-                : `   ✅ this change introduced nothing`) +
+          : (res.incomplete || toCheck || unknown.length ? chalk.yellow : chalk.green)(
+              (toCheck
+                ? `   ⚠️  this change adds ${names(toCheck)} to check (below, not counted)`
+                : res.incomplete || unknown.length
+                  ? `   nothing new in what was read`
+                  : `   ✅ this change introduced nothing`) +
                 (diff.unchanged.length ? ` (${diff.unchanged.length} pre-existing)` : '') +
                 (diff.removed.length ? `, ${goneText(res, diff.removed.length)}` : '')
             )
     );
+    if (introduced > 0 && toCheck && diff.base === 'ok')
+      L.push(chalk.yellow(`   ⚠️  it also adds ${names(toCheck)} to check (below, not counted)`));
+    if (unknown.length)
+      L.push(
+        chalk.yellow(
+          `   ⚠️  no answer from npm or PyPI for ${nameList(unknown)}: nothing is known about ${unknown.length === 1 ? 'this name' : 'these names'}`
+        )
+      );
     L.push(...causesTerminal(baseUnread(res, diff)));
   }
   if (res.incomplete) {
@@ -399,7 +496,18 @@ export function renderScan(res: ScanResult, diff?: ScanDiff): string {
     L.push('');
   }
 
-  L.push(...reviewTerminal(res.findings));
+  // The names this change adds come first and are not listed twice.
+  const fresh = addedPackages(diff);
+  if (fresh.length) {
+    L.push(chalk.bold(`📦 ${names(fresh.length)} this change adds, to check (not counted)`));
+    for (const f of fresh) {
+      L.push(`   ${chalk.bold(safeText(f.title, 300))}`);
+      L.push(chalk.gray(`     ${f.file}${f.line ? ':' + f.line : ''}  ·  ${excerpt(f)}`));
+      L.push(...packageTerminal(f, '     '));
+    }
+    L.push('');
+  }
+  L.push(...reviewTerminal(res.findings.filter((f) => !fresh.includes(f))));
 
   for (const note of res.notes) L.push(chalk.gray(`   note: ${note}`));
 
@@ -425,10 +533,12 @@ export function renderScan(res: ScanResult, diff?: ScanDiff): string {
 
 export function renderScanMarkdown(res: ScanResult, diff?: ScanDiff): string {
   const L: string[] = [];
+  const fresh = addedPackages(diff);
+  const packages = diff?.base === 'ok' ? addedPackagesMd(res, fresh) : [];
   const status =
     res.worst === 'critical' || res.worst === 'high'
       ? '⚠️'
-      : res.worst
+      : res.worst || packages.length
         ? '🟡'
         : res.incomplete
           ? '⚠️'
@@ -452,11 +562,14 @@ export function renderScanMarkdown(res: ScanResult, diff?: ScanDiff): string {
   // gate gets muted. Pre-existing findings stay in the comment — collapsed, not deleted.
   if (diff && diff.base === 'ok') {
     const introduced = [...listed(diff.added), ...diff.escalated.map((e) => e.finding)];
+    L.push(...packages);
     if (introduced.length === 0) {
       L.push(
         (res.incomplete
           ? '**Nothing new in what was read.**'
-          : `✅ **This change introduces no agent-security findings.**`) +
+          : packages.length
+            ? 'No other agent-security finding in this change.'
+            : `✅ **This change introduces no agent-security findings.**`) +
           (diff.removed.length && !res.incomplete ? ` It also fixes ${diff.removed.length}.` : '')
       );
       L.push('');
@@ -492,7 +605,7 @@ export function renderScanMarkdown(res: ScanResult, diff?: ScanDiff): string {
       L.push('');
     }
     // What this change adds; old review items are not news.
-    L.push(...reviewMd(diff.added));
+    L.push(...reviewMd(diff.added.filter((f) => !fresh.includes(f))));
     return L.join('\n');
   }
 

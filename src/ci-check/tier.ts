@@ -115,6 +115,13 @@ export function familyOf(check: string): string | undefined {
   return FAMILY[check];
 }
 
+/** A finding about one package name. The registry's answer and the fix are on the finding, and a
+ *  reader needs those, not a question. The action's comment.js carries the same rule. */
+export const isPackageNameRule = (rule: string): boolean =>
+  /^CI-3\.(?:package|dependency-added)-(?:absent|removed|lookalike|malicious|placeholder)$/.test(
+    rule
+  );
+
 /** One check question per kind of review item, so a reviewer knows what to look for. The action's
  *  comment.js carries the same wording. */
 export function reviewQuestion(rule: string): string {
@@ -154,6 +161,7 @@ export function reviewQuestion(rule: string): string {
     return 'These MCP servers start with no per-server approval for everyone who trusts the folder. Is each one pinned, and yours?';
   if (/model-endpoint-redirect/.test(rule))
     return 'Prompts, code and the login token go to this host. Is it your own gateway?';
+  if (isPackageNameRule(rule)) return 'Is this the package that was meant?';
   if (/approve-all-mode|wide-directories/.test(rule))
     return 'Is this line needed? It widens what the agent may do for everyone who opens the repository.';
   if (/unscanned/.test(rule))

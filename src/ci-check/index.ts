@@ -792,7 +792,12 @@ export function mergeFindings(res: ScanResult, added: CiFinding[], notes: string
  *  scan (the skill-manifest surface), so the same package in the same file would be reported
  *  twice, once as `CI-3.package-*` and once as `CI-3.dependency-added-*`. The PR finding says
  *  what the change did and is kept; the package finding for that file and package is dropped. */
-export function mergeAddedDeps(res: ScanResult, added: CiFinding[], notes: string[]): ScanResult {
+export function mergeAddedDeps(
+  res: ScanResult,
+  added: CiFinding[],
+  notes: string[],
+  unanswered: string[] = []
+): ScanResult {
   const key = (f: CiFinding) => `${f.file}\u0000${f.locator ?? ''}`;
   const byChange = new Set(added.map(key));
   const kept = res.findings.filter(
@@ -804,7 +809,12 @@ export function mergeAddedDeps(res: ScanResult, added: CiFinding[], notes: strin
       : { ...res, findings: kept, worst: worstOf(kept.filter((f) => !f.suppressed && isAlert(f))) };
   const state = packageState.get(res);
   if (state && base !== res) packageState.set(base, state);
-  return mergeFindings(base, added, notes);
+  const out = mergeFindings(base, added, notes);
+  if (unanswered.length === 0) return out;
+  const withNames: ScanResult = { ...out, unansweredDeps: unanswered };
+  const merged = packageState.get(out);
+  if (merged) packageState.set(withNames, merged);
+  return withNames;
 }
 
 /** Fetch + scan a repo (URL | owner/repo | local path). `onProgress` is a

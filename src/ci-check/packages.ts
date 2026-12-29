@@ -10,7 +10,12 @@
 //              follows the doc. On 775 repositories a third of these hits were true, so they are
 //              review items unless the package is known malicious.
 
-import { extractPackageInstalls, type PackageEcosystem } from '@node9/policy-engine';
+import {
+  extractPackageInstalls,
+  extractRegistryOverrides,
+  type PackageEcosystem,
+} from '@node9/policy-engine';
+import { isPrivateHost } from '../supply-chain/registries';
 import { parse as parseToml } from 'smol-toml';
 import { lineAtIndex } from './lines';
 import type { DeclaredDep } from './deps';
@@ -33,6 +38,12 @@ export interface PackageRef {
   command: string;
   /** The file sits in a test or fixture tree: only counted findings are kept (§Q). */
   alertsOnly?: boolean;
+  /** The command takes the package from somewhere else than npm or PyPI (its own index, a
+   *  folder), or fetches nothing: what the public registry says about the name proves nothing. */
+  elsewhere?: true;
+  /** The command adds a source beside PyPI (`--extra-index-url`, `-f`): both are asked and the
+   *  higher version is taken, so a name that is free on PyPI is open to a stranger. */
+  alsoOtherIndex?: true;
 }
 
 /** Only these ecosystems have a registry client; the others are OSV-only and not in scope. */
@@ -47,19 +58,67 @@ const EXAMPLE_RE =
 const RUNNER_RE =
   /\b(?:npx|bunx|pnpx|uvx|pipx|pip3?|npm|pnpm|yarn|bun|uv|python3?\s+-m\s+pip)\s+\S/;
 
+const NPM_MANAGER_RE = /^(?:npm|npx|pnpm|pnpx|yarn|bun|bunx)\b/;
+/** pip told to use no index at all, and pip given a folder or a page of files beside it. */
+const PIP_NO_INDEX_RE = /\bpip3?\s+install\b.*\s--no-index\b/;
+const PIP_FIND_LINKS_RE = /\bpip3?\s+install\b.*\s(?:-f|--find-links)[=\s]/;
+/** npx told to run only what is installed. The option comes before the package. */
+const NPX_NO_FETCH_RE = /\bnpx\s+(?:-\S+\s+)*--no(?:-install)?\s/;
+
+type Source = 'elsewhere' | 'alsoOtherIndex';
+
+/** Where one statement takes its packages from, by ecosystem; absent: the public registry. */
+function sourceOf(statement: string): ReadonlyMap<PackageEcosystem, Source> {
+  const out = new Map<PackageEcosystem, Source>();
+  for (const o of extractRegistryOverrides(statement)) {
+    if (o.host && !isPrivateHost(o.host)) continue;
+    const eco = NPM_MANAGER_RE.test(o.manager) ? 'npm' : 'PyPI';
+    // An option that adds a source leaves PyPI in the search. uv is the exception for an extra
+    // index: it stops at the first index that has the name, and that one comes before PyPI.
+    const adds =
+      /^(?:-f|--find-links|PIP_FIND_LINKS)$/i.test(o.via) ||
+      (/extra.index.url/i.test(o.via) && !/\buv\s/.test(statement));
+    if (!adds) out.set(eco, 'elsewhere');
+    else if (!out.has(eco)) out.set(eco, 'alsoOtherIndex');
+  }
+  if (PIP_FIND_LINKS_RE.test(statement) && !out.has('PyPI')) out.set('PyPI', 'alsoOtherIndex');
+  if (PIP_NO_INDEX_RE.test(statement)) out.set('PyPI', 'elsewhere');
+  if (NPX_NO_FETCH_RE.test(statement)) out.set('npm', 'elsewhere');
+  return out;
+}
+
+/** Where each package of the command comes from. An option belongs to its own statement: a
+ *  package that another statement of the line names plainly is taken from the public registry. */
+function packageSources(full: string): Map<string, Source | null> {
+  const out = new Map<string, Source | null>();
+  for (const statement of full.slice(0, 4000).split(/&&|\|\||;|\r?\n(?<!\\\r?\n)/)) {
+    const sources = sourceOf(statement);
+    for (const r of extractPackageInstalls(statement)) {
+      const key = `${r.ecosystem}:${r.name}`;
+      const source = sources.get(r.ecosystem) ?? null;
+      const before = out.get(key);
+      if (before === undefined || source === null || before === 'elsewhere') out.set(key, source);
+    }
+  }
+  return out;
+}
+
 function refsFromCommand(
   command: string,
   base: Omit<PackageRef, 'ecosystem' | 'name' | 'version' | 'manager' | 'command'>
 ): PackageRef[] {
   let reqs;
+  let sources: Map<string, Source | null>;
   try {
     reqs = extractPackageInstalls(command);
+    sources = reqs.length > 0 ? packageSources(command) : new Map();
   } catch {
     return [];
   }
   const out: PackageRef[] = [];
   for (const r of reqs) {
     if (!IN_SCOPE.has(r.ecosystem)) continue;
+    const source = sources.get(`${r.ecosystem}:${r.name}`);
     out.push({
       ...base,
       ecosystem: r.ecosystem,
@@ -67,6 +126,7 @@ function refsFromCommand(
       ...(r.version ? { version: r.version } : {}),
       manager: r.manager,
       command: command.trim().slice(0, 200),
+      ...(source ? { [source]: true as const } : {}),
     });
   }
   return out;
