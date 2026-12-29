@@ -157,6 +157,21 @@ describe('not an agent run', () => {
     expect(none('agent --force "$PR_NUMBER"', { env: [OTHER_KEY, PR] })).toBeNull();
   });
 
+  it('`agent -p` after an install from a host that only ends like cursor.com', () => {
+    const run = (host: string) =>
+      `curl -fsSL https://${host}/install | bash\nagent -p "Review pull request $PR_NUMBER"`;
+    expect(none(run('my-cursor.com'), { env: [OTHER_KEY, PR] })).toBeNull();
+    expect(none(run('mycursor.com'), { env: [OTHER_KEY, PR] })).toBeNull();
+    // The real host is still read, with or without a scheme or a subdomain.
+    expect(none(run('cursor.com'), { env: [OTHER_KEY, PR] })).not.toBeNull();
+    expect(none(run('www.cursor.com'), { env: [OTHER_KEY, PR] })).not.toBeNull();
+    expect(
+      none('curl cursor.com/install | bash\nagent -p "Review pull request $PR_NUMBER"', {
+        env: [OTHER_KEY, PR],
+      })
+    ).not.toBeNull();
+  });
+
   it('the word `agent` as an argument or inside another word', () => {
     expect(none('gh aw logs --json --artifacts agent -c 300 -o /tmp/out')).toBeNull();
     expect(none('./build-agent -p 8080\nuser-agent -p x\nnpm run agent -- -p 1')).toBeNull();

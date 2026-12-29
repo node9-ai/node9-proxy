@@ -915,7 +915,8 @@ function expandHeldNames(code: string): string {
 // The second is a common word, so it is read as the CLI only where a command starts, and only
 // in a step that shows Cursor another way: the Cursor key in its env or script, or an install
 // from cursor.com in the script or in an earlier step of the job.
-const CURSOR_INSTALL_RE = /\bcursor\.com\/install\b/i;
+// The host starts there or after a dot: `my-cursor.com` is another site.
+const CURSOR_INSTALL_RE = /(?:^|[^\w-])cursor\.com\/install\b/i;
 const CURSOR_KEY_NAME_RE = /^CURSOR_API_KEY$/i;
 const CURSOR_KEY_IN_RUN_RE = /\bCURSOR_API_KEY=/;
 const CURSOR_ALIAS_G = new RegExp(
