@@ -106,13 +106,18 @@ function strangerAction(triggers: string[]): string {
   return sentence(acts.length ? acts : ['a pull request or issue']);
 }
 
+// The check on who starts the agent sits in front of the agent. A step beside it can still run what
+// a stranger wrote, so no text here may call the workflow safe because of that check.
+const OTHER_STEPS = 'This does not cover the other steps in the workflow.';
+const GATE_IS_ON_AGENT = `Only people with write access can start the agent. ${OTHER_STEPS}`;
+
 export function explainWorkflow(f: WorkflowFacts): Explain {
   const withSecrets = f.secretTriggers.length > 0 || f.pat;
   const saw: string[] = [];
   const open = `\`${f.anyoneInput ?? 'allowed_non_write_users'}: "*"\``;
   if (f.anyone) saw.push(`Anyone can start the agent (${open}).`);
   else if (f.ungated) saw.push('Nothing checks who starts the agent.');
-  else if (f.gated) saw.push('Only people with write access can start it.');
+  else if (f.gated) saw.push('Only people with write access can start the agent.');
   // Where a stranger can start it, "What can happen" already names how; the trigger list
   // would only repeat it.
   if (f.triggers.length && !f.anyone && !f.ungated)
@@ -238,10 +243,10 @@ export function explainWorkflow(f: WorkflowFacts): Explain {
   const wouldBe = power.length ? `an agent that ${sentence(power, true)}` : 'the agent';
   if (f.gated)
     return {
-      headline: 'An AI agent workflow that is protected today',
-      happens: `Only people with write access can start it, so it is safe. If that check is ever removed, anyone could steer ${wouldBe}.`,
+      headline: 'An AI agent that strangers cannot start today',
+      happens: `${GATE_IS_ON_AGENT} If that check is ever removed, anyone could steer ${wouldBe}.`,
       saw,
-      fix: ['Nothing to do now. Keep the check on who can start it.'],
+      fix: ['Keep the check on who can start the agent.'],
     };
   if (f.ungated)
     return {
@@ -325,7 +330,7 @@ export function explainSecrets(f: SecretFacts): Explain {
     headline: `Secrets the agent can read: ${names}`,
     happens: f.injectable
       ? 'It cannot run commands, so it cannot print them today. Giving it a shell would change that.'
-      : `Strangers cannot start the agent, so ${f.secrets.length === 1 ? 'it is' : 'they are'} safe today.`,
+      : `Strangers cannot start the agent, so they cannot make it print ${f.secrets.length === 1 ? 'this secret' : 'these secrets'} today. ${OTHER_STEPS}`,
     saw,
     fix: ['Nothing urgent. If you can, move them to a separate job the agent does not run in.'],
   };
@@ -352,7 +357,7 @@ export function explainAgentOutputEnv(f: AgentOutputEnvFacts): Explain {
   const saw = [
     `The workflow writes the agent's answer into ${file}, which every later step of the job reads.`,
   ];
-  if (f.gated) saw.push('Only people with write access can start it.');
+  if (f.gated) saw.push('Only people with write access can start the agent.');
   else saw.push(`It starts on ${codes(f.triggers, 4)}, and the agent reads what a stranger wrote.`);
   const held = [
     f.holds.codeWrite ? 'a token that can push code or publish' : '',
@@ -377,7 +382,7 @@ export function explainAgentOutputEnv(f: AgentOutputEnvFacts): Explain {
     return {
       headline: "The agent's answer is written into the job's environment",
       happens: f.gated
-        ? `Only people with write access can start it, so it is safe today. If that check is removed, a stranger who steers the agent could make the next steps run their code. ${how}`
+        ? `${GATE_IS_ON_AGENT} If that check is removed, a stranger who steers the agent could make the next steps run their code. ${how}`
         : `Pull requests from forks run with a read-only token and no secrets, so a stranger cannot do lasting harm today. It would become dangerous on \`pull_request_target\`. ${how}`,
       saw,
       fix: fix.slice(0, 4),

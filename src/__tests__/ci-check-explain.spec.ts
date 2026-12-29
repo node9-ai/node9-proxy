@@ -8,7 +8,7 @@ import fs from 'fs';
 import path from 'path';
 import { createRequire } from 'module';
 import { scanTree } from '../ci-check';
-import { npxPackage } from '../ci-check/explain';
+import { explainAgentOutputEnv, explainSecrets, npxPackage } from '../ci-check/explain';
 import { renderScan, renderScanMarkdown } from '../ci-check/render';
 import type { CiFinding, RepoTree } from '../ci-check/types';
 
@@ -91,7 +91,7 @@ describe('R: an injectable agent workflow, at each severity', () => {
     expect(f.explain!.saw[0]).toMatch(/allowed_non_write_users/);
   });
 
-  it('advisory: held by the action default gate, so protected today', () => {
+  it('advisory: held by the action default gate, and only the agent is called held', () => {
     // A gated agent that reads nothing an outsider wrote: its prompt is fixed text.
     const f = find(
       {
@@ -104,8 +104,14 @@ describe('R: an injectable agent workflow, at each severity', () => {
     );
     expect(f.severity).toBe('advisory');
     wellFormed(f);
-    expect(f.explain!.headline).toBe('An AI agent workflow that is protected today');
-    expect(f.explain!.fix).toEqual(['Nothing to do now. Keep the check on who can start it.']);
+    expect(f.explain!.headline).toBe('An AI agent that strangers cannot start today');
+    // The check is on the agent: another step of the workflow may still take a stranger's text.
+    expect(f.explain!.happens).toContain(
+      'Only people with write access can start the agent. This does not cover the other steps in the workflow.'
+    );
+    expect(f.explain!.saw).toContain('Only people with write access can start the agent.');
+    expect(f.explain!.fix).toEqual(['Keep the check on who can start the agent.']);
+    expect(JSON.stringify(f.explain)).not.toMatch(/\bsafe\b|protected/i);
   });
 
   it('high: gated, but a maintainer mention hands the outsider thread to an agent that can change code', () => {
@@ -143,6 +149,37 @@ describe('R: secrets the agent can reach', () => {
     );
     wellFormed(f);
     expect(f.explain!.saw[0]).toMatch(/^It can read `/);
+  });
+});
+
+// The author check is on the agent. Another step of the same workflow can still run a stranger's
+// text, so nothing here may be called safe because of that check.
+describe('R: a check on who starts the agent speaks about the agent only', () => {
+  const OTHER_STEPS = 'This does not cover the other steps in the workflow.';
+
+  it.each([
+    [['NPM_TOKEN'], 'so they cannot make it print this secret today.'],
+    [['NPM_TOKEN', 'PYPI_TOKEN'], 'so they cannot make it print these secrets today.'],
+  ])('secrets a gated agent can read: %s', (secrets, says) => {
+    const e = explainSecrets({ severity: 'advisory', secrets, injectable: false, shell: true });
+    expect(e.happens).toBe(`Strangers cannot start the agent, ${says} ${OTHER_STEPS}`);
+  });
+
+  it("a gated agent's answer written into the job environment", () => {
+    const e = explainAgentOutputEnv({
+      severity: 'advisory',
+      path: false,
+      triggers: ['issue_comment'],
+      gated: true,
+      plainPr: false,
+      reusable: false,
+      holds: { codeWrite: false, pat: false, prWrite: false, cloud: false, secrets: [] },
+    });
+    expect(e.happens).toContain(
+      `Only people with write access can start the agent. ${OTHER_STEPS} If that check is removed,`
+    );
+    expect(e.saw).toContain('Only people with write access can start the agent.');
+    expect(JSON.stringify(e)).not.toMatch(/\bsafe\b/);
   });
 });
 

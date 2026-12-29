@@ -10,7 +10,7 @@
 //      caller also listed `pull_request`, while `issues`, `issue_comment` and `discussion` run with
 //      the repository's secrets.
 //   3  An agent that runs after a pull request is merged (fw#481 S7 gate) and reads that pull
-//      request: graded "protected today". The merge gate decides who starts it, but the agent then
+//      request: graded as held by its gate. The merge gate decides who starts it, but the agent then
 //      reads what the pull request's author wrote. Gates round B, started by a merge: medium.
 
 import { describe, it, expect } from 'vitest';
@@ -300,7 +300,7 @@ describe('3: an agent that runs after a merge and reads the merged pull request'
     expect(f.severity).toBe('medium');
     expect(f.signals.join(' | ')).toMatch(/a maintainer merging or closing the pull request/);
     expect(f.explain!.headline).toMatch(/once a maintainer acts/);
-    expect(f.explain!.headline).not.toMatch(/protected today/);
+    expect(f.explain!.headline).not.toMatch(/strangers cannot start today/);
   });
 
   it('the merge gate still decides who starts it: never above medium', () => {
