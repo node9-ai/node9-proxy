@@ -87,6 +87,13 @@ export interface Finding {
   /** How to assess coverage for this finding (internal; not shipped — render
    *  may read `kind` for phrasing, e.g. "reads of" on fileRead). */
   coverageProbe?: CoverageProbe;
+  /** The row describes node9's own setting or presence, in a category that
+   *  also holds rows about the machine. On a machine where node9 was never
+   *  set up it does not apply (first-run.ts). */
+  needsGuard?: true;
+  /** What the row says on a machine with no node9: a fix step that names no
+   *  node9 command, and a `why` that names no node9 setting (first-run.ts). */
+  withoutNode9?: { fix?: string; why?: string };
   /** Internal: this finding is only OPEN because node9 isn't enforcing — the
    *  Coverage check already reports that gap, so drop it when open to avoid
    *  double-surfacing the same root cause. (e.g. egress locked but not wired.) */
@@ -129,6 +136,16 @@ export interface PostureResult {
   /** Which layer governs policy on this machine. The renderer says so once,
    *  because on a workspace-governed machine no fix is a local command. */
   policySource?: 'workspace' | 'local';
+  /** Set when node9 was never set up on this machine: the result holds only
+   *  the rows that are true without it (first-run.ts). */
+  unguarded?: Unguarded;
+}
+
+export interface Unguarded {
+  /** The coding agents found on the machine, by display name. */
+  agentsFound: string[];
+  /** The checks that need a runtime guard and were left out of the score. */
+  notScored: string[];
 }
 
 export interface Headline {

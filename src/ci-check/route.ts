@@ -51,7 +51,10 @@ export type Route =
   | 'manifest'
   /** node9Firewall#481 R7: a dependency list inside a skill folder (package.json,
    *  requirements*.txt, pyproject.toml), read for the packages it names. */
-  | 'skill-manifest';
+  | 'skill-manifest'
+  /** Team items: a text file a step of an agent job names (a prompt file), which no check reads
+   *  by its own path. Set by the readers only; read by CI-2 for a comment fetch, never graded. */
+  | 'prompt-file';
 
 /** The check a path is routed to, in scanTree's order; null when no check reads it. */
 export function routeOf(

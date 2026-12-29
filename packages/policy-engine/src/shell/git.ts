@@ -44,7 +44,10 @@ import { shellProgram } from './shell-program';
 import { MAX_HANDED_WORDS, stdinScriptAt, variable } from './stdin-script';
 
 export type GitCheckId =
-  'commands.git-destructive' | 'commands.git-hooks-bypass' | 'commands.git-stage-all';
+  | 'commands.git-destructive'
+  | 'commands.git-hooks-bypass'
+  | 'commands.git-stage-all'
+  | 'files.git-hooks';
 
 export interface GitFinding {
   checkId: GitCheckId;
@@ -53,6 +56,7 @@ export interface GitFinding {
     | 'review-force-push'
     | 'review-git-destructive'
     | 'review-git-hooks-bypass'
+    | 'review-git-hooks-path'
     | 'review-git-stage-all';
   reason: string;
   description: string;
@@ -1514,6 +1518,8 @@ function classify(inv: GitInvocation): GitFinding[] {
     out.push({ ...f, shown: inv.shown, reason: `${f.reason}: ${inv.shown}` });
   };
   if (hooksBypass(inv)) found(HOOKS_BYPASS);
+  const planted = hooksPathPlanted(inv);
+  if (planted) found(planted);
   const staged = stagesEverything(inv);
   if (staged) {
     found(staged.ifWorkTreeTop === undefined ? STAGE_ALL : { ...STAGE_ALL, ...staged });
@@ -2014,14 +2020,24 @@ const COMMIT_LONG_VALUE = new Set([
   '--gpg-sign',
 ]);
 
-/** `git config [scope] core.hooksPath V`, `set`, `--add`, `--unset`: a write. */
-function configWritesHooksPath(args: (string | null)[]): boolean {
+/**
+ * What a `git config` call does to `core.hooksPath`: unsets it, sets it to a
+ * value (null for one read at run time), writes it with no value the command
+ * shows, or null when it does not write the key (`--get`, `--list`, a bare
+ * read, another key).
+ */
+type HooksPathWrite =
+  { kind: 'unset' } | { kind: 'set'; value: string | null } | { kind: 'bare'; write: boolean };
+
+/** `git config [scope] core.hooksPath V`, `set`, `--add`, `--unset`. */
+function hooksPathConfigWrite(args: (string | null)[]): HooksPathWrite | null {
   let i = 0;
-  if (args[0] === 'set' || args[0] === 'unset') i = 1;
-  let write = i === 1;
+  const subcommand = args[0] === 'set' || args[0] === 'unset';
+  if (subcommand) i = 1;
+  let write = subcommand;
   while (i < args.length) {
     const w = args[i];
-    if (w === null) return false;
+    if (w === null) return null;
     if (CONFIG_VALUE_FLAGS.has(w)) {
       i += 2;
       continue;
@@ -2035,41 +2051,110 @@ function configWritesHooksPath(args: (string | null)[]): boolean {
       i++;
       continue;
     }
-    if (w.startsWith('-')) return false; // --get, --list, --show-origin: a read
+    // `git config set|unset [options] <key>`: the subcommand says it writes,
+    // so an option before the key is not a read (`--all`, `--append`,
+    // `--fixed-value`); `--value` and `--comment` take the next word.
+    if (subcommand && w.startsWith('-')) {
+      i += w === '--value' || w === '--comment' ? 2 : 1;
+      continue;
+    }
+    if (w.startsWith('-')) return null; // --get, --list, --show-origin: a read
     break;
   }
   const key = args[i];
-  if (key === null || key === undefined || key.toLowerCase() !== 'core.hookspath') return false;
-  const unset =
-    args.slice(0, i).some((w) => w === '--unset' || w === '--unset-all') || args[0] === 'unset';
-  // `--unset` turns a project's hook manager (husky) off: a bypass.
-  if (unset) return true;
-  // A bare `git config core.hooksPath` reads; with a value it writes, and the
-  // value decides (a hooks directory inside the tree is not a bypass).
-  if (i + 1 < args.length) return hooksPathBypasses(args[i + 1]);
-  return write;
+  if (key === null || key === undefined || key.toLowerCase() !== 'core.hookspath') return null;
+  // git reads its options wherever they stand: `core.hooksPath --unset`
+  // unsets the key, and another option after it (`--get`, `--show-origin`)
+  // is not a value.
+  const unset = args.some((w) => w === '--unset' || w === '--unset-all') || args[0] === 'unset';
+  if (unset) return { kind: 'unset' };
+  if (i + 1 < args.length) {
+    const value = args[i + 1];
+    if (value !== null && value.startsWith('-')) return null;
+    return { kind: 'set', value };
+  }
+  return { kind: 'bare', write };
 }
 
-/** What follows the hook directory in `word`, `/`-joined (empty for the
- *  directory itself), or null when `word` is not under one. Read segment by
- *  segment: names are compared without case, as macOS and Windows resolve
- *  them (`.GIT/hooks` is `.git/hooks` there), a bare repository's
+/** A `git config` call that takes the hooks away: a write. */
+function configWritesHooksPath(args: (string | null)[]): boolean {
+  const w = hooksPathConfigWrite(args);
+  if (w === null) return false;
+  // `--unset` turns a project's hook manager (husky) off: a bypass.
+  if (w.kind === 'unset') return true;
+  // A bare `git config core.hooksPath` reads; with a value it writes, and the
+  // value decides (a hooks directory inside the tree is not a bypass).
+  if (w.kind === 'set') return hooksPathBypasses(w.value);
+  return w.write;
+}
+
+/** The folders projects keep their hooks in, as `core.hooksPath` names them. */
+const KNOWN_HOOK_DIRS = new Set(['.githooks', '.husky', '.husky/_', '.git/hooks']);
+
+// `git config core.hooksPath <folder>` kept in the repository's config: every
+// file in that folder becomes a hook git runs later, and the setting itself
+// lives in `.git/config`, which no diff shows. Pointing at the folder a
+// project keeps its hooks in (`.githooks`, `.husky`) is how those are switched
+// on and stays quiet; any other folder inside the tree is asked about. A value
+// outside the tree is the bypass finding's.
+const HOOKS_PATH_SET: GitFinding = {
+  checkId: 'files.git-hooks',
+  ruleName: 'review-git-hooks-path',
+  reason: 'Git hooks pointed at a folder of the project',
+  description:
+    "The AI points core.hooksPath at a folder inside the project: every file there becomes a git hook, a script git runs later with your own rights. The setting is kept in git's own config, which no diff shows.",
+  shown: '',
+};
+
+// The same key in the user's or the machine's config: a relative value is
+// read from the top of every repository, also one cloned later, so each of
+// them runs the hooks it ships in that folder. The name a project keeps its
+// hooks under is no reason to stay quiet here.
+const HOOKS_PATH_SET_EVERYWHERE: GitFinding = {
+  ...HOOKS_PATH_SET,
+  reason: 'Git hooks of every repository pointed at a folder inside it',
+  description:
+    'The AI sets core.hooksPath for every repository on this machine: each one, also a repository cloned later, then runs the files it ships in that folder as git hooks, with your own rights.',
+};
+
+function hooksPathPlanted(inv: GitInvocation): GitFinding | null {
+  if (inv.sub?.toLowerCase() !== 'config') return null;
+  const w = hooksPathConfigWrite(inv.args);
+  if (w === null || w.kind !== 'set' || w.value === null) return null;
+  if (hooksPathBypasses(w.value)) return null;
+  const lp = lexicalPath(w.value.trim());
+  if (lp === null) return null;
+  if (inv.args.some((a) => a === '--global' || a === '--system')) return HOOKS_PATH_SET_EVERYWHERE;
+  return KNOWN_HOOK_DIRS.has(lp.parts.join('/').toLowerCase()) ? null : HOOKS_PATH_SET;
+}
+
+/** The hook directory `word` is under, and what follows it, `/`-joined
+ *  (empty for the directory itself); null when `word` is not under one. Read
+ *  segment by segment: names are compared without case, as macOS and Windows
+ *  resolve them (`.GIT/hooks` is `.git/hooks` there), a bare repository's
  *  `<name>.git/hooks` counts like `.git/hooks`, a submodule's hooks are in
  *  `.git/modules/<name>/hooks` (the name may hold slashes), and an empty or
  *  `.` segment (`.git//hooks`, `.git/./hooks`) is skipped as the OS skips it. */
-function afterHookDir(word: string): string | null {
+function hookDirAt(word: string): { dir: 'git' | 'husky' | 'githooks'; rest: string } | null {
   const parts = word.split(/[\\/]/).filter((p) => p !== '' && p !== '.');
   for (let i = 0; i < parts.length; i++) {
     const name = parts[i].toLowerCase();
-    if (name === '.husky' || name === '.githooks') return parts.slice(i + 1).join('/');
+    if (name === '.husky' || name === '.githooks')
+      return { dir: name === '.husky' ? 'husky' : 'githooks', rest: parts.slice(i + 1).join('/') };
     if (!name.endsWith('.git')) continue;
     const next = parts[i + 1]?.toLowerCase();
-    if (next === 'hooks') return parts.slice(i + 2).join('/');
+    if (next === 'hooks') return { dir: 'git', rest: parts.slice(i + 2).join('/') };
     if (next !== 'modules') continue;
     for (let j = i + 3; j < parts.length; j++)
-      if (parts[j].toLowerCase() === 'hooks') return parts.slice(j + 1).join('/');
+      if (parts[j].toLowerCase() === 'hooks')
+        return { dir: 'git', rest: parts.slice(j + 1).join('/') };
   }
   return null;
+}
+
+/** What follows the hook directory in `word`, or null when it is under none. */
+function afterHookDir(word: string): string | null {
+  return hookDirAt(word)?.rest ?? null;
 }
 
 /** A path under a hook directory, read off the word as written: git's own
@@ -2078,6 +2163,24 @@ function afterHookDir(word: string): string | null {
  *  (node9Firewall#385). */
 export function isHookPath(word: string): boolean {
   return afterHookDir(word) !== null;
+}
+
+/**
+ * Whether a change under a hook directory can be seen in review. `hidden`:
+ * git's own `hooks` folder (of a repository, a bare one, a submodule) and
+ * husky's generated `.husky/_`, which git ignores; no diff shows a file
+ * there. `project`: `.husky` and `.githooks`, files of the working tree like
+ * any other. Null when `word` is under no hook directory.
+ */
+export type HookDirKind = 'hidden' | 'project';
+export function hookDirKind(word: string): HookDirKind | null {
+  const at = hookDirAt(word);
+  if (at === null) return null;
+  if (at.dir === 'git') return 'hidden';
+  if (at.dir === 'husky' && at.rest.split('/')[0] === '_') return 'hidden';
+  // A repository kept below a folder by one of these names still has its own
+  // `.git/hooks`: the hidden folder further down the path decides.
+  return hookDirKind(at.rest) === 'hidden' ? 'hidden' : 'project';
 }
 
 /** The file of a live hook: a hook directory itself (`rm -rf .husky`), or a

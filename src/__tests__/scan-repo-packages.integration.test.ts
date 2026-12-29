@@ -46,6 +46,17 @@ beforeAll(async () => {
       );
       return;
     }
+    // PyPI's own page of a project it quarantined; its JSON API and full list do not have it.
+    if (req.url === '/simple/n9-canary-held/') {
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify({ files: [], 'project-status': { status: 'quarantined' } }));
+      return;
+    }
+    if (req.url === '/simple/') {
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify({ meta: {}, projects: [{ name: 'n9-canary-aaa' }] }));
+      return;
+    }
     res.statusCode = 404;
     res.end('not found');
   });
@@ -86,8 +97,15 @@ afterAll(() => {
 
 /** Async spawn: the mock registry runs in this process, so a sync spawn would deadlock it. */
 function scan(...extra: string[]): Promise<{ status: number | null; stdout: string }> {
+  return scanDir(repo, ...extra);
+}
+
+function scanDir(
+  dir: string,
+  ...extra: string[]
+): Promise<{ status: number | null; stdout: string }> {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [CLI, 'scan-repo', repo, '--json', ...extra], {
+    const child = spawn(process.execPath, [CLI, 'scan-repo', dir, '--json', ...extra], {
       cwd: home,
       env: {
         ...process.env,
@@ -135,4 +153,31 @@ describe('scan-repo: packages the agent runs and dependencies a change adds', ()
     ).toEqual([]);
     expect(hits).toEqual([]);
   });
+});
+
+describe('scan-repo: an install command in a code comment', () => {
+  itCli(
+    'names a quarantined PyPI package as registered and quarantined, never as open',
+    async () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'node9-a1-comment-'));
+      try {
+        fs.mkdirSync(path.join(dir, '.claude/skills/demo'), { recursive: true });
+        fs.writeFileSync(
+          path.join(dir, '.claude/skills/demo/SKILL.md'),
+          '---\nname: demo\ndescription: demo\n---\n```python\n# Install: uv pip install n9-canary-held\nimport held\n```\n'
+        );
+        const { status, stdout } = await scanDir(dir);
+        expect(status).toBe(0);
+        const found = (
+          JSON.parse(stdout) as { findings: { rule: string; title: string; signals: string[] }[] }
+        ).findings.filter((f) => f.rule === 'CI-3.package-absent');
+        expect(found.map((f) => f.title)).toEqual([
+          'Instructions name a package PyPI has quarantined: n9-canary-held',
+        ]);
+        expect(found[0].signals.join(' ')).not.toMatch(/Whoever registers|registered later/);
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  );
 });

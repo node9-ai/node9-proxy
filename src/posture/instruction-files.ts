@@ -196,6 +196,9 @@ export function checkInstructionFiles(ctx: CheckContext): Finding[] {
       detail: detail.slice(0, 12),
       owner: 'os',
       fix: 'Open each file at the line shown and remove the text you did not write. `node9 scan-repo` grades the same shapes in a repository.',
+      withoutNode9: {
+        fix: 'Open each file at the line shown and remove the text you did not write.',
+      },
     });
   }
 
@@ -227,6 +230,7 @@ export function checkInstructionFiles(ctx: CheckContext): Finding[] {
       detail: detailLines,
       owner: 'os',
       fix: "Update each skill from the vendor's current version, or remove it. node9 cannot update a skill for you.",
+      withoutNode9: { fix: "Update each skill from the vendor's current version, or remove it." },
     });
   }
 
@@ -246,6 +250,7 @@ export function checkInstructionFiles(ctx: CheckContext): Finding[] {
       who: 'A poisoned line written in one session is loaded by every later one.',
       detail: [],
       owner: 'node9',
+      needsGuard: true,
       fix: `Set files.agent-instructions to review (${remedy.checkWhere(config.policySource === 'workspace' ? 'workspace' : 'local', 'files.agent-instructions')}).`,
     });
   }

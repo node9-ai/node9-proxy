@@ -56,8 +56,9 @@ export interface ForecastVerdict {
   decision: ForecastDecision;
   /** False when nothing stops the call: `allow`, `log`, or observe mode. */
   enforced: boolean;
-  /** Why a review or block is not enforced: `settings.mode=observe`, or
-   *  `checks.<id>=log` for a logged finding. */
+  /** Why a review or block is not enforced: `settings.mode=observe`,
+   *  `checks.<id>=log` for a logged finding, or `recorded-after-read` for a
+   *  call the untrusted-content check judged and let through. */
   notEnforcedBecause?: string;
   /** A review the hook answers by telling the agent to redo the call with a
    *  tool node9 can read (a memory write through a program), not by asking
@@ -68,6 +69,9 @@ export interface ForecastVerdict {
   layer: ForecastLayer;
   label?: string;
   reason?: string;
+  /** The sentence the gate gives for this call (`ruleDescription`): what the
+   *  hook shows the person. `reason` may hold only the check's label. */
+  detail?: string;
   /** `settings.mode` the call was judged under. */
   mode: string;
   policySource: 'local' | 'workspace';
@@ -174,6 +178,19 @@ function layerOfReview(result: AuthResult, rows: ForecastRow[]): ForecastLayer {
   return 'policy';
 }
 
+/** A row whose only finding is that the untrusted-content check judged the
+ *  call after an outside read and let it through: every destination was a
+ *  known one, a write carried nothing from the read, or the check is set to
+ *  record only. The row does not say which, so the sentence does not either.
+ *  The rule and check the row names belong to whatever allowed the call. */
+function exposureLoggedOnly(row: ForecastRow): boolean {
+  return row.exposure?.kind === 'logged' && row.logged !== true && !LOGGED_TAGS.has(row.checkedBy);
+}
+
+const EXPOSURE_CHECK = 'behavior.untrusted-content';
+const EXPOSURE_LOGGED_REASON =
+  'Checked after this session read outside content, recorded and let through. Nobody was asked.';
+
 function modeOfCheck(config: Config, checkId: string | undefined): Verdict | undefined {
   if (!checkId) return undefined;
   return config.policy.checks?.[checkId];
@@ -238,22 +255,28 @@ function toVerdict(
   }
 
   const decidingRow = decision === 'log' ? logRow : denyRow;
-  const ruleName = result.ruleHit ?? decidingRow?.ruleName;
+  // Recorded by the untrusted-content check alone: the finding is that
+  // check's, not the allow rule's that the row also names.
+  const exposureLogged = decision === 'log' && !!logRow && exposureLoggedOnly(logRow);
+  if (exposureLogged) layer = 'exposure';
+  const ruleName = exposureLogged ? undefined : (result.ruleHit ?? decidingRow?.ruleName);
   // The audit's own derivation (src/audit): the result's check, the rule's,
   // then the row's. A deferred review may carry only its label (the exposure
   // hold: "Node9 Exposure", a legacy name of behavior.untrusted-content), and
   // a row only its tag; both name the check the hook's audit row names.
-  const checkId =
-    result.checkId ??
-    checkIdForRule(ruleName) ??
-    checkIdForRule(result.blockedByLabel) ??
-    decidingRow?.checkId ??
-    checkIdForCheckedBy(decidingRow?.checkedBy);
+  const checkId = exposureLogged
+    ? EXPOSURE_CHECK
+    : (result.checkId ??
+      checkIdForRule(ruleName) ??
+      checkIdForRule(result.blockedByLabel) ??
+      decidingRow?.checkId ??
+      checkIdForCheckedBy(decidingRow?.checkedBy));
 
   const stops = decision === 'review' || decision === 'block';
   const enforced = stops && !recordOnly;
   let notEnforcedBecause: string | undefined;
   if (stops && recordOnly) notEnforcedBecause = `settings.mode=${mode}`;
+  else if (exposureLogged) notEnforcedBecause = 'recorded-after-read';
   else if (decision === 'log') {
     const value = modeOfCheck(config, checkId);
     notEnforcedBecause = checkId
@@ -276,7 +299,10 @@ function toVerdict(
     ...(ruleName && { ruleName }),
     layer,
     ...(result.blockedByLabel && { label: result.blockedByLabel }),
-    ...(result.reason && { reason: result.reason }),
+    ...(exposureLogged
+      ? { reason: EXPOSURE_LOGGED_REASON }
+      : result.reason && { reason: result.reason }),
+    ...(result.ruleDescription && { detail: result.ruleDescription }),
     mode,
     policySource: config.policySource,
     rows,

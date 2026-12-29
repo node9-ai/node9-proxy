@@ -156,6 +156,11 @@ describe('the level table', () => {
     expect(levelCheckValue('standard', 'commands.git-hooks-bypass')).toBeUndefined();
     expect(levelCheckValue('strict', 'commands.git-hooks-bypass')).toBe('block');
     expect(levelCheckValue('block-all', 'commands.git-hooks-bypass')).toBe('block');
+    // A git hook written: Soft records, every other level asks (no block).
+    expect(levelCheckValue('soft', 'files.git-hooks')).toBe('log');
+    expect(levelCheckValue('standard', 'files.git-hooks')).toBeUndefined();
+    expect(levelCheckValue('strict', 'files.git-hooks')).toBeUndefined();
+    expect(levelCheckValue('block-all', 'files.git-hooks')).toBeUndefined();
     // Part 4: Soft logs every write; Standard keeps the catalog's review (the
     // evaluator asks only on a signalled write); Strict asks on every write.
     expect(levelCheckValue('soft', 'files.agent-instructions')).toBe('log');

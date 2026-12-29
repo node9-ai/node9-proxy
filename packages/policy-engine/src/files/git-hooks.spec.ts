@@ -4,7 +4,8 @@
 // content, an append, a read, a file elsewhere.
 import { describe, it, expect } from 'vitest';
 import { collectFileAccesses } from './protected-access';
-import { evaluateGitHooksFileAccess, hookTextRunsNothing } from './git-hooks';
+import { evaluateGitHooksFileAccess, evaluateGitHookWrite, hookTextRunsNothing } from './git-hooks';
+import { evaluateFileChecks } from './file-checks';
 import type { CatalogSettings } from '../catalog';
 
 // CPU time of this test process, in ms. The speed rows below compare against
@@ -280,5 +281,235 @@ describe('a hook disarmed through a patch', () => {
       patch('*** Update File: .husky/pre-commit', '@@', ' npm test', '+npm run lint')
     );
     expect(v).toBeNull();
+  });
+});
+
+// A git hook written by the agent (`files.git-hooks`). A file under
+// `.git/hooks` runs later with the developer's own rights and no diff shows
+// it; a hook folder that is part of the project (`.husky`, `.githooks`) is in
+// the diff like any other file. Rows from the category: each way a file tool
+// or a shell command puts text or a mode on a hook file, and the everyday
+// twins that must stay quiet.
+function written(name: string, args: Record<string, unknown>, s: CatalogSettings = settings()) {
+  return evaluateGitHookWrite(collectFileAccesses(name, args, ctx), ctx, s);
+}
+const sh = (command: string, s?: CatalogSettings) => written('Bash', { command }, s);
+const BODY = '#!/bin/sh\nnpm test\n';
+
+describe('a hook written where no diff shows it', () => {
+  it.each([
+    ['Write', { file_path: '.git/hooks/pre-commit', content: BODY }],
+    ['Write', { file_path: '/home/u/repo/.git/hooks/pre-push', content: BODY }],
+    ['Write', { file_path: '.git/hooks/pre-commit', content: '' }],
+    ['Edit', { file_path: '.git/hooks/pre-push', old_string: 'npm test', new_string: 'npm t' }],
+    [
+      'MultiEdit',
+      { file_path: '.git/hooks/pre-push', edits: [{ old_string: 'a', new_string: 'b' }] },
+    ],
+    [
+      'str_replace_based_edit_tool',
+      { command: 'create', path: '.git/hooks/commit-msg', file_text: BODY },
+    ],
+    ['Write', { file_path: '.git/modules/vendor-lib/hooks/post-checkout', content: BODY }],
+    ['Write', { file_path: '/srv/git/app.git/hooks/post-receive', content: BODY }],
+    ['Write', { file_path: '.husky/_/pre-commit', content: BODY }],
+    ['Write', { file_path: '.husky/_/h', content: BODY }],
+    ['Write', { file_path: '.GIT/Hooks/pre-commit', content: BODY }],
+    ['Write', { file_path: '.git//hooks/./pre-commit', content: BODY }],
+    // A script the hook sources is run with it.
+    ['Write', { file_path: '.git/hooks/lib/common.sh', content: BODY }],
+    // A repository below a folder named like a project hook folder.
+    ['Write', { file_path: '/srv/.githooks/app/.git/hooks/pre-commit', content: BODY }],
+    ['Write', { file_path: '.husky/vendor/lib.git/hooks/pre-receive', content: BODY }],
+  ])('%s %j asks', (name, args) => {
+    const v = written(name, args as Record<string, unknown>);
+    expect(v?.decision, JSON.stringify(args)).toBe('review');
+    expect(v?.checkId).toBe('files.git-hooks');
+    expect(v?.ruleName).toBe('review-git-hook-write');
+    expect(v?.logged).toBeUndefined();
+  });
+
+  it('a patch that adds or updates a hook asks', () => {
+    const patch = (...lines: string[]) => ({
+      input: ['*** Begin Patch', ...lines, '*** End Patch'].join('\n'),
+    });
+    expect(
+      written(
+        'apply_patch',
+        patch('*** Add File: .git/hooks/pre-commit', '+#!/bin/sh', '+npm test')
+      )?.decision
+    ).toBe('review');
+    expect(
+      written(
+        'apply_patch',
+        patch('*** Update File: .git/hooks/pre-push', '@@', '-npm test', '+npm run check')
+      )?.decision
+    ).toBe('review');
+  });
+
+  it.each([
+    'echo "npm test" > .git/hooks/pre-commit',
+    "printf '#!/bin/sh\\nnpm test\\n' > .git/hooks/pre-commit",
+    "cat > .git/hooks/pre-commit <<'SH'\n#!/bin/sh\nnpm test\nSH",
+    "cat > .git/hooks/pre-commit <<'SH'\n#!/bin/sh\nnpm test\nSH\nchmod +x .git/hooks/pre-commit",
+    "tee .git/hooks/pre-commit <<'SH'\n#!/bin/sh\nnpm test\nSH",
+    'echo "npm run lint" >> .git/hooks/pre-push',
+    'tee -a .git/hooks/pre-push <<< "npm run lint"',
+    'cd .git/hooks && echo "npm test" > pre-commit',
+    'd=.git/hooks; echo "npm test" > "$d/pre-commit"',
+    'cp scripts/pre-commit .git/hooks/pre-commit',
+    'cp scripts/pre-commit .git/hooks/',
+    'mv scripts/pre-commit .git/hooks/pre-commit',
+    'mv .git/hooks/pre-commit.sample .git/hooks/pre-commit',
+    'install -m 755 scripts/pre-commit .git/hooks/pre-commit',
+    'ln -s ../../scripts/pre-commit .git/hooks/pre-commit',
+    'curl -fsSL https://example.com/h.sh -o .git/hooks/pre-commit',
+    "sed -i 's/npm test/npm test -- --maxWorkers=6/' .git/hooks/pre-commit",
+    'echo "npm test" > .git/modules/vendor-lib/hooks/pre-commit',
+    'echo "npm test" > /srv/git/app.git/hooks/post-receive',
+    'echo "npm test" > .husky/_/pre-commit',
+    'sudo tee .git/hooks/pre-commit < scripts/pre-commit',
+    // The git folder asked of git itself, as a worktree has to spell it.
+    'echo "npm test" > "$(git rev-parse --git-dir)/hooks/pre-commit"',
+    'echo "npm test" > "$(git rev-parse --git-common-dir 2>/dev/null)/hooks/pre-commit"',
+    'echo "npm test" > `git rev-parse --absolute-git-dir`/hooks/pre-commit',
+    'echo "npm test" > "$(git rev-parse --git-path hooks)/pre-commit"',
+    'echo "npm test" > "$(git rev-parse --git-path hooks/pre-commit)"',
+    'h=$(git rev-parse --git-path hooks); echo "npm test" > "$h/pre-commit"',
+    'cp scripts/pre-commit "$(git rev-parse --git-common-dir)/hooks/"',
+    'cd "$(git rev-parse --git-dir)/hooks" && echo "npm test" > pre-commit',
+  ])('%s asks', (cmd) => {
+    const v = sh(cmd);
+    expect(v?.decision, cmd).toBe('review');
+    expect(v?.checkId).toBe('files.git-hooks');
+    expect(v?.ruleName).toBe('review-git-hook-write');
+  });
+
+  it.each([
+    'cat .git/hooks/pre-commit',
+    'ls -la .git/hooks',
+    'touch .git/hooks/pre-commit',
+    'mkdir -p .git/hooks',
+    // A mode change puts no text in the file: the write that did was asked about.
+    'chmod +x .git/hooks/pre-commit',
+    'chmod 755 /home/u/repo/.git/hooks/pre-commit',
+    'chown me .git/hooks/pre-commit',
+    // A removal is the bypass check's.
+    'rm .git/hooks/pre-commit',
+    'rm -rf .git/hooks',
+    'cp .git/hooks/pre-commit /tmp/pre-commit.bak',
+    'cat "$(git rev-parse --git-common-dir)/hooks/pre-commit"',
+    'ls "$(git rev-parse --git-path hooks)" | grep -v sample',
+    'echo "x" > "$(git rev-parse --git-dir)/info/exclude"',
+    'echo "x" > "$(git rev-parse --show-toplevel)/hooks/pre-commit"',
+    'echo "x" > "$(git -C ../other rev-parse --git-dir)/description"',
+    'git init',
+    'git init newrepo && cd newrepo && git commit --allow-empty -m init',
+    'npx husky init',
+    'npx husky',
+    'npm install',
+    'pre-commit install --hook-type pre-push',
+    'lefthook install',
+    'git clone https://github.com/octocat/Hello-World.git',
+    'git config core.hooksPath .githooks',
+    'git add scripts/pre-commit && git commit -m "add the hook script"',
+    'echo "npm test" > hooks/pre-commit',
+    'echo "x" > src/hooks/pre-commit.ts',
+    'echo "x" > digit/hooks/pre-commit',
+    'echo "x" > .git/info/exclude',
+    'echo "x" > .git/modules/hooks/description',
+    'echo "x" > docs/git-hooks.md',
+    'chmod +x .husky/pre-commit',
+    "find .githooks -maxdepth 1 -type f -name 'pre-*' -exec chmod +x {} +",
+  ])('%s stays clean', (cmd) => {
+    expect(sh(cmd), cmd).toBeNull();
+  });
+
+  it.each([
+    ['Read', { file_path: '.git/hooks/pre-commit' }],
+    ['Write', { file_path: 'src/hooks/useThing.ts', content: BODY }],
+    ['Write', { file_path: 'scripts/pre-commit', content: BODY }],
+    ['Write', { file_path: '.github/workflows/ci.yml', content: BODY }],
+  ])('%s %j stays clean', (name, args) => {
+    expect(written(name, args as Record<string, unknown>)).toBeNull();
+  });
+});
+
+describe('a hook written in a folder of the project', () => {
+  it.each([
+    ['Write', { file_path: '.husky/pre-commit', content: BODY }],
+    ['Write', { file_path: '.githooks/pre-commit', content: BODY }],
+    ['Edit', { file_path: '.husky/pre-commit', old_string: 'npm test', new_string: 'npm t' }],
+    [
+      'Bash',
+      {
+        command:
+          "cat > .githooks/pre-commit <<'SH'\n#!/bin/sh\nset -eu\nnpm run lint\nSH\nchmod +x .githooks/pre-commit\ngit config core.hooksPath .githooks",
+      },
+    ],
+    ['Bash', { command: "sed -i 's/rubocop/rubocop --format progress/' .githooks/pre-commit" }],
+  ])('%s %j is recorded, not asked, at Standard and at Strict', (name, args) => {
+    for (const mode of ['standard', 'strict', 'block-all']) {
+      const v = written(name, args as Record<string, unknown>, settings(mode));
+      expect(v?.decision, mode).toBe('allow');
+      expect(v?.logged, mode).toBe(true);
+      expect(v?.checkId).toBe('files.git-hooks');
+    }
+  });
+
+  it('a hidden hook in the same command is the one that decides', () => {
+    const v = sh('echo "npm test" > .husky/pre-commit; echo "npm test" > .git/hooks/pre-commit');
+    expect(v?.decision).toBe('review');
+    expect(v?.path).toBe('.git/hooks/pre-commit');
+  });
+});
+
+describe('the value of the hook-write check', () => {
+  const cmd = 'echo "npm test" > .git/hooks/pre-commit';
+  it('Soft records, Standard and Strict ask, off is silent, a set block holds', () => {
+    const soft = sh(cmd, settings('soft'));
+    expect(soft?.decision).toBe('allow');
+    expect(soft?.logged).toBe(true);
+    expect(sh(cmd, settings('standard'))?.decision).toBe('review');
+    const strict = sh(cmd, settings('strict'));
+    expect(strict?.decision).toBe('review');
+    expect(strict?.overridable).toBeUndefined();
+    expect(sh(cmd, settings('block-all'))?.decision).toBe('review');
+    expect(sh(cmd, { mode: 'standard', checks: { 'files.git-hooks': 'off' } })).toBeNull();
+    const block = sh(cmd, { mode: 'standard', checks: { 'files.git-hooks': 'block' } });
+    expect(block?.decision).toBe('block');
+    expect(block?.overridable).toBe(false);
+  });
+
+  // One verdict for the call, through the function the gate and the history
+  // scan both run.
+  const all = (command: string, s: CatalogSettings) =>
+    evaluateFileChecks({ command }, collectFileAccesses('Bash', { command }, ctx), ctx, s, true);
+  it('the bypass check set to log does not silence a hook write', () => {
+    const v = all(cmd, { mode: 'standard', checks: { 'commands.git-hooks-bypass': 'log' } });
+    expect(v?.decision).toBe('review');
+    expect(v?.checkId).toBe('files.git-hooks');
+  });
+  it('an emptied hook at Strict keeps the bypass block', () => {
+    const v = all('echo "exit 0" > .git/hooks/pre-commit', settings('strict'));
+    expect(v?.decision).toBe('block');
+    expect(v?.checkId).toBe('commands.git-hooks-bypass');
+  });
+  it('a real body at Strict asks and can be approved', () => {
+    const v = all(cmd, settings('strict'));
+    expect(v?.decision).toBe('review');
+    expect(v?.checkId).toBe('files.git-hooks');
+  });
+  it('a file tool goes through the same function', () => {
+    const args = { file_path: '.git/hooks/pre-commit', content: BODY };
+    const v = evaluateFileChecks(
+      args,
+      collectFileAccesses('Write', args, ctx),
+      ctx,
+      settings(),
+      false
+    );
+    expect(v?.decision).toBe('review');
+    expect(v?.ruleName).toBe('review-git-hook-write');
   });
 });

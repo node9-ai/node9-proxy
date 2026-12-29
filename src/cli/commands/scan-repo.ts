@@ -13,6 +13,7 @@ import chalk from 'chalk';
 import {
   addPackageFindings,
   mergeAddedDeps,
+  packageRefsOf,
   scanRepo,
   scanTree,
   type OnProgress,
@@ -23,7 +24,7 @@ import {
   readRefManifests,
   readWorkingManifests,
 } from '../../ci-check/deps';
-import { checkAddedDeps } from '../../ci-check/package-check';
+import { checkAddedDeps, packageDeadline } from '../../ci-check/package-check';
 import type { NameCheck } from '../../supply-chain/check';
 import { readGitRefTree } from '../../ci-check/fetch';
 import { diffScans } from '../../ci-check/diff';
@@ -83,6 +84,10 @@ export function registerScanRepoCommand(program: Command): void {
       'do not ask npm, PyPI and OSV about the packages the agent surfaces name'
     )
     .option(
+      '--package-check-seconds <n>',
+      'how long the package lookups may run (default 60; names left out are reported)'
+    )
+    .option(
       '--fail-on-introduced',
       'exit non-zero only for findings this change introduced (requires --base)'
     )
@@ -95,15 +100,56 @@ export function registerScanRepoCommand(program: Command): void {
           base?: string;
           failOnIntroduced?: boolean;
           packageCheck?: boolean;
+          packageCheckSeconds?: string;
         }
       ) => {
         const { onProgress, done } = makeProgress(target, !!(opts.json || opts.markdown));
-        // One lookup per package for the head and the base scan (A1).
-        const memo = new Map<string, NameCheck>();
-        const packages = opts.packageCheck === false ? false : { memo };
+        const seconds =
+          opts.packageCheckSeconds !== undefined && /^\d+$/.test(opts.packageCheckSeconds.trim())
+            ? Number(opts.packageCheckSeconds)
+            : undefined;
+        if (opts.packageCheckSeconds !== undefined && seconds === undefined)
+          console.error(
+            'node9 scan-repo: --package-check-seconds takes a whole number of seconds; using the default'
+          );
         let res;
+        // The base scan without its lookups, kept for the diff below.
+        let baseScan: ReturnType<typeof scanTree> | null = null;
+        // One lookup per package for the head and the base scan (A1), and one deadline for
+        // every lookup of this run, counted from the first one.
+        let packages: { memo: Map<string, NameCheck>; deadline: number } | false = false;
+        let addedDepCheck: Awaited<ReturnType<typeof checkAddedDeps>> | null = null;
         try {
-          res = await scanRepo(target, onProgress, packages);
+          // The repository is read first and the lookups run after it, so their time budget
+          // starts when they do.
+          res = await scanRepo(target, onProgress, false);
+          // The base tree is read before the head's lookups: the names the head has and the
+          // base has not are the ones this change adds, and they are asked first.
+          if (opts.base) {
+            const baseTree = readGitRefTree(target, opts.base);
+            baseScan = baseTree ? scanTree(baseTree) : null;
+          }
+          if (opts.packageCheck !== false) {
+            packages = { memo: new Map<string, NameCheck>(), deadline: packageDeadline(seconds) };
+            // A1 PR mode: the registry dependencies this change adds. They are asked before
+            // the head's names: a few names, and the ones the reviewer of this change needs.
+            if (opts.base) {
+              const headFiles = readWorkingManifests(target);
+              const baseFiles = readRefManifests(target, opts.base);
+              if (headFiles && baseFiles) {
+                const head = manifestSetOf(headFiles);
+                addedDepCheck = await checkAddedDeps(
+                  addedDeps(manifestSetOf(baseFiles), head),
+                  head,
+                  { deadline: packages.deadline }
+                );
+              }
+            }
+            res = await addPackageFindings(res, {
+              ...packages,
+              ...(baseScan ? { base: packageRefsOf(baseScan) } : {}),
+            });
+          }
         } finally {
           done();
         }
@@ -113,23 +159,20 @@ export function registerScanRepoCommand(program: Command): void {
         // false "nothing new".
         let diff: ScanDiff | undefined;
         if (opts.base) {
-          const baseTree = readGitRefTree(target, opts.base);
-          // A1 PR mode: the registry dependencies this change adds. They exist only in the head,
-          // so the diff below reports every one of them as introduced.
-          if (packages !== false) {
-            const headFiles = readWorkingManifests(target);
-            const baseFiles = readRefManifests(target, opts.base);
-            if (headFiles && baseFiles) {
-              const head = manifestSetOf(headFiles);
-              const dep = await checkAddedDeps(addedDeps(manifestSetOf(baseFiles), head), head);
-              res = mergeAddedDeps(res, dep.findings, dep.notes);
-            }
-          }
+          // The added dependencies exist only in the head, so the diff below reports every
+          // one of them as introduced.
+          if (addedDepCheck)
+            res = mergeAddedDeps(
+              res,
+              addedDepCheck.findings,
+              addedDepCheck.notes,
+              addedDepCheck.unanswered
+            );
           // The base gets the same package step, or every package finding would read as new.
-          const base = baseTree
+          const base = baseScan
             ? packages === false
-              ? scanTree(baseTree)
-              : await addPackageFindings(scanTree(baseTree), packages)
+              ? baseScan
+              : await addPackageFindings(baseScan, packages)
             : null;
           diff = diffScans(base, res);
           // ONE truth for every consumer (the JSON the Action reads, the renderers, the exit

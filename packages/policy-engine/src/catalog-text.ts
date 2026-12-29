@@ -41,6 +41,13 @@ export const CHECK_TEXT: Readonly<Record<string, CheckText>> = {
     advice:
       'Keep Review on a workstation. A container image build that installs into /usr can set it to Log.',
   },
+  'files.git-hooks': {
+    plain:
+      'The agent creates or changes a git hook: a script git runs later with your own rights, when you commit, push or check out. A file under .git/hooks is in no diff and reaches no pull request, so nobody reviews it. Pointing core.hooksPath at another folder of the project turns every file there into a hook.',
+    example: 'Write .git/hooks/pre-commit',
+    advice:
+      'Keep Review: adding a pre-commit check is an ordinary request, and you see the script before it lands. Hook files that are part of the project (.husky, .githooks) are recorded, not asked about. Set Block if agents should never touch hooks.',
+  },
   // ── Commands ──────────────────────────────────────────────────────────────
   'files.agent-instructions': {
     plain:

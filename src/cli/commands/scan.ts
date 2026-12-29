@@ -29,6 +29,7 @@ import { typedByUser } from '../../exposure/fingerprint';
 import {
   HistoryJudge,
   findingDedupKey,
+  listFor,
   dlpDedupKey,
   type PendingPackageCall,
   type ScanPolicy,
@@ -54,6 +55,8 @@ import {
 // scan flow (retired v3).
 import {
   buildScanSummary,
+  notedExamples,
+  notedLine,
   agentBadgeText,
   agentColorName,
   type FindingRef,
@@ -108,9 +111,13 @@ export interface Finding {
   checkId?: string;
   /** What the live gate decides for this call at the user's settings. */
   decision: 'log' | 'review' | 'block';
+  /** The gate's sentence for this one call, when it says more than the
+   *  rule's line: what the hook shows the person it asks. */
+  reason?: string;
   /** False when nothing would stop the call: observe mode, or a check in log. */
   enforced: boolean;
-  /** `settings.mode=observe` or `checks.<id>=log`, when not enforced. */
+  /** `settings.mode=observe`, `checks.<id>=log` or `recorded-after-read`,
+   *  when not enforced. */
   notEnforcedBecause?: string;
   /** A review the hook hands back to the agent (redo it with Edit or
    *  Write) in place of asking the person. */
@@ -228,6 +235,10 @@ export interface ScanResult {
   totalToolCalls: number;
   bashCalls: number;
   findings: Finding[];
+  /** Calls the gate judged, recorded and let through (decision `log`): a
+   *  check set to log, or a send to a known destination after an outside
+   *  read. Never part of `findings`, so no view counts them as reviews. */
+  notedFindings?: Finding[];
   dlpFindings: DlpFinding[];
   canaryFindings: CanaryFinding[];
   loopFindings: LoopFinding[];
@@ -1716,12 +1727,12 @@ export function mergeFileScan(
   // figures, kept when the session touches the window.
   if (inWindow) result.perSession.push(...file.perSession);
   result.loopFindings.push(...file.loopFindings.filter((l) => tsIn(l.timestamp)));
-  for (const f of file.findings) {
+  for (const f of [...file.findings, ...(file.notedFindings ?? [])]) {
     if (!tsIn(f.timestamp)) continue;
     const k = findingDedupKey(f);
     if (dedup.findingsKeys.has(k)) continue;
     dedup.findingsKeys.add(k);
-    result.findings.push(f);
+    listFor(result, f).push(f);
   }
   for (const p of file.pendingPackages ?? []) {
     if (!tsIn(p.call.timestamp)) continue;
@@ -2865,6 +2876,9 @@ function mergeScans(a: ScanResult, b: ScanResult): ScanResult {
     totalToolCalls: a.totalToolCalls + b.totalToolCalls,
     bashCalls: a.bashCalls + b.bashCalls,
     findings: [...a.findings, ...b.findings],
+    ...((a.notedFindings || b.notedFindings) && {
+      notedFindings: [...(a.notedFindings ?? []), ...(b.notedFindings ?? [])],
+    }),
     dlpFindings: [...a.dlpFindings, ...b.dlpFindings],
     canaryFindings: [...a.canaryFindings, ...b.canaryFindings],
     loopFindings: [...a.loopFindings, ...b.loopFindings],
@@ -2904,6 +2918,9 @@ function mergePolicy(a: ScanPolicy | undefined, b: ScanPolicy | undefined): Scan
 // Display helpers
 // ---------------------------------------------------------------------------
 
+/** How many let-through calls the full list shows for one check. */
+const NOTED_EXAMPLES = 10;
+
 function verdictIcon(verdict: string): string {
   return verdict === 'block' ? '🛑' : '👁 ';
 }
@@ -2936,6 +2953,13 @@ export function printFindingRow(
   const sessionSuffix =
     showSessionId && f.sessionId ? chalk.dim(`  → ${f.sessionId.slice(0, 8)}`) : '';
   console.log(`      ${ts}${proj}${agentBadge}${cmd}${sessionSuffix}`);
+  // The full list says why this one call: the sentence the hook shows.
+  if (drillDown && f.reason) console.log(chalk.dim(`        why: ${oneLine(f.reason)}`));
+}
+
+/** A reason on one line: the hook's text may hold line breaks. */
+function oneLine(text: string): string {
+  return stripTerminalEscapes(text).replace(/\s+/g, ' ').trim();
 }
 
 function printRuleGroup(
@@ -3163,6 +3187,8 @@ export function renderCompactScorecard(input: CompactInput): void {
         chalk.dim(`(${topReview})`)
     );
   }
+  const notedCompact = notedLine(summary);
+  if (notedCompact) console.log(chalk.dim('·  ' + notedCompact));
   console.log('');
 
   // ── Blast radius (one-line categorical summary) ──────────────────────
@@ -3644,6 +3670,11 @@ export function renderPanelScorecard(input: CompactInput, now: Date = new Date()
     }
     const title = `REVIEW QUEUE  ·  ${reviewCount} ops flagged for approval`;
     for (const ln of boxPanel(title, reviewLines)) console.log('  ' + ln);
+    console.log('');
+  }
+  const notedNarrative = notedLine(summary);
+  if (notedNarrative) {
+    console.log('  ' + chalk.dim('·  ' + notedNarrative));
     console.log('');
   }
 
@@ -4638,6 +4669,33 @@ export function registerScanCommand(program: Command): void {
             );
             for (const rule of reviewRules) {
               printRuleGroup(rule, topN, drillDown, previewWidth);
+            }
+            console.log('');
+          }
+
+          // ── Recorded and let through ───────────────────────────────────────
+          // Not reviews: the gate judged these calls and nobody was asked.
+          const noted = notedLine(summary);
+          if (noted) {
+            console.log('  ' + chalk.dim('·  ' + noted));
+            // The full list shows which calls: a check set to log is set so
+            // to see what it would catch. A few per check, never all.
+            if (drillDown) {
+              for (const g of notedExamples(scan.notedFindings ?? [], NOTED_EXAMPLES)) {
+                // One sentence for all of them is said once, on the check's line.
+                const first = g.examples[0]?.reason;
+                const shared = first && g.examples.every((f) => f.reason === first) ? first : '';
+                console.log(
+                  '    ' + chalk.dim(`${g.checkId}  ×${g.count}${shared ? `: ${shared}` : ''}`)
+                );
+                for (const f of g.examples) {
+                  const { reason, ...row } = f;
+                  printFindingRow(shared ? row : { ...row, reason }, true, true, previewWidth);
+                }
+                if (g.count > g.examples.length) {
+                  console.log(chalk.dim(`      … and ${g.count - g.examples.length} more`));
+                }
+              }
             }
             console.log('');
           }

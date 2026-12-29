@@ -87,6 +87,7 @@ export function checkContainment(ctx: CheckContext): Finding[] {
       scoreWeight: ISOLATION_WEIGHT,
       gain: 'jailed container · kernel egress wall · scoped mounts · governed inside',
       cost: 'the agent works inside /workspace, not your live host',
+      withoutNode9: { fix: 'Run the agent in a container or a VM when the work allows it.' },
       fix:
         'Two ways to shrink the blast radius — pick by how much flexibility you need:\n' +
         `Strongest — jail it (closes this gap, +${ISOLATION_WEIGHT}):\n` +

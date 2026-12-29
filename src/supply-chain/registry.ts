@@ -31,6 +31,9 @@ export interface RegistryInfo {
   /** npm: the package was removed as malicious and a `-security` holding
    *  version is all the registry serves (node9Firewall#385, wave 3). */
   placeholder?: boolean;
+  /** PyPI: the project is an empty package that holds the name, by its own
+   *  description (`isNameReservation`). Read by the repository scan only. */
+  reserved?: boolean;
   /** When the package's first release was published (epoch ms), where the
    *  document read already says: PyPI's project document, npm's full one. */
   createdAtMs?: number;
@@ -221,6 +224,39 @@ async function npmInfo(
   return info;
 }
 
+/** The largest file of an empty package. The ones measured were 0.6 to 5 KB. */
+const RESERVATION_MAX_BYTES = 10 * 1024;
+/**
+ * A summary that says the name or the release is a placeholder or a reservation. It must say so
+ * about the package itself: "placeholder image generator" and "a better placeholder tag" are
+ * tools, and "defensive security" is not a defensive reservation.
+ */
+const RESERVATION_RE = new RegExp(
+  [
+    String.raw`\b(?:name|namespace|package|security|release|pypi)[- ](?:place-?holder|reservation)\b`,
+    String.raw`\bplace-?holder\b(?=\s*(?:$|[.:;,)(!\u2014\u2013-]|for\b|to\b|package\b|release\b|reserving\b|project\b))`,
+    String.raw`\breserv(?:ed?|es|ing|ation)\b.{0,40}\b(?:name|namespace|package)s?\b`,
+    String.raw`\b(?:name|namespace)s?\b.{0,40}\breserv(?:ed|ation)\b`,
+    String.raw`\bhold(?:s|ing)?\s+(?:only\s+)?the\s+name\b`,
+    String.raw`\bname is held\b`,
+  ].join('|'),
+  'i'
+);
+
+/**
+ * Whether a PyPI project is an empty package that only holds its name. Neither the shape nor the
+ * words are enough: one random project in ten is a single small release with no dependencies, and
+ * tools that make placeholder images say "placeholder" too. Both together gave no false alarm in
+ * about 5,300 projects read on 2026-12-29 (skill-catalog-pr-check-design.md).
+ */
+function isNameReservation(doc: NonNullable<PypiDoc>): boolean {
+  const released = Object.values(doc.releases ?? {}).filter((files) => (files ?? []).length > 0);
+  if (released.length !== 1 || (doc.info?.requires_dist ?? []).length > 0) return false;
+  const sizes = released[0].map((f) => f.size);
+  if (!sizes.every((s) => typeof s === 'number' && s <= RESERVATION_MAX_BYTES)) return false;
+  return RESERVATION_RE.test(String(doc.info?.summary ?? '').slice(0, 600));
+}
+
 async function pypiInfo(name: string, version?: string): Promise<RegistryLookup> {
   const base = endpoints().pypi;
   if (!base) return null;
@@ -247,6 +283,7 @@ async function pypiInfo(name: string, version?: string): Promise<RegistryLookup>
   if (doc.releases) {
     info.history = pypiHistoryOf(doc.releases, resolved) ?? undefined;
     info.createdAtMs = pypiCreatedOf(doc.releases);
+    if (isNameReservation(doc)) info.reserved = true;
   }
   return info;
 }
@@ -314,11 +351,11 @@ export async function registryStanding(
 }
 
 type PypiDoc = {
-  info?: { version?: string };
+  info?: { version?: string; summary?: string | null; requires_dist?: string[] | null };
   urls?: Array<{ upload_time_iso_8601?: string; filename?: string }>;
   releases?: Record<
     string,
-    Array<{ filename?: string; yanked?: boolean; upload_time_iso_8601?: string }>
+    Array<{ filename?: string; yanked?: boolean; upload_time_iso_8601?: string; size?: number }>
   >;
 } | null;
 

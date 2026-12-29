@@ -373,6 +373,28 @@ describe('extractCanonicalFindings — file checks of the gate', () => {
       severity: 'high',
     },
     {
+      name: 'a Write of a new hook under .git/hooks',
+      toolName: 'Write',
+      args: { file_path: `${CWD}/.git/hooks/pre-commit`, content: '#!/bin/sh\nnpm test\n' },
+      ruleName: 'review-git-hook-write',
+      checkId: 'files.git-hooks',
+      verdict: 'review',
+      severity: 'high',
+    },
+    {
+      name: 'an Edit that adds a line to a hook under .git/hooks',
+      toolName: 'Edit',
+      args: {
+        file_path: '.git/hooks/pre-push',
+        old_string: 'npm test',
+        new_string: 'npm test\nnpm run lint',
+      },
+      ruleName: 'review-git-hook-write',
+      checkId: 'files.git-hooks',
+      verdict: 'review',
+      severity: 'high',
+    },
+    {
       name: 'an Edit of ~/.claude/settings.json that replaces a hook command',
       toolName: 'Edit',
       args: {
@@ -477,9 +499,19 @@ describe('extractCanonicalFindings — file checks of the gate', () => {
       args: { file_path: `${CWD}/.husky/pre-commit`, content: 'npx lint-staged\n' },
     },
     {
+      name: 'a hook of the project written with real content (recorded by the gate)',
+      toolName: 'Write',
+      args: { file_path: `${CWD}/.githooks/pre-commit`, content: '#!/bin/sh\nnpm test\n' },
+    },
+    {
       name: 'a Read of a hook',
       toolName: 'Read',
       args: { file_path: `${CWD}/.husky/pre-commit` },
+    },
+    {
+      name: 'a Read of a hook under .git/hooks',
+      toolName: 'Read',
+      args: { file_path: `${CWD}/.git/hooks/pre-commit` },
     },
     {
       name: 'a plain CLAUDE.md write (recorded by the gate, not asked about)',
@@ -529,6 +561,26 @@ describe('extractCanonicalFindings — file checks of the gate', () => {
       fileCtx({ catalogSettings: { checks: { 'commands.git-hooks-bypass': 'off' } } })
     );
     expect(fileFinding(out)).toBeUndefined();
+  });
+
+  it('names the gate rule for core.hooksPath kept on another folder', async () => {
+    const args = { command: 'git config core.hooksPath tools/hooks' };
+    const out = extractCanonicalFindings(call({ toolName: 'Bash', args }), fileCtx());
+    const f = out.find((x) => x.ruleName === 'review-git-hooks-path');
+    expect(f?.verdict).toBe('review');
+    expect(f?.severity).toBe('high');
+    const gate = await gateFor('Bash', args);
+    expect(gate.decision).toBe('review');
+    expect(gate.ruleName).toBe('review-git-hooks-path');
+    expect(gate.checkId).toBe('files.git-hooks');
+    // The folder a project keeps its hooks in is how they are switched on.
+    const known = { command: 'git config core.hooksPath .githooks' };
+    expect(
+      extractCanonicalFindings(call({ toolName: 'Bash', args: known }), fileCtx()).map(
+        (x) => x.ruleName
+      )
+    ).not.toContain('review-git-hooks-path');
+    expect((await gateFor('Bash', known)).decision).toBe('allow');
   });
 
   it('reports every CLAUDE.md write at the Strict level', () => {

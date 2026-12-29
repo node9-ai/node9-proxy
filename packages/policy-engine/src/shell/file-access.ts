@@ -265,6 +265,37 @@ export function wordGlobText(word: any): string | null {
   return out;
 }
 
+/**
+ * `$(git rev-parse --git-dir)` and its kin (`--git-common-dir`,
+ * `--absolute-git-dir`, `--git-path <p>`): the repository's git folder asked
+ * of git itself, the way a linked worktree has to spell it. Read as `.git`,
+ * the name the folder has in an ordinary checkout, so a path built on the
+ * answer (`"$(git rev-parse --git-dir)/hooks/pre-commit"`) is judged like the
+ * same path written out. Null for any other substitution, and for a call that
+ * asks about another repository (`git -C <dir> rev-parse`).
+ */
+function gitDirSubstitution(node: any): string | null {
+  const stmts: any[] = node?.Stmts ?? [];
+  if (stmts.length !== 1) return null;
+  const stmt = stmts[0];
+  // `2>/dev/null` changes nothing of what the call prints.
+  if ((stmt?.Redirs ?? []).some((r: any) => r?.N?.Value !== '2')) return null;
+  const cmd = stmt?.Cmd;
+  if (cmd?.kind !== 'CallExpr' || (cmd.Assigns ?? []).length > 0) return null;
+  const words: (string | null)[] = (cmd.Args ?? []).map((a: any) => resolveWordLiteral(a));
+  if (words.length < 3 || words[0] !== 'git' || words[1] !== 'rev-parse') return null;
+  const rest = words.slice(2);
+  if (rest.some((w) => w === null)) return null;
+  if (
+    rest.length === 1 &&
+    ['--git-dir', '--git-common-dir', '--absolute-git-dir'].includes(rest[0] as string)
+  )
+    return '.git';
+  if (rest.length === 2 && rest[0] === '--git-path' && !(rest[1] as string).startsWith('-'))
+    return `.git/${rest[1]}`;
+  return null;
+}
+
 function wordValues(word: any, state: State): Word[] {
   const toWords = (values: string[], quoted: boolean, name: unknown): Word[] =>
     values.map((value) => {
@@ -338,6 +369,8 @@ function wordValues(word: any, state: State): Word[] {
       } else if (kind === 'ExtGlob' && !quoted) {
         const text = extGlobText(node);
         pieces = text === null ? null : [{ value: text, pattern: text }];
+      } else if (kind === 'CmdSubst' && gitDirSubstitution(node) !== null) {
+        pieces = [{ value: gitDirSubstitution(node) as string }];
       } else {
         const value = resolveWordLiteral({ Parts: [node] });
         pieces = value === null ? null : [{ value }];

@@ -144,6 +144,17 @@ const PRODUCT_CHECKS: readonly CheckDef[] = [
     defaultValue: 'review',
     legacy: ['review-agent-file-write', 'review-agent-file-content', 'review-agent-hooks-change'],
   },
+  {
+    id: 'files.git-hooks',
+    group: 'files',
+    owasp: 'ASI02',
+    title: 'Git hook files',
+    catches:
+      'a git hook created or changed where no diff shows it (a file under .git/hooks, of a submodule or a bare repository, or the folder husky generates), and core.hooksPath pointed at another folder of the project; a hook file that is part of the project (.husky, .githooks) is recorded',
+    values: ALL,
+    defaultValue: 'review',
+    legacy: ['review-git-hook-write', 'review-git-hooks-path'],
+  },
   // ── Commands ────────────────────────────────────────────────────────────
   {
     id: 'commands.inline-exec',

@@ -110,6 +110,7 @@ exports[`buildScanJson — envelope snapshot > rich fixture 1`] = `
   "totals": {
     "blocked": 8,
     "review": 56,
+    "noted": 0,
     "leaks": 4,
     "canaries": 0,
     "loops": 289,

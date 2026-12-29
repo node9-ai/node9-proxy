@@ -147,9 +147,11 @@ describe('Supply chain: the package behind an MCP server', () => {
     expect(alike.severity).toBe('high');
     expect(alike.title).toMatch(/^2 MCP servers run /);
     expect(alike.detail).toHaveLength(2);
-    expect(titled(all, 'not on the registry')!.detail).toEqual([
-      'c (Claude Code): npm nobody-published-this',
-    ]);
+    const missing = titled(all, 'nothing to install')!;
+    expect(missing.detail).toEqual(['c (Claude Code): npm nobody-published-this']);
+    // One text for every missing name, so it has to be true of a quarantined one as well.
+    expect(missing.why).toContain('quarantined');
+    expect(missing.who).toContain('Whoever holds the name');
   });
 });
 

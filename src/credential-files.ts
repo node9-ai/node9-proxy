@@ -105,6 +105,58 @@ export function npmrcHoldsSecret(text: string): boolean {
   return false;
 }
 
+// A private key is found by what the file says, not by its name: keys named
+// per service (`id_work`, `google_compute_engine`) are ordinary practice, and
+// a list of four names missed five of seven keys on a real machine.
+const SSH_DIR_MAX_ENTRIES = 200;
+const KEY_HEADER_BYTES = 256;
+const PRIVATE_KEY_HEADER = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|^PuTTY-User-Key-File-/m;
+
+/** Never wait on a FIFO in the folder; 0 where the flag does not exist. */
+const KEY_OPEN_FLAGS = fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0);
+
+/** The file's first bytes hold a private-key header. Never throws. Opened
+ *  once and judged on that handle: a stat by name, then an open by name,
+ *  could look at two different files. */
+function startsLikePrivateKey(file: string): boolean {
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(file, KEY_OPEN_FLAGS);
+    if (!fs.fstatSync(fd).isFile()) return false;
+    const buf = Buffer.alloc(KEY_HEADER_BYTES);
+    const n = fs.readSync(fd, buf, 0, KEY_HEADER_BYTES, 0);
+    return PRIVATE_KEY_HEADER.test(buf.subarray(0, n).toString('latin1'));
+  } catch {
+    return false; // absent, unreadable or not a regular file
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
+}
+
+/** Names in `~/.ssh` whose content is a private key, beyond the standard
+ *  four. Bounded: a huge folder is read up to SSH_DIR_MAX_ENTRIES names. */
+export function otherSshKeyNames(home: string, standard: ReadonlySet<string>): string[] {
+  let names: string[];
+  try {
+    names = fs.readdirSync(path.join(home, '.ssh')).sort().slice(0, SSH_DIR_MAX_ENTRIES);
+  } catch {
+    return [];
+  }
+  return names.filter(
+    (name) =>
+      !standard.has(name) &&
+      !name.endsWith('.pub') &&
+      startsLikePrivateKey(path.join(home, '.ssh', name))
+  );
+}
+
+const STANDARD_SSH_KEYS: ReadonlyArray<readonly [string, string]> = [
+  ['id_rsa', 'RSA'],
+  ['id_ed25519', 'Ed25519'],
+  ['id_ecdsa', 'ECDSA'],
+  ['id_dsa', 'DSA'],
+];
+
 export function homeCredentialFiles(home: string): CredentialFile[] {
   const f = (
     parts: string[],
@@ -132,11 +184,10 @@ export function homeCredentialFiles(home: string): CredentialFile[] {
       'block',
       'SSH keys'
     );
+  const standard = new Set(STANDARD_SSH_KEYS.map(([name]) => name));
   return [
-    ssh('id_rsa', 'RSA'),
-    ssh('id_ed25519', 'Ed25519'),
-    ssh('id_ecdsa', 'ECDSA'),
-    ssh('id_dsa', 'DSA'),
+    ...STANDARD_SSH_KEYS.map(([name, algo]) => ssh(name, algo)),
+    ...otherSshKeyNames(home, standard).map((name) => ssh(name, 'SSH')),
     f(
       ['.aws', 'credentials'],
       'AWS access keys: full cloud account access',

@@ -15,7 +15,9 @@
 //   a release without the provenance its previous release had → review
 //   no package by that name on npm or PyPI, or npm's security holding package
 //       in its place → review (node9Firewall#385 wave 3; policy.packageCheck
-//       .lookalike), unless the install can come from a registry the user set up
+//       .lookalike), unless the install can come from a registry the user set up.
+//       The message says what is known about the name and no more: a 404 does
+//       not prove anyone can register it (similar-name.ts)
 //   a name one edit (or a separator, a scope, a padding word) away from one of
 //       the most downloaded names, when the package is absent, under a year old
 //       or (npm) under 1,000 downloads a week → review (same knob)
@@ -53,6 +55,14 @@ import { isPrivateHost, registryRouting, type RegistryRouting } from './registri
 import { describeNearMiss, nearMiss, popularNameTest } from './lookalike';
 import { endpoints } from './net';
 import { mcpConfigInstalls, mcpShellInstalls } from './mcp-config';
+import {
+  isPythonStdlibName,
+  probeSimilar,
+  pypiProjectClaim,
+  pypiRefusesAsStdlib,
+  pypiSimilarFromIndex,
+  type NameClaim,
+} from './similar-name';
 
 export interface PackageCheckConfig {
   enabled: boolean;
@@ -93,6 +103,22 @@ interface CheckContext {
   ownFromPublic?: (p: PackageInstallRequest) => boolean;
   /** Set when the caller reads history (`node9 scan`). */
   history?: HistoryLookup;
+  /** Told when the registry says the package only holds its name (PyPI). It
+   *  is a field of the scan's answer, not a finding: the hook does not judge it. */
+  onReserved?: (p: PackageInstallRequest) => void;
+  /** How to learn what is known about a name the registry does not have
+   *  (similar-name.ts). `probe`: guessed variants, a few requests, for the hook.
+   *  `index`: PyPI names are left for one read of PyPI's project list after
+   *  every name is checked; npm names are probed. Absent: nothing is asked and
+   *  the finding carries only the 404. */
+  similar?: {
+    mode: 'probe' | 'index';
+    maxProbes?: number;
+    /** What the probes for one name may take. */
+    budgetMs?: number;
+    /** Epoch ms: no probe runs past it (the scan's deadline). */
+    until?: number;
+  };
 }
 
 /**
@@ -130,6 +156,12 @@ export interface PackageFinding {
     | 'own-from-public';
   detail: string;
   advisories?: string[];
+  /** For `absent`: what public registry data says about registering the name.
+   *  Absent when only the 404 is known. */
+  claim?: NameClaim;
+  /** The registry's page of the name could not be read: the name may be registered, so it is
+   *  never called open, and the answer is not one to keep. */
+  pageUnread?: true;
 }
 
 export interface PackageCheckResult {
@@ -175,6 +207,59 @@ function label(p: PackageInstallRequest, version?: string): string {
 }
 
 const REGISTRY_NAME: Partial<Record<PackageEcosystem, string>> = { npm: 'npm', PyPI: 'PyPI' };
+
+/**
+ * The `absent` message, from what is known about the name. With only the 404:
+ * the name is not there today, and what a later registration would do. It
+ * never says the name can be registered: the registry may refuse it.
+ */
+function absentDetail(p: PackageInstallRequest, claim?: NameClaim): string {
+  const reg = REGISTRY_NAME[p.ecosystem];
+  if (claim?.state === 'stdlib')
+    return `${label(p)} is a Python standard library module, not a PyPI project; PyPI does not allow that name, so the install fails`;
+  if (claim?.state === 'similar-exists') {
+    // A probe only ever finds a name that differs by separators; PyPI's project list also
+    // finds one that differs by the characters PyPI reads as the same (l, i, 1; o, 0).
+    const bare = (n: string) => n.replace(/[._-]/g, '').toLowerCase();
+    const how =
+      bare(p.name) === bare(claim.similar) ? 'separators' : 'separators and look-alike characters';
+    return `${label(p)} does not exist on ${reg}, and "${claim.similar}" does (the same name apart from ${how}); ${reg} refuses a new name that close to an existing one, so the install fails. "${claim.similar}" may be the package that was meant`;
+  }
+  if (claim?.state === 'no-release')
+    return `${label(p)} is a registered ${reg} project with no release, so the install fails today; whoever holds the name decides what a later install fetches`;
+  if (claim?.state === 'quarantined')
+    return `${label(p)} is registered on ${reg}, and ${reg} has quarantined the project, so the install fails today`;
+  return `${label(p)} does not exist on ${reg} today; if someone registers the name later, this command installs their code`;
+}
+
+/** What the hook may spend on a name the registry does not have: the path ends
+ *  in a question to a person either way. The names of one command are checked
+ *  at the same time, so this is also what a command with several of them waits. */
+const HOOK_SIMILAR = { mode: 'probe', maxProbes: 16, budgetMs: 1500 } as const;
+
+/** What probes can learn about a missing name; undefined when nothing, or when
+ *  the answer is left for the PyPI project list (`index` mode). */
+async function claimFor(
+  p: PackageInstallRequest,
+  ctx: CheckContext,
+  /** What the lookups before this one already took of the name's budget. */
+  spentMs = 0
+): Promise<NameClaim | undefined> {
+  if (!ctx.similar) return undefined;
+  if (ctx.similar.mode === 'index' && p.ecosystem === 'PyPI') return undefined;
+  const left = ctx.similar.until !== undefined ? ctx.similar.until - Date.now() : Infinity;
+  const budgetMs = Math.min((ctx.similar.budgetMs ?? Infinity) - spentMs, left);
+  if (budgetMs <= 0) return undefined;
+  try {
+    const similar = await probeSimilar(p.ecosystem, p.name, {
+      ...(ctx.similar.maxProbes !== undefined ? { maxProbes: ctx.similar.maxProbes } : {}),
+      ...(Number.isFinite(budgetMs) ? { budgetMs } : {}),
+    });
+    return similar ? { state: 'similar-exists', similar } : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 /** A lookalike younger than this has no standing by age. */
 const LOOKALIKE_MAX_AGE_MS = 365 * 24 * 3_600_000;
@@ -411,7 +496,9 @@ async function lookalikeFinding(
   info: RegistryInfo | null,
   absent: boolean,
   ctx: CheckContext,
-  misses: string[]
+  misses: string[],
+  /** For a name that is absent: what the registry's own page of it says. */
+  held?: NameClaim
 ): Promise<PackageFinding | null> {
   const near = await nearMiss(p.ecosystem, p.name);
   if (!near) return null;
@@ -421,7 +508,13 @@ async function lookalikeFinding(
     return {
       pkg: p,
       kind: 'lookalike',
-      detail: `${alike} and does not exist on ${REGISTRY_NAME[p.ecosystem]}`,
+      detail:
+        held?.state === 'quarantined'
+          ? `${alike} and ${REGISTRY_NAME[p.ecosystem]} has quarantined it`
+          : held?.state === 'no-release'
+            ? `${alike} and has no release on ${REGISTRY_NAME[p.ecosystem]}`
+            : `${alike} and does not exist on ${REGISTRY_NAME[p.ecosystem]}`,
+      ...(held ? { claim: held } : {}),
     };
   }
   if (!info) return null;
@@ -713,6 +806,7 @@ async function checkOne(
       misses.push(`${label(p, p.version)}: registry ${(err as Error).message}`);
     }
   }
+  if (info?.reserved) ctx.onReserved?.(p);
   const version = p.version ?? info?.version;
 
   const mal = await maliciousFor(p, version, cfg, misses, networkCapped, ctx);
@@ -732,13 +826,44 @@ async function checkOne(
   // `absent` is only ever true after a registry answer, so this block never
   // runs over the network cap.
   if (cfg.lookalike !== 'off' && (absent || info)) {
-    const alike = await lookalikeFinding(p, version, info, absent, ctx, misses);
-    if (alike) findings.push(alike);
+    // `pip install sqlite3`: a standard library module is that, whatever
+    // popular name it also resembles.
+    const stdlib =
+      absent &&
+      !!ctx.similar &&
+      p.ecosystem === 'PyPI' &&
+      ctx.publicOnly(p) &&
+      isPythonStdlibName(p.name);
+    // PyPI answers 404 for a project it quarantined and for one with no release: the name's
+    // own page tells those from a name nobody holds, and is asked before anything is said.
+    const askedAt = Date.now();
+    const page =
+      absent && !stdlib && ctx.similar && p.ecosystem === 'PyPI' && ctx.publicOnly(p)
+        ? await pypiProjectClaim(
+            p.name,
+            Math.min(
+              ctx.similar.budgetMs ?? Infinity,
+              ctx.similar.until !== undefined ? ctx.similar.until - askedAt : Infinity
+            )
+          )
+        : undefined;
+    const held = page && page !== 'unregistered' ? page : undefined;
+    const pageMs = Date.now() - askedAt;
+    const pageUnread = page === null ? { pageUnread: true as const } : {};
+    const alike = stdlib
+      ? null
+      : await lookalikeFinding(p, version, info, absent, ctx, misses, held);
+    if (alike) findings.push({ ...alike, ...pageUnread });
     else if (absent && ctx.publicOnly(p)) {
+      const claim: NameClaim | undefined = stdlib
+        ? { state: 'stdlib' }
+        : (held ?? (await claimFor(p, ctx, pageMs)));
       findings.push({
         pkg: p,
         kind: 'absent',
-        detail: `${label(p)} does not exist on ${REGISTRY_NAME[p.ecosystem]}; a name an agent invents can be registered by anyone`,
+        detail: absentDetail(p, claim),
+        ...(claim ? { claim } : {}),
+        ...pageUnread,
       });
     }
   }
@@ -958,6 +1083,8 @@ export async function runPackageCheck(
     const ctx: CheckContext = {
       ...contextFor(line, cwd, await nameSources(line, cwd, cfg.internal)),
       ...(opts.history && { history: opts.history }),
+      // A reading of history makes no request: nothing is probed there.
+      ...(opts.offline !== true && { similar: HOOK_SIMILAR }),
     };
     // A private name is asked of nobody and takes no place under the cap.
     let asked = 0;
@@ -1001,36 +1128,114 @@ export async function runPackageCheck(
   }
 }
 
+/** What a scan's probes for one missing name may take: a slow registry must not hold a
+ *  lookup slot (measured 0.3 to 1 s a name, 2026-12-27). */
+const SCAN_PROBE_MS = 4000;
+/** The longest read of PyPI's project list (measured 3.3 s under load). */
+const INDEX_READ_MS = 10_000;
+/** Under this much time left the list is not read: it would not finish. */
+const INDEX_MIN_MS = 1000;
+/** What the probes may take, all names together, when the list cannot be read. */
+const INDEX_FALLBACK_MS = 8000;
+
+/** warehouse's PROJECT_NAME_RE: PyPI refuses any other name outright. */
+const PYPI_VALID_NAME_RE = /^([A-Z0-9]|[A-Z0-9][A-Z0-9._-]*[A-Z0-9])$/i;
+
+/**
+ * The second pass of a scan: every PyPI name the registry does not have, and
+ * that nothing is known about yet, is compared with PyPI's list of every
+ * project in one request. The name itself in the list is a project with no
+ * release. A similar project makes the name one PyPI refuses;
+ * none in the full list is `open`, unless PyPI refuses the name for a reason
+ * of its own. When the list cannot be read, guessed
+ * variants are probed instead and nothing is ever called `open`. Nothing here
+ * runs past the caller's deadline: the list read ends at it, the probes end at
+ * it or after 8 s, and a finding that got no answer keeps what the 404 proves.
+ */
+async function claimPypiNames(out: NameCheck[], deadline: number | undefined): Promise<void> {
+  const open = out.flatMap((c) =>
+    c.findings.filter((f) => f.kind === 'absent' && f.pkg.ecosystem === 'PyPI' && !f.claim)
+  );
+  if (open.length === 0) return;
+  const left = deadline !== undefined ? deadline - Date.now() : Infinity;
+  if (left < INDEX_MIN_MS) return;
+  // Names the list holds itself: registered, with no release (the registry's 404).
+  const registered = new Set<string>();
+  const index = await pypiSimilarFromIndex([...new Set(open.map((f) => f.pkg.name))], {
+    timeoutMs: Math.min(INDEX_READ_MS, left),
+    registered,
+  });
+  const probesUntil = Math.min(deadline ?? Infinity, Date.now() + INDEX_FALLBACK_MS);
+  for (const f of open) {
+    let claim: NameClaim | undefined;
+    if (index) {
+      const similar = index.get(f.pkg.name);
+      if (similar) claim = { state: 'similar-exists', similar };
+      // The name is taken: nobody else can register it, and its holder can publish.
+      else if (registered.has(f.pkg.name)) claim = { state: 'no-release' };
+      // A name PyPI refuses on its own (not a valid name, or a standard library module of
+      // some Python version) is not called free, whatever the list holds. Nor is a name whose
+      // own page could not be read: the list leaves out a project PyPI has quarantined.
+      else if (f.pageUnread) continue;
+      else if (PYPI_VALID_NAME_RE.test(f.pkg.name) && !pypiRefusesAsStdlib(f.pkg.name))
+        claim = { state: 'open' };
+    } else {
+      const budgetMs = probesUntil - Date.now();
+      if (budgetMs <= 0) break;
+      const similar = await probeSimilar('PyPI', f.pkg.name, { budgetMs }).catch(() => null);
+      if (similar) claim = { state: 'similar-exists', similar };
+    }
+    if (!claim) continue;
+    f.claim = claim;
+    f.detail = absentDetail(f.pkg, claim);
+  }
+}
+
 /** What a static scan asks of the registries for one package (fw#481 A1). */
 export interface NameCheck {
   findings: PackageFinding[];
   misses: string[];
   /** Whether the registry was asked (false over the network cap or offline). */
   registryAsked: boolean;
+  /** Why a public name was not asked: over the count limit, after the caller's deadline, or
+   *  after the registry failed five names in a row. Absent for an asked name, an offline run
+   *  and a private name. */
+  notAsked?: 'limit' | 'time' | 'failures';
   /** When the package was first published (epoch ms), when `created` was asked and readable. */
   createdAtMs?: number;
+  /** PyPI: an empty package that holds the name, by its own description. */
+  reserved?: true;
 }
 
 /**
  * The package check for a list of packages a repository names, outside any shell command
  * (`scan-repo`, fw#481 A1). Same lookups as the gate, minus the signals that describe one
  * version at one moment (age, install script, provenance): a repository scan is not the
- * moment the agent runs the command, the gate is. A registry 404 is read as "anyone can
- * register this name"; the caller decides what a private registry setting excuses.
+ * moment the agent runs the command, the gate is. A registry 404 is read as "no project has
+ * this name today", and with `similar: 'index'` each such finding also says what public data
+ * shows about registering it (`claim`); the caller decides what a private registry setting
+ * excuses.
  *
- * Never throws. At most `networkCap` packages are looked up online, in the order given;
- * the rest are checked against the local OSV index only, and say so in `misses`.
+ * Never throws. At most `networkCap` packages are looked up online, in the order given, and
+ * none is started after `deadline`; the rest are checked against the local OSV index only, and
+ * say so in `misses` and `notAsked`.
  */
 export async function checkPackageNames(
   requests: PackageInstallRequest[],
   opts: {
     networkCap: number;
+    /** Epoch ms: no lookup starts at or after it (one in flight finishes). */
+    deadline?: number;
     offline?: boolean;
     concurrency?: number;
     created?: boolean;
     /** Names that may belong to a private registry (`privateNames`), by their
      *  place in `requests`: compared with the local index, asked of nobody. */
     isPrivate?: (index: number) => boolean;
+    /** Say what is known about each name the registry does not have: npm names
+     *  are probed for a variant one separator away, PyPI names are compared with
+     *  PyPI's list of every project, read once (10.7 MB on 2026-12-27). */
+    similar?: 'index';
   } = {
     networkCap: 100,
   }
@@ -1051,6 +1256,18 @@ export async function checkPackageNames(
     command: '',
     publicOnly: (p) => !privateAt.has(requests.indexOf(p)),
     isPrivate: (p) => privateAt.has(requests.indexOf(p)),
+    onReserved: (p) => {
+      out[requests.indexOf(p)].reserved = true;
+    },
+    ...(opts.similar && !opts.offline
+      ? {
+          similar: {
+            mode: 'index' as const,
+            budgetMs: SCAN_PROBE_MS,
+            ...(opts.deadline !== undefined ? { until: opts.deadline } : {}),
+          },
+        }
+      : {}),
   };
   const out: NameCheck[] = requests.map(() => ({
     findings: [],
@@ -1068,11 +1285,20 @@ export async function checkPackageNames(
   const worker = async () => {
     while (next < requests.length) {
       const i = next++;
+      const why: NameCheck['notAsked'] =
+        i >= opts.networkCap
+          ? 'limit'
+          : failedInARow >= MAX_FAILED_IN_A_ROW
+            ? 'failures'
+            : opts.deadline !== undefined && Date.now() >= opts.deadline
+              ? 'time'
+              : undefined;
       const capped: NoNetwork = privateAt.has(i)
         ? 'private'
-        : opts.offline === true || i >= opts.networkCap || failedInARow >= MAX_FAILED_IN_A_ROW
+        : opts.offline === true || why
           ? 'cap'
           : false;
+      if (capped === 'cap' && opts.offline !== true && why) out[i].notAsked = why;
       const misses: string[] = [];
       try {
         out[i].findings = await checkOne(requests[i], cfg, misses, capped, ctx);
@@ -1108,5 +1334,6 @@ export async function checkPackageNames(
   await Promise.all(
     Array.from({ length: Math.max(1, Math.min(opts.concurrency ?? 8, requests.length)) }, worker)
   );
+  if (ctx.similar) await claimPypiNames(out, opts.deadline);
   return out;
 }

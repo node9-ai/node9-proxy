@@ -114,11 +114,17 @@ export interface ScanSummary {
      *  inflate the leak count and the scan-history delta. */
     canaries: number;
     loops: number;
-    /** Findings the gate would record without stopping: observe mode, or a
-     *  check set to log. Counted inside `blocked` / `supervised` too; this
-     *  says how many of those nothing enforces (fw#399). */
+    /** Reviews and blocks the gate would record without stopping (observe
+     *  mode). Counted inside `blocked` / `supervised` too; this says how
+     *  many of those nothing enforces (fw#399). */
     loggedOnly: number;
+    /** Calls the gate judged, recorded and let through (decision `log`).
+     *  Not a review and not part of `supervised`. Absent on a summary
+     *  built before the count existed: read as 0. */
+    noted?: number;
   };
+  /** The noted calls per check, most first. Empty when there are none. */
+  noted?: NotedGroup[];
   /** What the calls were judged under: the user's mode and policy source.
    *  Absent on a summary built from scans that carried none. */
   policy?: ScanPolicy;
@@ -142,6 +148,12 @@ export interface AgentSummary {
   costUSD: number;
   /** Tokens of this agent no price table covers (not in `costUSD`). */
   unpricedTokens?: number;
+}
+
+/** How many calls one check recorded and let through. */
+export interface NotedGroup {
+  checkId: string;
+  count: number;
 }
 
 export type SectionSourceType = 'default' | 'shield' | 'user' | 'cloud';
@@ -178,6 +190,10 @@ export interface FindingRef {
   /** The hook hands this call back to the agent (redo it with Edit or
    *  Write) in place of asking the person (node9Firewall#536). */
   redirect?: true;
+  /** The gate's sentence for this call, when it says more than the group's
+   *  line. Absent when every call of the group carries the same sentence:
+   *  the group's `reason` is then that sentence. */
+  reason?: string;
 }
 
 export interface LeakRef {
@@ -394,7 +410,17 @@ export function buildScanSummary(agents: AgentScanInput[]): ScanSummary {
     canaries: allCanaries.length,
     loops: agentLoops(allLoops).length,
     loggedOnly: allFindings.filter((f) => f.enforced === false).length,
+    noted: 0,
   };
+  const notedByCheck = new Map<string, number>();
+  for (const f of agents.flatMap((a) => a.scan.notedFindings ?? [])) {
+    const id = f.checkId ?? f.source.rule.name ?? f.layer;
+    notedByCheck.set(id, (notedByCheck.get(id) ?? 0) + 1);
+  }
+  byVerdict.noted = [...notedByCheck.values()].reduce((sum, n) => sum + n, 0);
+  const noted: NotedGroup[] = [...notedByCheck]
+    .map(([checkId, count]) => ({ checkId, count }))
+    .sort((a, b) => b.count - a.count || a.checkId.localeCompare(b.checkId));
   const policy = agents.map((a) => a.scan.policy).find((p) => p !== undefined);
 
   // Per-agent summary
@@ -429,6 +455,7 @@ export function buildScanSummary(agents: AgentScanInput[]): ScanSummary {
   return {
     stats,
     byVerdict,
+    noted,
     ...(policy && { policy }),
     byAgent,
     sections,
@@ -448,6 +475,68 @@ export function wouldHaveVerb(summary: ScanSummary, past = 'would have blocked')
   return summary.policy?.recordOnly
     ? `logged only (${levelOf(summary.policy.mode)} mode, nothing enforced)`
     : past;
+}
+
+/**
+ * One quiet line for the calls the gate judged, recorded and let through, or
+ * null when there are none. They are not reviews: nobody would have been
+ * asked. The checks behind them are named, most calls first.
+ */
+export function notedLine(summary: ScanSummary): string | null {
+  const n = summary.byVerdict.noted ?? 0;
+  if (n === 0) return null;
+  const checks = (summary.noted ?? [])
+    .slice(0, 3)
+    .map((g) => (g.count === n ? g.checkId : `${g.checkId} ×${g.count}`))
+    .join(', ');
+  const calls = n === 1 ? '1 more call was' : `${n} more calls were`;
+  return `${calls} checked and let through, nobody asked${checks ? ` (${checks})` : ''}`;
+}
+
+/** One call as a report row. */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function findingRef(f: any, command: string, fullCommand: string): FindingRef {
+  return {
+    timestamp: f.timestamp ?? '',
+    command,
+    fullCommand,
+    project: f.project,
+    sessionId: f.sessionId,
+    agent: f.agent,
+    toolName: f.toolName,
+    ...(f.cwd && { cwd: f.cwd }),
+    ...(f.repo && { repo: f.repo }),
+    ...(f.redirect === true && { redirect: true as const }),
+    ...(f.reason && { reason: f.reason }),
+  };
+}
+
+/** The noted calls of one check, with a few of them as rows. */
+export interface NotedExamples extends NotedGroup {
+  examples: FindingRef[];
+}
+
+/**
+ * The calls the gate recorded and let through, per check, most first, with
+ * up to `perCheck` of each as rows (one per command and project). For the
+ * full list only: the summary and the JSON carry the counts.
+ */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export function notedExamples(notedFindings: any[], perCheck: number): NotedExamples[] {
+  const groups = new Map<string, NotedExamples>();
+  for (const f of notedFindings) {
+    const checkId: string = f.checkId ?? f.source?.rule?.name ?? f.layer ?? 'unknown';
+    let g = groups.get(checkId);
+    if (!g) groups.set(checkId, (g = { checkId, count: 0, examples: [] }));
+    g.count++;
+    if (g.examples.length >= perCheck) continue;
+    const command = previewCommand(f.input, 120);
+    if (g.examples.some((x) => x.project === f.project && x.command === command)) continue;
+    g.examples.push(findingRef(f, command, fullCommandOf(f.input)));
+  }
+  return [...groups.values()].sort(
+    (a, b) => b.count - a.count || a.checkId.localeCompare(b.checkId)
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -538,24 +627,21 @@ function buildSections(findings: any[]): Section[] {
     const cmdPreview = previewCommand(f.input, 120);
     const fullCmd = fullCommandOf(f.input);
     const isDupe = rule.findings.some((x) => x.project === f.project && x.command === cmdPreview);
-    if (!isDupe) {
-      rule.findings.push({
-        timestamp: f.timestamp ?? '',
-        command: cmdPreview,
-        fullCommand: fullCmd,
-        project: f.project,
-        sessionId: f.sessionId,
-        agent: f.agent,
-        toolName: f.toolName,
-        ...(f.cwd && { cwd: f.cwd }),
-        ...(f.repo && { repo: f.repo }),
-        ...(f.redirect === true && { redirect: true as const }),
-      });
-    }
+    if (!isDupe) rule.findings.push(findingRef(f, cmdPreview, fullCmd));
 
     // Update section counts (by verdict)
     if (verdict === 'block') section.blockedCount++;
     else section.reviewCount++;
+  }
+
+  // A group whose calls all carry one sentence says that sentence on its own
+  // line, once: a single blocked install names its package in every view,
+  // not only in the full list.
+  for (const rule of ruleMap.values()) {
+    const first = rule.findings[0]?.reason;
+    if (!first || rule.findings.some((f) => f.reason !== first)) continue;
+    rule.reason = first;
+    for (const f of rule.findings) delete f.reason;
   }
 
   // Sort: sections by (blocked desc, total findings desc); rules within by (block first, count desc)

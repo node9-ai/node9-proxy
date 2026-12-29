@@ -539,6 +539,21 @@ function judgeMemoryWrites(
   return [];
 }
 
+// The trailer Claude Code adds to its commits: `Co-Authored-By: <name>
+// <noreply@anthropic.com>` at the start of a line (git reads trailer names in
+// any case). A pull request the session read carries the same line, so the
+// address is "from the content" in every commit that also writes a file.
+const COMMIT_TRAILER_RE = /(^|\n)([ \t]*Co-Authored-By:[ \t][^<>\n]*)<noreply@anthropic\.com>/gi;
+
+/**
+ * `text` with that one address taken out of its trailer lines, for the
+ * destination scan. Only the address goes: the rest of the line, any other
+ * address in a trailer, and the same address anywhere else are still read.
+ */
+export function withoutCommitTrailerAddress(text: string): string {
+  return text.includes('@') ? text.replace(COMMIT_TRAILER_RE, '$1$2<>') : text;
+}
+
 /**
  * Judge the writes of one call after exposure. `known` holds destinations
  * the session may send to; `inContent` the destinations read. Returns the
@@ -672,7 +687,8 @@ export function judgeWritesAfterExposure(opts: {
     );
   const texts = opts.shellCommand !== null ? [opts.shellCommand] : writtenContent(opts.args);
   if (texts.length > 0 && opts.inContent.size > 0 && !onlyMemory && !onlyProse) {
-    for (const d of extractContentDestinations(texts.join('\n'))) {
+    // The commit trailer's fixed address is no destination the content chose.
+    for (const d of extractContentDestinations(withoutCommitTrailerAddress(texts.join('\n')))) {
       if (opts.inContent.has(d) && !opts.isKnown(d)) {
         const target = targets[0] ?? [...seen][0] ?? '';
         if (!holds.some((h) => h.why === 'content-destination' && h.destination === d))

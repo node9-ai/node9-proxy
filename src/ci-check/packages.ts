@@ -10,7 +10,12 @@
 //              follows the doc. On 775 repositories a third of these hits were true, so they are
 //              review items unless the package is known malicious.
 
-import { extractPackageInstalls, type PackageEcosystem } from '@node9/policy-engine';
+import {
+  extractPackageInstalls,
+  extractRegistryOverrides,
+  type PackageEcosystem,
+} from '@node9/policy-engine';
+import { isPrivateHost } from '../supply-chain/registries';
 import { parse as parseToml } from 'smol-toml';
 import { lineAtIndex } from './lines';
 import type { DeclaredDep } from './deps';
@@ -33,6 +38,12 @@ export interface PackageRef {
   command: string;
   /** The file sits in a test or fixture tree: only counted findings are kept (§Q). */
   alertsOnly?: boolean;
+  /** The command takes the package from somewhere else than npm or PyPI (its own index, a
+   *  folder), or fetches nothing: what the public registry says about the name proves nothing. */
+  elsewhere?: true;
+  /** The command adds a source beside PyPI (`--extra-index-url`, `-f`): both are asked and the
+   *  higher version is taken, so a name that is free on PyPI is open to a stranger. */
+  alsoOtherIndex?: true;
 }
 
 /** Only these ecosystems have a registry client; the others are OSV-only and not in scope. */
@@ -47,19 +58,67 @@ const EXAMPLE_RE =
 const RUNNER_RE =
   /\b(?:npx|bunx|pnpx|uvx|pipx|pip3?|npm|pnpm|yarn|bun|uv|python3?\s+-m\s+pip)\s+\S/;
 
+const NPM_MANAGER_RE = /^(?:npm|npx|pnpm|pnpx|yarn|bun|bunx)\b/;
+/** pip told to use no index at all, and pip given a folder or a page of files beside it. */
+const PIP_NO_INDEX_RE = /\bpip3?\s+install\b.*\s--no-index\b/;
+const PIP_FIND_LINKS_RE = /\bpip3?\s+install\b.*\s(?:-f|--find-links)[=\s]/;
+/** npx told to run only what is installed. The option comes before the package. */
+const NPX_NO_FETCH_RE = /\bnpx\s+(?:-\S+\s+)*--no(?:-install)?\s/;
+
+type Source = 'elsewhere' | 'alsoOtherIndex';
+
+/** Where one statement takes its packages from, by ecosystem; absent: the public registry. */
+function sourceOf(statement: string): ReadonlyMap<PackageEcosystem, Source> {
+  const out = new Map<PackageEcosystem, Source>();
+  for (const o of extractRegistryOverrides(statement)) {
+    if (o.host && !isPrivateHost(o.host)) continue;
+    const eco = NPM_MANAGER_RE.test(o.manager) ? 'npm' : 'PyPI';
+    // An option that adds a source leaves PyPI in the search. uv is the exception for an extra
+    // index: it stops at the first index that has the name, and that one comes before PyPI.
+    const adds =
+      /^(?:-f|--find-links|PIP_FIND_LINKS)$/i.test(o.via) ||
+      (/extra.index.url/i.test(o.via) && !/\buv\s/.test(statement));
+    if (!adds) out.set(eco, 'elsewhere');
+    else if (!out.has(eco)) out.set(eco, 'alsoOtherIndex');
+  }
+  if (PIP_FIND_LINKS_RE.test(statement) && !out.has('PyPI')) out.set('PyPI', 'alsoOtherIndex');
+  if (PIP_NO_INDEX_RE.test(statement)) out.set('PyPI', 'elsewhere');
+  if (NPX_NO_FETCH_RE.test(statement)) out.set('npm', 'elsewhere');
+  return out;
+}
+
+/** Where each package of the command comes from. An option belongs to its own statement: a
+ *  package that another statement of the line names plainly is taken from the public registry. */
+function packageSources(full: string): Map<string, Source | null> {
+  const out = new Map<string, Source | null>();
+  for (const statement of full.slice(0, 4000).split(/&&|\|\||;|\r?\n(?<!\\\r?\n)/)) {
+    const sources = sourceOf(statement);
+    for (const r of extractPackageInstalls(statement)) {
+      const key = `${r.ecosystem}:${r.name}`;
+      const source = sources.get(r.ecosystem) ?? null;
+      const before = out.get(key);
+      if (before === undefined || source === null || before === 'elsewhere') out.set(key, source);
+    }
+  }
+  return out;
+}
+
 function refsFromCommand(
   command: string,
   base: Omit<PackageRef, 'ecosystem' | 'name' | 'version' | 'manager' | 'command'>
 ): PackageRef[] {
   let reqs;
+  let sources: Map<string, Source | null>;
   try {
     reqs = extractPackageInstalls(command);
+    sources = reqs.length > 0 ? packageSources(command) : new Map();
   } catch {
     return [];
   }
   const out: PackageRef[] = [];
   for (const r of reqs) {
     if (!IN_SCOPE.has(r.ecosystem)) continue;
+    const source = sources.get(`${r.ecosystem}:${r.name}`);
     out.push({
       ...base,
       ecosystem: r.ecosystem,
@@ -67,6 +126,7 @@ function refsFromCommand(
       ...(r.version ? { version: r.version } : {}),
       manager: r.manager,
       command: command.trim().slice(0, 200),
+      ...(source ? { [source]: true as const } : {}),
     });
   }
   return out;
@@ -190,21 +250,59 @@ const ANY_FENCE_RE = /^\s*(?:```|~~~)/;
 // inline code spans are read like the doc's own.
 const MD_FENCE_RE = /^\s*(?:```|~~~)\s*(?:markdown|md|mdx)\s*$/i;
 
+/** The words that introduce an install line in a comment: `# Install: pip install x`. */
+const INSTALL_LABEL_RE =
+  /^(?:install(?:ation)?(?:\s+(?:first|with))?|requires?|requirements?|dependenc(?:y|ies)|prerequisites?|setup)\s*:\s*/i;
+/** Words a sentence has and a command does not: "pip install commands now check both indexes". */
+const SENTENCE_RE =
+  /\w[,;.](?:\s|$)|\s(?:the|an?|in|at|on|is|are|and|for|to|from|with|now|then|when|if|it|its|so|that|this|means|commands?|instead|before|after)(?:\s|$)/i;
+
+/** The command a comment in a code block consists of, or null. `text` is the comment without its
+ *  marker. Measured on 3,086 repositories (missing-package-quarantine-and-comment-installs): a
+ *  comment that is a command, with or without an install label, gave no false alarm; a command
+ *  inside a sentence or after code on the line did, so those are not read. */
+function commentCommand(text: string): string | null {
+  const t = text
+    .replace(INSTALL_LABEL_RE, '')
+    .replace(/^`([^`]*)`.*$/, '$1')
+    .replace(/^\$\s+/, '')
+    // A remark after the command: "x  # note", "x (note)", "x - note", "x or conda install x".
+    .replace(/\s+(?:#|\(|[-\u2013\u2014]\s|\u2192|->|or\s).*$/i, '')
+    .trim();
+  if (t.search(RUNNER_RE) !== 0 || SENTENCE_RE.test(t)) return null;
+  return t;
+}
+
 /** Command lines in a Markdown doc: shell code blocks (and blocks with no language), and inline
- *  code spans that start with a runner. Prose is never read as a command. */
+ *  code spans that start with a runner. In a block of any other language only a comment that is
+ *  itself an install command. Prose is never read as a command. */
 function docCommandLines(content: string): { text: string; line: number }[] {
   const out: { text: string; line: number }[] = [];
   const lines = content.split('\n');
   let fence: 'shell' | 'markdown' | 'other' | null = null;
   for (let i = 0; i < lines.length; i++) {
-    const l = lines[i];
+    // The file is a stranger's: a long run of spaces would make the patterns below quadratic.
+    const l = lines[i].replace(/[^\S\n]{2,}/g, '  ');
     if (ANY_FENCE_RE.test(l)) {
       if (fence) fence = null;
       else fence = SHELL_FENCE_RE.test(l) ? 'shell' : MD_FENCE_RE.test(l) ? 'markdown' : 'other';
       continue;
     }
-    if (fence === 'other') continue;
+    if (fence === 'other') {
+      const comment = /^\s*(?:#|\/\/)\s*(\S.*)$/.exec(l);
+      const t = comment && commentCommand(comment[1]);
+      if (t) out.push({ text: t, line: i + 1 });
+      continue;
+    }
     if (fence === 'shell') {
+      const comment = /^\s*#\s*(\S.*)$/.exec(l);
+      if (comment && INSTALL_LABEL_RE.test(comment[1])) {
+        const labelled = commentCommand(comment[1]);
+        if (labelled) {
+          out.push({ text: labelled, line: i + 1 });
+          continue;
+        }
+      }
       const t = l.replace(/^\s*(?:\$|>|PS>|#)\s+/, '').replace(/\s+#\s.*$/, '');
       if (RUNNER_RE.test(t)) out.push({ text: t, line: i + 1 });
       continue;

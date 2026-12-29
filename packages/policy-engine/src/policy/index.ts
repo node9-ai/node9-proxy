@@ -1040,6 +1040,8 @@ async function evaluatePolicyCore(
     const gitChecks = [
       'commands.git-destructive',
       'commands.git-hooks-bypass',
+      // `core.hooksPath` kept on another folder of the project.
+      'files.git-hooks',
       // Part 3, off at every level; its finding is dropped unless a person set it.
       'commands.git-stage-all',
     ] as const;

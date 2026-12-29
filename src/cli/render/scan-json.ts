@@ -31,6 +31,8 @@ export interface ScanJsonOutput {
   totals: {
     blocked: number;
     review: number;
+    /** Calls the gate recorded and let through. Not part of `review`. */
+    noted: number;
     leaks: number;
     canaries: number;
     loops: number;
@@ -73,6 +75,7 @@ export function buildScanJson(input: BuildScanJsonInput): ScanJsonOutput {
     totals: {
       blocked: summary.byVerdict.blocked,
       review: summary.byVerdict.supervised,
+      noted: summary.byVerdict.noted ?? 0,
       leaks: summary.byVerdict.leaks,
       canaries: summary.byVerdict.canaries,
       loops: summary.byVerdict.loops,

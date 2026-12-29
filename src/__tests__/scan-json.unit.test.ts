@@ -130,6 +130,7 @@ describe('buildScanJson', () => {
     expect(out.totals).toEqual({
       blocked: 8,
       review: 56,
+      noted: 0,
       leaks: 4,
       canaries: 0,
       loops: 290,

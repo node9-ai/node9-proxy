@@ -8,6 +8,7 @@ import {
   analyzeWorkflow,
   analyzeWorkflowSecrets,
   setCommittedAgentAllow,
+  setRepoTextReader,
   setScanRepository,
   analyzeWorkflowPlugins,
   analyzeTrustedReaders,
@@ -64,6 +65,7 @@ import { manifestSetOf } from './deps';
 import { analyzeScript } from './scripts';
 import { SUPPRESSIONS_FILE, parseSuppressions, applySuppressions } from './suppress';
 import { assignOrdinals } from './diff';
+import { isIncompleteNote } from './incomplete';
 import {
   codexPackageRefs,
   declaredNpmNames,
@@ -215,6 +217,16 @@ const digest12 = (text: string) =>
 
 export function scanTree(tree: RepoTree): ScanResult {
   setCommittedAgentAllow('');
+  // Team items: the text files of this tree, by path, for a workflow that names one. Read on
+  // demand; an unreadable file is not there.
+  const byPath = new Map(tree.files.map((f) => [f.path, f] as const));
+  setRepoTextReader((p) => {
+    try {
+      return byPath.get(p)?.content;
+    } catch {
+      return undefined;
+    }
+  });
   // Gates round C: a job pinned to another repository's name never runs in this one.
   setScanRepository(tree.owner, tree.repo);
   const findings: CiFinding[] = [];
@@ -435,7 +447,8 @@ export function scanTree(tree: RepoTree): ScanResult {
       if (!namedBy(file.path)) continue; // the app's own doc: not graded, not inspected
       route = 'instruction';
     }
-    if (route === 'issue-form' || route === 'manifest') continue; // read above; not agent surface
+    // Read above, or by the workflow that names it; not agent surface.
+    if (route === 'issue-form' || route === 'manifest' || route === 'prompt-file') continue;
     inspected.push(file.path);
     if (file.path === SUPPRESSIONS_FILE) continue;
     // §Q: content under a test, fixture or example tree (see testPathKind): read, and not graded,
@@ -699,6 +712,7 @@ export function scanTree(tree: RepoTree): ScanResult {
   }
 
   setCommittedAgentAllow(''); // L6: one scan's settings, never left for the next caller
+  setRepoTextReader(null); // one scan's files, never left for the next caller
   setScanRepository(); // one scan's repository, never left for the next caller
   // Every finding says whether it counts (§Q); only alerts set the result.
   for (const f of findings) labelFinding(f);
@@ -708,10 +722,10 @@ export function scanTree(tree: RepoTree): ScanResult {
     (a, b) => SEVERITY_RANK[b.severity] - SEVERITY_RANK[a.severity] || a.file.localeCompare(b.file)
   );
 
-  // A rate-limit / network note means we could NOT read every file — a null
+  // Any such note (incomplete.ts) means we did NOT look at everything — a null
   // worst is then "we couldn't look", not "clean". Surface it so no caller (CLI
   // header, Action, SaaS) renders a partial scan as a clean bill of health.
-  const incomplete = notes.some((nt) => /may be INCOMPLETE/i.test(nt));
+  const incomplete = notes.some(isIncompleteNote);
   // `worst` is what the gate judges, so it is computed over the UNSUPPRESSED findings only.
   const result: ScanResult = {
     source: tree.source,
@@ -778,7 +792,12 @@ export function mergeFindings(res: ScanResult, added: CiFinding[], notes: string
  *  scan (the skill-manifest surface), so the same package in the same file would be reported
  *  twice, once as `CI-3.package-*` and once as `CI-3.dependency-added-*`. The PR finding says
  *  what the change did and is kept; the package finding for that file and package is dropped. */
-export function mergeAddedDeps(res: ScanResult, added: CiFinding[], notes: string[]): ScanResult {
+export function mergeAddedDeps(
+  res: ScanResult,
+  added: CiFinding[],
+  notes: string[],
+  unanswered: string[] = []
+): ScanResult {
   const key = (f: CiFinding) => `${f.file}\u0000${f.locator ?? ''}`;
   const byChange = new Set(added.map(key));
   const kept = res.findings.filter(
@@ -790,7 +809,12 @@ export function mergeAddedDeps(res: ScanResult, added: CiFinding[], notes: strin
       : { ...res, findings: kept, worst: worstOf(kept.filter((f) => !f.suppressed && isAlert(f))) };
   const state = packageState.get(res);
   if (state && base !== res) packageState.set(base, state);
-  return mergeFindings(base, added, notes);
+  const out = mergeFindings(base, added, notes);
+  if (unanswered.length === 0) return out;
+  const withNames: ScanResult = { ...out, unansweredDeps: unanswered };
+  const merged = packageState.get(out);
+  if (merged) packageState.set(withNames, merged);
+  return withNames;
 }
 
 /** Fetch + scan a repo (URL | owner/repo | local path). `onProgress` is a

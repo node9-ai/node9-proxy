@@ -86,6 +86,9 @@ function claudeCode(home: string): Finding[] {
     ];
     f.fix =
       'Set permissions.defaultMode to "default" (or remove it) in ~/.claude/settings.json, and keep node9 in an enforcing mode so every call is still judged.';
+    f.withoutNode9 = {
+      fix: 'Set permissions.defaultMode to "default" (or remove it) in ~/.claude/settings.json.',
+    };
     findings.push(f);
   }
   // The committed-file grader, on the user's file: broad standing grants and
@@ -130,6 +133,9 @@ function codex(home: string): Finding[] {
     f.detail = ci.signals.slice(0, 6);
     f.fix =
       'Set approval_policy = "on-request" and sandbox_mode = "workspace-write" in ~/.codex/config.toml, and keep node9 in an enforcing mode.';
+    f.withoutNode9 = {
+      fix: 'Set approval_policy = "on-request" and sandbox_mode = "workspace-write" in ~/.codex/config.toml.',
+    };
     findings.push(f);
   }
   return findings;
@@ -166,6 +172,9 @@ function gemini(home: string): Finding[] {
   f.detail = hits.slice(0, 4);
   f.fix =
     'Turn auto-accept off (or set the approval mode back to default) in ~/.gemini/settings.json, and keep node9 in an enforcing mode.';
+  f.withoutNode9 = {
+    fix: 'Turn auto-accept off (or set the approval mode back to default) in ~/.gemini/settings.json.',
+  };
   return [f];
 }
 

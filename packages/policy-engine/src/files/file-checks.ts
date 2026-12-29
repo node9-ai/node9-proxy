@@ -1,7 +1,8 @@
 // packages/policy-engine/src/files/file-checks.ts
 // The file checks of the gate as one verdict: protected files
 // (files/protected-access.ts), a git hook disarmed through a file operation
-// (files/git-hooks.ts, node9Firewall#413 part 2) and the agent's own
+// or written where no diff shows it (files/git-hooks.ts, node9Firewall#413
+// part 2 and `files.git-hooks`) and the agent's own
 // instruction and memory files (files/agent-files.ts, part 4). evaluatePolicy
 // and the history scan (scan/canonical.ts) both call this, so the two name
 // the same rule for the same call.
@@ -9,7 +10,7 @@
 import type { CatalogSettings } from '../catalog';
 import type { PolicyVerdict } from '../policy';
 import { evaluateProtectedFileAccess } from './protected-access';
-import { evaluateGitHooksFileAccess } from './git-hooks';
+import { evaluateGitHooksFileAccess, evaluateGitHookWrite } from './git-hooks';
 import { evaluateAgentFileWrite, type AgentFileHooks } from './agent-files';
 import type { FileAccess, FileAccessContext } from './paths';
 
@@ -46,6 +47,11 @@ export function evaluateFileChecks(
   // file verdicts stands.
   const gitHooks = evaluateGitHooksFileAccess(args, accesses, context, settings, fromShell);
   if (gitHooks && (!verdict || stricterFileVerdict(gitHooks, verdict))) verdict = gitHooks;
+  // A git hook written where no diff shows it (`files.git-hooks`). On a tie
+  // with the bypass check (an emptied hook, content the command does not
+  // show) the bypass verdict stays; its Strict block outranks this question.
+  const hookWrite = evaluateGitHookWrite(accesses, context, settings);
+  if (hookWrite && (!verdict || stricterFileVerdict(hookWrite, verdict))) verdict = hookWrite;
   // The agent's own instruction and memory files: a write there is at least
   // recorded; one that carries an instruction or changes the hooks is asked
   // about.

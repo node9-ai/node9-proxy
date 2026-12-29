@@ -14,6 +14,7 @@ import { pipeline } from 'node:stream/promises';
 import { request } from 'undici';
 import { trimTrailingSlashes } from '@node9/policy-engine';
 import { TarReader, TarError } from './tar';
+import { INCOMPLETE, NETWORK_NOTE, RATE_LIMIT_NOTE } from './incomplete';
 import type { RepoTree, RepoFile, UnfollowedLink } from './types';
 import { routeOf, type Route, ISSUE_FORM_RE } from './route';
 import {
@@ -44,7 +45,7 @@ import {
   skillMdDir,
 } from './instructions';
 import { readGitRemotes } from '../utils/git-remotes';
-import { agentJobEnvironmentNames } from './workflows';
+import { agentJobEnvironmentNames, promptFilePathsOf } from './workflows';
 
 // gh-CLI token is resolved at most once per process (spawning gh is expensive).
 let cachedGhToken: string | null | undefined;
@@ -336,11 +337,6 @@ async function ghGet(url: string): Promise<{ status: number; json: unknown }> {
   return { status: res.statusCode, json };
 }
 
-const RATE_LIMIT_NOTE =
-  'GitHub rate limit hit: results may be INCOMPLETE (a missing file could be unread, not absent). Set GITHUB_TOKEN or run `gh auth login`.';
-const NETWORK_NOTE =
-  'A network error/timeout occurred: results may be INCOMPLETE (some files were not fetched).';
-
 /** Fetch one file's decoded content, or null if absent. On a 403 (rate limit)
  *  we can't distinguish absent from unread, so we record a note so a partial
  *  scan is never mistaken for a clean one. */
@@ -422,8 +418,6 @@ function kindOfMode(mode: string): Kind {
   if (mode === '040000' || mode === '160000') return 'dir';
   return 'other';
 }
-
-const INCOMPLETE = 'may be INCOMPLETE';
 
 /** One text form for every reader: a checkout written with `eol=crlf` has CRLF where the blob
  *  has LF (a committed install.ps1), and every check reads line by line. Without this, the
@@ -689,9 +683,12 @@ function visiblePaths(
     notes.push(
       `directory symlinks expand past ${MAX_EXPANDED} entries: some agent-surface files ${INCOMPLETE}.`
     );
+  // NB: deliberately NO "INCOMPLETE" marker (founder, 2026-12-28). Such a link leads out of the
+  // repository, into a dependency dir (never read by its own path either) or to a folder that
+  // contains it, and sits where no agent configuration is loaded from. One that does is a finding.
   if (elsewhere.length)
     notes.push(
-      `${elsewhere.length} symlink(s) outside the agent folders are not followed (e.g. ${elsewhere.slice(0, 3).join(', ')}): results ${INCOMPLETE}.`
+      `${elsewhere.length} symlink(s) outside the agent folders are not followed (e.g. ${elsewhere.slice(0, 3).join(', ')}): what they lead to was not checked.`
     );
   return { paths: out, complete };
 }
@@ -931,6 +928,42 @@ function triggerScriptReads(
   ];
 }
 
+/** Team items: how many text files named by agent workflows one scan reads beyond the planned
+ *  surface, and the size up to which one is read. A job names one or two. */
+export const MAX_PROMPT_FILES = 24;
+export const MAX_PROMPT_FILE_BYTES = 400_000;
+
+/** The text files the steps of agent jobs name by path (a prompt file a step loads, a command or
+ *  skill file a prompt starts) that the plan did not read. Plain committed files only. Read for
+ *  one thing, a comment fetch the agent is told to run, and never graded themselves, so one left
+ *  out by the allowance does not make the scan incomplete. */
+function promptFileReads(
+  files: RepoFile[],
+  isFile: (p: string) => boolean,
+  sizeOf: (p: string) => number | undefined,
+  taken: readonly string[]
+): string[] {
+  const have = new Set([...files.map((f) => f.path), ...taken]);
+  const out: string[] = [];
+  for (const f of files) {
+    if (f.route !== 'workflow') continue;
+    let named: string[];
+    try {
+      named = promptFilePathsOf(f.content);
+    } catch {
+      continue; // unreadable: scanTree reports it
+    }
+    for (const p of named) {
+      if (out.length >= MAX_PROMPT_FILES) return out;
+      if (have.has(p) || isUnwalked(p) || !isFile(p)) continue;
+      if ((sizeOf(p) ?? 0) > MAX_PROMPT_FILE_BYTES) continue;
+      have.add(p);
+      out.push(p);
+    }
+  }
+  return out;
+}
+
 /** The scripts SKILL.md files name by path that the plan did not read. A SKILL.md is read only
  *  when its folder holds such a script, and a script belongs to the deepest skill above it. */
 function namedSkillScriptReads(
@@ -1144,14 +1177,19 @@ export function readLocalTree(dir: string): RepoTree {
       return undefined;
     }
   };
-  for (const rel of triggerScriptReads(
+  const scripts = triggerScriptReads(
     files,
     (p) => walked.kinds.get(p) === 'file',
     notes,
     walked.kinds.keys(),
     localSize,
     largeScripts
-  )) {
+  );
+  // Team items: the text files agent workflows name.
+  const prompts = new Set(
+    promptFileReads(files, (p) => walked.kinds.get(p) === 'file', localSize, scripts)
+  );
+  for (const rel of [...scripts, ...prompts]) {
     const abs = path.join(root, rel);
     let size = 0;
     try {
@@ -1165,7 +1203,7 @@ export function readLocalTree(dir: string): RepoTree {
     }
     files.push({
       path: rel,
-      route: 'hook-script',
+      route: prompts.has(rel) ? 'prompt-file' : 'hook-script',
       get content(): string {
         return readLocalFile(abs, rel);
       },
@@ -1336,6 +1374,16 @@ export function readGitRefTree(dir: string, ref: string): RepoTree | null {
       notes.push(tooLargeNote(rel));
       return false;
     });
+    // Team items: the text files agent workflows name.
+    const prompts = new Set(
+      promptFileReads(
+        files,
+        (p) => entries.get(p)?.kind === 'file',
+        (p) => entries.get(p)?.size,
+        extra
+      )
+    );
+    extra.push(...prompts);
     const extraBytes = catFileBatch(root, [...new Set(extra.map((r) => entries.get(r)!.sha))]);
     for (const rel of extra) {
       const raw = extraBytes.get(entries.get(rel)!.sha);
@@ -1348,7 +1396,7 @@ export function readGitRefTree(dir: string, ref: string): RepoTree | null {
         notes.push(tooLargeNote(rel));
         continue;
       }
-      files.push({ path: rel, content, route: 'hook-script' });
+      files.push({ path: rel, content, route: prompts.has(rel) ? 'prompt-file' : 'hook-script' });
     }
     // The same owner as the head read (review, round 2): without it, a same-owner plugin
     // marketplace was exempt on the head and flagged on the base, a false "fixed" in every PR.
@@ -1843,6 +1891,16 @@ export async function fetchGitHubTree(
       notes.push(tooLargeNote(rel));
       return false;
     });
+    // Team items: the text files agent workflows name. Same session, budget and hash check.
+    const prompts = new Set(
+      promptFileReads(
+        files,
+        (p) => kinds.get(p) === 'file',
+        (p) => entries.get(p)?.size,
+        extra
+      )
+    );
+    extra.push(...prompts);
     const extraFiles = await pooled(
       extra,
       FETCH_CONCURRENCY,
@@ -1858,7 +1916,7 @@ export async function fetchGitHubTree(
           notes.push(tooLargeNote(rel));
           return null;
         }
-        return { path: rel, content, route: 'hook-script' };
+        return { path: rel, content, route: prompts.has(rel) ? 'prompt-file' : 'hook-script' };
       }
     );
     for (const f of extraFiles) if (f) files.push(f);

@@ -29,6 +29,7 @@ export async function checkPrivilege(ctx: CheckContext): Promise<Finding[]> {
       detail: [],
       owner: 'node9',
       fix: 'node9 can block privileged commands (sudo, system-path writes) in-path.',
+      withoutNode9: { fix: 'Start the agent as a normal user, not as root.' },
     });
   }
 
@@ -47,6 +48,7 @@ export async function checkPrivilege(ctx: CheckContext): Promise<Finding[]> {
       fix: 'node9 can gate sudo / privilege-escalation in-path.',
       // Coverage probes the real policy: block OR review = gated (covered).
       owner: 'node9',
+      needsGuard: true,
       coverageProbe: { kind: 'command', command: SUDO_PROBE },
     });
   }

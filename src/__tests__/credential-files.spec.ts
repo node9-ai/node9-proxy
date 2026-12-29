@@ -17,6 +17,7 @@ import {
 } from '../credential-files';
 import { BUILTIN_SHIELDS } from '@node9/policy-engine';
 import { runBlast } from '../cli/commands/blast';
+import { plantKind } from '../canary/plant';
 import { deriveHeadline } from '../posture/headline';
 import { scanFilePath } from '../dlp';
 import { checkSecrets } from '../posture/secrets';
@@ -311,6 +312,117 @@ describe('posture and blast agree on the Docker Desktop default', () => {
     );
     expect(row?.why).toBe('The files sit unlocked in your home folder.');
     expect(row?.who).toBe('An unsandboxed agent could read them and act with your access.');
+  });
+});
+
+// The key node9 plants as a decoy has a real key's header, so it is found by
+// content too. It opens nothing: neither report may call it the user's key.
+describe('a decoy node9 planted is not an exposed credential', () => {
+  const labels = () => runBlast().reachable.map((r) => r.label);
+
+  beforeEach(() => {
+    fs.rmSync(path.join(home(), '.env.bak'), { force: true });
+  });
+
+  it('planting the SSH and AWS decoys adds nothing to blast and costs no points', () => {
+    const before = runBlast();
+    expect(plantKind('ssh-key', home()).action).toBe('created');
+    expect(plantKind('aws-profile', home()).action).toBe('created');
+    const after = runBlast();
+    expect(after.reachable).toEqual(before.reachable);
+    expect(after.score).toBe(before.score);
+  });
+
+  it('a real key beside the decoy is still listed', () => {
+    plantKind('ssh-key', home());
+    plant(['.ssh', 'id_work'], '-----BEGIN ' + 'OPENSSH PRIVATE KEY-----\nplaceholder\n');
+    expect(labels()).toEqual(['~/.ssh/id_work']);
+  });
+
+  it('the same file name with no decoy on record is listed', () => {
+    plant(['.ssh', 'id_rsa_backup'], '-----BEGIN ' + 'RSA PRIVATE KEY-----\nplaceholder\n');
+    expect(labels()).toEqual(['~/.ssh/id_rsa_backup']);
+  });
+
+  it('a decoy file that now holds something else is listed by blast and posture', () => {
+    const aws = plantKind('aws-profile', home()).path as string;
+    fs.writeFileSync(aws, AWS_WITH_KEY); // what `aws configure` does
+    expect(labels()).toEqual(['~/.aws/credentials']);
+    const ctx = { home: home(), cwd: home(), env: {} } as CheckContext;
+    const row = checkSecrets(ctx).find((f) => f.title.includes('credential file readable'));
+    expect(row?.title).toBe('1 credential file readable by the agent');
+  });
+
+  it('a registry that cannot be read hides nothing and breaks nothing', () => {
+    plantKind('ssh-key', home());
+    fs.writeFileSync(path.join(home(), '.node9', 'canaries.json'), '{ not json');
+    expect(labels()).toEqual(['~/.ssh/id_rsa_backup']);
+  });
+});
+
+// A key is found by what the file says, not by its name: on a real machine
+// five of seven private keys had a name outside the standard four.
+describe('SSH private keys with any name', () => {
+  const HEADER = (kind: string) => '-----BEGIN ' + kind + 'PRIVATE KEY-----\nplaceholder\n';
+
+  beforeEach(() => {
+    fs.rmSync(path.join(home(), '.ssh'), { recursive: true, force: true });
+    plant(['.ssh', 'id_work'], HEADER('OPENSSH '));
+    plant(['.ssh', 'google_compute_engine'], HEADER('RSA '));
+    plant(['.ssh', 'id_work.pub'], 'ssh-ed25519 AAAA placeholder');
+    plant(['.ssh', 'known_hosts'], 'example.test ssh-ed25519 AAAA placeholder');
+    plant(['.ssh', 'config'], 'Host example.test\n  IdentityFile ~/.ssh/id_work\n');
+    plant(['.ssh', 'notes.txt'], 'the word PRIVATE KEY in a sentence is not a key');
+  });
+
+  const sshLabels = () =>
+    reachableCredentialFiles(home())
+      .map((c) => c.label)
+      .filter((l) => l.startsWith('~/.ssh/'));
+
+  it('lists the key files and nothing else in the folder', () => {
+    expect(sshLabels().sort()).toEqual(['~/.ssh/google_compute_engine', '~/.ssh/id_work']);
+  });
+
+  it('a standard name is listed once, beside the others', () => {
+    plant(['.ssh', 'id_ed25519'], HEADER('OPENSSH '));
+    expect(sshLabels().sort()).toEqual([
+      '~/.ssh/google_compute_engine',
+      '~/.ssh/id_ed25519',
+      '~/.ssh/id_work',
+    ]);
+  });
+
+  it('posture names them in the credential row', () => {
+    const row = checkSecrets({ home: home(), cwd: home(), env: {} } as CheckContext).find((f) =>
+      f.title.includes('credential file')
+    );
+    expect(row?.title).toBe('2 credential files readable by the agent');
+    expect(row?.what).toBe('Your SSH keys can be read by programs you run.');
+    expect(row?.detail).toEqual(expect.arrayContaining([path.join('~', '.ssh', 'id_work')]));
+  });
+
+  it('the gate and the project-jail shield cover them like the standard names', () => {
+    const rules = BUILTIN_SHIELDS['project-jail'].smartRules.filter((r) => r.tool === '*');
+    for (const c of reachableCredentialFiles(home())) {
+      expect(scanFilePath(c.full), c.label).not.toBeNull();
+      const posix = '/home/u/' + c.label.slice(2);
+      const hit = rules.filter((r) =>
+        (r.conditions ?? []).every(
+          (cond) =>
+            cond.op === 'matches' && new RegExp(String(cond.value), cond.flags ?? '').test(posix)
+        )
+      );
+      expect(
+        hit.map((r) => r.verdict),
+        c.label
+      ).toEqual([c.jail]);
+    }
+  });
+
+  it('no ~/.ssh folder: nothing, and no throw', () => {
+    fs.rmSync(path.join(home(), '.ssh'), { recursive: true, force: true });
+    expect(sshLabels()).toEqual([]);
   });
 });
 

@@ -97,12 +97,26 @@ runs:
     # NOT in the object store — one extra shallow fetch of that single SHA is all the diff
     # needs. A failure here is deliberately non-fatal: the scan then reports that it could
     # not read the base, which degrades the gate to the strict absolute answer.
+    #
+    # The job checks out the merge commit, whose first parent is the base branch as it is now.
+    # The event's `base.sha` can be days older, and everything other people merged in between
+    # would then count as introduced by this PR. So the comparison is with that parent when the
+    # checkout is this PR's merge commit, and with `base.sha` for any other checkout.
     - name: Fetch the base commit
+      id: base
       if: steps.guard.outputs.skip == '' && github.event.pull_request.base.sha != ''
       shell: bash
       env:
         NODE9_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        NODE9_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
       run: |
+        PARENTS="$(git -C "$GITHUB_WORKSPACE" cat-file -p HEAD 2>/dev/null \
+          | awk '/^$/ { exit } $1 == "parent" { printf "%s ", $2 }' || true)"
+        read -r FIRST SECOND REST <<< "$PARENTS" || true
+        if [ -n "${SECOND:-}" ] && [ -z "${REST:-}" ] && [ "$SECOND" = "$NODE9_HEAD_SHA" ]; then
+          NODE9_BASE_SHA="$FIRST"
+        fi
+        echo "sha=$NODE9_BASE_SHA" >> "$GITHUB_OUTPUT"
         git -C "$GITHUB_WORKSPACE" fetch --no-tags --depth=1 origin "$NODE9_BASE_SHA" 2>/dev/null \
           || echo "node9: could not fetch the base commit; the scan will report every finding."
 
@@ -112,7 +126,7 @@ runs:
       shell: bash
       env:
         NODE9_PACKAGE_CHECK_INPUT: ${{ inputs.package-check }}
-        NODE9_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        NODE9_BASE_SHA: ${{ steps.base.outputs.sha || github.event.pull_request.base.sha }}
         NODE9_VERSION_INPUT: ${{ inputs.node9-version }}
         NODE9_WILL_UPLOAD: ${{ github.event_name == 'push' && inputs.node9-upload-key != '' }}
         # The anonymous usage count (fw#388): tells the CLI this run is the Action. The
