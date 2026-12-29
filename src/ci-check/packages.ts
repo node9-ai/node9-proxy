@@ -41,6 +41,9 @@ export interface PackageRef {
   /** The command takes the package from somewhere else than npm or PyPI (its own index, a
    *  folder), or fetches nothing: what the public registry says about the name proves nothing. */
   elsewhere?: true;
+  /** With `elsewhere`: the public package can still be what the command gets (uv falls back to
+   *  PyPI, PyPI is named as the extra index, the index is a mirror of the public registry). */
+  publicToo?: true;
   /** The command adds a source beside PyPI (`--extra-index-url`, `-f`): both are asked and the
    *  higher version is taken, so a name that is free on PyPI is open to a stranger. */
   alsoOtherIndex?: true;
@@ -65,22 +68,54 @@ const PIP_FIND_LINKS_RE = /\bpip3?\s+install\b.*\s(?:-f|--find-links)[=\s]/;
 /** npx told to run only what is installed. The option comes before the package. */
 const NPX_NO_FETCH_RE = /\bnpx\s+(?:-\S+\s+)*--no(?:-install)?\s/;
 
-type Source = 'elsewhere' | 'alsoOtherIndex';
+/** Copies of PyPI and npm: they serve the public packages under the same names. */
+const MIRROR_HOSTS: ReadonlySet<string> = new Set([
+  'pypi.tuna.tsinghua.edu.cn',
+  'mirrors.tuna.tsinghua.edu.cn',
+  'mirrors.aliyun.com',
+  'pypi.mirrors.ustc.edu.cn',
+  'mirrors.ustc.edu.cn',
+  'pypi.doubanio.com',
+  'pypi.douban.com',
+  'mirrors.cloud.tencent.com',
+  'repo.huaweicloud.com',
+  'mirrors.huaweicloud.com',
+  'registry.npmmirror.com',
+  'registry.npm.taobao.org',
+]);
+/** `uv pip` is reported with the manager `pip`, so the statement is read. */
+const UV_RE = /\buvx?\s/;
+/** The options that make uv ask one more index, before PyPI. */
+const UV_ADDS_RE = /^(?:--index|UV_INDEX|--extra-index-url|UV_EXTRA_INDEX_URL)$/;
+
+/** `elsewhereFirst`: another source comes first, and the public package can still be the one
+ *  that is installed. From the one that proves least about the public name to the most. */
+const SOURCES = ['elsewhere', 'elsewhereFirst', 'alsoOtherIndex'] as const;
+type Source = (typeof SOURCES)[number];
+/** How much the public name counts; `null` is the public registry itself. */
+const rank = (s: Source | null) => (s === null ? SOURCES.length : SOURCES.indexOf(s));
 
 /** Where one statement takes its packages from, by ecosystem; absent: the public registry. */
 function sourceOf(statement: string): ReadonlyMap<PackageEcosystem, Source> {
   const out = new Map<PackageEcosystem, Source>();
+  const publicToo = new Set<PackageEcosystem>();
   for (const o of extractRegistryOverrides(statement)) {
-    if (o.host && !isPrivateHost(o.host)) continue;
     const eco = NPM_MANAGER_RE.test(o.manager) ? 'npm' : 'PyPI';
+    if (o.host && !isPrivateHost(o.host)) {
+      publicToo.add(eco);
+      continue;
+    }
+    if (MIRROR_HOSTS.has(o.host) || (UV_RE.test(statement) && UV_ADDS_RE.test(o.via)))
+      publicToo.add(eco);
     // An option that adds a source leaves PyPI in the search. uv is the exception for an extra
     // index: it stops at the first index that has the name, and that one comes before PyPI.
     const adds =
       /^(?:-f|--find-links|PIP_FIND_LINKS)$/i.test(o.via) ||
-      (/extra.index.url/i.test(o.via) && !/\buv\s/.test(statement));
+      (/extra.index.url/i.test(o.via) && !UV_RE.test(statement));
     if (!adds) out.set(eco, 'elsewhere');
     else if (!out.has(eco)) out.set(eco, 'alsoOtherIndex');
   }
+  for (const eco of publicToo) if (out.get(eco) === 'elsewhere') out.set(eco, 'elsewhereFirst');
   if (PIP_FIND_LINKS_RE.test(statement) && !out.has('PyPI')) out.set('PyPI', 'alsoOtherIndex');
   if (PIP_NO_INDEX_RE.test(statement)) out.set('PyPI', 'elsewhere');
   if (NPX_NO_FETCH_RE.test(statement)) out.set('npm', 'elsewhere');
@@ -97,7 +132,8 @@ function packageSources(full: string): Map<string, Source | null> {
       const key = `${r.ecosystem}:${r.name}`;
       const source = sources.get(r.ecosystem) ?? null;
       const before = out.get(key);
-      if (before === undefined || source === null || before === 'elsewhere') out.set(key, source);
+      // Named twice: the source that says the most about the public name counts.
+      if (before === undefined || rank(source) > rank(before)) out.set(key, source);
     }
   }
   return out;
@@ -126,7 +162,11 @@ function refsFromCommand(
       ...(r.version ? { version: r.version } : {}),
       manager: r.manager,
       command: command.trim().slice(0, 200),
-      ...(source ? { [source]: true as const } : {}),
+      ...(source === 'elsewhereFirst'
+        ? { elsewhere: true as const, publicToo: true as const }
+        : source
+          ? { [source]: true as const }
+          : {}),
     });
   }
   return out;
