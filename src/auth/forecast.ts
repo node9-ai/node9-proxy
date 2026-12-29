@@ -26,6 +26,7 @@ import {
 } from './forecast-context';
 import type { OnlineQuery } from '../supply-chain/osv-online';
 import { ForecastSessionState } from './forecast-state';
+import { EXPOSURE_LABEL } from '../exposure/roles';
 
 export type ForecastDecision = 'allow' | 'log' | 'review' | 'block';
 
@@ -72,6 +73,9 @@ export interface ForecastVerdict {
   /** The sentence the gate gives for this call (`ruleDescription`): what the
    *  hook shows the person. `reason` may hold only the check's label. */
   detail?: string;
+  /** What a yes to this review clears for the rest of the session. A caller
+   *  that knows the call ran hands it to `replayApproval`. */
+  approval?: { exposure: string[]; session: string[] };
   /** `settings.mode` the call was judged under. */
   mode: string;
   policySource: 'local' | 'workspace';
@@ -98,6 +102,9 @@ export interface ForecastOptions {
   /** The folder the session was started in, when the caller knows it
    *  (fw#536): what the agent host reports to the live hook. */
   sessionRoot?: string;
+  /** The agent's scratch folder, which the live hook gets from the agent
+   *  host (`scratchpad_dir`). */
+  scratchpadDir?: string;
   /** The configuration to judge under; `getConfig(cwd)` when absent. A
    *  caller that judges many calls resolves it once per project. */
   config?: Config;
@@ -218,11 +225,34 @@ export async function forecastDecision(
     _authorizeHeadlessCore(toolName, args, meta, {
       cwd: opts.cwd,
       ...(opts.sessionRoot && { sessionRoot: opts.sessionRoot }),
+      ...(opts.scratchpadDir && { scratchpadDir: opts.scratchpadDir }),
       deferReview: true,
       ...(opts.sessionTaintGated !== undefined && { sessionTaintGated: opts.sessionTaintGated }),
     })
   );
   return toVerdict(toolName, result, run, config, session);
+}
+
+/**
+ * What the after-run hook would remember when this review's call ran
+ * (log.ts): the exposure keys when the review was the exposure's own, and the
+ * other people's projects it named. A memory redirect is an answer to the
+ * agent, not a question to the person: nothing was approved.
+ */
+function approvalOf(result: AuthResult): ForecastVerdict['approval'] {
+  if (result.approved || !result.review || result.blockKind === 'memory-redirect') return undefined;
+  const exposure = result.blockedByLabel === EXPOSURE_LABEL ? [...(result.exposureKeys ?? [])] : [];
+  const session = [...(result.outsideProjectKeys ?? [])];
+  return exposure.length > 0 || session.length > 0 ? { exposure, session } : undefined;
+}
+
+/** The person said yes to a replayed review and the call ran. */
+export function replayApproval(
+  session: ForecastSessionState,
+  approval: NonNullable<ForecastVerdict['approval']>
+): void {
+  session.approveExposure(approval.exposure);
+  for (const key of approval.session) session.approvedForSession.add(key);
 }
 
 function toVerdict(
@@ -272,6 +302,7 @@ function toVerdict(
       decidingRow?.checkId ??
       checkIdForCheckedBy(decidingRow?.checkedBy));
 
+  const approval = approvalOf(result);
   const stops = decision === 'review' || decision === 'block';
   const enforced = stops && !recordOnly;
   let notEnforcedBecause: string | undefined;
@@ -295,6 +326,7 @@ function toVerdict(
     ...(notEnforcedBecause && { notEnforcedBecause }),
     ...(decision === 'review' &&
       result.blockKind === 'memory-redirect' && { redirect: true as const }),
+    ...(approval && { approval }),
     ...(checkId && { checkId }),
     ...(ruleName && { ruleName }),
     layer,

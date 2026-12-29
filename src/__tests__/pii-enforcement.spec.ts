@@ -122,6 +122,35 @@ describe('GAP-7 — credit cards at the real gate', () => {
     expect(r.approved).toBe(true);
   });
 
+  // Both pass Luhn. The digits of a UUID and of a list of pull requests are
+  // not a card; a card beside them still is.
+  const UUID = ['00000000', '0000', '4000', '4000', '000000000002'].join('-');
+  const PULLS = ['5702', '5790', '5811', '6012', '6134', '6207', '6301', '6630', '6702'].join(' ');
+
+  it('allows a UUID and a plain list of numbers whose digits pass Luhn', async () => {
+    mockConfig({ dlp: { enabled: true, pii: 'block' } });
+    for (const command of [`cat run-${UUID}.jsonl`, `for n in ${PULLS}; do gh pr view $n; done`]) {
+      const r = await authorizeHeadless('Bash', { command });
+      expect(r.blockedByLabel, command).toBeUndefined();
+      expect(r.approved, command).toBe(true);
+    }
+  });
+
+  it('blocks a card in every written form, beside a UUID or a list too', async () => {
+    mockConfig({ dlp: { enabled: true, pii: 'block' } });
+    for (const command of [
+      'echo ' + j(VISA),
+      'echo ' + j(VISA, '-'),
+      'echo ' + j(VISA, ' '),
+      `echo ${UUID} ${j(VISA, ' ')}`,
+      `echo ${PULLS}; echo ${j(VISA, ' ')}`,
+    ]) {
+      const r = await authorizeHeadless('Bash', { command });
+      expect(r.approved, command.replace(/\d(?=\d{4})/g, '*')).toBe(false);
+      expect(r.blockedByLabel).toMatch(/PII/);
+    }
+  });
+
   it('blocks a 15-digit Amex (was a complete false negative)', async () => {
     mockConfig({ dlp: { enabled: true, pii: 'block' } });
     const r = await authorizeHeadless('Bash', { command: 'echo ' + j(AMEX, ' ') });

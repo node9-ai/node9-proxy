@@ -24,20 +24,27 @@ import { DEFAULT_CONFIG, getConfig } from '../../config';
 // entry (scan-judge.ts, fw#399). The default inspection map below serves the
 // shell-call COUNT only; the judgement reads the user's own configuration.
 const toolInspectionMap: ToolInspection = DEFAULT_CONFIG.policy.toolInspection;
-import { BUILTIN_SHIELDS, APP_SHIELD_NAMES, resolveShellInput } from '@node9/policy-engine';
+import {
+  BUILTIN_SHIELDS,
+  APP_SHIELD_NAMES,
+  resolveShellInput,
+  type SecretEvidence,
+} from '@node9/policy-engine';
 import { typedByUser } from '../../exposure/fingerprint';
 import {
   HistoryJudge,
   findingDedupKey,
   listFor,
   dlpDedupKey,
+  leakListFor,
+  secretIn,
   type PendingPackageCall,
   type ScanPolicy,
+  type SecretMatch,
 } from './scan-judge';
 import { ScanCache, configHashOf, fileStamp, flushScanCaches } from './scan-cache';
 import { scrubLocalDefaultDbUrls } from '../../local-default-db-url';
 import { decodeProjectDirName } from '../../costSync';
-import { scanArgs } from '../../dlp';
 import { matchCanaryArgs } from '../../dlp';
 import { canaryCtxValues } from '../../canary/registry';
 import { pricingFor, normalizeModel } from '../../pricing/litellm';
@@ -57,6 +64,8 @@ import {
   buildScanSummary,
   notedExamples,
   notedLine,
+  possibleSecretsLine,
+  askedOnceLine,
   agentBadgeText,
   agentColorName,
   type FindingRef,
@@ -122,6 +131,8 @@ export interface Finding {
   /** A review the hook hands back to the agent (redo it with Edit or
    *  Write) in place of asking the person. */
   redirect?: true;
+  /** A yes to this review covers its destination for the rest of the session. */
+  askedOnce?: true;
   /** The gate layer that produced the verdict (policy, dlp, package, ...). */
   layer: string;
   /** Inputs the forecast could not reproduce for this call. */
@@ -135,6 +146,9 @@ export interface Finding {
 export interface DlpFinding {
   patternName: string;
   redactedSample: string;
+  /** `format`: the value has the format of a key. `name`: only what stands
+   *  beside it says secret (`possibleSecrets`). Absent reads as `format`. */
+  evidence?: SecretEvidence;
   toolName: string;
   timestamp: string;
   project: string;
@@ -198,6 +212,8 @@ export interface LoopFinding {
 
 interface JournalEntry {
   type: string;
+  /** In a subagent's transcript: the session that started it. */
+  sessionId?: string;
   timestamp?: string;
   /** A line the agent host wrote itself (a command's output, a reminder), not the user. */
   isMeta?: boolean;
@@ -219,6 +235,7 @@ interface JournalEntry {
       // tool_result fields (present in user-role entries)
       tool_use_id?: string;
       content?: string | Array<{ type: string; text?: string }>;
+      is_error?: boolean;
     }>;
     usage?: {
       input_tokens?: number;
@@ -239,7 +256,11 @@ export interface ScanResult {
    *  check set to log, or a send to a known destination after an outside
    *  read. Never part of `findings`, so no view counts them as reviews. */
   notedFindings?: Finding[];
+  /** Values with the format of a key. */
   dlpFindings: DlpFinding[];
+  /** Values that only a name beside them, or a key file's header, calls a
+   *  secret. Never part of `dlpFindings`, so no view shows them as leaks. */
+  possibleSecrets?: DlpFinding[];
   canaryFindings: CanaryFinding[];
   loopFindings: LoopFinding[];
   totalCostUSD: number;
@@ -707,13 +728,8 @@ function displayHome(p: string): string {
 /** Per-file dedup key of a leak: one row per pattern, sample and project per
  *  DAY, so the occurrence a window keeps survives when an earlier one is
  *  outside it (fw#406 review); the merge dedups across days. */
-function dlpKey(
-  patternName: string,
-  redactedSample: string,
-  projLabel: string,
-  timestamp?: string
-): string {
-  return `${patternName}|${redactedSample}|${projLabel}|${dayKey(timestamp || undefined)}`;
+function dlpKey(match: SecretMatch, projLabel: string, timestamp?: string): string {
+  return `${dlpDedupKey({ ...match, project: projLabel })}|${dayKey(timestamp || undefined)}`;
 }
 
 type CanaryScanValue = ReturnType<typeof canaryCtxValues>[number] & {
@@ -1223,7 +1239,7 @@ async function processClaudeFile(
                   .join('\n')
               : '';
         const own = typedByUser(typed);
-        if (own.trim()) judge.noteUserPrompt(sessionId, own, entry.cwd);
+        if (own.trim()) judge.noteUserPrompt(sessionId, own, entry.timestamp ?? '', entry.cwd);
       }
       if (Array.isArray(content)) {
         const text = content
@@ -1242,19 +1258,13 @@ async function processClaudeFile(
             dedup,
             canaryVals
           );
-          const dlpMatch = scanArgs(forLeakScan({ text }, decoysHere0));
+          const dlpMatch = secretIn(forLeakScan({ text }, decoysHere0));
           if (dlpMatch) {
-            const k = dlpKey(
-              dlpMatch.patternName,
-              dlpMatch.redactedSample,
-              projLabel,
-              entry.timestamp ?? ''
-            );
+            const k = dlpKey(dlpMatch, projLabel, entry.timestamp ?? '');
             if (!dedup.dlpKeys.has(k)) {
               dedup.dlpKeys.add(k);
-              result.dlpFindings.push({
-                patternName: dlpMatch.patternName,
-                redactedSample: dlpMatch.redactedSample,
+              leakListFor(result, dlpMatch).push({
+                ...dlpMatch,
                 toolName: 'user-prompt',
                 timestamp: entry.timestamp ?? '',
                 project: projLabel,
@@ -1272,6 +1282,9 @@ async function processClaudeFile(
         // that are not real secrets (template literals, test fixtures, etc.)
         for (const block of content) {
           if (block.type !== 'tool_result') continue;
+          // Before every skip below: a call that printed nothing ran too.
+          if (block.tool_use_id && block.is_error !== true)
+            judge.noteCallRan(sessionId, block.tool_use_id);
           const filePath = block.tool_use_id ? toolUseFilePaths.get(block.tool_use_id) : undefined;
           if (filePath) {
             const ext = path.extname(filePath).toLowerCase();
@@ -1305,7 +1318,7 @@ async function processClaudeFile(
             dedup,
             canaryVals
           );
-          const dlpMatch = scanArgs(forLeakScan({ text: resultText }, decoysHere1));
+          const dlpMatch = secretIn(forLeakScan({ text: resultText }, decoysHere1));
           if (dlpMatch) {
             // NO fixture demotion here. It ran on dlpMatch.redactedSample, i.e. on
             // maskSecret's OUTPUT, whose asterisks are themselves "6+ repeated
@@ -1315,19 +1328,14 @@ async function processClaudeFile(
             // four trailing characters of the secret survive the mask. The job it
             // attempted is done one layer down and on the RAW value, by DLP_STOPWORDS
             // in the engine, before scanArgs returns at all.
-            if (firstDlpTs === null) firstDlpTs = entry.timestamp ?? null;
+            if (firstDlpTs === null && dlpMatch.evidence === 'format')
+              firstDlpTs = entry.timestamp ?? null;
             judge.noteOutputSecret(sessionId, dlpMatch.patternName, entry.timestamp ?? '');
-            const k = dlpKey(
-              dlpMatch.patternName,
-              dlpMatch.redactedSample,
-              projLabel,
-              entry.timestamp ?? ''
-            );
+            const k = dlpKey(dlpMatch, projLabel, entry.timestamp ?? '');
             if (!dedup.dlpKeys.has(k)) {
               dedup.dlpKeys.add(k);
-              result.dlpFindings.push({
-                patternName: dlpMatch.patternName,
-                redactedSample: dlpMatch.redactedSample,
+              leakListFor(result, dlpMatch).push({
+                ...dlpMatch,
                 toolName: 'tool-result',
                 timestamp: entry.timestamp ?? '',
                 project: projLabel,
@@ -1437,13 +1445,15 @@ async function processClaudeFile(
           timestamp: entry.timestamp ?? '',
           sessionId,
           project: projLabel,
+          ...(block.id && { callId: block.id }),
+          ...(entry.sessionId && { parentSessionId: entry.sessionId }),
           cwd: entry.cwd,
         },
         result,
         dedup
       );
       addUnknown(day, judged.verdict.unknown);
-      if (judged.dlpMatched && firstDlpTs === null) firstDlpTs = entry.timestamp ?? null;
+      if (judged.keyMatched && firstDlpTs === null) firstDlpTs = entry.timestamp ?? null;
     }
   }
   result.loopFindings.push(...detectLoops(sessionCalls, projLabel, sessionId, 'claude'));
@@ -1739,12 +1749,12 @@ export function mergeFileScan(
     result.pendingPackages ??= [];
     result.pendingPackages.push(p);
   }
-  for (const d of file.dlpFindings) {
+  for (const d of [...file.dlpFindings, ...(file.possibleSecrets ?? [])]) {
     if (!tsIn(d.timestamp)) continue;
     const k = dlpDedupKey(d);
     if (dedup.dlpKeys.has(k)) continue;
     dedup.dlpKeys.add(k);
-    result.dlpFindings.push(d);
+    leakListFor(result, d).push(d);
   }
   for (const c of file.canaryFindings) {
     if (!tsIn(c.timestamp)) continue;
@@ -1999,19 +2009,13 @@ export async function scanGeminiHistory(
               fileDedup,
               canaryVals
             );
-            const dlpMatch = scanArgs(forLeakScan({ text }, decoysHere3));
+            const dlpMatch = secretIn(forLeakScan({ text }, decoysHere3));
             if (dlpMatch) {
-              const k = dlpKey(
-                dlpMatch.patternName,
-                dlpMatch.redactedSample,
-                projLabel,
-                msg.timestamp ?? ''
-              );
+              const k = dlpKey(dlpMatch, projLabel, msg.timestamp ?? '');
               if (!fileDedup.dlpKeys.has(k)) {
                 fileDedup.dlpKeys.add(k);
-                fileResult.dlpFindings.push({
-                  patternName: dlpMatch.patternName,
-                  redactedSample: dlpMatch.redactedSample,
+                leakListFor(fileResult, dlpMatch).push({
+                  ...dlpMatch,
                   toolName: 'user-prompt',
                   timestamp: msg.timestamp ?? '',
                   project: projLabel,
@@ -2264,14 +2268,13 @@ export async function scanAntigravityHistory(
               fileDedup,
               canaryVals
             );
-            const dlpMatch = scanArgs(forLeakScan({ text }, decoysHere5));
+            const dlpMatch = secretIn(forLeakScan({ text }, decoysHere5));
             if (dlpMatch) {
-              const k = dlpKey(dlpMatch.patternName, dlpMatch.redactedSample, projLabel, timestamp);
+              const k = dlpKey(dlpMatch, projLabel, timestamp);
               if (!fileDedup.dlpKeys.has(k)) {
                 fileDedup.dlpKeys.add(k);
-                fileResult.dlpFindings.push({
-                  patternName: dlpMatch.patternName,
-                  redactedSample: dlpMatch.redactedSample,
+                leakListFor(fileResult, dlpMatch).push({
+                  ...dlpMatch,
                   toolName: 'user-prompt',
                   timestamp,
                   project: projLabel,
@@ -2521,14 +2524,13 @@ export async function scanCopilotHistory(
             fileDedup,
             canaryVals
           );
-          const dlpMatch = scanArgs(forLeakScan({ text }, decoysHere7));
+          const dlpMatch = secretIn(forLeakScan({ text }, decoysHere7));
           if (dlpMatch) {
-            const k = dlpKey(dlpMatch.patternName, dlpMatch.redactedSample, projLabel, timestamp);
+            const k = dlpKey(dlpMatch, projLabel, timestamp);
             if (!fileDedup.dlpKeys.has(k)) {
               fileDedup.dlpKeys.add(k);
-              fileResult.dlpFindings.push({
-                patternName: dlpMatch.patternName,
-                redactedSample: dlpMatch.redactedSample,
+              leakListFor(fileResult, dlpMatch).push({
+                ...dlpMatch,
                 toolName: 'user-prompt',
                 timestamp,
                 project: projLabel,
@@ -2709,19 +2711,13 @@ export async function scanCodexHistory(
             fileDedup,
             canaryVals
           );
-          const dlpMatch = scanArgs(forLeakScan({ text }, decoysHere9));
+          const dlpMatch = secretIn(forLeakScan({ text }, decoysHere9));
           if (dlpMatch) {
-            const k = dlpKey(
-              dlpMatch.patternName,
-              dlpMatch.redactedSample,
-              projLabel,
-              entry.timestamp ?? startTime
-            );
+            const k = dlpKey(dlpMatch, projLabel, entry.timestamp ?? startTime);
             if (!fileDedup.dlpKeys.has(k)) {
               fileDedup.dlpKeys.add(k);
-              fileResult.dlpFindings.push({
-                patternName: dlpMatch.patternName,
-                redactedSample: dlpMatch.redactedSample,
+              leakListFor(fileResult, dlpMatch).push({
+                ...dlpMatch,
                 toolName: 'user-prompt',
                 timestamp: entry.timestamp ?? startTime,
                 project: projLabel,
@@ -2847,14 +2843,13 @@ function scanShellConfig(): DlpFinding[] {
     for (const line of lines) {
       const trimmed = line.trim();
       if (!trimmed || trimmed.startsWith('#')) continue;
-      const dlpMatch = scanArgs(scrubLocalDefaultDbUrls({ text: trimmed }));
+      const dlpMatch = secretIn(scrubLocalDefaultDbUrls({ text: trimmed }));
       if (!dlpMatch) continue;
-      const k = dlpKey(dlpMatch.patternName, dlpMatch.redactedSample, shortPath);
+      const k = dlpKey(dlpMatch, shortPath);
       if (!seen.has(k)) {
         seen.add(k);
         findings.push({
-          patternName: dlpMatch.patternName,
-          redactedSample: dlpMatch.redactedSample,
+          ...dlpMatch,
           toolName: 'shell-config',
           timestamp: '',
           project: shortPath,
@@ -2880,6 +2875,9 @@ function mergeScans(a: ScanResult, b: ScanResult): ScanResult {
       notedFindings: [...(a.notedFindings ?? []), ...(b.notedFindings ?? [])],
     }),
     dlpFindings: [...a.dlpFindings, ...b.dlpFindings],
+    ...((a.possibleSecrets || b.possibleSecrets) && {
+      possibleSecrets: [...(a.possibleSecrets ?? []), ...(b.possibleSecrets ?? [])],
+    }),
     canaryFindings: [...a.canaryFindings, ...b.canaryFindings],
     loopFindings: [...a.loopFindings, ...b.loopFindings],
     totalCostUSD: a.totalCostUSD + b.totalCostUSD,
@@ -3187,6 +3185,10 @@ export function renderCompactScorecard(input: CompactInput): void {
         chalk.dim(`(${topReview})`)
     );
   }
+  const askedCompact = askedOnceLine(summary);
+  if (askedCompact) console.log(chalk.dim('·  ' + askedCompact));
+  const possibleCompact = possibleSecretsLine(summary);
+  if (possibleCompact) console.log(chalk.dim('·  ' + possibleCompact));
   const notedCompact = notedLine(summary);
   if (notedCompact) console.log(chalk.dim('·  ' + notedCompact));
   console.log('');
@@ -3389,6 +3391,12 @@ export function renderNarrativeScorecard(input: CompactInput): void {
       const remaining = medium.length - 5;
       console.log(chalk.dim(`     • … and ${remaining} more`));
     }
+    console.log('');
+  }
+
+  for (const line of [askedOnceLine(summary), possibleSecretsLine(summary)]) {
+    if (!line) continue;
+    console.log(chalk.dim('  ·  ' + line));
     console.log('');
   }
 
@@ -3672,9 +3680,9 @@ export function renderPanelScorecard(input: CompactInput, now: Date = new Date()
     for (const ln of boxPanel(title, reviewLines)) console.log('  ' + ln);
     console.log('');
   }
-  const notedNarrative = notedLine(summary);
-  if (notedNarrative) {
-    console.log('  ' + chalk.dim('·  ' + notedNarrative));
+  for (const line of [askedOnceLine(summary), possibleSecretsLine(summary), notedLine(summary)]) {
+    if (!line) continue;
+    console.log('  ' + chalk.dim('·  ' + line));
     console.log('');
   }
 
@@ -4088,21 +4096,25 @@ export function registerScanCommand(program: Command): void {
           mergeScans(mergeScans(mergeScans(claudeScan, geminiScan), antigravityScan), copilotScan),
           codexScan
         );
-        scan.dlpFindings.push(...scanShellConfig());
-        const summary = buildScanSummary([
-          { id: 'claude', label: 'Claude', icon: '🤖', scan: claudeScan },
-          { id: 'gemini', label: 'Gemini', icon: '♊', scan: geminiScan },
-          { id: 'antigravity', label: 'Antigravity', icon: '🚀', scan: antigravityScan },
-          { id: 'copilot', label: 'Copilot', icon: '🐙', scan: copilotScan },
-          { id: 'codex', label: 'Codex', icon: '🔮', scan: codexScan },
-        ]);
+        const shellConfig = scanShellConfig();
+        for (const leak of shellConfig) leakListFor(scan, leak).push(leak);
+        const summary = buildScanSummary(
+          [
+            { id: 'claude', label: 'Claude', icon: '🤖', scan: claudeScan },
+            { id: 'gemini', label: 'Gemini', icon: '♊', scan: geminiScan },
+            { id: 'antigravity', label: 'Antigravity', icon: '🚀', scan: antigravityScan },
+            { id: 'copilot', label: 'Copilot', icon: '🐙', scan: copilotScan },
+            { id: 'codex', label: 'Codex', icon: '🔮', scan: codexScan },
+          ],
+          { possibleSecrets: shellConfig.filter((leak) => leak.evidence === 'name') }
+        );
         if (useTTY) process.stdout.write('\r' + ' '.repeat(60) + '\r');
 
         if (scan.filesScanned === 0 && !options.json) {
           console.log(chalk.yellow('  No session history found.'));
           console.log(
             chalk.gray(
-              '  Supported: Claude Code (~/.claude/projects/) · Gemini CLI (~/.gemini/tmp/) · Antigravity (~/.gemini/antigravity-*/brain/) · Copilot CLI (~/.copilot/session-state/)\n'
+              '  Supported: Claude Code (~/.claude/projects/) · Gemini CLI (~/.gemini/tmp/) · Antigravity (~/.gemini/antigravity-*/brain/) · Copilot CLI (~/.copilot/session-state/) · Codex (~/.codex/sessions/)\n'
             )
           );
           return;
@@ -4669,6 +4681,32 @@ export function registerScanCommand(program: Command): void {
             );
             for (const rule of reviewRules) {
               printRuleGroup(rule, topN, drillDown, previewWidth);
+            }
+            console.log('');
+          }
+
+          const askedOnce = askedOnceLine(summary);
+          if (askedOnce) {
+            console.log('  ' + chalk.dim('·  ' + askedOnce));
+            console.log('');
+          }
+
+          // ── Possible secrets ───────────────────────────────────────────────
+          // Not leaks: a name says secret, the value has no key's format.
+          const possible = possibleSecretsLine(summary);
+          if (possible) {
+            console.log('  ' + chalk.dim('·  ' + possible));
+            if (drillDown) {
+              for (const f of scan.possibleSecrets ?? []) {
+                console.log(
+                  '    ' +
+                    chalk.dim(
+                      `${f.timestamp ? fmtTs(f.timestamp) + '  ' : ''}${f.project.slice(0, 22).padEnd(22)}  ` +
+                        `${f.patternName}  ${f.redactedSample}  [${entryPathLabel(f.toolName)}]` +
+                        (f.sessionId ? `  → ${f.sessionId.slice(0, 8)}` : '')
+                    )
+                );
+              }
             }
             console.log('');
           }

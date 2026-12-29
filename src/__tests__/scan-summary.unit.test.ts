@@ -127,6 +127,8 @@ describe('buildScanSummary', () => {
       loops: 0,
       loggedOnly: 0,
       noted: 0,
+      possibleSecrets: 0,
+      askedOnce: 0,
     });
     expect(s.noted).toEqual([]);
     expect(s.canaries).toEqual([]);

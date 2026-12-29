@@ -55,6 +55,13 @@ export {
 } from './dlp';
 export type { InjectionMatch, InjectionContext, InjectionConfidence } from './dlp';
 export {
+  secretEvidence,
+  withoutKeyWrappers,
+  KEY_WRAPPER_PATTERNS,
+  NAME_ONLY_PATTERNS,
+} from './dlp/evidence';
+export type { SecretEvidence } from './dlp/evidence';
+export {
   stripInvisible,
   foldHomoglyphs,
   normalizeForScan,

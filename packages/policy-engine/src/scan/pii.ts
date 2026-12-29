@@ -31,6 +31,11 @@
 // no separators. A comma decimal above 1
 // ("12,479...") is still read as a card: "1,<run>" is a CSV row.
 //
+// Two more shapes pass Luhn one time in ten without being cards, and both
+// stopped real work: digits inside a UUID (isInsideUuid) and a plain list of
+// numbers such as pull requests (isNumberList). Counted on 195,814 real tool
+// calls: 58 held a "card", about half of them a UUID and a quarter a list.
+//
 // This file is part of the extractor-version hash set
 // (scripts/check-extractor-version.mjs): editing it changes detector output.
 
@@ -264,7 +269,8 @@ const PII_IBAN_RE = /\b[A-Z]{2}\d{2}(?:[A-Z0-9]|[ -][A-Z0-9]){11,30}\b/;
 
 /**
  * Every card-shaped run in `text` that the detector accepts for one pattern:
- * not the fractional part of a number (isDecimalFraction) and passing Luhn.
+ * not the fractional part of a number (isDecimalFraction), not part of a UUID
+ * or of a plain list of numbers, and passing Luhn.
  * Shared by hasValidCard and replaceValidCards, so detection and the masking
  * in exposure/mask.ts cannot drift apart.
  *
@@ -287,17 +293,18 @@ const PII_IBAN_RE = /\b[A-Z]{2}\d{2}(?:[A-Z0-9]|[ -][A-Z0-9]){11,30}\b/;
 function* validCardRuns(
   text: string,
   base: RegExp,
-  exemptFractions = true
+  exemptLookalikes = true
 ): Generator<{ index: number; length: number; digits: string }> {
   const re = new RegExp(base.source, 'g');
   let m: RegExpExecArray | null;
   while ((m = re.exec(text)) !== null) {
     const digits = m[0].replace(/\D/g, '');
-    const fraction =
-      exemptFractions &&
-      (isDecimalFraction(text, m.index, digits.length === m[0].length) ||
-        isInteriorDotNumber(m[0]));
-    if (!fraction && validateLuhn(digits)) {
+    const lookalike = (): boolean =>
+      isDecimalFraction(text, m!.index, digits.length === m![0].length) ||
+      isInteriorDotNumber(m![0]) ||
+      isInsideUuid(text, m!.index, m![0]) ||
+      isNumberList(text, m!.index, m![0]);
+    if (validateLuhn(digits) && !(exemptLookalikes && lookalike())) {
       yield { index: m.index, length: m[0].length, digits };
     } else {
       re.lastIndex = m.index + 1;
@@ -317,21 +324,22 @@ function hasValidCard(text: string): boolean {
  * Replace every card the detector accepts with `replace(digits)`, the 16-digit
  * pattern first, then the 15-digit one on the result. Used by the personal
  * data masking (exposure/mask.ts), which shares the detector's patterns and
- * Luhn check. `exemptFractions: false` drops the decimal-fraction exemption:
- * masking text, a card after "1." is hidden too, at the cost of also hiding a
- * Luhn-valid fractional part (a log shows "0.**** ..."); the detector keeps
- * the exemption because a false positive there blocks the agent.
+ * Luhn check. `exemptLookalikes: false` drops the exemptions (a decimal
+ * fraction, a UUID, a list of numbers): masking text, a card after "1." is
+ * hidden too, at the cost of also hiding a Luhn-valid fractional part (a log
+ * shows "0.**** ..."); the detector keeps the exemptions because a false
+ * positive there blocks the agent.
  */
 export function replaceValidCards(
   text: string,
   replace: (digits: string) => string,
-  { exemptFractions = true }: { exemptFractions?: boolean } = {}
+  { exemptLookalikes = true }: { exemptLookalikes?: boolean } = {}
 ): string {
   let out = text;
   for (const base of CARD_PATTERNS) {
     let res = '';
     let last = 0;
-    for (const run of validCardRuns(out, base, exemptFractions)) {
+    for (const run of validCardRuns(out, base, exemptLookalikes)) {
       res += out.slice(last, run.index) + replace(run.digits);
       last = run.index + run.length;
     }
@@ -384,6 +392,108 @@ function isDecimalFraction(text: string, index: number, unseparated: boolean): b
   if (sep === ',' && a === '0') {
     const b = text[index - 3];
     return b === undefined || b === ';';
+  }
+  return false;
+}
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const WORD_CHAR_RE = /[0-9A-Za-z]/;
+
+/**
+ * True if the run is the first three groups (8-4-4) or the last two (4-12) of
+ * a UUID: the only places where one holds sixteen digits between hyphens. A
+ * placeholder id (`...-4000-000000000002`) has no letter there. The whole
+ * 8-4-4-4-12 shape must be present, so hex in front of a dashed card
+ * excuses nothing.
+ */
+function isInsideUuid(text: string, index: number, run: string): boolean {
+  if (!run.includes('-')) return false;
+  for (const start of [index, index - 19]) {
+    if (start < 0 || !UUID_RE.test(text.slice(start, start + 36))) continue;
+    if (WORD_CHAR_RE.test(text[start - 1] ?? '') || WORD_CHAR_RE.test(text[start + 36] ?? ''))
+      continue;
+    return true;
+  }
+  return false;
+}
+
+/** How far around a run the rest of a list is read, in characters. */
+const LIST_WINDOW = 120;
+/** A sorted list has at least this many numbers, the run's own included. */
+const SORTED_LIST_MIN = 7;
+
+/** Whether `ns` only goes up, or only goes down. */
+function isSorted(ns: readonly number[]): boolean {
+  const up = ns[1] > ns[0];
+  return ns.every((n, i) => i === 0 || (n !== ns[i - 1] && n > ns[i - 1] === up));
+}
+
+/** Whether `ns` are different numbers, at most `spread` apart. */
+function isClose(ns: readonly number[], spread: number): boolean {
+  return new Set(ns).size === ns.length && Math.max(...ns) - Math.min(...ns) <= spread;
+}
+
+/**
+ * True if the run's groups are numbers of a plain list ("6012 6134 6207"),
+ * written with one space or line break between them. A list is either
+ * - sorted: seven numbers or more in a row, the run's among them, go one way,
+ *   and the run's own lie within three tenths of their range, or
+ * - close together: the groups and two numbers beside them are different and
+ *   within a tenth of their range, or the groups alone are within a hundredth.
+ * Both ask something of the run's OWN groups, so what stands beside a card in
+ * real text (an expiry date, a security code, a second card, the ids of the
+ * next column) does not make it a list. Measured on 100,000 random cards each:
+ * 0-1 lost alone, with an expiry and code, or beside another card; under 1 in
+ * 1,000 between six random ids; about 1 in 250 when sorted numbers are put
+ * around the card on purpose. A number with a leading zero is no id. Dashes
+ * and dots are how cards are written, so they never make a list.
+ */
+function isNumberList(text: string, index: number, run: string): boolean {
+  const sep = /\s/.exec(run)?.[0];
+  if (sep === undefined) return false;
+  const groups = run.split(sep);
+  if (groups.length < 2 || !groups.every((g) => /^[1-9]\d*$/.test(g))) return false;
+  const own = groups.map(Number);
+
+  // The numbers beside the run, joined to it by the same separator. The
+  // outermost may touch other text on its far side ("(5702", "6702;"); one
+  // that the window cuts is dropped.
+  const end = index + run.length;
+  const from = Math.max(0, index - LIST_WINDOW);
+  const before: number[] = [];
+  const left = text.slice(from, index).split(sep);
+  if (left.pop() === '')
+    for (let i = left.length - 1; i >= (from > 0 ? 1 : 0); i--) {
+      const m = /(?:^|\W)(\d{1,15})$/.exec(left[i]);
+      if (m) before.unshift(Number(m[1]));
+      if (m?.[1] !== left[i]) break;
+    }
+  const after: number[] = [];
+  const right = text.slice(end, end + LIST_WINDOW).split(sep);
+  if (end + LIST_WINDOW < text.length) right.pop();
+  if (right.shift() === '')
+    for (const word of right) {
+      const m = /^\d{1,15}\b/.exec(word);
+      if (m) after.push(Number(m[0]));
+      if (m?.[0] !== word) break;
+    }
+
+  const all = [...before, ...own, ...after];
+  const range = 10 ** Math.max(...groups.map((g) => g.length));
+  if (isSorted(own) && isClose(own, (range * 3) / 10)) {
+    let lo = before.length;
+    let hi = lo + own.length;
+    while (lo > 0 && isSorted(all.slice(lo - 1, hi))) lo--;
+    while (hi < all.length && isSorted(all.slice(lo, hi + 1))) hi++;
+    if (hi - lo >= SORTED_LIST_MIN) return true;
+  }
+
+  const size = groups[0].length;
+  if (groups.some((g) => g.length !== size)) return false;
+  if (isClose(own, range / 100)) return true;
+  for (let lo = Math.max(0, before.length - 2); lo <= before.length; lo++) {
+    const stretch = all.slice(lo, lo + own.length + 2);
+    if (stretch.length === own.length + 2 && isClose(stretch, range / 10)) return true;
   }
   return false;
 }

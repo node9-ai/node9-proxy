@@ -967,7 +967,10 @@ export const LONG_OUTPUT_THRESHOLD_BYTES = 100 * 1024;
 // and `unset` are read with their own options before the key, an option
 // after the key is not its value, and `$(git rev-parse --git-dir)` in a path
 // is read as `.git`. Histories scanned under v59 re-read.
-export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v60';
+// canonical-v61 (2026-12-29): digits inside a UUID and a plain list of numbers
+// (pull requests, ids) are no longer read as a payment card (scan/pii.ts,
+// isInsideUuid and isNumberList). Histories scanned under v60 re-read.
+export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v61';
 // 2026-12-25, hash bumped with NO version bump: the shell path rule reads
 // gcloud's other login stores (`access_tokens.db`, `legacy_credentials`) as
 // credential files, and a file held with its folder (`.kube/config`,
@@ -1068,7 +1071,7 @@ export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v60';
 // 0 of the strings in 984 local session transcripts and 0 of 499,500
 // fractions in four spellings changed.
 // 2026-10-18, hash bumped with NO version bump: replaceValidCards takes an
-// exemptFractions option for the masking (second fw#318 review); its default
+// exemptLookalikes option for the masking (second fw#318 review); its default
 // and detectPii keep the exemption, so detector output is identical.
 
 // 2026-09-11, hash bumped with NO version bump: stage 3 of the credential jail
@@ -1102,7 +1105,7 @@ export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v60';
  * files changed, this hash must change too, and you must consciously
  * decide whether to bump CANONICAL_EXTRACTOR_VERSION."
  */
-export const CANONICAL_EXTRACTOR_HASH = '9158be242778efd7';
+export const CANONICAL_EXTRACTOR_HASH = 'e099d8c31189e04a';
 
 // Dedupe key length cap — match what scan.ts:502 uses today.
 const DEDUPE_PREVIEW_LEN = 120;

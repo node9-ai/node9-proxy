@@ -21,6 +21,8 @@ type LoopFinding = ScanResult['loopFindings'][number];
 export interface FilteredScan {
   /** Period-filtered raw arrays — kept around for drill-down later. */
   leaks: DlpFinding[];
+  /** Values only a name beside them calls a secret; not in `leaks`. */
+  possibleSecrets: number;
   loops: LoopFinding[];
   findings: Finding[];
 
@@ -52,6 +54,7 @@ export interface FilteredScan {
 /** Empty filtered-scan placeholder used while the cache hasn't loaded. */
 export const EMPTY_FILTERED_SCAN: FilteredScan = {
   leaks: [],
+  possibleSecrets: 0,
   loops: [],
   findings: [],
   totalToolCalls: 0,
@@ -104,6 +107,9 @@ export function filterScanByPeriod(
 
   return {
     leaks: allLeaks,
+    possibleSecrets: slots
+      .flatMap((r) => r.possibleSecrets ?? [])
+      .filter((f) => inPeriod(f.timestamp)).length,
     loops: allLoops,
     findings: allFindings,
     totalToolCalls,

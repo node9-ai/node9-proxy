@@ -109,6 +109,9 @@ export interface ScanSummary {
     blocked: number; // any verdict === 'block' (regardless of source)
     supervised: number; // any verdict === 'review' (regardless of source)
     leaks: number;
+    /** Values that only a name beside them, or a key file's header, calls a
+     *  secret. Not part of `leaks`. Absent on an older summary: read as 0. */
+    possibleSecrets?: number;
     /** Decoys tripped. Deliberately NOT folded into `leaks`: a decoy is a
      *  different claim (something read the file) and folding it in would
      *  inflate the leak count and the scan-history delta. */
@@ -122,6 +125,10 @@ export interface ScanSummary {
      *  Not a review and not part of `supervised`. Absent on a summary
      *  built before the count existed: read as 0. */
     noted?: number;
+    /** Reviews of a destination (a site, a repository, a folder) that one yes
+     *  clears for the rest of the session. Part of `supervised`; a later call
+     *  to the same destination is not a review and is not counted. */
+    askedOnce?: number;
   };
   /** The noted calls per check, most first. Empty when there are none. */
   noted?: NotedGroup[];
@@ -131,6 +138,8 @@ export interface ScanSummary {
   byAgent: AgentSummary[];
   sections: Section[];
   leaks: LeakRef[];
+  /** The rows behind `byVerdict.possibleSecrets`. */
+  possibleSecrets?: LeakRef[];
   canaries: CanaryRef[];
   loops: LoopRef[];
   loopWastedUSD: number;
@@ -326,7 +335,12 @@ function sumCounts(counts: Record<string, number> | undefined): number {
   return Object.values(counts ?? {}).reduce((s, n) => s + n, 0);
 }
 
-export function buildScanSummary(agents: AgentScanInput[]): ScanSummary {
+/** @param machine what was found outside any agent's history (the shell's own
+ *  config files). */
+export function buildScanSummary(
+  agents: AgentScanInput[],
+  machine: Pick<ScanResult, 'possibleSecrets'> = {}
+): ScanSummary {
   // Aggregate stats across all agents
   const stats: ScanSummary['stats'] = {
     sessions: 0,
@@ -360,18 +374,20 @@ export function buildScanSummary(agents: AgentScanInput[]): ScanSummary {
 
   // Flatten findings/leaks/loops across agents, preserving agent attribution
   const allFindings = agents.flatMap((a) => a.scan.findings);
-  const allLeaks: LeakRef[] = agents.flatMap((a) =>
-    a.scan.dlpFindings.map((f) => ({
-      patternName: f.patternName,
-      redactedSample: f.redactedSample,
-      toolName: f.toolName,
-      timestamp: f.timestamp,
-      project: f.project,
-      sessionId: f.sessionId,
-      agent: f.agent,
-      ...(f.cwd && { cwd: f.cwd }),
-      ...(f.repo && { repo: f.repo }),
-    }))
+  const leakRef = (f: ScanResult['dlpFindings'][number]): LeakRef => ({
+    patternName: f.patternName,
+    redactedSample: f.redactedSample,
+    toolName: f.toolName,
+    timestamp: f.timestamp,
+    project: f.project,
+    sessionId: f.sessionId,
+    agent: f.agent,
+    ...(f.cwd && { cwd: f.cwd }),
+    ...(f.repo && { repo: f.repo }),
+  });
+  const allLeaks: LeakRef[] = agents.flatMap((a) => a.scan.dlpFindings.map(leakRef));
+  const possibleSecrets: LeakRef[] = [...agents.map((a) => a.scan), machine].flatMap((s) =>
+    (s.possibleSecrets ?? []).map(leakRef)
   );
   const allCanaries: CanaryRef[] = agents.flatMap((a) =>
     a.scan.canaryFindings.map((f) => ({
@@ -407,10 +423,12 @@ export function buildScanSummary(agents: AgentScanInput[]): ScanSummary {
     blocked: allFindings.filter((f) => f.source.rule.verdict === 'block').length,
     supervised: allFindings.filter((f) => f.source.rule.verdict === 'review').length,
     leaks: allLeaks.length,
+    possibleSecrets: possibleSecrets.length,
     canaries: allCanaries.length,
     loops: agentLoops(allLoops).length,
     loggedOnly: allFindings.filter((f) => f.enforced === false).length,
     noted: 0,
+    askedOnce: allFindings.filter((f) => f.askedOnce === true).length,
   };
   const notedByCheck = new Map<string, number>();
   for (const f of agents.flatMap((a) => a.scan.notedFindings ?? [])) {
@@ -460,6 +478,7 @@ export function buildScanSummary(agents: AgentScanInput[]): ScanSummary {
     byAgent,
     sections,
     leaks: allLeaks,
+    possibleSecrets,
     canaries: allCanaries,
     loops: allLoops,
     loopWastedUSD,
@@ -491,6 +510,31 @@ export function notedLine(summary: ScanSummary): string | null {
     .join(', ');
   const calls = n === 1 ? '1 more call was' : `${n} more calls were`;
   return `${calls} checked and let through, nobody asked${checks ? ` (${checks})` : ''}`;
+}
+
+/**
+ * What the review count means for a destination node9 asks about, or null
+ * when no review is one. The replay takes a call that ran as a yes.
+ */
+export function askedOnceLine(summary: ScanSummary): string | null {
+  if ((summary.byVerdict.askedOnce ?? 0) === 0) return null;
+  return (
+    'A site, repository or folder is counted once per session: ' +
+    'once you approve it, node9 does not ask about it again'
+  );
+}
+
+/**
+ * One quiet line for the values that may be a secret, or null when there are
+ * none. They stand apart from the leaks: nothing in the value itself says key.
+ */
+export function possibleSecretsLine(summary: ScanSummary): string | null {
+  const n = summary.byVerdict.possibleSecrets ?? 0;
+  if (n === 0) return null;
+  return (
+    `${n} possible secret${n === 1 ? '' : 's'}, worth a look: something beside the value says secret ` +
+    '(a name like token=, a key file header), the value itself does not look like a key'
+  );
 }
 
 /** One call as a report row. */

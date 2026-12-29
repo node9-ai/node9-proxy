@@ -15,6 +15,7 @@ import os from 'os';
 import path from 'path';
 import { ensureOwnDir, isSameOwnDir } from '../utils/own-dir';
 import { readSmallFile } from '../utils/read-small-file';
+import { forecastRun } from '../auth/forecast-context';
 
 const SESSION_ID = /^[A-Za-z0-9_-]{1,128}$/;
 const MAX_RULES = 200;
@@ -46,6 +47,9 @@ export function addonApprovedForSession(
   ruleName: string,
   home: string = os.homedir()
 ): boolean {
+  // A replay answers from the replayed session, never from this machine's files.
+  const forecast = forecastRun();
+  if (forecast) return forecast.session.approvedForSession.has(ruleName);
   if (!sessionId || !SESSION_ID.test(sessionId)) return false;
   return readRules(path.join(dirOf(home), `${sessionId}.json`)).includes(ruleName);
 }
@@ -56,6 +60,11 @@ export function approveAddonForSession(
   ruleName: string,
   home: string = os.homedir()
 ): void {
+  const forecast = forecastRun();
+  if (forecast) {
+    forecast.session.approvedForSession.add(ruleName);
+    return;
+  }
   if (!sessionId || !SESSION_ID.test(sessionId) || !ruleName) return;
   const dir = dirOf(home);
   const own = ensureOwnDir(dir);

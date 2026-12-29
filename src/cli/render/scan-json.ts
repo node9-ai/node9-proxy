@@ -34,6 +34,8 @@ export interface ScanJsonOutput {
     /** Calls the gate recorded and let through. Not part of `review`. */
     noted: number;
     leaks: number;
+    /** Values that only a name beside them calls a secret. Not in `leaks`. */
+    possibleSecrets: number;
     canaries: number;
     loops: number;
     blastExposures: number;
@@ -77,6 +79,7 @@ export function buildScanJson(input: BuildScanJsonInput): ScanJsonOutput {
       review: summary.byVerdict.supervised,
       noted: summary.byVerdict.noted ?? 0,
       leaks: summary.byVerdict.leaks,
+      possibleSecrets: summary.byVerdict.possibleSecrets ?? 0,
       canaries: summary.byVerdict.canaries,
       loops: summary.byVerdict.loops,
       blastExposures: blast.reachable.length + blast.envFindings.length,
