@@ -13,6 +13,7 @@ import os from 'os';
 import { scanArgs } from '../../dlp';
 import { scrubLocalDefaultDbUrls } from '../../local-default-db-url';
 import { reachableCredentialFiles, type JailEffect } from '../../credential-files';
+import { plantedDecoyPaths } from '../../canary/registry';
 import { runPosture } from '../../posture';
 import { renderPostureSection } from '../../posture/render';
 
@@ -92,15 +93,19 @@ export function runBlast(): BlastResult {
   const home = os.homedir();
   const cwd = process.cwd();
   // The home files come from the one reader posture uses too (fw#408): on
-  // this machine, readable, and holding what their description says.
+  // this machine, readable, and holding what their description says. The decoys
+  // node9 planted are left out, as in posture: they open nothing.
+  const planted = plantedDecoyPaths();
   const reachable: BlastFinding[] = [
-    ...reachableCredentialFiles(home).map(({ full, label, description, score, jail }) => ({
-      full,
-      label,
-      description,
-      score,
-      jail,
-    })),
+    ...reachableCredentialFiles(home)
+      .filter((c) => !planted.has(c.full))
+      .map(({ full, label, description, score, jail }) => ({
+        full,
+        label,
+        description,
+        score,
+        jail,
+      })),
     ...cwdEnvFiles(cwd).filter((p) => fs.existsSync(p.full) && isReadable(p.full)),
   ];
   let scoreDeduction = reachable.reduce((s, p) => s + p.score, 0);

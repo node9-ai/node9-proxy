@@ -78,6 +78,28 @@ export function loadCanaries(opts?: { includeRetired?: boolean }): CanaryRecord[
   return opts?.includeRetired === false ? out.filter((r) => !r.retiredAt) : out;
 }
 
+/** Paths of the decoys node9 planted that still hold what it wrote. A report about the
+ *  user's own secrets leaves them out: they open nothing. A file that changed since (real
+ *  keys saved by `aws configure`) is no longer a decoy and is reported. A registry that
+ *  cannot be read means "none": a report must never crash on it, and every file is reported. */
+export function plantedDecoyPaths(): Set<string> {
+  let live: CanaryRecord[];
+  try {
+    live = loadCanaries({ includeRetired: false });
+  } catch {
+    return new Set();
+  }
+  return new Set(live.filter((r) => holdsDecoy(r)).map((r) => r.path));
+}
+
+function holdsDecoy(r: CanaryRecord): boolean {
+  try {
+    return sha256Hex(fs.readFileSync(r.path)) === r.fileHash;
+  } catch {
+    return false; // gone or unreadable: nothing to leave out
+  }
+}
+
 /** Jail first, then write: the store is never on disk unjailed. 0600, atomic rename. */
 export function saveCanaries(records: CanaryRecord[]): void {
   const p = canaryStorePath();

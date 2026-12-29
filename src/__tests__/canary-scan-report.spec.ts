@@ -322,6 +322,17 @@ describe('S. node9 scan report', () => {
     }
   });
 
+  it('S13e a planted decoy is not listed as a credential the agent can reach', () => {
+    const real = path.join(home, '.ssh', 'id_work');
+    fs.mkdirSync(path.dirname(real), { recursive: true });
+    fs.writeFileSync(real, '-----BEGIN ' + 'OPENSSH PRIVATE KEY-----\nplaceholder\n');
+    plant();
+    transcript([toolUse('Bash', { command: 'ls' })]);
+    const out = scanJson().out as unknown as { blast: { reachable: Array<{ label: string }> } };
+    const labels = out.blast.reachable.map((r) => r.label);
+    expect(labels.filter((l) => l.startsWith('~/'))).toEqual(['~/.ssh/id_work']);
+  });
+
   it('S13d the decoy panel is rendered ABOVE the leaks panel when both exist', () => {
     plant();
     const wif = asm(WIF_VALID.find((x) => x.id === 'wif-c-wiki')!.parts);

@@ -17,7 +17,7 @@ import os from 'os';
 import { scanText } from '@node9/policy-engine';
 import { AGENT_SPECS } from '../agent-wiring';
 import type { CheckContext, Finding } from './types';
-import { loadCanaries } from '../canary/registry';
+import { plantedDecoyPaths } from '../canary/registry';
 import { readCappedText } from '../utils/read-capped';
 import {
   jailEffectOf,
@@ -108,16 +108,6 @@ export function jailStepEffect(found: CredentialFile[]): string {
     );
   }
   return `blocks agent reads of ${these}`;
-}
-
-/** Paths node9 planted as decoys (canary). A read failure means "none": posture must
- *  never crash on the registry, and an unreadable registry is a separate finding. */
-function plantedDecoyPaths(): Set<string> {
-  try {
-    return new Set(loadCanaries({ includeRetired: false }).map((r) => r.path));
-  } catch {
-    return new Set();
-  }
 }
 
 export function checkSecrets(ctx: CheckContext): Finding[] {

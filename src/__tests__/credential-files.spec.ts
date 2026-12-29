@@ -17,6 +17,7 @@ import {
 } from '../credential-files';
 import { BUILTIN_SHIELDS } from '@node9/policy-engine';
 import { runBlast } from '../cli/commands/blast';
+import { plantKind } from '../canary/plant';
 import { deriveHeadline } from '../posture/headline';
 import { scanFilePath } from '../dlp';
 import { checkSecrets } from '../posture/secrets';
@@ -311,6 +312,51 @@ describe('posture and blast agree on the Docker Desktop default', () => {
     );
     expect(row?.why).toBe('The files sit unlocked in your home folder.');
     expect(row?.who).toBe('An unsandboxed agent could read them and act with your access.');
+  });
+});
+
+// The key node9 plants as a decoy has a real key's header, so it is found by
+// content too. It opens nothing: neither report may call it the user's key.
+describe('a decoy node9 planted is not an exposed credential', () => {
+  const labels = () => runBlast().reachable.map((r) => r.label);
+
+  beforeEach(() => {
+    fs.rmSync(path.join(home(), '.env.bak'), { force: true });
+  });
+
+  it('planting the SSH and AWS decoys adds nothing to blast and costs no points', () => {
+    const before = runBlast();
+    expect(plantKind('ssh-key', home()).action).toBe('created');
+    expect(plantKind('aws-profile', home()).action).toBe('created');
+    const after = runBlast();
+    expect(after.reachable).toEqual(before.reachable);
+    expect(after.score).toBe(before.score);
+  });
+
+  it('a real key beside the decoy is still listed', () => {
+    plantKind('ssh-key', home());
+    plant(['.ssh', 'id_work'], '-----BEGIN ' + 'OPENSSH PRIVATE KEY-----\nplaceholder\n');
+    expect(labels()).toEqual(['~/.ssh/id_work']);
+  });
+
+  it('the same file name with no decoy on record is listed', () => {
+    plant(['.ssh', 'id_rsa_backup'], '-----BEGIN ' + 'RSA PRIVATE KEY-----\nplaceholder\n');
+    expect(labels()).toEqual(['~/.ssh/id_rsa_backup']);
+  });
+
+  it('a decoy file that now holds something else is listed by blast and posture', () => {
+    const aws = plantKind('aws-profile', home()).path as string;
+    fs.writeFileSync(aws, AWS_WITH_KEY); // what `aws configure` does
+    expect(labels()).toEqual(['~/.aws/credentials']);
+    const ctx = { home: home(), cwd: home(), env: {} } as CheckContext;
+    const row = checkSecrets(ctx).find((f) => f.title.includes('credential file readable'));
+    expect(row?.title).toBe('1 credential file readable by the agent');
+  });
+
+  it('a registry that cannot be read hides nothing and breaks nothing', () => {
+    plantKind('ssh-key', home());
+    fs.writeFileSync(path.join(home(), '.node9', 'canaries.json'), '{ not json');
+    expect(labels()).toEqual(['~/.ssh/id_rsa_backup']);
   });
 });
 
