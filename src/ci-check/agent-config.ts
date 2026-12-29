@@ -6,7 +6,8 @@
 import { explainGrant } from './explain';
 import path from 'path';
 import { createHash } from 'node:crypto';
-import { DLP_SCAN_LIMITS, matchArgumentText } from '@node9/policy-engine';
+import { DLP_SCAN_LIMITS, matchArgumentText, packageRunnerCalls } from '@node9/policy-engine';
+import type { RunnerGuard } from '@node9/policy-engine';
 import type { CiFinding } from './types';
 import { parseFrontmatter, allowedToolsOf } from './frontmatter';
 import { SCRIPT_EXT_RE, isHookScript } from './instructions';
@@ -400,7 +401,18 @@ const GIT_TOPLEVEL = '$NODE9_GIT_TOPLEVEL';
  *  it is a program, and a path inside it is relative to whatever that program does first. */
 function commandWords(cmd: string): string[] {
   const out: string[] = [];
+  // Inside `[[ ... ]]` and `[ ... ]` a word is an operand the test compares or looks up
+  // (`[[ "$FILE" == "setup.py" ]]`, `[ -f setup.py ]`), never a command.
+  let closer: string | null = null;
   for (const token of shellTokens(cmd)) {
+    if (closer) {
+      if (token.startsWith(closer)) closer = null;
+      continue;
+    }
+    if (token === '[[' || token === '[') {
+      closer = token === '[[' ? ']]' : ']';
+      continue;
+    }
     if (/\s/.test(token)) out.push(token);
     else for (const part of token.split(/[;&|()]+/)) if (part) out.push(part);
   }
@@ -422,6 +434,8 @@ function hookScriptRef(cmd: string): { rel: string; fromRepoRoot: boolean } | nu
     // that holds a variable or a glob names no one file: neither is a path.
     if (/[\s$`{}=;*?]/.test(t)) continue;
     t = t.replace(/^\.\//, '');
+    // An extension alone (`basename "$FILE" .py`) is a suffix, not a file.
+    if (/^\.[A-Za-z0-9]+$/.test(t)) continue;
     if (!SCRIPT_EXT_RE.test(t) && !/(^|\/)\.claude\/hooks\//.test(t)) continue;
     const norm = path.posix.normalize(t);
     if (norm.startsWith('..') || norm.startsWith('/') || norm.includes('/../')) return null;
@@ -655,8 +669,28 @@ export interface RemoteCode {
   remoteExec: boolean;
   /** `@latest`, or an `npx` call with no version. */
   unpinned: boolean;
+  /** Set when every package-runner call in the command stands behind a guard: the tool was
+   *  found installed first, or the condition reads a variable the agent never sets. */
+  guard?: RunnerGuard;
 }
-export function remoteCodeOf(cmd: string): RemoteCode | null {
+
+/** Variables a Claude Code hook command may read expecting its input, which Claude Code does
+ *  not set: the input arrives on stdin (code.claude.com/docs/en/hooks; the name is absent from
+ *  the Claude Code 2.1.92 bundle). Checked 2026-12-29. */
+const CLAUDE_HOOK_UNSET_VARS = ['STDIN_JSON'] as const;
+const CLAUDE_SETTINGS_RE = /(^|\/)\.claude\/settings(\.local)?\.json$/;
+
+/** The guard in front of every package-runner call of `cmd`, or undefined when one call has
+ *  none, when the command cannot be read as a shell program, or when it names no call. */
+function runnerGuardOf(cmd: string, unsetVars: readonly string[]): RunnerGuard | undefined {
+  // Parsed only when the text could hold one of the two guards.
+  if (!/\b(command|which|type|hash)\b|\$/.test(cmd)) return undefined;
+  const read = packageRunnerCalls(cmd, unsetVars);
+  if (!read || !read.calls.length || read.calls.some((c) => !c.guard)) return undefined;
+  return read.calls.every((c) => c.guard === 'unset-input') ? 'unset-input' : 'installed';
+}
+
+export function remoteCodeOf(cmd: string, unsetVars: readonly string[] = []): RemoteCode | null {
   const inline = !!findInlineFetchRun(cmd);
   const remoteExec =
     /\|\s*(sh|bash|zsh)\b/.test(cmd) || commandWord(cmd, 'curl|wget|iwr|irm') || inline;
@@ -665,7 +699,48 @@ export function remoteCodeOf(cmd: string): RemoteCode | null {
   const isNpx = commandWord(cmd, PACKAGE_RUNNERS);
   if (!remoteExec && !isNpx) return null;
   const unpinned = /@latest\b/.test(cmd) || (isNpx && !/@\d|==\d/.test(cmd));
-  return { inline, remoteExec, unpinned };
+  // A guard is read only for a plain package-runner call: a fetch-and-run stays what it is.
+  const guard = remoteExec ? undefined : runnerGuardOf(cmd, unsetVars);
+  return { inline, remoteExec, unpinned, ...(guard ? { guard } : {}) };
+}
+
+/** A package runner behind a guard: listed for a person to read, never counted. The identity
+ *  is the command, as for the plain rule, so a change that removes the guard shows as a new
+ *  counted finding. */
+function guardedRunner(
+  path: string,
+  content: string,
+  cmd: string,
+  key: string | undefined,
+  guard: RunnerGuard
+): CiFinding {
+  const line = cmdLine(content, cmd);
+  return {
+    check: 'CI-1',
+    rule: 'CI-1.hook-remote-code-guarded',
+    locator: key ? `${key}:${cmd}` : cmd,
+    dimension: 'toolRules',
+    severity: 'advisory',
+    title:
+      guard === 'unset-input'
+        ? 'Agent hook reads a variable Claude Code does not set, so its package runner never starts'
+        : 'Agent hook runs a package runner only after it found the tool installed',
+    file: path,
+    ...(line ? { line } : {}),
+    signals: [
+      `${commandLabel(key)}: \`${safeText(cmd, 120)}\``,
+      guard === 'unset-input'
+        ? '`$STDIN_JSON` is not a variable Claude Code sets (a hook reads its input from stdin), so the condition in front of the package runner is never true as written: the hook does nothing'
+        : 'the package runner starts only after `command -v` (or `which`, `type`, `hash`) found the tool: when npm installed it, in the project or globally, that copy runs and nothing is downloaded',
+      guard === 'unset-input'
+        ? 'once the hook is fixed to read stdin, it downloads and runs a package with no pinned version on every matching action'
+        : 'a copy installed another way is not the one the runner uses: it then downloads the package, with no pinned version',
+    ],
+    fix:
+      guard === 'unset-input'
+        ? 'Read the hook input from stdin (for example `FILE=$(jq -r .tool_input.file_path)`), and pin the package to an exact version.'
+        : 'Call the installed tool directly instead of through the package runner, or pin an exact version.',
+  };
 }
 
 export function analyzeAgentConfig(path: string, content: string, tree?: TreeListing): CiFinding[] {
@@ -693,8 +768,12 @@ export function analyzeAgentConfig(path: string, content: string, tree?: TreeLis
     // pinned; an npx invocation is remote but pinnable.
     // A11: an interpreter one-liner that fetches and evaluates (`node -e "https.get(...eval)"`)
     // is the same thing without a fetch word.
-    const rc = remoteCodeOf(cmd);
+    const rc = remoteCodeOf(cmd, CLAUDE_SETTINGS_RE.test(path) ? CLAUDE_HOOK_UNSET_VARS : []);
     if (!rc) continue;
+    if (rc.guard) {
+      findings.push(guardedRunner(path, content, cmd, key, rc.guard));
+      continue;
+    }
     const { inline, remoteExec, unpinned } = rc;
     // 1d: unpinnable remote-exec (curl|bash) and an unpinned npx are the worse form; a PINNED
     // npx is a standing supply-chain dependency. Both top out at medium (fw#481 S1, 2026-11-18):

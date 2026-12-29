@@ -43,6 +43,9 @@ export function tierOf(f: Pick<CiFinding, 'rule' | 'severity' | 'fixtureTree'>):
   // A tracked per-machine file is hygiene, not an exposure by itself (node9Firewall#465); a
   // secret inside it is CI-1.allow-rule-credential, an alert.
   if (rule === 'CI-1.local-settings-committed') return 'review';
+  // A package runner behind a guard (the tool was found installed first, or the condition
+  // reads a variable the agent never sets): not what the plain rule counts. Listed.
+  if (rule === 'CI-1.hook-remote-code-guarded') return 'review';
   // A9: a folder-open task is normal (build watchers); listed so a reviewer knows it starts by itself.
   if (rule === 'CI-1.folder-open-task') return 'review';
   // A11: the same for a committed Claude Code SessionStart hook.
@@ -147,6 +150,8 @@ export function reviewQuestion(rule: string): string {
     return 'Is this build output left in by mistake, or code the skill runs? Compiled code cannot be reviewed as written.';
   if (/plugin-hook-file-unscanned/.test(rule))
     return 'node9 did not read this hook file. What do its commands run for the people who install the plugin?';
+  if (/hook-remote-code-guarded/.test(rule))
+    return 'Does this hook do what its author meant? As written, its package runner does not download anything.';
   if (/hook-script-missing/.test(rule))
     return 'Does this hook exist on every machine that runs it?';
   if (/hidden-chars/.test(rule))
