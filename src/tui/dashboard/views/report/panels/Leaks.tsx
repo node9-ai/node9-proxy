@@ -43,6 +43,9 @@ export function Leaks({
       <Box>
         <Text bold>LEAKS</Text>
         {ready ? <Text dimColor>{`  (${num(total)})`}</Text> : null}
+        {ready && filtered.possibleSecrets > 0 ? (
+          <Text dimColor>{`  +${num(filtered.possibleSecrets)} possible`}</Text>
+        ) : null}
       </Box>
       {scanCache.status === 'loading' ? (
         <Text dimColor>

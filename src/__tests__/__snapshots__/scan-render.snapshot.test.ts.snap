@@ -1,11 +1,11 @@
 // Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
 
-exports[`N6 — state-aware phrasing (enabledShields injected) > chalk panel: an enabled shield is never recommended, tags flip to ✓ 1`] = `
+exports[`N6 — state-aware phrasing (enabledShields injected) > chalk panel: an enabled shield is never recommended 1`] = `
 "  ╭─ TOP FINDINGS ───────────────────────────────────────────────────────────╮
   │ 🚨 2 credential leaks in tool input  (latest: 2d ago, GitHub Token)      │
-  │ 🛑 2 ops node9 would have blocked  (block-read-ssh, block-eval-remote)   │
+  │ 🛑 2 actions node9 would have blocked  (Read an SSH key file)            │
   │ 🔁 1 agent loop detected  (Edit dominates, 125 repeat calls · 1% of calls) │
-  │ 🔭 5 secrets reachable on disk  → project-jail ✓ enabled                 │
+  │ 🔭 5 secrets reachable on disk                                           │
   ╰──────────────────────────────────────────────────────────────────────────╯
 
   ╭─ LEAKS  ·  2 secrets in plain text ──────────────────────────────────────╮
@@ -13,15 +13,15 @@ exports[`N6 — state-aware phrasing (enabledShields injected) > chalk panel: an
   │  19d  GCP API Key    AIza****4its         [user-prompt]   gemini         │
   ╰──────────────────────────────────────────────────────────────────────────╯
 
-  ╭─ BLOCKED  ·  2 ops node9 would have stopped ─────────────────────────────╮
-  │ ✗ block-read-ssh           ×1    ✓ shield:project-jail                   │
-  │ ✗ block-eval-remote        ×1    needs shield:bash-safe                  │
+  ╭─ BLOCKED  ·  2 actions node9 would have stopped ─────────────────────────╮
+  │ ✗ Read an SSH key file             ×1    cmd                             │
+  │ ✗ Run code straight from the web   ×1    cmd                             │
   ╰──────────────────────────────────────────────────────────────────────────╯
 
-  ╭─ REVIEW QUEUE  ·  37 ops flagged for approval ───────────────────────────╮
-  │ 👁️  review-git-destructive   ×22   default                               │
-  │ 👁️  review-sudo              ×12   default                               │
-  │ 👁️  review-read-credentials  ×3    ✓ shield:project-jail                 │
+  ╭─ WOULD ASK YOU  ·  37 times, before the action runs ─────────────────────╮
+  │ 👁️  Discard git work                 ×22   cmd                           │
+  │ 👁️  Run a command as administrator   ×12   cmd                           │
+  │ 👁️  Read a credential file           ×3    cmd                           │
   ╰──────────────────────────────────────────────────────────────────────────╯
 
   ╭─ AGENT LOOPS  ·  1 pattern  ·  125 repeat calls (1% of all calls) ───────╮
@@ -39,18 +39,12 @@ exports[`N6 — state-aware phrasing (enabledShields injected) > chalk panel: an
   │ ✗  ~/.node9/credentials.json           Node9 cloud API key               │
   ╰──────────────────────────────────────────────────────────────────────────╯
 
-  ╭─ SHIELDS  ·  your coverage vs what we found ─────────────────────────────╮
-  │ 🛡️  project-jail  catches 4 ops         ✓ enabled                        │
-  │       review-read-credentials ×3, block-read-ssh                         │
-  │ ☐   bash-safe     catches 1 op                                           │
-  │       block-eval-remote                                                  │
-  │                                                                          │
-  │ ✓ active: postgres  (no hits in this history)                            │
-  │                                                                          │
-  │ aws · docker · filesystem · github · k8s · mongodb · redis               │
-  │       no hits in your history — install proactively                      │
-  │                                                                          │
-  │ ✓ recommended shields are enabled                                        │
+  ╭─ SHIELDS ────────────────────────────────────────────────────────────────╮
+  │ 🛡️  project-jail  catches 4 actions     ✓ enabled                        │
+  │ ✓ active: postgres                                                       │
+  │   (no hits in this history)                                              │
+  │   Optional, not scanned:                                                 │
+  │   aws · bash-safe · docker · filesystem · github · k8s · mongodb · redis │
   ╰──────────────────────────────────────────────────────────────────────────╯
 "
 `;
@@ -67,12 +61,14 @@ exports[`N6 — state-aware phrasing (enabledShields injected) > ink scorecard: 
 │ node9 login (for free)                   │ │ Tools / session ~385                     │
 │                                          │ │ Cost / session  ~$372                    │
 ╰──────────────────────────────────────────╯ ╰──────────────────────────────────────────╯
-━━━━━━━━━━━━━ Critical (2 secrets in agent history + 2 ops would be blocked) ━━━━━━━━━━━━━
+━━━━━━━━━━━ Critical (2 secrets in agent history + 2 actions would be blocked) ━━━━━━━━━━━
 ╭──────────────────────────────────────────╮ ╭──────────────────────────────────────────╮
-│ SECRETS IN AGENT HISTORY                 │ │ WOULD HAVE BLOCKED                       │
-│   2d GitHub Token   [Bash]        claude │ │ ✗ block-read-ssh    ×1  ✓ shield:projec… │
-│  19d GCP API Key    [user-prompt] gemini │ │ ✗ block-eval-remote ×1  needs shield:ba… │
-│ → DLP · node9 mask (runtime + cleanup)   │ │ → ✓ marks rules from enabled shields · … │
+│ SECRETS IN AGENT HISTORY                 │ │ NODE9 WOULD HAVE BLOCKED                 │
+│ GitHub Token                          2d │ │ Read an SSH key file                  ×1 │
+│   ghp_****7iD8  claude, Bash             │ │   cmd                                    │
+│ GCP API Key                          19d │ │ Run code straight from the web        ×1 │
+│   AIza****4its  gemini, user-prompt      │ │   cmd                                    │
+│ → node9 mask removes them from history   │ │ → blocked with your current settings     │
 ╰──────────────────────────────────────────╯ ╰──────────────────────────────────────────╯
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ High (5 paths reachable) ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 ╭────────────────────────────────────────────────────────────────────────────────────────╮
@@ -83,22 +79,24 @@ exports[`N6 — state-aware phrasing (enabledShields injected) > ink scorecard: 
 │ ✗  ~/.npmrc                            npm auth token                                  │
 │ → project-jail shield blocks agent reads of these paths                                │
 ╰────────────────────────────────────────────────────────────────────────────────────────╯
-━━━━━━━━━ Medium (37 ops flagged · 1 loop · 125 repeat calls (1% of all calls)) ━━━━━━━━━━
+━━━━━ Medium (would ask you 37 times · 1 loop · 125 repeat calls (1% of all calls)) ━━━━━━
 ╭──────────────────────────────────────────╮ ╭──────────────────────────────────────────╮
-│ REVIEW QUEUE                             │ │ AGENT LOOPS                              │
-│ review-git-destructi… ×22   default      │ │ Edit      ×125          100%             │
-│ review-sudo           ×12   default      │ │ Top stuck:                               │
-│ review-read-cred… ×3  ✓ shield:project-… │ │ ×126    /home/u/node9/src/scan.ts        │
-│ → runtime approval                       │ │ → live loop-detector                     │
+│ NODE9 WOULD HAVE ASKED YOU               │ │ AGENT LOOPS                              │
+│ Discard git work                     ×22 │ │ Edit      ×125          100%             │
+│   cmd                                    │ │ Top stuck:                               │
+│ Run a command as administrator       ×12 │ │ ×126    /home/u/node9/src/scan.ts        │
+│   cmd                                    │ │ → live loop-detector                     │
+│ Read a credential file                ×3 │ │                                          │
+│   cmd                                    │ │                                          │
+│ → you approve or deny before it runs     │ │                                          │
 ╰──────────────────────────────────────────╯ ╰──────────────────────────────────────────╯
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ Recommended action ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 ╭────────────────────────────────────────────────────────────────────────────────────────╮
 │ SHIELDS                                                                                │
-│ project-jail    catches 4 ops       ✓ enabled                                          │
-│ bash-safe       catches 1 op                                                           │
+│ project-jail    catches 4 actions       ✓ enabled                                      │
 │ ✓ active: postgres  (no hits in this history)                                          │
-│ aws · docker · filesystem · github · k8s · mongodb · redis  (no hits — install proact… │
-│ ✓ recommended shields are enabled                                                      │
+│   Optional, not scanned: aws · bash-safe · docker · filesystem · github · k8s ·        │
+│ mongodb · redis                                                                        │
 ╰────────────────────────────────────────────────────────────────────────────────────────╯"
 `;
 
@@ -112,6 +110,7 @@ exports[`buildScanJson — envelope snapshot > rich fixture 1`] = `
     "review": 56,
     "noted": 0,
     "leaks": 4,
+    "possibleSecrets": 0,
     "canaries": 0,
     "loops": 289,
     "blastExposures": 5
@@ -311,10 +310,10 @@ Exposure: 5 paths reachable by the agent
 $9025.15 AI spend  ·  4 risky operations
 
 🔑  4   credential leak     (GitHub Token ×2, AWS Access Key, JWT)
-🛑  8   would have blocked  (force-push ×5, eval-remote)
+🛑  8   would have blocked  (block-force-push ×5, Run code straight from the web)
 🔁  1   agent loops         (125 repeat calls (1% of all calls)  ·  ~$0.2460)
 📂  1   long iterations     (sustained work, not counted as loops)
-👁  56  flagged for review  (rm)
+👁  56  would have asked    (Delete files)
 
 🔭  Blast radius            ssh × gcp × npm × other (5 exposures)
 
@@ -359,10 +358,11 @@ exports[`renderNarrativeScorecard — output snapshots > rich fixture (critical 
 `;
 
 exports[`renderPanelScorecard — output snapshots > clean fixture (good score, no findings) 1`] = `
-"  ╭─ SHIELDS  ·  install node9 + enable these to catch what we found ────────╮
-  │                                                                          │
-  │ aws · bash-safe · docker · filesystem · github · k8s · mongodb · postgres · project-jail · redis │
-  │       no hits in your history — install proactively                      │
+"  ╭─ TURN ON NODE9 ──────────────────────────────────────────────────────────╮
+  │ → npm install -g node9-ai && node9 init                                  │
+  │   The checks in this report are on by default. Nothing to configure.     │
+  │   Optional, not scanned:                                                 │
+  │   aws · docker · github · k8s · mongodb · postgres · redis               │
   ╰──────────────────────────────────────────────────────────────────────────╯
 "
 `;
@@ -370,9 +370,9 @@ exports[`renderPanelScorecard — output snapshots > clean fixture (good score, 
 exports[`renderPanelScorecard — output snapshots > panel fixture (critical score, all 7 panels) 1`] = `
 "  ╭─ TOP FINDINGS ───────────────────────────────────────────────────────────╮
   │ 🚨 2 credential leaks in tool input  (latest: 2d ago, GitHub Token)      │
-  │ 🛑 2 ops node9 would have blocked  (block-read-ssh, block-eval-remote)   │
+  │ 🛑 2 actions node9 would have blocked  (Read an SSH key file)            │
   │ 🔁 1 agent loop detected  (Edit dominates, 125 repeat calls · 1% of calls) │
-  │ 🔭 5 secrets reachable on disk  → enable project-jail                    │
+  │ 🔭 5 secrets reachable on disk                                           │
   ╰──────────────────────────────────────────────────────────────────────────╯
 
   ╭─ LEAKS  ·  2 secrets in plain text ──────────────────────────────────────╮
@@ -380,15 +380,15 @@ exports[`renderPanelScorecard — output snapshots > panel fixture (critical sco
   │  19d  GCP API Key    AIza****4its         [user-prompt]   gemini         │
   ╰──────────────────────────────────────────────────────────────────────────╯
 
-  ╭─ BLOCKED  ·  2 ops node9 would have stopped ─────────────────────────────╮
-  │ ✗ block-read-ssh           ×1    needs shield:project-jail               │
-  │ ✗ block-eval-remote        ×1    needs shield:bash-safe                  │
+  ╭─ BLOCKED  ·  2 actions node9 would have stopped ─────────────────────────╮
+  │ ✗ Read an SSH key file             ×1    cmd                             │
+  │ ✗ Run code straight from the web   ×1    cmd                             │
   ╰──────────────────────────────────────────────────────────────────────────╯
 
-  ╭─ REVIEW QUEUE  ·  37 ops flagged for approval ───────────────────────────╮
-  │ 👁️  review-git-destructive   ×22   default                               │
-  │ 👁️  review-sudo              ×12   default                               │
-  │ 👁️  review-read-credentials  ×3    needs shield:project-jail             │
+  ╭─ WOULD ASK YOU  ·  37 times, before the action runs ─────────────────────╮
+  │ 👁️  Discard git work                 ×22   cmd                           │
+  │ 👁️  Run a command as administrator   ×12   cmd                           │
+  │ 👁️  Read a credential file           ×3    cmd                           │
   ╰──────────────────────────────────────────────────────────────────────────╯
 
   ╭─ AGENT LOOPS  ·  1 pattern  ·  125 repeat calls (1% of all calls) ───────╮
@@ -406,16 +406,11 @@ exports[`renderPanelScorecard — output snapshots > panel fixture (critical sco
   │ ✗  ~/.node9/credentials.json           Node9 cloud API key               │
   ╰──────────────────────────────────────────────────────────────────────────╯
 
-  ╭─ SHIELDS  ·  install node9 + enable these to catch what we found ────────╮
-  │ 🛡️  project-jail  catches 4 ops         → blocks these reads in-path     │
-  │       review-read-credentials ×3, block-read-ssh                         │
-  │ ☐   bash-safe     catches 1 op                                           │
-  │       block-eval-remote                                                  │
-  │                                                                          │
-  │ aws · docker · filesystem · github · k8s · mongodb · postgres · redis    │
-  │       no hits in your history — install proactively                      │
-  │                                                                          │
-  │ → node9 shield enable project-jail   (start here — widest coverage)      │
+  ╭─ TURN ON NODE9 ──────────────────────────────────────────────────────────╮
+  │ → npm install -g node9-ai && node9 init                                  │
+  │   The checks in this report are on by default. Nothing to configure.     │
+  │   Optional, not scanned:                                                 │
+  │   aws · docker · github · k8s · mongodb · postgres · redis               │
   ╰──────────────────────────────────────────────────────────────────────────╯
 "
 `;
@@ -434,8 +429,10 @@ exports[`renderScanScorecardInk — output snapshots > clean fixture (good score
 ╰──────────────────────────────────────────╯ ╰──────────────────────────────────────────╯
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ Recommended action ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 ╭────────────────────────────────────────────────────────────────────────────────────────╮
-│ SHIELDS                                                                                │
-│ aws · bash-safe · docker · filesystem · github · k8s · mongodb · postgres · project-j… │
+│ TURN ON NODE9                                                                          │
+│ → npm install -g node9-ai && node9 init                                                │
+│   The checks in this report are on by default. Nothing to configure.                   │
+│   Optional, not scanned: aws · docker · github · k8s · mongodb · postgres · redis      │
 ╰────────────────────────────────────────────────────────────────────────────────────────╯"
 `;
 
@@ -451,12 +448,14 @@ exports[`renderScanScorecardInk — output snapshots > panel fixture (critical s
 │ node9 login (for free)                   │ │ Tools / session ~385                     │
 │                                          │ │ Cost / session  ~$372                    │
 ╰──────────────────────────────────────────╯ ╰──────────────────────────────────────────╯
-━━━━━━━━━━━━━ Critical (2 secrets in agent history + 2 ops would be blocked) ━━━━━━━━━━━━━
+━━━━━━━━━━━ Critical (2 secrets in agent history + 2 actions would be blocked) ━━━━━━━━━━━
 ╭──────────────────────────────────────────╮ ╭──────────────────────────────────────────╮
-│ SECRETS IN AGENT HISTORY                 │ │ WOULD HAVE BLOCKED                       │
-│   2d GitHub Token   [Bash]        claude │ │ ✗ block-read-ssh   ×1 needs shield:proj… │
-│  19d GCP API Key    [user-prompt] gemini │ │ ✗ block-eval-remote ×1  needs shield:ba… │
-│ → DLP · node9 mask (runtime + cleanup)   │ │ → install node9 + enable shields above   │
+│ SECRETS IN AGENT HISTORY                 │ │ NODE9 WOULD HAVE BLOCKED                 │
+│ GitHub Token                          2d │ │ Read an SSH key file                  ×1 │
+│   ghp_****7iD8  claude, Bash             │ │   cmd                                    │
+│ GCP API Key                          19d │ │ Run code straight from the web        ×1 │
+│   AIza****4its  gemini, user-prompt      │ │   cmd                                    │
+│ → node9 mask removes them from history   │ │ → blocked by default once node9 is on    │
 ╰──────────────────────────────────────────╯ ╰──────────────────────────────────────────╯
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ High (5 paths reachable) ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 ╭────────────────────────────────────────────────────────────────────────────────────────╮
@@ -467,20 +466,22 @@ exports[`renderScanScorecardInk — output snapshots > panel fixture (critical s
 │ ✗  ~/.npmrc                            npm auth token                                  │
 │ → project-jail shield blocks agent reads of these paths                                │
 ╰────────────────────────────────────────────────────────────────────────────────────────╯
-━━━━━━━━━ Medium (37 ops flagged · 1 loop · 125 repeat calls (1% of all calls)) ━━━━━━━━━━
+━━━━━ Medium (would ask you 37 times · 1 loop · 125 repeat calls (1% of all calls)) ━━━━━━
 ╭──────────────────────────────────────────╮ ╭──────────────────────────────────────────╮
-│ REVIEW QUEUE                             │ │ AGENT LOOPS                              │
-│ review-git-destructi… ×22   default      │ │ Edit      ×125          100%             │
-│ review-sudo           ×12   default      │ │ Top stuck:                               │
-│ review-read-cre… ×3  needs shield:proje… │ │ ×126    /home/u/node9/src/scan.ts        │
-│ → runtime approval                       │ │ → live loop-detector                     │
+│ NODE9 WOULD HAVE ASKED YOU               │ │ AGENT LOOPS                              │
+│ Discard git work                     ×22 │ │ Edit      ×125          100%             │
+│   cmd                                    │ │ Top stuck:                               │
+│ Run a command as administrator       ×12 │ │ ×126    /home/u/node9/src/scan.ts        │
+│   cmd                                    │ │ → live loop-detector                     │
+│ Read a credential file                ×3 │ │                                          │
+│   cmd                                    │ │                                          │
+│ → you approve or deny before it runs     │ │                                          │
 ╰──────────────────────────────────────────╯ ╰──────────────────────────────────────────╯
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ Recommended action ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 ╭────────────────────────────────────────────────────────────────────────────────────────╮
-│ SHIELDS                                                                                │
-│ project-jail    catches 4 ops       → blocks these reads in-path                       │
-│ bash-safe       catches 1 op                                                           │
-│ aws · docker · filesystem · github · k8s · mongodb · postgres · redis  (no hits — ins… │
-│ → node9 shield enable project-jail   (start here — widest coverage)                    │
+│ TURN ON NODE9                                                                          │
+│ → npm install -g node9-ai && node9 init                                                │
+│   The checks in this report are on by default. Nothing to configure.                   │
+│   Optional, not scanned: aws · docker · github · k8s · mongodb · postgres · redis      │
 ╰────────────────────────────────────────────────────────────────────────────────────────╯"
 `;

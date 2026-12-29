@@ -11,9 +11,15 @@
 // decisions), and the whole-session churn analytics (`detectLoops`).
 
 import { DEFAULT_CONFIG, getConfig, type Config } from '../../config';
-import { getCheck, type SmartRule } from '@node9/policy-engine';
+import {
+  getCheck,
+  secretEvidence,
+  withoutKeyWrappers,
+  type SecretEvidence,
+  type SmartRule,
+} from '@node9/policy-engine';
 import { SHIELDS } from '../../shields';
-import { forecastDecision, type ForecastVerdict } from '../../auth/forecast';
+import { forecastDecision, replayApproval, type ForecastVerdict } from '../../auth/forecast';
 import type { OnlineQuery } from '../../supply-chain/osv-online';
 import { ForecastSessionState } from '../../auth/forecast-state';
 import { toolRole } from '../../exposure/roles';
@@ -44,6 +50,10 @@ export interface HistoricalCall {
   timestamp: string;
   sessionId: string;
   project: string;
+  /** The transcript's id of this call, which its result names. */
+  callId?: string;
+  /** The session a subagent's transcript belongs to. */
+  parentSessionId?: string;
   /** The call's working directory when the transcript carries one. Selects
    *  the project configuration the hook would have read. */
   cwd?: string;
@@ -84,6 +94,8 @@ export interface JudgedCall {
   verdict: ForecastVerdict;
   /** A credential was found in the call's arguments (the DLP gate). */
   dlpMatched: boolean;
+  /** Its value had the format of a key. */
+  keyMatched: boolean;
 }
 
 /** What the scan judged under; one per run, shown beside the findings. */
@@ -106,11 +118,42 @@ export class HistoryJudge {
   private readonly hashes = new Map<string, string>();
   /** Session id -> the folder the session was started in (fw#536). */
   private readonly roots = new Map<string, string>();
+  /** Session id -> the agent's scratch folder, as its own paths show it. */
+  private readonly scratch = new Map<string, string>();
+  /** `<session>\0<call id>` -> what a yes to that call clears. */
+  private readonly asked = new Map<string, NonNullable<ForecastVerdict['approval']>>();
 
   /** The folder a session was started in, when its transcript says. The
    *  live hook gets it from the agent host; a replay from the transcript. */
   setSessionRoot(sessionId: string, root: string): void {
     if (path.isAbsolute(root) && !this.roots.has(sessionId)) this.roots.set(sessionId, root);
+  }
+
+  /**
+   * The agent's scratch folder for a session. The live hook gets it from the
+   * agent host; a transcript does not record it, so it is read off the paths
+   * the session itself used. The folder of another session is not scratch.
+   */
+  private scratchOf(call: HistoricalCall): string | undefined {
+    const known = this.scratch.get(call.sessionId);
+    if (known || call.agent !== 'claude') return known;
+    const found = scratchFolderIn(call.input, [call.sessionId, call.parentSessionId]);
+    if (found) this.scratch.set(call.sessionId, found);
+    return found;
+  }
+
+  /**
+   * A call ran and succeeded. When the gate would have asked about it, the
+   * person said yes: its destinations are clear for the rest of the session,
+   * as the after-run hook clears them (log.ts). That hook does not fire for
+   * a call that failed, so neither is this called for one.
+   */
+  noteCallRan(sessionId: string, callId: string): void {
+    const key = `${sessionId}\0${callId}`;
+    const approval = this.asked.get(key);
+    if (!approval) return;
+    this.asked.delete(key);
+    replayApproval(this.session(sessionId), approval);
   }
 
   /** The cache key of the configuration a call in `cwd` is judged under. */
@@ -216,10 +259,13 @@ export class HistoryJudge {
     );
   }
 
-  /** A prompt the user typed: its words are the user's own (the prompt hook). */
-  noteUserPrompt(sessionId: string, text: string, cwd?: string): void {
+  /** A prompt the user typed: its words are the user's own, and an address or
+   *  a host in it is one the session knows (the prompt hook). */
+  noteUserPrompt(sessionId: string, text: string, timestamp: string, cwd?: string): void {
     if (!this.configFor(cwd).policy.untrustedContent?.enabled) return;
-    this.session(sessionId).notePrompt(text);
+    const session = this.session(sessionId);
+    session.noteMentions(extractContentDestinations(text), clockOf(timestamp));
+    session.notePrompt(text);
   }
 
   async judge(call: HistoricalCall, result: ScanResult, dedup: ScanDedup): Promise<JudgedCall> {
@@ -240,11 +286,14 @@ export class HistoryJudge {
       {
         cwd: call.cwd,
         sessionRoot: this.roots.get(call.sessionId),
+        scratchpadDir: this.scratchOf(call),
         config,
         session,
         at: clockOf(call.timestamp),
       }
     );
+    if (verdict.approval && call.callId)
+      this.asked.set(`${call.sessionId}\0${call.callId}`, verdict.approval);
     for (const u of verdict.unknown) {
       result.unknownInputs ??= {};
       result.unknownInputs[u] = (result.unknownInputs[u] ?? 0) + 1;
@@ -258,12 +307,17 @@ export class HistoryJudge {
 
     // Credentials in the arguments: the leaks list, as before.
     let dlpMatched = false;
+    let keyMatched = false;
     for (const row of verdict.rows) {
       if (!row.dlpPattern || !/dlp/.test(row.checkedBy) || /canary/.test(row.checkedBy)) continue;
       dlpMatched = true;
+      const match = withEvidence(
+        { patternName: row.dlpPattern, redactedSample: row.dlpSample ?? '' },
+        judged
+      );
+      if (match.evidence === 'format') keyMatched = true;
       const finding: DlpFinding = {
-        patternName: row.dlpPattern,
-        redactedSample: row.dlpSample ?? '',
+        ...match,
         toolName: call.toolName,
         timestamp: call.timestamp,
         project: call.project,
@@ -271,10 +325,10 @@ export class HistoryJudge {
         agent: call.agent,
         ...where,
       };
-      const k = `${finding.patternName}|${finding.redactedSample}|${call.project}|${dayKey(call.timestamp || undefined)}`;
+      const k = `${dlpDedupKey(finding)}|${dayKey(call.timestamp || undefined)}`;
       if (!dedup.dlpKeys.has(k)) {
         dedup.dlpKeys.add(k);
-        result.dlpFindings.push(finding);
+        leakListFor(result, finding).push(finding);
       }
     }
 
@@ -282,15 +336,15 @@ export class HistoryJudge {
     // real credential beside the decoy is still a leak (an observation, not a
     // second verdict; design 4.1).
     if (verdict.layer === 'canary' && call.scrubbed) {
-      const m = scanArgs(scrubLocalDefaultDbUrls(call.scrubbed));
+      const m = secretIn(scrubLocalDefaultDbUrls(call.scrubbed));
       if (m) {
         dlpMatched = true;
-        const k = `${m.patternName}|${m.redactedSample}|${call.project}|${dayKey(call.timestamp || undefined)}`;
+        if (m.evidence === 'format') keyMatched = true;
+        const k = `${dlpDedupKey({ ...m, project: call.project })}|${dayKey(call.timestamp || undefined)}`;
         if (!dedup.dlpKeys.has(k)) {
           dedup.dlpKeys.add(k);
-          result.dlpFindings.push({
-            patternName: m.patternName,
-            redactedSample: m.redactedSample,
+          leakListFor(result, m).push({
+            ...m,
             toolName: call.toolName,
             timestamp: call.timestamp,
             project: call.project,
@@ -347,7 +401,7 @@ export class HistoryJudge {
         },
       });
     }
-    return { verdict, dlpMatched };
+    return { verdict, dlpMatched, keyMatched };
   }
 
   /**
@@ -441,6 +495,26 @@ export class HistoryJudge {
   }
 }
 
+// Claude Code's scratch folder: `<temp>/claude-<uid>/<project>/<session id>/scratchpad`,
+// and since late 2026 `<temp>/claude-<uid>/s/<number>/scratchpad`. The runs are
+// bounded: the text may be a whole file with no space in it.
+const SCRATCH_RE =
+  /(?:[A-Za-z]:)?[\\/](?:[^\s"'`$;|&<>()]{0,200}?[\\/])?claude(?:-\d+)?[\\/](?:s[\\/]\d+|[^\s"'`$;|&<>()\\/]{1,255}[\\/]([0-9a-f-]{36}))[\\/]scratchpad(?![\w.-])/g;
+
+/** The scratch folder named in a call's arguments, when it is this session's
+ *  own (the second form does not say whose it is). */
+export function scratchFolderIn(
+  input: Record<string, unknown>,
+  sessionIds: readonly (string | undefined)[]
+): string | undefined {
+  for (const v of Object.values(input)) {
+    if (typeof v !== 'string' || !v.includes('scratchpad')) continue;
+    for (const m of v.matchAll(SCRATCH_RE))
+      if (m[1] === undefined || sessionIds.includes(m[1])) return m[0];
+  }
+  return undefined;
+}
+
 /** Where a finding is kept: a call the gate recorded and let through (`log`)
  *  is not a review, so it never joins the findings the report counts. */
 export function listFor(result: ScanResult, finding: Finding): Finding[] {
@@ -497,6 +571,7 @@ function findingOf(
     enforced: verdict.enforced,
     ...(verdict.notEnforcedBecause && { notEnforcedBecause: verdict.notEnforcedBecause }),
     ...(verdict.redirect && { redirect: true as const }),
+    ...(verdict.approval && { askedOnce: true as const }),
     layer: verdict.layer,
     unknown: verdict.unknown,
     ...where,
@@ -516,9 +591,56 @@ function listKey(f: Finding): string {
   return f.decision === 'log' ? 'noted|' : '';
 }
 
-/** The run-wide key of a leak: one row per pattern, sample and project. */
-export function dlpDedupKey(d: DlpFinding): string {
-  return `${d.patternName}|${d.redactedSample}|${d.project}`;
+/** The run-wide key of a leak: one row per pattern, sample and project. A
+ *  possible secret and a key are two rows: the header of a key file masks to
+ *  the same sample with a key behind it and without one. */
+export function dlpDedupKey(
+  d: Pick<DlpFinding, 'patternName' | 'redactedSample' | 'project' | 'evidence'>
+): string {
+  return `${d.evidence === 'name' ? 'possible|' : ''}${d.patternName}|${d.redactedSample}|${d.project}`;
+}
+
+/** A credential match and what it rests on. */
+export interface SecretMatch {
+  patternName: string;
+  redactedSample: string;
+  evidence: SecretEvidence;
+}
+
+/** `match` with what it rests on. The scanners name one pattern per text: when
+ *  that is only a sign of a secret, a key standing beside it is named instead. */
+function withEvidence(
+  match: { patternName: string; redactedSample: string },
+  scanned: unknown
+): SecretMatch {
+  const { patternName, redactedSample } = match;
+  const evidence = secretEvidence(patternName, scanned);
+  if (evidence === 'name') {
+    const beside = scanArgs(withoutKeyWrappers(scanned));
+    if (beside && secretEvidence(beside.patternName, scanned) === 'format')
+      return {
+        patternName: beside.patternName,
+        redactedSample: beside.redactedSample,
+        evidence: 'format',
+      };
+  }
+  return { patternName, redactedSample, evidence };
+}
+
+/** The credential in a text or a call's arguments, for the history report. */
+export function secretIn(scanned: unknown): SecretMatch | null {
+  const match = scanArgs(scanned);
+  return match ? withEvidence(match, scanned) : null;
+}
+
+/** Where a credential match is kept: a value nobody recognised as a key is
+ *  not a leak, so it never joins the list the report shows in red. */
+export function leakListFor(
+  result: Pick<ScanResult, 'dlpFindings' | 'possibleSecrets'>,
+  leak: Pick<DlpFinding, 'evidence'>
+): DlpFinding[] {
+  if (leak.evidence !== 'name') return result.dlpFindings;
+  return (result.possibleSecrets ??= []);
 }
 
 /** The content fields a Write / Edit / notebook call carries are not part of

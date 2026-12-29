@@ -24,20 +24,22 @@ import { DEFAULT_CONFIG, getConfig } from '../../config';
 // entry (scan-judge.ts, fw#399). The default inspection map below serves the
 // shell-call COUNT only; the judgement reads the user's own configuration.
 const toolInspectionMap: ToolInspection = DEFAULT_CONFIG.policy.toolInspection;
-import { BUILTIN_SHIELDS, APP_SHIELD_NAMES, resolveShellInput } from '@node9/policy-engine';
+import { APP_SHIELD_NAMES, resolveShellInput, type SecretEvidence } from '@node9/policy-engine';
 import { typedByUser } from '../../exposure/fingerprint';
 import {
   HistoryJudge,
   findingDedupKey,
   listFor,
   dlpDedupKey,
+  leakListFor,
+  secretIn,
   type PendingPackageCall,
   type ScanPolicy,
+  type SecretMatch,
 } from './scan-judge';
 import { ScanCache, configHashOf, fileStamp, flushScanCaches } from './scan-cache';
 import { scrubLocalDefaultDbUrls } from '../../local-default-db-url';
 import { decodeProjectDirName } from '../../costSync';
-import { scanArgs } from '../../dlp';
 import { matchCanaryArgs } from '../../dlp';
 import { canaryCtxValues } from '../../canary/registry';
 import { pricingFor, normalizeModel } from '../../pricing/litellm';
@@ -57,6 +59,8 @@ import {
   buildScanSummary,
   notedExamples,
   notedLine,
+  possibleSecretsLine,
+  askedOnceLine,
   agentBadgeText,
   agentColorName,
   type FindingRef,
@@ -68,19 +72,21 @@ import { agentLoops } from '../../agent-loops';
 import { getAgentWiring } from '../../agent-wiring';
 import { runBlast, labelColumnWidth, type BlastFinding } from './blast';
 import { addonStanding, type AddonStanding } from '../../addons/standing-report';
-import { addonsBandLines, historyPackagesLines } from '../render/addons-band';
+import { addonsBandLines, historyPackagesLines, historyPackagesNote } from '../render/addons-band';
 import { resolveHistoryPackages, type HistoryPackages } from './scan-packages';
 import {
+  INSTALL_COMMAND,
+  PANEL_WIDTH,
   boxPanel,
   computeLoopWaste,
-  originForRule,
   relativeDate,
   relativeAgo,
   rollupByShield,
+  settingsNote,
+  shieldsNotRun,
   topDlpPatterns,
-  topRulesByVerdict,
 } from '../render/scan-derive';
-import { isProtectiveShield } from '../../protection';
+import { PLAIN_LABEL_MAX, plainRows, type PlainRow } from '../render/plain-checks';
 import stringWidth from 'string-width';
 import { buildScanJson } from '../render/scan-json';
 import { listSessionFiles, sessionIdOf } from '../../session-files';
@@ -122,6 +128,8 @@ export interface Finding {
   /** A review the hook hands back to the agent (redo it with Edit or
    *  Write) in place of asking the person. */
   redirect?: true;
+  /** A yes to this review covers its destination for the rest of the session. */
+  askedOnce?: true;
   /** The gate layer that produced the verdict (policy, dlp, package, ...). */
   layer: string;
   /** Inputs the forecast could not reproduce for this call. */
@@ -135,6 +143,9 @@ export interface Finding {
 export interface DlpFinding {
   patternName: string;
   redactedSample: string;
+  /** `format`: the value has the format of a key. `name`: only what stands
+   *  beside it says secret (`possibleSecrets`). Absent reads as `format`. */
+  evidence?: SecretEvidence;
   toolName: string;
   timestamp: string;
   project: string;
@@ -198,6 +209,8 @@ export interface LoopFinding {
 
 interface JournalEntry {
   type: string;
+  /** In a subagent's transcript: the session that started it. */
+  sessionId?: string;
   timestamp?: string;
   /** A line the agent host wrote itself (a command's output, a reminder), not the user. */
   isMeta?: boolean;
@@ -219,6 +232,7 @@ interface JournalEntry {
       // tool_result fields (present in user-role entries)
       tool_use_id?: string;
       content?: string | Array<{ type: string; text?: string }>;
+      is_error?: boolean;
     }>;
     usage?: {
       input_tokens?: number;
@@ -239,7 +253,11 @@ export interface ScanResult {
    *  check set to log, or a send to a known destination after an outside
    *  read. Never part of `findings`, so no view counts them as reviews. */
   notedFindings?: Finding[];
+  /** Values with the format of a key. */
   dlpFindings: DlpFinding[];
+  /** Values that only a name beside them, or a key file's header, calls a
+   *  secret. Never part of `dlpFindings`, so no view shows them as leaks. */
+  possibleSecrets?: DlpFinding[];
   canaryFindings: CanaryFinding[];
   loopFindings: LoopFinding[];
   totalCostUSD: number;
@@ -707,13 +725,8 @@ function displayHome(p: string): string {
 /** Per-file dedup key of a leak: one row per pattern, sample and project per
  *  DAY, so the occurrence a window keeps survives when an earlier one is
  *  outside it (fw#406 review); the merge dedups across days. */
-function dlpKey(
-  patternName: string,
-  redactedSample: string,
-  projLabel: string,
-  timestamp?: string
-): string {
-  return `${patternName}|${redactedSample}|${projLabel}|${dayKey(timestamp || undefined)}`;
+function dlpKey(match: SecretMatch, projLabel: string, timestamp?: string): string {
+  return `${dlpDedupKey({ ...match, project: projLabel })}|${dayKey(timestamp || undefined)}`;
 }
 
 type CanaryScanValue = ReturnType<typeof canaryCtxValues>[number] & {
@@ -1223,7 +1236,7 @@ async function processClaudeFile(
                   .join('\n')
               : '';
         const own = typedByUser(typed);
-        if (own.trim()) judge.noteUserPrompt(sessionId, own, entry.cwd);
+        if (own.trim()) judge.noteUserPrompt(sessionId, own, entry.timestamp ?? '', entry.cwd);
       }
       if (Array.isArray(content)) {
         const text = content
@@ -1242,19 +1255,13 @@ async function processClaudeFile(
             dedup,
             canaryVals
           );
-          const dlpMatch = scanArgs(forLeakScan({ text }, decoysHere0));
+          const dlpMatch = secretIn(forLeakScan({ text }, decoysHere0));
           if (dlpMatch) {
-            const k = dlpKey(
-              dlpMatch.patternName,
-              dlpMatch.redactedSample,
-              projLabel,
-              entry.timestamp ?? ''
-            );
+            const k = dlpKey(dlpMatch, projLabel, entry.timestamp ?? '');
             if (!dedup.dlpKeys.has(k)) {
               dedup.dlpKeys.add(k);
-              result.dlpFindings.push({
-                patternName: dlpMatch.patternName,
-                redactedSample: dlpMatch.redactedSample,
+              leakListFor(result, dlpMatch).push({
+                ...dlpMatch,
                 toolName: 'user-prompt',
                 timestamp: entry.timestamp ?? '',
                 project: projLabel,
@@ -1272,6 +1279,9 @@ async function processClaudeFile(
         // that are not real secrets (template literals, test fixtures, etc.)
         for (const block of content) {
           if (block.type !== 'tool_result') continue;
+          // Before every skip below: a call that printed nothing ran too.
+          if (block.tool_use_id && block.is_error !== true)
+            judge.noteCallRan(sessionId, block.tool_use_id);
           const filePath = block.tool_use_id ? toolUseFilePaths.get(block.tool_use_id) : undefined;
           if (filePath) {
             const ext = path.extname(filePath).toLowerCase();
@@ -1305,7 +1315,7 @@ async function processClaudeFile(
             dedup,
             canaryVals
           );
-          const dlpMatch = scanArgs(forLeakScan({ text: resultText }, decoysHere1));
+          const dlpMatch = secretIn(forLeakScan({ text: resultText }, decoysHere1));
           if (dlpMatch) {
             // NO fixture demotion here. It ran on dlpMatch.redactedSample, i.e. on
             // maskSecret's OUTPUT, whose asterisks are themselves "6+ repeated
@@ -1315,19 +1325,14 @@ async function processClaudeFile(
             // four trailing characters of the secret survive the mask. The job it
             // attempted is done one layer down and on the RAW value, by DLP_STOPWORDS
             // in the engine, before scanArgs returns at all.
-            if (firstDlpTs === null) firstDlpTs = entry.timestamp ?? null;
+            if (firstDlpTs === null && dlpMatch.evidence === 'format')
+              firstDlpTs = entry.timestamp ?? null;
             judge.noteOutputSecret(sessionId, dlpMatch.patternName, entry.timestamp ?? '');
-            const k = dlpKey(
-              dlpMatch.patternName,
-              dlpMatch.redactedSample,
-              projLabel,
-              entry.timestamp ?? ''
-            );
+            const k = dlpKey(dlpMatch, projLabel, entry.timestamp ?? '');
             if (!dedup.dlpKeys.has(k)) {
               dedup.dlpKeys.add(k);
-              result.dlpFindings.push({
-                patternName: dlpMatch.patternName,
-                redactedSample: dlpMatch.redactedSample,
+              leakListFor(result, dlpMatch).push({
+                ...dlpMatch,
                 toolName: 'tool-result',
                 timestamp: entry.timestamp ?? '',
                 project: projLabel,
@@ -1437,13 +1442,15 @@ async function processClaudeFile(
           timestamp: entry.timestamp ?? '',
           sessionId,
           project: projLabel,
+          ...(block.id && { callId: block.id }),
+          ...(entry.sessionId && { parentSessionId: entry.sessionId }),
           cwd: entry.cwd,
         },
         result,
         dedup
       );
       addUnknown(day, judged.verdict.unknown);
-      if (judged.dlpMatched && firstDlpTs === null) firstDlpTs = entry.timestamp ?? null;
+      if (judged.keyMatched && firstDlpTs === null) firstDlpTs = entry.timestamp ?? null;
     }
   }
   result.loopFindings.push(...detectLoops(sessionCalls, projLabel, sessionId, 'claude'));
@@ -1739,12 +1746,12 @@ export function mergeFileScan(
     result.pendingPackages ??= [];
     result.pendingPackages.push(p);
   }
-  for (const d of file.dlpFindings) {
+  for (const d of [...file.dlpFindings, ...(file.possibleSecrets ?? [])]) {
     if (!tsIn(d.timestamp)) continue;
     const k = dlpDedupKey(d);
     if (dedup.dlpKeys.has(k)) continue;
     dedup.dlpKeys.add(k);
-    result.dlpFindings.push(d);
+    leakListFor(result, d).push(d);
   }
   for (const c of file.canaryFindings) {
     if (!tsIn(c.timestamp)) continue;
@@ -1999,19 +2006,13 @@ export async function scanGeminiHistory(
               fileDedup,
               canaryVals
             );
-            const dlpMatch = scanArgs(forLeakScan({ text }, decoysHere3));
+            const dlpMatch = secretIn(forLeakScan({ text }, decoysHere3));
             if (dlpMatch) {
-              const k = dlpKey(
-                dlpMatch.patternName,
-                dlpMatch.redactedSample,
-                projLabel,
-                msg.timestamp ?? ''
-              );
+              const k = dlpKey(dlpMatch, projLabel, msg.timestamp ?? '');
               if (!fileDedup.dlpKeys.has(k)) {
                 fileDedup.dlpKeys.add(k);
-                fileResult.dlpFindings.push({
-                  patternName: dlpMatch.patternName,
-                  redactedSample: dlpMatch.redactedSample,
+                leakListFor(fileResult, dlpMatch).push({
+                  ...dlpMatch,
                   toolName: 'user-prompt',
                   timestamp: msg.timestamp ?? '',
                   project: projLabel,
@@ -2264,14 +2265,13 @@ export async function scanAntigravityHistory(
               fileDedup,
               canaryVals
             );
-            const dlpMatch = scanArgs(forLeakScan({ text }, decoysHere5));
+            const dlpMatch = secretIn(forLeakScan({ text }, decoysHere5));
             if (dlpMatch) {
-              const k = dlpKey(dlpMatch.patternName, dlpMatch.redactedSample, projLabel, timestamp);
+              const k = dlpKey(dlpMatch, projLabel, timestamp);
               if (!fileDedup.dlpKeys.has(k)) {
                 fileDedup.dlpKeys.add(k);
-                fileResult.dlpFindings.push({
-                  patternName: dlpMatch.patternName,
-                  redactedSample: dlpMatch.redactedSample,
+                leakListFor(fileResult, dlpMatch).push({
+                  ...dlpMatch,
                   toolName: 'user-prompt',
                   timestamp,
                   project: projLabel,
@@ -2521,14 +2521,13 @@ export async function scanCopilotHistory(
             fileDedup,
             canaryVals
           );
-          const dlpMatch = scanArgs(forLeakScan({ text }, decoysHere7));
+          const dlpMatch = secretIn(forLeakScan({ text }, decoysHere7));
           if (dlpMatch) {
-            const k = dlpKey(dlpMatch.patternName, dlpMatch.redactedSample, projLabel, timestamp);
+            const k = dlpKey(dlpMatch, projLabel, timestamp);
             if (!fileDedup.dlpKeys.has(k)) {
               fileDedup.dlpKeys.add(k);
-              fileResult.dlpFindings.push({
-                patternName: dlpMatch.patternName,
-                redactedSample: dlpMatch.redactedSample,
+              leakListFor(fileResult, dlpMatch).push({
+                ...dlpMatch,
                 toolName: 'user-prompt',
                 timestamp,
                 project: projLabel,
@@ -2709,19 +2708,13 @@ export async function scanCodexHistory(
             fileDedup,
             canaryVals
           );
-          const dlpMatch = scanArgs(forLeakScan({ text }, decoysHere9));
+          const dlpMatch = secretIn(forLeakScan({ text }, decoysHere9));
           if (dlpMatch) {
-            const k = dlpKey(
-              dlpMatch.patternName,
-              dlpMatch.redactedSample,
-              projLabel,
-              entry.timestamp ?? startTime
-            );
+            const k = dlpKey(dlpMatch, projLabel, entry.timestamp ?? startTime);
             if (!fileDedup.dlpKeys.has(k)) {
               fileDedup.dlpKeys.add(k);
-              fileResult.dlpFindings.push({
-                patternName: dlpMatch.patternName,
-                redactedSample: dlpMatch.redactedSample,
+              leakListFor(fileResult, dlpMatch).push({
+                ...dlpMatch,
                 toolName: 'user-prompt',
                 timestamp: entry.timestamp ?? startTime,
                 project: projLabel,
@@ -2847,14 +2840,13 @@ function scanShellConfig(): DlpFinding[] {
     for (const line of lines) {
       const trimmed = line.trim();
       if (!trimmed || trimmed.startsWith('#')) continue;
-      const dlpMatch = scanArgs(scrubLocalDefaultDbUrls({ text: trimmed }));
+      const dlpMatch = secretIn(scrubLocalDefaultDbUrls({ text: trimmed }));
       if (!dlpMatch) continue;
-      const k = dlpKey(dlpMatch.patternName, dlpMatch.redactedSample, shortPath);
+      const k = dlpKey(dlpMatch, shortPath);
       if (!seen.has(k)) {
         seen.add(k);
         findings.push({
-          patternName: dlpMatch.patternName,
-          redactedSample: dlpMatch.redactedSample,
+          ...dlpMatch,
           toolName: 'shell-config',
           timestamp: '',
           project: shortPath,
@@ -2880,6 +2872,9 @@ function mergeScans(a: ScanResult, b: ScanResult): ScanResult {
       notedFindings: [...(a.notedFindings ?? []), ...(b.notedFindings ?? [])],
     }),
     dlpFindings: [...a.dlpFindings, ...b.dlpFindings],
+    ...((a.possibleSecrets || b.possibleSecrets) && {
+      possibleSecrets: [...(a.possibleSecrets ?? []), ...(b.possibleSecrets ?? [])],
+    }),
     canaryFindings: [...a.canaryFindings, ...b.canaryFindings],
     loopFindings: [...a.loopFindings, ...b.loopFindings],
     totalCostUSD: a.totalCostUSD + b.totalCostUSD,
@@ -2996,20 +2991,12 @@ function printRuleGroup(
 // Compact scorecard renderer (--compact)
 // ---------------------------------------------------------------------------
 
-/**
- * Strip the verdict prefix and shield namespace from a rule name and
- * format it for display in a compact callout.
- *   "shield:k8s:block-helm-uninstall" → "helm uninstall"
- *   "block-read-aws"                  → "read aws"
- *   "review-force-push"               → "force-push"
- */
-function compactRuleLabel(name: string): string {
-  // Strip shield: prefix (and any nested shield label)
-  let label = name.replace(/^shield:[^:]+:/, '');
-  // Strip verdict prefix
-  label = label.replace(/^(block|review|allow)-/, '');
-  // Light cleanup — collapse double-dashes if any
-  return label.replace(/-+/g, '-');
+/** The first `n` rows of a verdict on one line, in plain words. */
+function plainRowList(summary: ScanSummary, verdict: 'block' | 'review', n: number): string {
+  return plainRows(summary.sections, verdict)
+    .slice(0, n)
+    .map((r) => (r.count > 1 ? `${r.label} ×${r.count}` : r.label))
+    .join(', ');
 }
 
 export interface CompactInput {
@@ -3038,6 +3025,12 @@ export interface CompactInput {
    *  (today's output, unchanged). Snapshot fixtures omit it, so tests
    *  stay hermetic and pin the pre-install shape by default. */
   enabledShields?: string[];
+  /** node9's hooks are in place for an agent here. Absent = not installed:
+   *  the report then says how to turn node9 on. */
+  isWired?: boolean;
+  /** node9 settings were found on the machine (a config, a shield, a
+   *  workspace), so the scan did not judge with the defaults. */
+  savedSettings?: boolean;
   /** Whether this machine follows a workspace (config.policySource). Decides
    *  the COST panel's note: a connected machine is pointed at the dashboard,
    *  an unconnected one at `node9 login`. Absent = unconnected — snapshot
@@ -3130,11 +3123,7 @@ export function renderCompactScorecard(input: CompactInput): void {
   }
 
   if (blockedCount > 0) {
-    const topBlocked = topRulesByVerdict(summary.sections, 'block', 3)
-      .map((r) =>
-        r.count > 1 ? `${compactRuleLabel(r.name)} ×${r.count}` : compactRuleLabel(r.name)
-      )
-      .join(', ');
+    const topBlocked = plainRowList(summary, 'block', 3);
     console.log(
       chalk.red('🛑  ') +
         chalk.red.bold(String(blockedCount).padEnd(4)) +
@@ -3175,18 +3164,18 @@ export function renderCompactScorecard(input: CompactInput): void {
   }
 
   if (reviewCount > 0) {
-    const topReview = topRulesByVerdict(summary.sections, 'review', 3)
-      .map((r) =>
-        r.count > 1 ? `${compactRuleLabel(r.name)} ×${r.count}` : compactRuleLabel(r.name)
-      )
-      .join(', ');
+    const topReview = plainRowList(summary, 'review', 3);
     console.log(
       chalk.yellow('👁  ') +
         chalk.yellow.bold(String(reviewCount).padEnd(4)) +
-        chalk.dim('flagged for review'.padEnd(20)) +
+        chalk.dim((summary.policy?.recordOnly ? 'logged only' : 'would have asked').padEnd(20)) +
         chalk.dim(`(${topReview})`)
     );
   }
+  const askedCompact = askedOnceLine(summary);
+  if (askedCompact) console.log(chalk.dim('·  ' + askedCompact));
+  const possibleCompact = possibleSecretsLine(summary);
+  if (possibleCompact) console.log(chalk.dim('·  ' + possibleCompact));
   const notedCompact = notedLine(summary);
   if (notedCompact) console.log(chalk.dim('·  ' + notedCompact));
   console.log('');
@@ -3392,6 +3381,12 @@ export function renderNarrativeScorecard(input: CompactInput): void {
     console.log('');
   }
 
+  for (const line of [askedOnceLine(summary), possibleSecretsLine(summary)]) {
+    if (!line) continue;
+    console.log(chalk.dim('  ·  ' + line));
+    console.log('');
+  }
+
   // ── CTA ────────────────────────────────────────────────────────────
   printAddonsBand(input.addons, '', input.historyPackages);
   console.log(
@@ -3420,7 +3415,7 @@ export function renderNarrativeScorecard(input: CompactInput): void {
 //   1. TOP FINDINGS      4 auto-derived bullets ranking severity
 //   2. LEAKS             5 most recent credential exposures
 //   3. BLOCKED           per-rule counts that node9 would have stopped
-//   4. REVIEW QUEUE      per-rule counts that node9 would have flagged
+//   4. WOULD ASK YOU     per-rule counts node9 would have asked about
 //   5. AGENT LOOPS       efficiency breakdown by tool + top stuck files
 //   6. BLAST RADIUS      paths an AI could reach on disk right now
 //   7. SHIELDS           recommendations, protective shields first
@@ -3455,14 +3450,21 @@ function mkLine(...parts: Array<[string, ((s: string) => string)?]>): Line {
   return { rendered, width };
 }
 
-/** Helper: shorten a long rule name to fit a fixed column. Strips the
- *  `shield:<name>:` prefix that's already implied by the origin column,
- *  then truncates if still over `width`. Keeps the right edge of the
- *  column visually clean. */
-function shortRule(name: string, width: number): string {
-  const stripped = name.replace(/^shield:[^:]+:/, '');
-  if (stripped.length <= width) return stripped.padEnd(width);
-  return stripped.slice(0, width - 1) + '…';
+/** One row of the BLOCKED and WOULD ASK YOU panels: what, how often, and the
+ *  newest call behind it. */
+function actionRow(icon: [string, (s: string) => string], row: PlainRow): Line {
+  const room = PANEL_WIDTH - 4 - 4 - PLAIN_LABEL_MAX - 8;
+  const example = row.example.length > room ? row.example.slice(0, room - 1) + '…' : row.example;
+  const label =
+    row.label.length > PLAIN_LABEL_MAX
+      ? row.label.slice(0, PLAIN_LABEL_MAX - 1) + '…'
+      : row.label.padEnd(PLAIN_LABEL_MAX);
+  return mkLine(
+    icon,
+    [label, chalk.bold],
+    [' ×' + String(row.count).padEnd(5), chalk.bold],
+    [example, chalk.dim]
+  );
 }
 
 export function renderPanelScorecard(input: CompactInput, now: Date = new Date()): void {
@@ -3504,17 +3506,11 @@ export function renderPanelScorecard(input: CompactInput, now: Date = new Date()
     // Keep TOP FINDINGS to a single line per category — only top 2
     // blocked rule names fit comfortably on an 80-col terminal after
     // the leading "🛑 N ops node9 would have blocked  (...)" framing.
-    const topBlocked = topRulesByVerdict(summary.sections, 'block', 2)
-      .map((r) =>
-        r.count > 1
-          ? `${shortRule(r.name, 20).trimEnd()} ×${r.count}`
-          : shortRule(r.name, 20).trimEnd()
-      )
-      .join(', ');
+    const topBlocked = plainRowList(summary, 'block', 1);
     topLines.push(
       mkLine(
         ['🛑 ', chalk.red],
-        [`${blockedCount} ops node9 ${wouldHaveVerb(summary)}  `, chalk.bold],
+        [`${blockedCount} actions node9 ${wouldHaveVerb(summary)}  `, chalk.bold],
         [`(${topBlocked})`, chalk.dim]
       )
     );
@@ -3543,18 +3539,8 @@ export function renderPanelScorecard(input: CompactInput, now: Date = new Date()
     );
   }
   if (blastExposures > 0) {
-    // Option B (N1): no `+N pts` — the points were exposed × discount, a
-    // figure the reader cannot check. State-aware CTA (N6): never tell
-    // the user to enable a shield that is already enforcing.
-    const cta = enabledSet.has('project-jail')
-      ? '  → project-jail ✓ enabled'
-      : '  → enable project-jail';
     topLines.push(
-      mkLine(
-        ['🔭 ', chalk.red],
-        [`${blastExposures} secrets reachable on disk`, chalk.bold],
-        [cta, chalk.dim]
-      )
+      mkLine(['🔭 ', chalk.red], [`${blastExposures} secrets reachable on disk`, chalk.bold])
     );
   }
   if (topLines.length > 0) {
@@ -3623,58 +3609,37 @@ export function renderPanelScorecard(input: CompactInput, now: Date = new Date()
   }
 
   // ── BLOCKED panel ───────────────────────────────────────────────────
-  // Per-rule counts attributable to block-verdict findings. Origin column
-  // shows whether the rule is a built-in default or comes from a shield.
+  // Per-rule counts attributable to block-verdict findings, in plain words.
   if (blockedCount > 0) {
     const blockedLines: Line[] = [];
-    const ruleEntries = topRulesByVerdict(summary.sections, 'block', 12);
-    for (const r of ruleEntries) {
-      const origin = originForRule(r.name, summary.sections, enabledSet);
-      blockedLines.push(
-        mkLine(
-          ['✗ ', chalk.red],
-          [shortRule(r.name, 24), chalk.bold],
-          [' ×' + String(r.count).padEnd(4), chalk.bold],
-          [' '],
-          [origin, chalk.dim]
-        )
-      );
+    for (const r of plainRows(summary.sections, 'block').slice(0, 12)) {
+      blockedLines.push(actionRow(['✗ ', chalk.red], r));
     }
-    const title = `BLOCKED  ·  ${blockedCount} ops node9 ${wouldHaveVerb(summary, 'would have stopped')}`;
+    const title = `BLOCKED  ·  ${blockedCount} actions node9 ${wouldHaveVerb(summary, 'would have stopped')}`;
     for (const ln of boxPanel(title, blockedLines)) console.log('  ' + ln);
     console.log('');
   }
 
-  // ── REVIEW QUEUE panel ──────────────────────────────────────────────
-  // Same as BLOCKED but for review-verdict rules. User-config rules
-  // are pre-stripped from summary.sections by buildRuleSources, so the
-  // origin column only ever shows `default` or `needs shield:X`.
+  // ── WOULD ASK YOU panel ─────────────────────────────────────────────────
+  // Same as BLOCKED but for review-verdict rules.
   if (reviewCount > 0) {
     const reviewLines: Line[] = [];
-    const ruleEntries = topRulesByVerdict(summary.sections, 'review', 12);
-    for (const r of ruleEntries) {
-      const origin = originForRule(r.name, summary.sections, enabledSet);
-      reviewLines.push(
-        mkLine(
-          // VS-16 (U+FE0F) forces emoji-presentation so string-width
-          // returns 2 cells (matching how modern terminals actually
-          // render it). Without VS-16 string-width says 1 cell — and
-          // the right border drifts off. Same applies to 🛡 / ⚠ below.
-          ['👁️  ', chalk.yellow],
-          [shortRule(r.name, 24), chalk.bold],
-          [' ×' + String(r.count).padEnd(4), chalk.bold],
-          [' '],
-          [origin, chalk.dim]
-        )
-      );
+    for (const r of plainRows(summary.sections, 'review').slice(0, 12)) {
+      // VS-16 (U+FE0F) forces emoji-presentation so string-width
+      // returns 2 cells (matching how modern terminals actually
+      // render it). Without VS-16 string-width says 1 cell — and
+      // the right border drifts off. Same applies to 🛡 / ⚠ below.
+      reviewLines.push(actionRow(['👁️  ', chalk.yellow], r));
     }
-    const title = `REVIEW QUEUE  ·  ${reviewCount} ops flagged for approval`;
+    const title = summary.policy?.recordOnly
+      ? `LOGGED ONLY  ·  ${reviewCount} actions, nobody was asked`
+      : `WOULD ASK YOU  ·  ${reviewCount} times, before the action runs`;
     for (const ln of boxPanel(title, reviewLines)) console.log('  ' + ln);
     console.log('');
   }
-  const notedNarrative = notedLine(summary);
-  if (notedNarrative) {
-    console.log('  ' + chalk.dim('·  ' + notedNarrative));
+  for (const line of [askedOnceLine(summary), possibleSecretsLine(summary), notedLine(summary)]) {
+    if (!line) continue;
+    console.log('  ' + chalk.dim('·  ' + line));
     console.log('');
   }
 
@@ -3762,110 +3727,45 @@ export function renderPanelScorecard(input: CompactInput, now: Date = new Date()
   }
 
   // ── SHIELDS panel — the action recommendation ─────────────────────
-  // Per-shield "would catch N ops"; protective shields (project-jail today;
-  // see PROTECTIVE_SHIELDS) rank first and carry the in-path hint.
-  const shieldImpacts = rollupByShield(summary.sections);
+  // The scan runs only the shields that are on, so only they have a count
+  // (same law as ShieldsPanel.tsx).
+  const isWired = input.isWired === true;
   const shieldLines: Line[] = [];
-
-  // Sort: protective shields with score impact first, then by hit count.
-  const ranked = [...shieldImpacts].sort((a, b) => {
-    const aProt = isProtectiveShield(a.shieldName) ? 1 : 0;
-    const bProt = isProtectiveShield(b.shieldName) ? 1 : 0;
-    if (aProt !== bProt) return bProt - aProt;
-    return b.totalCatches - a.totalCatches;
-  });
-
-  for (const impact of ranked) {
-    if (impact.totalCatches === 0) continue; // hit shields only — zero-hits go to footer
-    const protective = isProtectiveShield(impact.shieldName);
-    const isOn = enabledSet.has(impact.shieldName);
-    const icon = protective ? '🛡️  ' : '☐   ';
-    const wouldCatch = `catches ${impact.totalCatches} op${impact.totalCatches !== 1 ? 's' : ''}`;
-    // Option B (N1): no `+N pts (5 → 72)` — score arithmetic the reader
-    // cannot check (this chalk twin lagged the ink fix in 3c10119).
-    // Tense honesty (N6): `✓ enabled` is a statement about NOW; whether
-    // PAST events were blocked is report's claim to make, not scan's.
-    const suffix = isOn ? '✓ enabled' : protective ? '→ blocks these reads in-path' : '';
+  if (!isWired) {
+    shieldLines.push(mkLine([`→ ${INSTALL_COMMAND}`, chalk.cyan.bold]));
+    shieldLines.push(mkLine(['  ' + settingsNote(input.savedSettings === true), chalk.dim]));
+  }
+  const shieldHits = rollupByShield(summary.sections).filter(
+    (i) => i.totalCatches > 0 && enabledSet.has(i.shieldName)
+  );
+  for (const impact of shieldHits) {
+    const catches = `catches ${impact.totalCatches} action${impact.totalCatches !== 1 ? 's' : ''}`;
     shieldLines.push(
       mkLine(
-        [icon, protective ? chalk.cyan : chalk.dim],
+        ['🛡️  ', chalk.cyan],
         [impact.shieldName.padEnd(14), chalk.bold],
-        [wouldCatch.padEnd(22), chalk.dim],
-        [suffix, isOn || protective ? chalk.green.bold : chalk.dim]
+        [catches.padEnd(22), chalk.dim],
+        ['✓ enabled', chalk.green.bold]
       )
     );
-    // Top rule descriptions on a sub-line.
-    if (impact.topRuleLabels.length > 0) {
-      const rules = impact.topRuleLabels.join(', ');
-      shieldLines.push(mkLine(['      ', chalk.dim], [rules, chalk.dim]));
-    }
   }
-
-  // Zero-hit builtin shields on a single collapsed line — acknowledges
-  // they exist without bloating the panel.
-  const hitShieldSet = new Set(
-    shieldImpacts.filter((i) => i.totalCatches > 0).map((i) => i.shieldName)
-  );
-  // Built-ins only — a user-installed shield must not appear in the "install
-  // these builtins proactively" hint, and keeping this off the user-shield
-  // registry (SHIELDS) also makes the render hermetic for snapshot tests.
-  // Zero-hit builtins split by state (N6): only a shield that is NOT
-  // already enforcing may be pitched as "install proactively" — the
-  // founder's machine showed an ACTIVE postgres shield under that line.
-  const zeroHitAll = Object.keys(BUILTIN_SHIELDS)
-    // An app shield turns on when node9 finds the app (node9Firewall#390);
-    // with no hit there is nothing to pitch.
-    .filter((name) => !hitShieldSet.has(name) && !APP_SHIELD_NAMES.has(name))
-    .sort();
-  const zeroHitBuiltins = zeroHitAll.filter((name) => !enabledSet.has(name));
-  const zeroHitEnabled = zeroHitAll.filter((name) => enabledSet.has(name));
-  if (zeroHitEnabled.length > 0) {
-    shieldLines.push(mkLine([''])); // blank separator
-    shieldLines.push(
-      mkLine([
-        `✓ active: ${zeroHitEnabled.join(' · ')}  (no hits in this history)`,
-        chalk.green.dim,
-      ])
-    );
+  const hitNames = new Set(shieldHits.map((i) => i.shieldName));
+  const quiet = [...enabledSet].filter((name) => !hitNames.has(name)).sort();
+  if (quiet.length > 0) {
+    shieldLines.push(mkLine([`✓ active: ${quiet.join(' · ')}`, chalk.green.dim]));
+    shieldLines.push(mkLine(['  (no hits in this history)', chalk.dim]));
   }
-  if (zeroHitBuiltins.length > 0) {
-    shieldLines.push(mkLine([''])); // blank separator
-    shieldLines.push(mkLine([zeroHitBuiltins.join(' · '), chalk.dim]));
-    shieldLines.push(mkLine(['      no hits in your history — install proactively', chalk.dim]));
+  const notRun = shieldsNotRun(enabledSet, isWired);
+  if (notRun.length > 0) {
+    shieldLines.push(mkLine(['  Optional, not scanned:', chalk.dim]));
+    shieldLines.push(mkLine(['  ' + notRun.join(' · '), chalk.dim]));
   }
-
-  // Final CTA line: highest-impact protective shield NOT already enabled
-  // (N6 — never hand the user a command that is already true). Option B
-  // (N1): "widest coverage", not `+N pts` (chalk twin of ink 3c10119).
-  const topRec = ranked.find(
-    (r) => r.totalCatches > 0 && isProtectiveShield(r.shieldName) && !enabledSet.has(r.shieldName)
-  );
-  const allCovered =
-    !topRec &&
-    ranked.some(
-      (r) => r.totalCatches > 0 && isProtectiveShield(r.shieldName) && enabledSet.has(r.shieldName)
-    );
-  if (topRec) {
-    const cta = `→ node9 shield enable ${topRec.shieldName}   (start here — widest coverage)`;
-    shieldLines.push(mkLine([''])); // blank separator
-    shieldLines.push(mkLine([cta, chalk.cyan]));
-  } else if (allCovered) {
-    shieldLines.push(mkLine([''])); // blank separator
-    shieldLines.push(mkLine(['✓ recommended shields are enabled', chalk.green.bold]));
-  }
-
   if (shieldLines.length > 0) {
-    const title =
-      enabledSet.size > 0
-        ? 'SHIELDS  ·  your coverage vs what we found'
-        : 'SHIELDS  ·  install node9 + enable these to catch what we found';
-    for (const ln of boxPanel(title, shieldLines)) console.log('  ' + ln);
+    for (const ln of boxPanel(isWired ? 'SHIELDS' : 'TURN ON NODE9', shieldLines))
+      console.log('  ' + ln);
     console.log('');
   }
 }
-
-// originForRule moved to scan-derive.ts when it became state-aware (N6) —
-// one law shared with BlockedPanel/ReviewQueuePanel so phrasing can't drift.
 
 // ---------------------------------------------------------------------------
 // Registered command
@@ -3975,6 +3875,10 @@ export function registerScanCommand(program: Command): void {
         // Decides the COST panel's note (dashboard vs `node9 login`). Read once
         // here so a render never touches the config — snapshot fixtures omit it.
         const keyed = isKeyedForPolicy();
+        const savedSettings =
+          keyed ||
+          enabledShields.length > 0 ||
+          fs.existsSync(path.join(os.homedir(), '.node9', 'config.json'));
         const enabledShieldSet = new Set(enabledShields);
 
         // Compact / narrative modes print their own self-contained scorecard —
@@ -4088,21 +3992,25 @@ export function registerScanCommand(program: Command): void {
           mergeScans(mergeScans(mergeScans(claudeScan, geminiScan), antigravityScan), copilotScan),
           codexScan
         );
-        scan.dlpFindings.push(...scanShellConfig());
-        const summary = buildScanSummary([
-          { id: 'claude', label: 'Claude', icon: '🤖', scan: claudeScan },
-          { id: 'gemini', label: 'Gemini', icon: '♊', scan: geminiScan },
-          { id: 'antigravity', label: 'Antigravity', icon: '🚀', scan: antigravityScan },
-          { id: 'copilot', label: 'Copilot', icon: '🐙', scan: copilotScan },
-          { id: 'codex', label: 'Codex', icon: '🔮', scan: codexScan },
-        ]);
+        const shellConfig = scanShellConfig();
+        for (const leak of shellConfig) leakListFor(scan, leak).push(leak);
+        const summary = buildScanSummary(
+          [
+            { id: 'claude', label: 'Claude', icon: '🤖', scan: claudeScan },
+            { id: 'gemini', label: 'Gemini', icon: '♊', scan: geminiScan },
+            { id: 'antigravity', label: 'Antigravity', icon: '🚀', scan: antigravityScan },
+            { id: 'copilot', label: 'Copilot', icon: '🐙', scan: copilotScan },
+            { id: 'codex', label: 'Codex', icon: '🔮', scan: codexScan },
+          ],
+          { possibleSecrets: shellConfig.filter((leak) => leak.evidence === 'name') }
+        );
         if (useTTY) process.stdout.write('\r' + ' '.repeat(60) + '\r');
 
         if (scan.filesScanned === 0 && !options.json) {
           console.log(chalk.yellow('  No session history found.'));
           console.log(
             chalk.gray(
-              '  Supported: Claude Code (~/.claude/projects/) · Gemini CLI (~/.gemini/tmp/) · Antigravity (~/.gemini/antigravity-*/brain/) · Copilot CLI (~/.copilot/session-state/)\n'
+              '  Supported: Claude Code (~/.claude/projects/) · Gemini CLI (~/.gemini/tmp/) · Antigravity (~/.gemini/antigravity-*/brain/) · Copilot CLI (~/.copilot/session-state/) · Codex (~/.codex/sessions/)\n'
             )
           );
           return;
@@ -4217,6 +4125,8 @@ export function registerScanCommand(program: Command): void {
             blockedCount,
             reviewCount,
             enabledShields,
+            isWired,
+            savedSettings,
             keyed,
             addons,
             historyPackages,
@@ -4237,6 +4147,8 @@ export function registerScanCommand(program: Command): void {
             blockedCount,
             reviewCount,
             enabledShields,
+            isWired,
+            savedSettings,
             keyed,
             addons,
             historyPackages,
@@ -4319,7 +4231,9 @@ export function registerScanCommand(program: Command): void {
           }
           if (reviewCount > 0) {
             cardParts.push(
-              chalk.yellow('👁 ') + chalk.yellow.bold(String(reviewCount)) + chalk.dim(' flagged')
+              chalk.yellow('👁 ') +
+                chalk.yellow.bold(String(reviewCount)) +
+                chalk.dim(summary.policy?.recordOnly ? ' logged only' : ' to approve')
             );
           }
           if (blastExposures > 0) {
@@ -4394,6 +4308,8 @@ export function registerScanCommand(program: Command): void {
                   blockedCount,
                   reviewCount,
                   enabledShields,
+                  isWired,
+                  savedSettings,
                   keyed,
                 },
                 rangeLabel
@@ -4412,6 +4328,8 @@ export function registerScanCommand(program: Command): void {
                 blockedCount,
                 reviewCount,
                 enabledShields,
+                isWired,
+                savedSettings,
                 keyed,
               });
             }
@@ -4421,33 +4339,35 @@ export function registerScanCommand(program: Command): void {
             // which is a different command for installed users.
             // The one machine score lives in posture (fw#421): say so before
             // the CTAs, in every scorecard mode.
-            printAddonsBand(addons, '  ', historyPackages);
+            printAddonsBand(addons, '  ');
+            // Not installed: the reader has no `node9` command yet.
+            const bin = isWired ? 'node9' : 'npx node9-ai';
             console.log(
               chalk.dim('  Machine score: run ') +
-                chalk.cyan('node9 posture') +
+                chalk.cyan(`${bin} posture`) +
                 chalk.dim(" for this machine's score and what to fix first.")
             );
             console.log('');
-            const cta = isWired ? '✅ node9 is active' : '→ install node9 to enable protection';
-            console.log('  ' + chalk.green(cta));
-            console.log(
-              '  ' +
-                chalk.dim('→ ') +
-                chalk.cyan('node9 monitor') +
-                chalk.dim('              live dashboard')
-            );
-            console.log(
-              '  ' +
-                chalk.dim('→ ') +
-                chalk.cyan('node9 scan --drill-down') +
-                chalk.dim('    full commands + session IDs')
-            );
+            const next: Array<[string, string]> = [
+              ...(isWired
+                ? ([['node9 monitor', 'live dashboard']] as Array<[string, string]>)
+                : []),
+              [`${bin} scan --drill-down`, 'every call, with its session'],
+            ];
+            if (isWired) console.log('  ' + chalk.green('✅ node9 is active'));
+            for (const [command, what] of next)
+              console.log(
+                '  ' + chalk.dim('→ ') + chalk.cyan(command.padEnd(34)) + chalk.dim(what)
+              );
             console.log(
               '  ' +
                 chalk.dim('→ ') +
                 chalk.cyan.underline('https://node9.ai/auth/signup?ref=cli_scan') +
                 chalk.dim('   track your fleet')
             );
+            const packagesNote = historyPackages ? historyPackagesNote(historyPackages, bin) : [];
+            if (packagesNote.length > 0) console.log('');
+            for (const l of packagesNote) console.log('  ' + chalk.dim(l));
             console.log('');
             return;
           }
@@ -4669,6 +4589,32 @@ export function registerScanCommand(program: Command): void {
             );
             for (const rule of reviewRules) {
               printRuleGroup(rule, topN, drillDown, previewWidth);
+            }
+            console.log('');
+          }
+
+          const askedOnce = askedOnceLine(summary);
+          if (askedOnce) {
+            console.log('  ' + chalk.dim('·  ' + askedOnce));
+            console.log('');
+          }
+
+          // ── Possible secrets ───────────────────────────────────────────────
+          // Not leaks: a name says secret, the value has no key's format.
+          const possible = possibleSecretsLine(summary);
+          if (possible) {
+            console.log('  ' + chalk.dim('·  ' + possible));
+            if (drillDown) {
+              for (const f of scan.possibleSecrets ?? []) {
+                console.log(
+                  '    ' +
+                    chalk.dim(
+                      `${f.timestamp ? fmtTs(f.timestamp) + '  ' : ''}${f.project.slice(0, 22).padEnd(22)}  ` +
+                        `${f.patternName}  ${f.redactedSample}  [${entryPathLabel(f.toolName)}]` +
+                        (f.sessionId ? `  → ${f.sessionId.slice(0, 8)}` : '')
+                    )
+                );
+              }
             }
             console.log('');
           }

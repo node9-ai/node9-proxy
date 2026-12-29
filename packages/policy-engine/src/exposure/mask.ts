@@ -191,7 +191,7 @@ export function maskPersonalData(text: string): string {
 /** maskPersonalData, with the detector's decimal-fraction exemption on or
  *  off for cards. maskLeaf keeps it on for a number, so a fraction stays a
  *  number and only a card written as a number becomes the masked string. */
-function maskText(text: string, exemptFractions: boolean): string {
+function maskText(text: string, exemptLookalikes: boolean): string {
   if (!text) return text;
   try {
     let out = text;
@@ -200,7 +200,7 @@ function maskText(text: string, exemptFractions: boolean): string {
       return validateIban(v) ? `${v.slice(0, 4)} **** **** ${v.slice(-4)}` : m;
     });
     out = replaceValidCards(out, (digits) => `**** **** **** ${digits.slice(-4)}`, {
-      exemptFractions,
+      exemptLookalikes,
     });
     out = out.replace(ACCOUNT_VALUE_RE, (m, v: string) =>
       IBAN_LENGTH[v.slice(0, 2).toUpperCase()] === v.length ? `"****${v.slice(-4)}"` : m

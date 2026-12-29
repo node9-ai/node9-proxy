@@ -940,10 +940,7 @@ export async function notifyUserMentions(
 ): Promise<void> {
   const forecast = forecastRun();
   if (forecast) {
-    if (forecast.session.exposure)
-      for (const d of destinations)
-        if (!forecast.session.exposure.userMentioned.includes(d))
-          forecast.session.exposure.userMentioned.push(d);
+    forecast.session.noteMentions(destinations, forecast.now);
     if (prompt) forecast.session.notePrompt(prompt);
     return;
   }

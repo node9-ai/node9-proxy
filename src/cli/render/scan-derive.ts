@@ -9,6 +9,7 @@
 // in sync. No I/O, no console — safe to unit-test.
 import chalk from 'chalk';
 import stringWidth from 'string-width';
+import { APP_SHIELD_NAMES, BUILTIN_SHIELDS } from '@node9/policy-engine';
 import type { Section } from '../../scan-summary';
 
 // ---------------------------------------------------------------------------
@@ -150,6 +151,31 @@ export function rollupByShield(
   return out.sort((a, b) => b.totalCatches - a.totalCatches);
 }
 
+/** What a machine without node9 runs to get what the report shows. */
+export const INSTALL_COMMAND = 'npm install -g node9-ai && node9 init';
+
+/** Under the install command: which settings the report was made with. The
+ *  defaults, unless node9 left settings on the machine. */
+export function settingsNote(savedSettings: boolean): string {
+  return savedSettings
+    ? 'This report used the node9 settings saved on this machine.'
+    : 'The checks in this report are on by default. Nothing to configure.';
+}
+
+/** Shields `node9 init` turns on by itself (local-setup.ts DEFAULT_SHIELDS,
+ *  spelled here because that module loads the whole setup). */
+const ON_AFTER_INIT: ReadonlySet<string> = new Set(['bash-safe', 'filesystem', 'project-jail']);
+
+/** Builtin shields the scan did not run, for the "optional" line. An app
+ *  shield turns on when node9 finds the app (node9Firewall#390), so it is
+ *  never offered; before an install, neither is one that init turns on. */
+export function shieldsNotRun(enabled: ReadonlySet<string>, isWired: boolean): string[] {
+  return Object.keys(BUILTIN_SHIELDS)
+    .filter((name) => !enabled.has(name) && !APP_SHIELD_NAMES.has(name))
+    .filter((name) => isWired || !ON_AFTER_INIT.has(name))
+    .sort();
+}
+
 // ---------------------------------------------------------------------------
 // Box-drawing + date formatting helpers — used by the panel renderer
 // ---------------------------------------------------------------------------
@@ -204,37 +230,6 @@ export function boxPanel(
 
   out.push(chalk.dim('╰' + '─'.repeat(inner + 2) + '╯'));
   return out;
-}
-
-/**
- * Origin tag for a rule row in the BLOCKED / REVIEW QUEUE panels:
- *   'default'                — built-in default rule
- *   '✓ shield:<key>'         — shield-sourced AND that shield is enforcing
- *   'needs shield:<key>'     — shield-sourced, shield not enabled
- *
- * `enabled` is the gate's testimony (policy.appliedShields, N6) — an
- * empty set is a real answer (pre-install machine), so the caller must
- * pass what it was given, never invent a default from disk.
- *
- * Was duplicated in three renderers (chalk renderPanelScorecard,
- * BlockedPanel, ReviewQueuePanel); extracted here when it became
- * state-aware so the phrasing cannot drift between them.
- */
-export function originForRule(
-  ruleName: string,
-  sections: ReadonlyArray<Section>,
-  enabled: ReadonlySet<string>
-): string {
-  for (const section of sections) {
-    if (section.rules.some((r) => r.name === ruleName)) {
-      if (section.sourceType === 'default') return 'default';
-      if (section.sourceType === 'shield') {
-        const key = section.shieldKey ?? section.id;
-        return enabled.has(key) ? `✓ shield:${key}` : `needs shield:${key}`;
-      }
-    }
-  }
-  return '';
 }
 
 /**

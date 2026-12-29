@@ -197,6 +197,13 @@ const V1 = VALID_16[0].parts;
 const V2 = VALID_16[1].parts;
 const V1BAD = INVALID_16[0].parts;
 const A1 = VALID_15[0].parts;
+// Not cards, although they pass Luhn: the tail of a placeholder UUID, and
+// numbers of a list. The check digits were worked out by hand in Python.
+const UUID_TAIL = ['4000', '000000000002'];
+const LIST_BEFORE = ['5702', '5790', '5811'];
+const LIST_RUN = ['6012', '6134', '6207', '6301'];
+const LIST_AFTER = ['6630', '6702'];
+const LIST_CLOSE = ['6040', '6012', '6055', '6067'];
 
 export const COMPOSITE: { id: string; build: () => string; expectCard: boolean; proves: string }[] =
   [
@@ -473,6 +480,118 @@ export const COMPOSITE: { id: string; build: () => string; expectCard: boolean; 
       expectCard: true,
       proves: 'a full stop after a card still blocks',
     },
+    // A UUID is an id, not a card: its last two groups (4-12) or its first
+    // three (8-4-4) are 16 digits when they hold no letter.
+    {
+      id: 'uuid-tail',
+      build: () => ["id = '", asm(['00000000', '0000', '4000', ...UUID_TAIL], '-'), "';"].join(''),
+      expectCard: false,
+      proves: 'the last two groups of a UUID',
+    },
+    {
+      id: 'uuid-tail-in-a-file-name',
+      build: () =>
+        ['run-', asm(['0a1b2c3d', '0000', '4000', ...UUID_TAIL], '-'), '.jsonl'].join(''),
+      expectCard: false,
+      proves: 'a UUID behind a hyphenated prefix and before an extension',
+    },
+    {
+      id: 'uuid-head',
+      build: () => asm([V1[0] + V1[1], V1[2], V1[3], '8000', '0a1b2c3d4e5f'], '-'),
+      expectCard: false,
+      proves: 'the first three groups of a UUID',
+    },
+    {
+      id: 'uuid-then-card',
+      build: () => [asm(['00000000', '0000', '4000', ...UUID_TAIL], '-'), ' ', asm(V1)].join(''),
+      expectCard: true,
+      proves: 'a UUID excuses its own digits only',
+    },
+    {
+      id: 'card-in-a-broken-uuid',
+      build: () => asm(['0000', '4000', ...UUID_TAIL], '-'),
+      expectCard: true,
+      proves: 'without the whole 8-4-4-4-12 shape it is judged as a card',
+    },
+    {
+      id: 'dashed-card-after-hex',
+      build: () => ['0a1b2c3d-', asm(V1, '-')].join(''),
+      expectCard: true,
+      proves: 'hex in front of a dashed card is not a UUID',
+    },
+    // A plain list of numbers (pull requests, ids): sorted, or close together.
+    {
+      id: 'list-sorted',
+      build: () => ['for n in ', asm([...LIST_BEFORE, ...LIST_RUN, ...LIST_AFTER], ' ')].join(''),
+      expectCard: false,
+      proves: 'seven or more numbers in order',
+    },
+    {
+      id: 'list-sorted-down',
+      build: () => asm([...LIST_BEFORE, ...LIST_RUN, ...LIST_AFTER].reverse(), ' '),
+      expectCard: false,
+      proves: 'the same, newest first',
+    },
+    {
+      id: 'list-one-per-line',
+      build: () => asm([...LIST_BEFORE, ...LIST_RUN, ...LIST_AFTER], '\n'),
+      expectCard: false,
+      proves: 'a list written one number per line',
+    },
+    {
+      id: 'list-close-not-sorted',
+      build: () => asm(['6190', '6021', ...LIST_CLOSE, '6077'], ' '),
+      expectCard: false,
+      proves: 'different numbers within a tenth of the range, in any order',
+    },
+    {
+      id: 'list-of-four',
+      build: () => ['close ', asm(LIST_CLOSE, ' '), ';'].join(''),
+      expectCard: false,
+      proves: 'four numbers alone, all within a hundredth of the range',
+    },
+    {
+      id: 'card-between-sorted-ids',
+      build: () => asm(['1001', '1002', '1003', ...V1, '4112', '4113', '4114'], ' '),
+      expectCard: true,
+      proves: 'ids around a card do not make the card part of the list',
+    },
+    {
+      id: 'card-expiry-cvv',
+      build: () => asm([...V1, '12', '27', '123'], ' '),
+      expectCard: true,
+      proves: 'an expiry and a security code after a card are not a list',
+    },
+    {
+      id: 'two-cards-in-a-row',
+      build: () => asm([...V1, ...V2], ' '),
+      expectCard: true,
+      proves: 'cards in one row are not a list',
+    },
+    {
+      id: 'repeated-group-is-not-a-list',
+      build: () => asm(['4242', ...V2, '4242'], ' '),
+      expectCard: true,
+      proves: 'a list of ids does not repeat one number',
+    },
+    {
+      id: 'list-ends-in-punctuation',
+      build: () => ['(', asm([...LIST_BEFORE, ...LIST_RUN], ' '), ')'].join(''),
+      expectCard: false,
+      proves: 'the outermost number may touch other text on its far side',
+    },
+    {
+      id: 'list-with-dashes',
+      build: () => asm([...LIST_BEFORE, ...LIST_RUN, ...LIST_AFTER], '-'),
+      expectCard: true,
+      proves: 'only spaces and line breaks make a list; dashes are how cards are written',
+    },
+    {
+      id: 'list-unseparated',
+      build: () => asm(LIST_CLOSE),
+      expectCard: true,
+      proves: 'digits with no separator are never a list',
+    },
   ];
 
 /** A5: a card that BEGINS A LINE inside a multi-line value. */
@@ -485,7 +604,7 @@ export const ROW_COUNTS = {
   INVALID_16: 5,
   INVALID_15: 1,
   NON_CARD_16: 5,
-  COMPOSITE: 45,
+  COMPOSITE: 63,
   VALID_OTHER_NETWORKS: 6,
   NOT_A_NETWORK: 3,
 } as const;

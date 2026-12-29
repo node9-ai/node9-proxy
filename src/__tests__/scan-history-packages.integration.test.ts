@@ -159,14 +159,12 @@ describe('node9 scan: installs in history, no malicious-package list on the mach
     history(INSTALLS);
     const r = await runScan(['--no-cache', '--compact'], await startService());
     expect(r.status).toBe(0);
-    expect(r.out).toContain(`package-check:${ADVISORY}`);
+    expect(r.out).toContain('Install a malicious package');
     expect(r.out).not.toContain('Package installs');
   });
 
   it.each([
     ['compact', ['--compact']],
-    ['default', []],
-    ['classic', ['--classic']],
     ['narrative', ['--narrative']],
     ['drill-down', ['--drill-down']],
   ])('service down, %s mode: says how many installs were not checked', async (_n, args) => {
@@ -176,6 +174,19 @@ describe('node9 scan: installs in history, no malicious-package list on the mach
     expect(r.out).toContain('Package installs');
     expect(r.out).toMatch(/3 in history not checked against the malicious-package\s+list/);
     expect(r.out).toContain('node9 package-index sync');
+  });
+
+  it.each([
+    ['default', []],
+    ['classic', ['--classic']],
+  ])('service down, %s mode: one note, after everything else', async (_n, args) => {
+    history(INSTALLS);
+    const r = await runScan(['--no-cache', ...args], await startService('fail'));
+    expect(r.status).toBe(0);
+    const flat = r.out.replace(/\s+/g, ' ').trim();
+    expect(flat).toMatch(
+      /Note: 3 package installs in history were not checked for malware \(.*\)\. To check: npx node9-ai package-index sync$/
+    );
   });
 
   it('with the online lookup switched off nothing is sent, and the report says so', async () => {

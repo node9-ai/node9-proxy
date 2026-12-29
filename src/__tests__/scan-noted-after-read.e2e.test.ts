@@ -145,9 +145,9 @@ describe.skipIf(!cliExists || process.platform === 'win32')(
       });
       expect(r.error).toBeUndefined();
       expect(r.status, r.stderr).toBe(0);
-      expect(r.stdout).toMatch(/2\s+flagged for review/);
+      expect(r.stdout).toMatch(/2\s+would have asked/);
       expect(r.stdout).toContain(
-        '2 more calls were checked and let through, nobody asked (behavior.untrusted-content)'
+        '2 more actions were checked and let through, nobody asked (Send data to a new destination)'
       );
     });
 

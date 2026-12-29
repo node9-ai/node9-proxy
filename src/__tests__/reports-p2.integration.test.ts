@@ -17,6 +17,8 @@ function run(args: string[]): { status: number | null; stdout: string; stderr: s
   delete baseEnv.NODE9_API_KEY;
   delete baseEnv.NODE9_API_URL;
   delete baseEnv.HERMES_HOME;
+  // Windows: Claude Desktop's config is under APPDATA, not HOME.
+  delete baseEnv.APPDATA;
   const r = spawnSync(process.execPath, [CLI, ...args], {
     encoding: 'utf-8',
     timeout: 90_000,
@@ -95,14 +97,16 @@ describe('node9 scan prints counts and one pointer', () => {
     expect(r.status).toBe(0);
     expect(r.stdout).not.toMatch(/Security Score/);
     expect(r.stdout).not.toMatch(/\d+\/100/);
-    expect(r.stdout).toMatch(/Machine score: run .*node9 posture/);
+    // No hooks in this home: the reader has no `node9` command yet.
+    expect(r.stdout).toMatch(/Machine score: run .*npx node9-ai posture/);
   });
 
   it('default view: the pointer is there too', () => {
     const r = run(['scan', '--days', '7']);
     expect(r.status).toBe(0);
     expect(r.stdout).not.toMatch(/\d+\/100/);
-    expect(r.stdout).toMatch(/Machine score: run .*node9 posture/);
+    // No hooks in this home: the reader has no `node9` command yet.
+    expect(r.stdout).toMatch(/Machine score: run .*npx node9-ai posture/);
   });
 
   it('--json is schemaVersion 2 without score or band (P3)', () => {

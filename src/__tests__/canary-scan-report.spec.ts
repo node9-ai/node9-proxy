@@ -172,6 +172,7 @@ describe('S. node9 scan report', () => {
       'leaks',
       'loops',
       'noted',
+      'possibleSecrets',
       'review',
     ]);
   });

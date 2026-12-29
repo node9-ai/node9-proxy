@@ -127,6 +127,8 @@ describe('buildScanSummary', () => {
       loops: 0,
       loggedOnly: 0,
       noted: 0,
+      possibleSecrets: 0,
+      askedOnce: 0,
     });
     expect(s.noted).toEqual([]);
     expect(s.canaries).toEqual([]);
@@ -207,7 +209,7 @@ describe('buildScanSummary', () => {
       { checkId: 'commands.curl-pipe-shell', count: 1 },
     ]);
     expect(notedLine(s)).toBe(
-      '3 more calls were checked and let through, nobody asked (behavior.untrusted-content ×2, commands.curl-pipe-shell ×1)'
+      '3 more actions were checked and let through, nobody asked (Send data to a new destination ×2, Run a script straight from a URL ×1)'
     );
   });
 

@@ -1,93 +1,66 @@
 // src/cli/render/ink/panels/BlockedPanel.tsx
 //
-// Second panel under the "Critical" band. Lists rules whose verdict
-// is `block` — operations node9 would have hard-stopped if installed
-// with default protection + the matching shield enabled.
+// Second panel under the "Critical" band: what node9 would have stopped, in
+// plain words, with the newest call behind each row. The scan replays the
+// gate with this machine's settings (the defaults when node9 is not
+// installed), so every row is a check that is on: no row asks for a shield.
 //
 // Returns null when there are no block-verdict findings (per the
 // "hide empty bands" design decision).
-//
-// Each row shows: ✗ icon, rule name, hit count, origin
-// (`default` for built-in defaults, `needs shield:<name>` for shield-
-// gated rules that the user hasn't enabled yet).
 
 import React from 'react';
 import { Box, Text } from 'ink';
 
 import type { ScanSummary } from '../../../../scan-summary.js';
-import { originForRule, topRulesByVerdict } from '../../scan-derive.js';
+import { plainRows } from '../../plain-checks.js';
+import { ActionRows } from './ActionRows.js';
 import { topOf } from './title-count.js';
 import { levelOf } from '@node9/policy-engine';
 
 interface Props {
   summary: ScanSummary;
   width: number;
-  /** Gate testimony (policy.appliedShields, N6). Empty/omitted =
-   *  pre-install machine → forecast phrasing, unchanged. */
-  enabledShields?: string[];
+  /** node9's hooks are in place here. Absent = not installed. */
+  isWired?: boolean;
+  /** The scan judged with settings found on the machine, not the defaults. */
+  savedSettings?: boolean;
 }
 
-/** Cap on rule rows. Overflow is signalled in the panel title
+/** Cap on rows, two lines each. Overflow is signalled in the panel title
  *  (`· top N of M`, see title-count.ts) rather than a `+N more` row. */
-const ROW_LIMIT = 12;
+const ROW_LIMIT = 6;
 
 export function BlockedPanel({
   summary,
   width,
-  enabledShields = [],
+  isWired,
+  savedSettings,
 }: Props): React.ReactElement | null {
-  const enabled = new Set(enabledShields);
-  const allRules = topRulesByVerdict(summary.sections, 'block', Number.MAX_SAFE_INTEGER);
-  const rules = allRules.slice(0, ROW_LIMIT);
-  if (rules.length === 0) return null;
+  const all = plainRows(summary.sections, 'block');
+  const rows = all.slice(0, ROW_LIMIT);
+  if (rows.length === 0) return null;
 
-  // Footer phrasing follows the ROWS' own origin tags, so the two can
-  // never disagree: any `needs shield:` row → keep the enable CTA; all
-  // rows enforced (or default) with shields on → state the coverage.
-  const origins = rules.map((r) => originForRule(r.name, summary.sections, enabled));
-  const anyNeeds = origins.some((o) => o.startsWith('needs shield:'));
   // A machine in observe / audit mode enforces nothing (fw#399): the title
   // and the footer say so, in the words `node9 posture` uses.
   const recordOnly = summary.policy?.recordOnly === true;
   const footer = recordOnly
-    ? `→ ${levelOf(summary.policy?.mode)} mode: these were logged, not stopped · nothing here was enforced`
-    : enabled.size === 0
-      ? '→ install node9 + enable shields above'
-      : anyNeeds
-        ? '→ ✓ marks rules from enabled shields · enable the rest above'
-        : '→ ✓ all these rules come from enabled shields';
+    ? `→ ${levelOf(summary.policy?.mode)} mode: logged, not stopped`
+    : isWired
+      ? '→ blocked with your current settings'
+      : savedSettings
+        ? '→ blocked with your saved settings'
+        : '→ blocked by default once node9 is on';
 
   return (
     <Box borderStyle="round" borderColor="red" paddingX={1} flexDirection="column" width={width}>
-      <Text bold color="red">
-        {recordOnly ? 'LOGGED ONLY (not enforced)' : 'WOULD HAVE BLOCKED'}
-        <Text dimColor>{topOf(rules.length, allRules.length)}</Text>
+      <Text bold color="red" wrap="truncate-end">
+        {recordOnly ? 'LOGGED ONLY (not enforced)' : 'NODE9 WOULD HAVE BLOCKED'}
+        <Text dimColor>{topOf(rows.length, all.length)}</Text>
       </Text>
-
-      {rules.map((rule, i) => (
-        <Box key={i}>
-          <Box width={3}>
-            <Text color="red">✗</Text>
-          </Box>
-          <Box width={24} paddingRight={1}>
-            <Text bold wrap="truncate-end">
-              {rule.name}
-            </Text>
-          </Box>
-          <Box width={6}>
-            <Text bold>{`×${rule.count}`}</Text>
-          </Box>
-          <Text dimColor wrap="truncate-end">
-            {originForRule(rule.name, summary.sections, enabled)}
-          </Text>
-        </Box>
-      ))}
-
-      <Box>
-        <Text dimColor wrap="truncate-end">
-          {footer}
-        </Text>
-      </Box>
+      <ActionRows rows={rows} bold />
+      <Text dimColor wrap="truncate-end">
+        {footer}
+      </Text>
     </Box>
   );
 }

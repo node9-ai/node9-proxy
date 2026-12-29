@@ -132,6 +132,7 @@ describe('buildScanJson', () => {
       review: 56,
       noted: 0,
       leaks: 4,
+      possibleSecrets: 0,
       canaries: 0,
       loops: 290,
       blastExposures: 3, // 2 reachable + 1 envFinding

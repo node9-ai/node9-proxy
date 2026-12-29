@@ -38,7 +38,7 @@ import { AgentLoopsPanel } from './panels/AgentLoopsPanel.js';
 import { ShieldsPanel } from './panels/ShieldsPanel.js';
 import { computeLoopWaste } from '../scan-derive.js';
 import { agentLoops } from '../../../agent-loops.js';
-import { notedLine } from '../../../scan-summary.js';
+import { quietLine } from '../../../scan-summary.js';
 
 interface Props {
   input: CompactInput;
@@ -97,7 +97,7 @@ export function StaticScorecard({ input, rangeLabel, now }: Props): React.ReactE
       // BLOCKED (shields not yet enabled). The header must not claim an action
       // node9 did not take.
       parts.push(
-        `${blockedCount} op${blockedCount !== 1 ? 's' : ''} ${summary.policy?.recordOnly ? 'logged only' : 'would be blocked'}`
+        `${blockedCount} action${blockedCount !== 1 ? 's' : ''} ${summary.policy?.recordOnly ? 'logged only' : 'would be blocked'}`
       );
     }
     return `Critical (${parts.join(' + ')})`;
@@ -122,11 +122,12 @@ export function StaticScorecard({ input, rangeLabel, now }: Props): React.ReactE
             </Box>
           ) : null}
           <Box flexDirection="row" gap={1}>
-            <LeaksPanel summary={summary} width={halfWidth} now={now} />
+            <LeaksPanel summary={summary} width={blockedCount > 0 ? halfWidth : width} now={now} />
             <BlockedPanel
               summary={summary}
-              width={halfWidth}
-              enabledShields={input.enabledShields}
+              width={leakCount > 0 ? halfWidth : width}
+              isWired={input.isWired}
+              savedSettings={input.savedSettings}
             />
           </Box>
         </>
@@ -163,7 +164,12 @@ export function StaticScorecard({ input, rangeLabel, now }: Props): React.ReactE
         if (reviewCount === 0 && loopCount === 0) return null;
         const { wastePct, wastedCalls } = computeLoopWaste(loops, input.scan.totalToolCalls);
         const parts: string[] = [];
-        if (reviewCount > 0) parts.push(`${reviewCount} op${reviewCount !== 1 ? 's' : ''} flagged`);
+        if (reviewCount > 0)
+          parts.push(
+            input.summary.policy?.recordOnly
+              ? `${reviewCount} action${reviewCount !== 1 ? 's' : ''} logged only`
+              : `would ask you ${reviewCount} time${reviewCount !== 1 ? 's' : ''}`
+          );
         if (loopCount > 0)
           // loops = repeated PATTERNS; repeat calls = the repeats inside them.
           // The % is a share of ALL TOOL CALLS: never render it as a cost share.
@@ -176,22 +182,25 @@ export function StaticScorecard({ input, rangeLabel, now }: Props): React.ReactE
           <>
             <SeverityBand label={`Medium (${parts.join(' · ')})`} width={width} />
             <Box flexDirection="row" gap={1}>
-              <ReviewQueuePanel
-                summary={input.summary}
-                width={halfWidth}
-                enabledShields={input.enabledShields}
-              />
-              <AgentLoopsPanel loopFindings={loops} width={halfWidth} />
+              <ReviewQueuePanel summary={input.summary} width={loopCount > 0 ? halfWidth : width} />
+              <AgentLoopsPanel loopFindings={loops} width={reviewCount > 0 ? halfWidth : width} />
             </Box>
           </>
         );
       })()}
 
-      {/* Not reviews: the gate judged these calls and nobody was asked. */}
-      {notedLine(input.summary) ? <Text dimColor>{'·  ' + notedLine(input.summary)}</Text> : null}
+      {/* Neither leaks (the value has no key's format) nor reviews (nobody
+          was asked): one line, outside every count above. */}
+      {quietLine(input.summary) ? <Text dimColor>{'·  ' + quietLine(input.summary)}</Text> : null}
 
       <SeverityBand label="Recommended action" width={width} />
-      <ShieldsPanel summary={input.summary} width={width} enabledShields={input.enabledShields} />
+      <ShieldsPanel
+        summary={input.summary}
+        width={width}
+        enabledShields={input.enabledShields}
+        isWired={input.isWired}
+        savedSettings={input.savedSettings}
+      />
     </Box>
   );
 }

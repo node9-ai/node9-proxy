@@ -38,6 +38,9 @@ export class ForecastSessionState {
    *  comparison the daemon makes for a memory write (node9Firewall#536). */
   private prints: SessionFingerprints | null = null;
   private unseenRead = false;
+  /** Other people's projects a person approved in this session (the live hook
+   *  keeps them in a file per session, addons/session-approvals.ts). */
+  readonly approvedForSession = new Set<string>();
   /** Timestamps of the session's subagent spawns (behavior.fanout). */
   spawnRecords: number[] = [];
   /** True when the caller cannot feed this state (a transcript without tool
@@ -87,22 +90,36 @@ export class ForecastSessionState {
     const at = source.at;
     if (seen === undefined) this.unseenRead = true;
     else this.fingerprints().noteRead(seen.text, seen.cut === true, destinations);
-    if (!this.exposure) {
+    const record = this.exposureAt(at);
+    if (record.sources.length === 0 && folders)
+      record.ownRepos = listOwnRepos(folders.sessionRoot, folders.cwd);
+    record.sources.push(source);
+    for (const d of destinations) if (!record.destinations.includes(d)) record.destinations.push(d);
+    record.expiresAt = at + EXPOSURE_TTL_MS;
+  }
+
+  /** The live record, or a new one: an expired record is gone with its
+   *  approvals, as in the daemon. */
+  private exposureAt(at: number): SessionExposureRecord {
+    if (!this.exposure || this.exposure.expiresAt <= at)
       this.exposure = {
         sessionId: this.sessionId,
         sources: [],
         destinations: [],
         userMentioned: [],
         approved: [],
-        ...(folders ? { ownRepos: listOwnRepos(folders.sessionRoot, folders.cwd) } : {}),
         createdAt: at,
         expiresAt: at + EXPOSURE_TTL_MS,
       };
-    }
-    this.exposure.sources.push(source);
-    for (const d of destinations)
-      if (!this.exposure.destinations.includes(d)) this.exposure.destinations.push(d);
-    this.exposure.expiresAt = at + EXPOSURE_TTL_MS;
+    return this.exposure;
+  }
+
+  /** Destinations the user typed (the UserPromptSubmit hook on the live
+   *  path). No exposure by itself: a later read finds them known. */
+  noteMentions(destinations: readonly string[], at: number): void {
+    if (destinations.length === 0) return;
+    const { userMentioned } = this.exposureAt(at);
+    for (const d of destinations) if (!userMentioned.includes(d)) userMentioned.push(d);
   }
 
   private fingerprints(): SessionFingerprints {
@@ -144,7 +161,7 @@ export class ForecastSessionState {
 
   checkExposure(now: number): SessionExposureRecord | null {
     const r = this.exposure;
-    return r && r.expiresAt > now ? r : null;
+    return r && r.sources.length > 0 && r.expiresAt > now ? r : null;
   }
 
   approveExposure(keys: readonly string[]): void {
@@ -161,7 +178,7 @@ export class ForecastSessionState {
    * the asks of an agent that kept writing through a program.
    */
   claimRedirect(paths: readonly string[]): 'redirect' | 'ask' {
-    if (!this.exposure) return 'ask';
+    if (!this.exposure || this.exposure.sources.length === 0) return 'ask';
     return this.redirects.claim(paths);
   }
 
