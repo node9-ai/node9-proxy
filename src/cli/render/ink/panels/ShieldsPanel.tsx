@@ -1,138 +1,86 @@
 // src/cli/render/ink/panels/ShieldsPanel.tsx
 //
-// "Recommended action" band panel — the conversion moment of the
-// scan output. Lists every builtin shield ranked by impact on this
-// machine, with score-delta math for protective shields (project-jail
-// today). Below: collapsed footer row for shields with zero hits.
+// "Recommended action" band panel. The scan replays the gate with the shields
+// that are ON: a shield that is off is never run over the history, so nothing
+// here says what it would catch, nor that it has "no hits".
 //
-// The closing CTA hands the user the literal `node9 shield enable`
-// command for the highest-impact shield. Same content as the chalk
-// SHIELDS panel in renderPanelScorecard; rebuilt in Ink with
-// proper alignment + cleaner conditional borders.
+//   not installed: the one step that turns on everything the report shows.
+//   installed:     the shields that are on, and the names of the others.
 
 import React from 'react';
 import { Box, Text } from 'ink';
 
 import type { ScanSummary } from '../../../../scan-summary.js';
-import { rollupByShield } from '../../scan-derive.js';
-import { isProtectiveShield } from '../../../../protection.js';
-import { APP_SHIELD_NAMES, BUILTIN_SHIELDS } from '@node9/policy-engine';
+import { INSTALL_COMMAND, rollupByShield, settingsNote, shieldsNotRun } from '../../scan-derive.js';
 
 interface Props {
   summary: ScanSummary;
   width: number;
-  /** Gate testimony (policy.appliedShields, N6). Empty/omitted =
-   *  pre-install machine → forecast phrasing, unchanged. */
+  /** Gate testimony (policy.appliedShields, N6). Empty/omitted = no shield
+   *  is on. */
   enabledShields?: string[];
+  /** node9's hooks are in place here. Absent = not installed. */
+  isWired?: boolean;
+  /** The scan judged with settings found on the machine, not the defaults. */
+  savedSettings?: boolean;
 }
 
-export function ShieldsPanel({ summary, width, enabledShields = [] }: Props): React.ReactElement {
+export function ShieldsPanel({
+  summary,
+  width,
+  enabledShields = [],
+  isWired,
+  savedSettings,
+}: Props): React.ReactElement {
   const enabled = new Set(enabledShields);
-  const impacts = rollupByShield(summary.sections);
-
-  // Option B (BUGS.md N1): no score arithmetic in the recommendation — the
-  // "+N pts" was exposed × discount, a figure the reader cannot check against
-  // anything on screen. The DISCOUNT still ranks protective shields first (it
-  // is the sort key and encodes real protective value); it is just never
-  // rendered as points.
-  // Sort: protective shields first, then by hit count.
-  const ranked = [...impacts].sort((a, b) => {
-    const aDiscount = isProtectiveShield(a.shieldName) ? 1 : 0;
-    const bDiscount = isProtectiveShield(b.shieldName) ? 1 : 0;
-    if (aDiscount !== bDiscount) return bDiscount - aDiscount;
-    return b.totalCatches - a.totalCatches;
-  });
-
-  const hitShields = ranked.filter((i) => i.totalCatches > 0);
-  const hitNames = new Set(hitShields.map((i) => i.shieldName));
-  // Zero-hit builtins split by state (N6): only a shield that is NOT
-  // already enforcing may be pitched as "install proactively" — the
-  // founder's machine showed an ACTIVE postgres shield under that line.
-  const zeroHitAll = Object.keys(BUILTIN_SHIELDS)
-    // An app shield turns on when node9 finds the app (node9Firewall#390);
-    // with no hit there is nothing to pitch.
-    .filter((name) => !hitNames.has(name) && !APP_SHIELD_NAMES.has(name))
-    .sort();
-  const zeroHitBuiltins = zeroHitAll.filter((name) => !enabled.has(name));
-  const zeroHitEnabled = zeroHitAll.filter((name) => enabled.has(name));
-
-  // The CTA must never hand the user a command that is already true —
-  // recommend the highest-impact protective shield they have NOT enabled.
-  const topRec = hitShields.find(
-    (r) => isProtectiveShield(r.shieldName) && !enabled.has(r.shieldName)
+  const hits = rollupByShield(summary.sections).filter(
+    (i) => i.totalCatches > 0 && enabled.has(i.shieldName)
   );
-  // All protective hit shields already on → say so instead of silence.
-  const allCovered =
-    !topRec &&
-    hitShields.some((r) => isProtectiveShield(r.shieldName) && enabled.has(r.shieldName));
+  const hitNames = new Set(hits.map((i) => i.shieldName));
+  const quiet = [...enabled].filter((name) => !hitNames.has(name)).sort();
+  const notRun = shieldsNotRun(enabled, isWired === true);
 
   return (
     <Box borderStyle="round" borderColor="cyan" paddingX={1} flexDirection="column" width={width}>
       <Text bold color="cyan">
-        SHIELDS
+        {isWired ? 'SHIELDS' : 'TURN ON NODE9'}
       </Text>
 
-      {hitShields.map((impact) => {
-        const discount = isProtectiveShield(impact.shieldName) ? 1 : 0;
-        const isOn = enabled.has(impact.shieldName);
-        const noun = `op${impact.totalCatches !== 1 ? 's' : ''}`;
-        // No icon column — emoji variation-selector widths caused
-        // the protective-shield row to overflow the right border on
-        // some terminals. The shield name styling (bold cyan for
-        // protective, dim otherwise) carries the same signal.
-        //
-        // Tense honesty (N6): an enabled shield gets `✓ enabled` and
-        // nothing stronger. Not "enforcing in-path" — that claim also
-        // needs wiring + a non-observe mode, which this renderer does
-        // not know (review F2). And never "blocked these" — whether
-        // PAST events were blocked is report's claim, not scan's.
-        return (
-          <Box key={impact.shieldName}>
-            <Box width={16}>
-              <Text bold color={discount > 0 ? 'cyan' : undefined} dimColor={discount === 0}>
-                {impact.shieldName}
-              </Text>
-            </Box>
-            <Box width={20}>
-              <Text dimColor>{`catches ${impact.totalCatches} ${noun}`}</Text>
-            </Box>
-            {isOn ? (
-              <Text bold color="green">{`✓ enabled`}</Text>
-            ) : discount > 0 ? (
-              <Text bold color="green">{`→ blocks these reads in-path`}</Text>
-            ) : null}
+      {isWired ? null : (
+        <>
+          <Text bold color="cyan" wrap="truncate-end">{`→ ${INSTALL_COMMAND}`}</Text>
+          <Text dimColor wrap="truncate-end">
+            {'  ' + settingsNote(savedSettings === true)}
+          </Text>
+        </>
+      )}
+
+      {hits.map((impact) => (
+        // Tense honesty (N6): `✓ enabled` is about now. Whether PAST events
+        // were blocked is report's claim, not scan's.
+        <Box key={impact.shieldName}>
+          <Box width={16}>
+            <Text bold color="cyan">
+              {impact.shieldName}
+            </Text>
           </Box>
-        );
-      })}
-
-      {zeroHitEnabled.length > 0 ? (
-        <Box flexDirection="column">
-          <Text dimColor wrap="truncate-end">
-            {'✓ active: ' + zeroHitEnabled.join(' · ') + '  (no hits in this history)'}
-          </Text>
+          <Box width={24}>
+            <Text
+              dimColor
+            >{`catches ${impact.totalCatches} action${impact.totalCatches !== 1 ? 's' : ''}`}</Text>
+          </Box>
+          <Text bold color="green">{`✓ enabled`}</Text>
         </Box>
+      ))}
+
+      {quiet.length > 0 ? (
+        <Text dimColor wrap="truncate-end">
+          {'✓ active: ' + quiet.join(' · ') + '  (no hits in this history)'}
+        </Text>
       ) : null}
 
-      {zeroHitBuiltins.length > 0 ? (
-        <Box flexDirection="column">
-          <Text dimColor wrap="truncate-end">
-            {zeroHitBuiltins.join(' · ') + '  (no hits — install proactively)'}
-          </Text>
-        </Box>
-      ) : null}
-
-      {topRec ? (
-        <Box>
-          <Text color="cyan" bold>
-            {`→ node9 shield enable ${topRec.shieldName}   (start here — widest coverage)`}
-          </Text>
-        </Box>
-      ) : allCovered ? (
-        <Box>
-          <Text color="green" bold>
-            {'✓ recommended shields are enabled'}
-          </Text>
-        </Box>
+      {notRun.length > 0 ? (
+        <Text dimColor>{'  Optional, not scanned: ' + notRun.join(' · ')}</Text>
       ) : null}
     </Box>
   );

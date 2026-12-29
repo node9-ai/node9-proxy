@@ -1,63 +1,50 @@
 // src/cli/render/ink/panels/ReviewQueuePanel.tsx
 //
-// Left side of the "Medium" band. Lists review-verdict rules — ops
-// node9 would flag for approval rather than hard-block. Same data
-// shape as BlockedPanel, different verdict filter.
+// Left half of the "Medium" band: the actions node9 would have stopped at to
+// ask the person, in plain words, with the newest call behind each row.
+// Nothing here waits in a queue: these calls ran.
 //
-// User-config + cloud rules are pre-stripped at the scan pipeline
-// layer (commit d67d5b8) — only `default` and `needs shield:<name>`
-// origins ever appear here.
+// Returns null when there are no review-verdict findings.
 
 import React from 'react';
 import { Box, Text } from 'ink';
 
 import type { ScanSummary } from '../../../../scan-summary.js';
-import { originForRule, topRulesByVerdict } from '../../scan-derive.js';
+import { plainRows } from '../../plain-checks.js';
+import { ActionRows } from './ActionRows.js';
+import { topOf } from './title-count.js';
+import { levelOf } from '@node9/policy-engine';
 
 interface Props {
   summary: ScanSummary;
   width: number;
-  /** Gate testimony (policy.appliedShields, N6). Empty/omitted =
-   *  pre-install machine → forecast phrasing, unchanged. */
-  enabledShields?: string[];
 }
 
 const ROW_LIMIT = 5;
 
-export function ReviewQueuePanel({
-  summary,
-  width,
-  enabledShields = [],
-}: Props): React.ReactElement | null {
-  const enabled = new Set(enabledShields);
-  const rules = topRulesByVerdict(summary.sections, 'review', ROW_LIMIT);
-  if (rules.length === 0) return null;
+export function ReviewQueuePanel({ summary, width }: Props): React.ReactElement | null {
+  const all = plainRows(summary.sections, 'review');
+  const rows = all.slice(0, ROW_LIMIT);
+  if (rows.length === 0) return null;
+  const recordOnly = summary.policy?.recordOnly === true;
 
   return (
     <Box borderStyle="round" borderColor="gray" paddingX={1} flexDirection="column" width={width}>
-      <Text bold>REVIEW QUEUE</Text>
-      {rules.map((rule, i) => (
-        <Box key={i}>
-          <Box width={22} paddingRight={1}>
-            <Text wrap="truncate-end">{rule.name}</Text>
-          </Box>
-          <Box width={6}>
-            <Text bold>{`×${rule.count}`}</Text>
-          </Box>
-          <Text dimColor wrap="truncate-end">
-            {originForRule(rule.name, summary.sections, enabled)}
-          </Text>
-        </Box>
-      ))}
-
-      <Box>
+      <Text bold wrap="truncate-end">
+        {recordOnly ? 'LOGGED ONLY (nobody was asked)' : 'NODE9 WOULD HAVE ASKED YOU'}
+        <Text dimColor>{topOf(rows.length, all.length)}</Text>
+      </Text>
+      <ActionRows rows={rows} />
+      <Text dimColor wrap="truncate-end">
+        {recordOnly
+          ? `→ ${levelOf(summary.policy?.mode)} mode: logged, not stopped`
+          : '→ you approve or deny before it runs'}
+      </Text>
+      {!recordOnly && (summary.byVerdict.askedOnce ?? 0) > 0 ? (
         <Text dimColor wrap="truncate-end">
-          {'→ '}
+          {'  each site, repo or folder: once a session'}
         </Text>
-        <Text bold color="cyan" wrap="truncate-end">
-          runtime approval
-        </Text>
-      </Box>
+      ) : null}
     </Box>
   );
 }

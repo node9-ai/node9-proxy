@@ -77,7 +77,7 @@ export function AgentLoopsPanel({ loopFindings, width }: Props): React.ReactElem
           {/* No manual blank-line spacer here — the "Top stuck:" label
            *  already visually separates the breakdown from the per-file
            *  list, and removing the gap brings the pair height down by
-           *  one row when the sibling REVIEW QUEUE panel is the shorter
+           *  one row when the sibling review panel is the shorter
            *  one in the side-by-side Medium band. */}
           <Text dimColor>Top stuck:</Text>
           {topStuck.map((f, i) => {

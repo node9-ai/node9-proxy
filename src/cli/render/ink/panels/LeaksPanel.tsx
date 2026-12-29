@@ -15,6 +15,7 @@ import { Box, Text } from 'ink';
 
 import type { ScanSummary } from '../../../../scan-summary.js';
 import { relativeDate } from '../../scan-derive.js';
+import { leakLabel, leakSample } from '../../plain-checks.js';
 import { topOf } from './title-count.js';
 
 interface Props {
@@ -44,20 +45,20 @@ export function LeaksPanel({ summary, width, now = new Date() }: Props): React.R
       </Text>
 
       {leaks.slice(0, ROW_LIMIT).map((leak, i) => (
-        <Box key={i}>
-          <Box width={5}>
-            <Text dimColor>{relativeDate(leak.timestamp, now).padStart(4)}</Text>
+        <Box key={i} flexDirection="column">
+          <Box>
+            <Box flexGrow={1} paddingRight={1}>
+              <Text color="red" bold wrap="truncate-end">
+                {leakLabel(leak.patternName)}
+              </Text>
+            </Box>
+            <Box flexShrink={0}>
+              <Text dimColor>{relativeDate(leak.timestamp, now)}</Text>
+            </Box>
           </Box>
-          <Box width={16} paddingRight={1}>
-            <Text color="red" bold wrap="truncate-end">
-              {leak.patternName}
-            </Text>
-          </Box>
-          <Box width={15} paddingRight={1}>
-            <Text dimColor wrap="truncate-end">{`[${leak.toolName}]`}</Text>
-          </Box>
+          {/* The sample is masked by the detector (for a file, its path). */}
           <Text dimColor wrap="truncate-end">
-            {leak.agent}
+            {`  ${[leakSample(leak.redactedSample), `${leak.agent}, ${leak.toolName}`].filter(Boolean).join('  ')}`}
           </Text>
         </Box>
       ))}
@@ -65,19 +66,9 @@ export function LeaksPanel({ summary, width, now = new Date() }: Props): React.R
       {/* No `… +N more` row — the subset signal lives in the panel
        *  title (`· top 4 of N`) so the panel stays one row tighter.
        *  The severity band above carries the total as well. */}
-      <Box>
-        <Text dimColor>{'→ '}</Text>
-        <Text bold color="cyan">
-          DLP
-        </Text>
-        <Text dimColor>{' · '}</Text>
-        <Text bold color="cyan">
-          node9 mask
-        </Text>
-        <Text dimColor wrap="truncate-end">
-          {' (runtime + cleanup)'}
-        </Text>
-      </Box>
+      <Text dimColor wrap="truncate-end">
+        {'→ node9 mask removes them from history'}
+      </Text>
     </Box>
   );
 }

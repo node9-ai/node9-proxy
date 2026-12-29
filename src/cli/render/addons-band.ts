@@ -166,3 +166,15 @@ export function historyPackagesLines(p: HistoryPackages, opts: { color?: boolean
   );
   return lines;
 }
+
+/** The same fact as one note, for the end of the first screen: it is about
+ *  what the scan could not do, not about what the agent did. */
+export function historyPackagesNote(p: HistoryPackages, bin = 'node9'): string[] {
+  if (p.notChecked === 0) return [];
+  const n = p.notChecked;
+  return wrap(
+    `Note: ${n} package install${n === 1 ? '' : 's'} in history ${n === 1 ? 'was' : 'were'} not checked ` +
+      `for malware${p.reason ? ` (${REASON[p.reason]})` : ''}. To check: ${bin} package-index sync`,
+    WIDTH
+  );
+}

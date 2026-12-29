@@ -14,6 +14,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Changed
 
+- `node9 scan`: the first screen is written for a person who does not have node9. Each row says what the agent was
+  about to do ("Read an SSH key file") with the file, site or command behind it, secrets masked, in place of a check
+  id. A check that is on by default no longer says it needs a shield, and a shield that was off during the scan is
+  listed as optional, not as "no hits". `--json` is unchanged.
 - **A UUID or a plain list of numbers is no longer taken for a payment card.** The digits of a placeholder UUID, and a list such as pull request numbers, can pass the card checksum by chance, and node9 stopped the call. Cards written with spaces, with hyphens or with no separator are stopped as before, also when they stand beside a UUID or a list. Text that node9 masks in its logs still hides such digits.
 - **`node9 scan` counts a question once when one answer covers it.** After you approve a site, a repository or a folder, node9 does not ask about it again in that session, and the report now replays that: a later call to the same place is not counted as another review. The report says so under the counts. It also knows the agent's own scratch folder and the addresses you typed yourself, as the hook does.
 - **`node9 scan` keeps real keys apart from weak signs of a secret.** Only a value that has the format of a key is shown as a secret. A value that only a name beside it calls a secret, or the header of a key file with no key behind it, is counted on a quiet line, "possible secrets, worth a look", listed by `--drill-down` and in `--json` under `possibleSecrets`. `totals.leaks` can be lower than before for the same history. What the hook stops did not change.

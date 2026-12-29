@@ -72,12 +72,19 @@ describe('item 1 (review): the default scan view and posture egress say audit to
           sourceType: 'default',
           blockedCount: 1,
           reviewCount: 0,
-          rules: [{ name: 'block-rm-rf', verdict: 'block', reason: '', findings: [{}] }],
+          rules: [
+            {
+              name: 'block-rm-rf',
+              verdict: 'block',
+              reason: '',
+              findings: [{ timestamp: '', command: 'rm -rf /x', fullCommand: 'rm -rf /x' }],
+            },
+          ],
         },
       ],
     } as unknown as ScanSummary;
     const frame = render(React.createElement(BlockedPanel, { summary, width: 120 })).lastFrame();
-    expect(frame).toContain('audit mode: these were logged');
+    expect(frame).toContain('audit mode: logged, not stopped');
     expect(frame).not.toContain('observe');
   });
 

@@ -15,6 +15,7 @@
 //
 // This module is PURE: no fs, no network. Any I/O (scanning JSONL) lives
 // in cli/commands/scan.ts; this module only consumes ScanResult instances.
+import { plainCheckName } from './cli/render/plain-checks';
 import type { ScanResult, SessionCost } from './cli/commands/scan';
 import type { ScanPolicy } from './cli/commands/scan-judge';
 import { SHIELDS } from './shields';
@@ -506,9 +507,12 @@ export function notedLine(summary: ScanSummary): string | null {
   if (n === 0) return null;
   const checks = (summary.noted ?? [])
     .slice(0, 3)
-    .map((g) => (g.count === n ? g.checkId : `${g.checkId} ×${g.count}`))
+    .map((g) => {
+      const name = plainCheckName(g.checkId);
+      return g.count === n ? name : `${name} ×${g.count}`;
+    })
     .join(', ');
-  const calls = n === 1 ? '1 more call was' : `${n} more calls were`;
+  const calls = n === 1 ? '1 more action was' : `${n} more actions were`;
   return `${calls} checked and let through, nobody asked${checks ? ` (${checks})` : ''}`;
 }
 
@@ -535,6 +539,21 @@ export function possibleSecretsLine(summary: ScanSummary): string | null {
     `${n} possible secret${n === 1 ? '' : 's'}, worth a look: something beside the value says secret ` +
     '(a name like token=, a key file header), the value itself does not look like a key'
   );
+}
+
+/**
+ * The first screen's one quiet line: what stands beside the panels and asks
+ * for nothing. The full sentences are in the other views.
+ */
+export function quietLine(summary: ScanSummary): string | null {
+  const possible = summary.byVerdict.possibleSecrets ?? 0;
+  const noted = summary.byVerdict.noted ?? 0;
+  const parts: string[] = [];
+  if (possible > 0)
+    parts.push(`${possible} possible secret${possible === 1 ? '' : 's'}, worth a look`);
+  if (noted > 0)
+    parts.push(`${noted} more action${noted === 1 ? '' : 's'} checked and let through`);
+  return parts.length > 0 ? parts.join(' · ') : null;
 }
 
 /** One call as a report row. */

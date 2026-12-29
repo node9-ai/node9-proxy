@@ -24,12 +24,7 @@ import { DEFAULT_CONFIG, getConfig } from '../../config';
 // entry (scan-judge.ts, fw#399). The default inspection map below serves the
 // shell-call COUNT only; the judgement reads the user's own configuration.
 const toolInspectionMap: ToolInspection = DEFAULT_CONFIG.policy.toolInspection;
-import {
-  BUILTIN_SHIELDS,
-  APP_SHIELD_NAMES,
-  resolveShellInput,
-  type SecretEvidence,
-} from '@node9/policy-engine';
+import { APP_SHIELD_NAMES, resolveShellInput, type SecretEvidence } from '@node9/policy-engine';
 import { typedByUser } from '../../exposure/fingerprint';
 import {
   HistoryJudge,
@@ -77,19 +72,21 @@ import { agentLoops } from '../../agent-loops';
 import { getAgentWiring } from '../../agent-wiring';
 import { runBlast, labelColumnWidth, type BlastFinding } from './blast';
 import { addonStanding, type AddonStanding } from '../../addons/standing-report';
-import { addonsBandLines, historyPackagesLines } from '../render/addons-band';
+import { addonsBandLines, historyPackagesLines, historyPackagesNote } from '../render/addons-band';
 import { resolveHistoryPackages, type HistoryPackages } from './scan-packages';
 import {
+  INSTALL_COMMAND,
+  PANEL_WIDTH,
   boxPanel,
   computeLoopWaste,
-  originForRule,
   relativeDate,
   relativeAgo,
   rollupByShield,
+  settingsNote,
+  shieldsNotRun,
   topDlpPatterns,
-  topRulesByVerdict,
 } from '../render/scan-derive';
-import { isProtectiveShield } from '../../protection';
+import { PLAIN_LABEL_MAX, plainRows, type PlainRow } from '../render/plain-checks';
 import stringWidth from 'string-width';
 import { buildScanJson } from '../render/scan-json';
 import { listSessionFiles, sessionIdOf } from '../../session-files';
@@ -2994,20 +2991,12 @@ function printRuleGroup(
 // Compact scorecard renderer (--compact)
 // ---------------------------------------------------------------------------
 
-/**
- * Strip the verdict prefix and shield namespace from a rule name and
- * format it for display in a compact callout.
- *   "shield:k8s:block-helm-uninstall" → "helm uninstall"
- *   "block-read-aws"                  → "read aws"
- *   "review-force-push"               → "force-push"
- */
-function compactRuleLabel(name: string): string {
-  // Strip shield: prefix (and any nested shield label)
-  let label = name.replace(/^shield:[^:]+:/, '');
-  // Strip verdict prefix
-  label = label.replace(/^(block|review|allow)-/, '');
-  // Light cleanup — collapse double-dashes if any
-  return label.replace(/-+/g, '-');
+/** The first `n` rows of a verdict on one line, in plain words. */
+function plainRowList(summary: ScanSummary, verdict: 'block' | 'review', n: number): string {
+  return plainRows(summary.sections, verdict)
+    .slice(0, n)
+    .map((r) => (r.count > 1 ? `${r.label} ×${r.count}` : r.label))
+    .join(', ');
 }
 
 export interface CompactInput {
@@ -3036,6 +3025,12 @@ export interface CompactInput {
    *  (today's output, unchanged). Snapshot fixtures omit it, so tests
    *  stay hermetic and pin the pre-install shape by default. */
   enabledShields?: string[];
+  /** node9's hooks are in place for an agent here. Absent = not installed:
+   *  the report then says how to turn node9 on. */
+  isWired?: boolean;
+  /** node9 settings were found on the machine (a config, a shield, a
+   *  workspace), so the scan did not judge with the defaults. */
+  savedSettings?: boolean;
   /** Whether this machine follows a workspace (config.policySource). Decides
    *  the COST panel's note: a connected machine is pointed at the dashboard,
    *  an unconnected one at `node9 login`. Absent = unconnected — snapshot
@@ -3128,11 +3123,7 @@ export function renderCompactScorecard(input: CompactInput): void {
   }
 
   if (blockedCount > 0) {
-    const topBlocked = topRulesByVerdict(summary.sections, 'block', 3)
-      .map((r) =>
-        r.count > 1 ? `${compactRuleLabel(r.name)} ×${r.count}` : compactRuleLabel(r.name)
-      )
-      .join(', ');
+    const topBlocked = plainRowList(summary, 'block', 3);
     console.log(
       chalk.red('🛑  ') +
         chalk.red.bold(String(blockedCount).padEnd(4)) +
@@ -3173,15 +3164,11 @@ export function renderCompactScorecard(input: CompactInput): void {
   }
 
   if (reviewCount > 0) {
-    const topReview = topRulesByVerdict(summary.sections, 'review', 3)
-      .map((r) =>
-        r.count > 1 ? `${compactRuleLabel(r.name)} ×${r.count}` : compactRuleLabel(r.name)
-      )
-      .join(', ');
+    const topReview = plainRowList(summary, 'review', 3);
     console.log(
       chalk.yellow('👁  ') +
         chalk.yellow.bold(String(reviewCount).padEnd(4)) +
-        chalk.dim('flagged for review'.padEnd(20)) +
+        chalk.dim((summary.policy?.recordOnly ? 'logged only' : 'would have asked').padEnd(20)) +
         chalk.dim(`(${topReview})`)
     );
   }
@@ -3428,7 +3415,7 @@ export function renderNarrativeScorecard(input: CompactInput): void {
 //   1. TOP FINDINGS      4 auto-derived bullets ranking severity
 //   2. LEAKS             5 most recent credential exposures
 //   3. BLOCKED           per-rule counts that node9 would have stopped
-//   4. REVIEW QUEUE      per-rule counts that node9 would have flagged
+//   4. WOULD ASK YOU     per-rule counts node9 would have asked about
 //   5. AGENT LOOPS       efficiency breakdown by tool + top stuck files
 //   6. BLAST RADIUS      paths an AI could reach on disk right now
 //   7. SHIELDS           recommendations, protective shields first
@@ -3463,14 +3450,21 @@ function mkLine(...parts: Array<[string, ((s: string) => string)?]>): Line {
   return { rendered, width };
 }
 
-/** Helper: shorten a long rule name to fit a fixed column. Strips the
- *  `shield:<name>:` prefix that's already implied by the origin column,
- *  then truncates if still over `width`. Keeps the right edge of the
- *  column visually clean. */
-function shortRule(name: string, width: number): string {
-  const stripped = name.replace(/^shield:[^:]+:/, '');
-  if (stripped.length <= width) return stripped.padEnd(width);
-  return stripped.slice(0, width - 1) + '…';
+/** One row of the BLOCKED and WOULD ASK YOU panels: what, how often, and the
+ *  newest call behind it. */
+function actionRow(icon: [string, (s: string) => string], row: PlainRow): Line {
+  const room = PANEL_WIDTH - 4 - 4 - PLAIN_LABEL_MAX - 8;
+  const example = row.example.length > room ? row.example.slice(0, room - 1) + '…' : row.example;
+  const label =
+    row.label.length > PLAIN_LABEL_MAX
+      ? row.label.slice(0, PLAIN_LABEL_MAX - 1) + '…'
+      : row.label.padEnd(PLAIN_LABEL_MAX);
+  return mkLine(
+    icon,
+    [label, chalk.bold],
+    [' ×' + String(row.count).padEnd(5), chalk.bold],
+    [example, chalk.dim]
+  );
 }
 
 export function renderPanelScorecard(input: CompactInput, now: Date = new Date()): void {
@@ -3512,17 +3506,11 @@ export function renderPanelScorecard(input: CompactInput, now: Date = new Date()
     // Keep TOP FINDINGS to a single line per category — only top 2
     // blocked rule names fit comfortably on an 80-col terminal after
     // the leading "🛑 N ops node9 would have blocked  (...)" framing.
-    const topBlocked = topRulesByVerdict(summary.sections, 'block', 2)
-      .map((r) =>
-        r.count > 1
-          ? `${shortRule(r.name, 20).trimEnd()} ×${r.count}`
-          : shortRule(r.name, 20).trimEnd()
-      )
-      .join(', ');
+    const topBlocked = plainRowList(summary, 'block', 1);
     topLines.push(
       mkLine(
         ['🛑 ', chalk.red],
-        [`${blockedCount} ops node9 ${wouldHaveVerb(summary)}  `, chalk.bold],
+        [`${blockedCount} actions node9 ${wouldHaveVerb(summary)}  `, chalk.bold],
         [`(${topBlocked})`, chalk.dim]
       )
     );
@@ -3551,18 +3539,8 @@ export function renderPanelScorecard(input: CompactInput, now: Date = new Date()
     );
   }
   if (blastExposures > 0) {
-    // Option B (N1): no `+N pts` — the points were exposed × discount, a
-    // figure the reader cannot check. State-aware CTA (N6): never tell
-    // the user to enable a shield that is already enforcing.
-    const cta = enabledSet.has('project-jail')
-      ? '  → project-jail ✓ enabled'
-      : '  → enable project-jail';
     topLines.push(
-      mkLine(
-        ['🔭 ', chalk.red],
-        [`${blastExposures} secrets reachable on disk`, chalk.bold],
-        [cta, chalk.dim]
-      )
+      mkLine(['🔭 ', chalk.red], [`${blastExposures} secrets reachable on disk`, chalk.bold])
     );
   }
   if (topLines.length > 0) {
@@ -3631,52 +3609,31 @@ export function renderPanelScorecard(input: CompactInput, now: Date = new Date()
   }
 
   // ── BLOCKED panel ───────────────────────────────────────────────────
-  // Per-rule counts attributable to block-verdict findings. Origin column
-  // shows whether the rule is a built-in default or comes from a shield.
+  // Per-rule counts attributable to block-verdict findings, in plain words.
   if (blockedCount > 0) {
     const blockedLines: Line[] = [];
-    const ruleEntries = topRulesByVerdict(summary.sections, 'block', 12);
-    for (const r of ruleEntries) {
-      const origin = originForRule(r.name, summary.sections, enabledSet);
-      blockedLines.push(
-        mkLine(
-          ['✗ ', chalk.red],
-          [shortRule(r.name, 24), chalk.bold],
-          [' ×' + String(r.count).padEnd(4), chalk.bold],
-          [' '],
-          [origin, chalk.dim]
-        )
-      );
+    for (const r of plainRows(summary.sections, 'block').slice(0, 12)) {
+      blockedLines.push(actionRow(['✗ ', chalk.red], r));
     }
-    const title = `BLOCKED  ·  ${blockedCount} ops node9 ${wouldHaveVerb(summary, 'would have stopped')}`;
+    const title = `BLOCKED  ·  ${blockedCount} actions node9 ${wouldHaveVerb(summary, 'would have stopped')}`;
     for (const ln of boxPanel(title, blockedLines)) console.log('  ' + ln);
     console.log('');
   }
 
-  // ── REVIEW QUEUE panel ──────────────────────────────────────────────
-  // Same as BLOCKED but for review-verdict rules. User-config rules
-  // are pre-stripped from summary.sections by buildRuleSources, so the
-  // origin column only ever shows `default` or `needs shield:X`.
+  // ── WOULD ASK YOU panel ─────────────────────────────────────────────────
+  // Same as BLOCKED but for review-verdict rules.
   if (reviewCount > 0) {
     const reviewLines: Line[] = [];
-    const ruleEntries = topRulesByVerdict(summary.sections, 'review', 12);
-    for (const r of ruleEntries) {
-      const origin = originForRule(r.name, summary.sections, enabledSet);
-      reviewLines.push(
-        mkLine(
-          // VS-16 (U+FE0F) forces emoji-presentation so string-width
-          // returns 2 cells (matching how modern terminals actually
-          // render it). Without VS-16 string-width says 1 cell — and
-          // the right border drifts off. Same applies to 🛡 / ⚠ below.
-          ['👁️  ', chalk.yellow],
-          [shortRule(r.name, 24), chalk.bold],
-          [' ×' + String(r.count).padEnd(4), chalk.bold],
-          [' '],
-          [origin, chalk.dim]
-        )
-      );
+    for (const r of plainRows(summary.sections, 'review').slice(0, 12)) {
+      // VS-16 (U+FE0F) forces emoji-presentation so string-width
+      // returns 2 cells (matching how modern terminals actually
+      // render it). Without VS-16 string-width says 1 cell — and
+      // the right border drifts off. Same applies to 🛡 / ⚠ below.
+      reviewLines.push(actionRow(['👁️  ', chalk.yellow], r));
     }
-    const title = `REVIEW QUEUE  ·  ${reviewCount} ops flagged for approval`;
+    const title = summary.policy?.recordOnly
+      ? `LOGGED ONLY  ·  ${reviewCount} actions, nobody was asked`
+      : `WOULD ASK YOU  ·  ${reviewCount} times, before the action runs`;
     for (const ln of boxPanel(title, reviewLines)) console.log('  ' + ln);
     console.log('');
   }
@@ -3770,110 +3727,45 @@ export function renderPanelScorecard(input: CompactInput, now: Date = new Date()
   }
 
   // ── SHIELDS panel — the action recommendation ─────────────────────
-  // Per-shield "would catch N ops"; protective shields (project-jail today;
-  // see PROTECTIVE_SHIELDS) rank first and carry the in-path hint.
-  const shieldImpacts = rollupByShield(summary.sections);
+  // The scan runs only the shields that are on, so only they have a count
+  // (same law as ShieldsPanel.tsx).
+  const isWired = input.isWired === true;
   const shieldLines: Line[] = [];
-
-  // Sort: protective shields with score impact first, then by hit count.
-  const ranked = [...shieldImpacts].sort((a, b) => {
-    const aProt = isProtectiveShield(a.shieldName) ? 1 : 0;
-    const bProt = isProtectiveShield(b.shieldName) ? 1 : 0;
-    if (aProt !== bProt) return bProt - aProt;
-    return b.totalCatches - a.totalCatches;
-  });
-
-  for (const impact of ranked) {
-    if (impact.totalCatches === 0) continue; // hit shields only — zero-hits go to footer
-    const protective = isProtectiveShield(impact.shieldName);
-    const isOn = enabledSet.has(impact.shieldName);
-    const icon = protective ? '🛡️  ' : '☐   ';
-    const wouldCatch = `catches ${impact.totalCatches} op${impact.totalCatches !== 1 ? 's' : ''}`;
-    // Option B (N1): no `+N pts (5 → 72)` — score arithmetic the reader
-    // cannot check (this chalk twin lagged the ink fix in 3c10119).
-    // Tense honesty (N6): `✓ enabled` is a statement about NOW; whether
-    // PAST events were blocked is report's claim to make, not scan's.
-    const suffix = isOn ? '✓ enabled' : protective ? '→ blocks these reads in-path' : '';
+  if (!isWired) {
+    shieldLines.push(mkLine([`→ ${INSTALL_COMMAND}`, chalk.cyan.bold]));
+    shieldLines.push(mkLine(['  ' + settingsNote(input.savedSettings === true), chalk.dim]));
+  }
+  const shieldHits = rollupByShield(summary.sections).filter(
+    (i) => i.totalCatches > 0 && enabledSet.has(i.shieldName)
+  );
+  for (const impact of shieldHits) {
+    const catches = `catches ${impact.totalCatches} action${impact.totalCatches !== 1 ? 's' : ''}`;
     shieldLines.push(
       mkLine(
-        [icon, protective ? chalk.cyan : chalk.dim],
+        ['🛡️  ', chalk.cyan],
         [impact.shieldName.padEnd(14), chalk.bold],
-        [wouldCatch.padEnd(22), chalk.dim],
-        [suffix, isOn || protective ? chalk.green.bold : chalk.dim]
+        [catches.padEnd(22), chalk.dim],
+        ['✓ enabled', chalk.green.bold]
       )
     );
-    // Top rule descriptions on a sub-line.
-    if (impact.topRuleLabels.length > 0) {
-      const rules = impact.topRuleLabels.join(', ');
-      shieldLines.push(mkLine(['      ', chalk.dim], [rules, chalk.dim]));
-    }
   }
-
-  // Zero-hit builtin shields on a single collapsed line — acknowledges
-  // they exist without bloating the panel.
-  const hitShieldSet = new Set(
-    shieldImpacts.filter((i) => i.totalCatches > 0).map((i) => i.shieldName)
-  );
-  // Built-ins only — a user-installed shield must not appear in the "install
-  // these builtins proactively" hint, and keeping this off the user-shield
-  // registry (SHIELDS) also makes the render hermetic for snapshot tests.
-  // Zero-hit builtins split by state (N6): only a shield that is NOT
-  // already enforcing may be pitched as "install proactively" — the
-  // founder's machine showed an ACTIVE postgres shield under that line.
-  const zeroHitAll = Object.keys(BUILTIN_SHIELDS)
-    // An app shield turns on when node9 finds the app (node9Firewall#390);
-    // with no hit there is nothing to pitch.
-    .filter((name) => !hitShieldSet.has(name) && !APP_SHIELD_NAMES.has(name))
-    .sort();
-  const zeroHitBuiltins = zeroHitAll.filter((name) => !enabledSet.has(name));
-  const zeroHitEnabled = zeroHitAll.filter((name) => enabledSet.has(name));
-  if (zeroHitEnabled.length > 0) {
-    shieldLines.push(mkLine([''])); // blank separator
-    shieldLines.push(
-      mkLine([
-        `✓ active: ${zeroHitEnabled.join(' · ')}  (no hits in this history)`,
-        chalk.green.dim,
-      ])
-    );
+  const hitNames = new Set(shieldHits.map((i) => i.shieldName));
+  const quiet = [...enabledSet].filter((name) => !hitNames.has(name)).sort();
+  if (quiet.length > 0) {
+    shieldLines.push(mkLine([`✓ active: ${quiet.join(' · ')}`, chalk.green.dim]));
+    shieldLines.push(mkLine(['  (no hits in this history)', chalk.dim]));
   }
-  if (zeroHitBuiltins.length > 0) {
-    shieldLines.push(mkLine([''])); // blank separator
-    shieldLines.push(mkLine([zeroHitBuiltins.join(' · '), chalk.dim]));
-    shieldLines.push(mkLine(['      no hits in your history — install proactively', chalk.dim]));
+  const notRun = shieldsNotRun(enabledSet, isWired);
+  if (notRun.length > 0) {
+    shieldLines.push(mkLine(['  Optional, not scanned:', chalk.dim]));
+    shieldLines.push(mkLine(['  ' + notRun.join(' · '), chalk.dim]));
   }
-
-  // Final CTA line: highest-impact protective shield NOT already enabled
-  // (N6 — never hand the user a command that is already true). Option B
-  // (N1): "widest coverage", not `+N pts` (chalk twin of ink 3c10119).
-  const topRec = ranked.find(
-    (r) => r.totalCatches > 0 && isProtectiveShield(r.shieldName) && !enabledSet.has(r.shieldName)
-  );
-  const allCovered =
-    !topRec &&
-    ranked.some(
-      (r) => r.totalCatches > 0 && isProtectiveShield(r.shieldName) && enabledSet.has(r.shieldName)
-    );
-  if (topRec) {
-    const cta = `→ node9 shield enable ${topRec.shieldName}   (start here — widest coverage)`;
-    shieldLines.push(mkLine([''])); // blank separator
-    shieldLines.push(mkLine([cta, chalk.cyan]));
-  } else if (allCovered) {
-    shieldLines.push(mkLine([''])); // blank separator
-    shieldLines.push(mkLine(['✓ recommended shields are enabled', chalk.green.bold]));
-  }
-
   if (shieldLines.length > 0) {
-    const title =
-      enabledSet.size > 0
-        ? 'SHIELDS  ·  your coverage vs what we found'
-        : 'SHIELDS  ·  install node9 + enable these to catch what we found';
-    for (const ln of boxPanel(title, shieldLines)) console.log('  ' + ln);
+    for (const ln of boxPanel(isWired ? 'SHIELDS' : 'TURN ON NODE9', shieldLines))
+      console.log('  ' + ln);
     console.log('');
   }
 }
-
-// originForRule moved to scan-derive.ts when it became state-aware (N6) —
-// one law shared with BlockedPanel/ReviewQueuePanel so phrasing can't drift.
 
 // ---------------------------------------------------------------------------
 // Registered command
@@ -3983,6 +3875,10 @@ export function registerScanCommand(program: Command): void {
         // Decides the COST panel's note (dashboard vs `node9 login`). Read once
         // here so a render never touches the config — snapshot fixtures omit it.
         const keyed = isKeyedForPolicy();
+        const savedSettings =
+          keyed ||
+          enabledShields.length > 0 ||
+          fs.existsSync(path.join(os.homedir(), '.node9', 'config.json'));
         const enabledShieldSet = new Set(enabledShields);
 
         // Compact / narrative modes print their own self-contained scorecard —
@@ -4229,6 +4125,8 @@ export function registerScanCommand(program: Command): void {
             blockedCount,
             reviewCount,
             enabledShields,
+            isWired,
+            savedSettings,
             keyed,
             addons,
             historyPackages,
@@ -4249,6 +4147,8 @@ export function registerScanCommand(program: Command): void {
             blockedCount,
             reviewCount,
             enabledShields,
+            isWired,
+            savedSettings,
             keyed,
             addons,
             historyPackages,
@@ -4331,7 +4231,9 @@ export function registerScanCommand(program: Command): void {
           }
           if (reviewCount > 0) {
             cardParts.push(
-              chalk.yellow('👁 ') + chalk.yellow.bold(String(reviewCount)) + chalk.dim(' flagged')
+              chalk.yellow('👁 ') +
+                chalk.yellow.bold(String(reviewCount)) +
+                chalk.dim(summary.policy?.recordOnly ? ' logged only' : ' to approve')
             );
           }
           if (blastExposures > 0) {
@@ -4406,6 +4308,8 @@ export function registerScanCommand(program: Command): void {
                   blockedCount,
                   reviewCount,
                   enabledShields,
+                  isWired,
+                  savedSettings,
                   keyed,
                 },
                 rangeLabel
@@ -4424,6 +4328,8 @@ export function registerScanCommand(program: Command): void {
                 blockedCount,
                 reviewCount,
                 enabledShields,
+                isWired,
+                savedSettings,
                 keyed,
               });
             }
@@ -4433,33 +4339,35 @@ export function registerScanCommand(program: Command): void {
             // which is a different command for installed users.
             // The one machine score lives in posture (fw#421): say so before
             // the CTAs, in every scorecard mode.
-            printAddonsBand(addons, '  ', historyPackages);
+            printAddonsBand(addons, '  ');
+            // Not installed: the reader has no `node9` command yet.
+            const bin = isWired ? 'node9' : 'npx node9-ai';
             console.log(
               chalk.dim('  Machine score: run ') +
-                chalk.cyan('node9 posture') +
+                chalk.cyan(`${bin} posture`) +
                 chalk.dim(" for this machine's score and what to fix first.")
             );
             console.log('');
-            const cta = isWired ? '✅ node9 is active' : '→ install node9 to enable protection';
-            console.log('  ' + chalk.green(cta));
-            console.log(
-              '  ' +
-                chalk.dim('→ ') +
-                chalk.cyan('node9 monitor') +
-                chalk.dim('              live dashboard')
-            );
-            console.log(
-              '  ' +
-                chalk.dim('→ ') +
-                chalk.cyan('node9 scan --drill-down') +
-                chalk.dim('    full commands + session IDs')
-            );
+            const next: Array<[string, string]> = [
+              ...(isWired
+                ? ([['node9 monitor', 'live dashboard']] as Array<[string, string]>)
+                : []),
+              [`${bin} scan --drill-down`, 'every call, with its session'],
+            ];
+            if (isWired) console.log('  ' + chalk.green('✅ node9 is active'));
+            for (const [command, what] of next)
+              console.log(
+                '  ' + chalk.dim('→ ') + chalk.cyan(command.padEnd(34)) + chalk.dim(what)
+              );
             console.log(
               '  ' +
                 chalk.dim('→ ') +
                 chalk.cyan.underline('https://node9.ai/auth/signup?ref=cli_scan') +
                 chalk.dim('   track your fleet')
             );
+            const packagesNote = historyPackages ? historyPackagesNote(historyPackages, bin) : [];
+            if (packagesNote.length > 0) console.log('');
+            for (const l of packagesNote) console.log('  ' + chalk.dim(l));
             console.log('');
             return;
           }
