@@ -92,6 +92,12 @@ describe('blocked: the home directory, everything in it, a hidden or personal fo
     "sh -c 'rm -rf ~/*'",
     "ssh host 'rm -rf ~'",
     "ssh host 'rm -rf ~/old-project; rm -rf ~'",
+    // A credential finding on the remote line does not end the reading there.
+    "ssh host 'cat ~/.ssh/id_rsa; rm -rf ~ /tmp/x'",
+    // Read only in part: the fallback pattern is the reader of the delete.
+    'echo ${a b}; rm -rf ~>/dev/null',
+    'if x; rm -rf ~/Documents>/dev/null',
+    "ssh host 'if x; rm -rf ~/Desktop>/dev/null'",
   ])('%s', async (command) => {
     expect((await decide(command)).split(':')[0]).toBe('block');
   });
@@ -146,6 +152,17 @@ describe('asked about: any other folder directly in home', () => {
     expect(await decide(command)).toBe(REVIEW);
   });
 
+  // The other finding on the remote line is about a file of that machine, so it
+  // is not used; the delete beside it still is.
+  it.each([
+    "ssh host 'rm -rf ~/old-project; cp ~/.ssh/id_rsa /tmp/k'",
+    "ssh host 'cp ~/.ssh/id_rsa /tmp/k; rm -rf ~/old-project'",
+    "ssh host 'rm -rf ~/old-project /tmp/x; cat ~/.ssh/id_rsa'",
+    "ssh host 'rm -rf ~/old-project /tmp/x; cat ~/.npmrc'",
+  ])('a credential file on the same remote line does not hide it: %s', async (command) => {
+    expect(await decide(command)).toBe(REVIEW);
+  });
+
   it('with sudo it is asked about, under the sudo rule', async () => {
     expect(await decide('sudo rm -rf ~/old-project')).toBe('review:review-sudo');
   });
@@ -186,6 +203,21 @@ describe('the folder review follows the delete check, the block does not', () =>
   it('deletes set to block: the folder is blocked', async () => {
     useConfig({ policy: { commandChecks: { rmAdvisory: 'block' } } });
     expect((await decide('rm -rf ~/old-project')).split(':')[0]).toBe('block');
+  });
+  it.each([
+    ['rm -rf ~/old-project /tmp/x; cp ~/.ssh/id_rsa /tmp/k', undefined],
+    ['cp ~/.ssh/id_rsa /tmp/k; rm -rf ~/old-project /tmp/x', undefined],
+    ['rm -rf ~/old-project /tmp/x; cat ~/.npmrc', undefined],
+    ['rm -rf old-project /tmp/x; cat ~/.npmrc', '/home/user'],
+  ])('deletes set to block: a credential review does not lower it: %s', async (command, cwd) => {
+    useConfig({ policy: { commandChecks: { rmAdvisory: 'block' } } });
+    expect(await decide(command, cwd)).toBe(REVIEW.replace('review:', 'block:'));
+  });
+  it('a credential block beside a blocked folder keeps its own name', async () => {
+    useConfig({ policy: { commandChecks: { rmAdvisory: 'block' } } });
+    expect(await decide('rm -rf ~/old-project; cat ~/.ssh/id_rsa')).toBe(
+      'block:shield:project-jail:block-read-ssh'
+    );
   });
   it('deletes set to off: no question, and another review in the command still speaks', async () => {
     useConfig({ policy: { commandChecks: { rmAdvisory: 'off' } } });
@@ -281,6 +313,10 @@ describe('the fallback pattern of block-rm-rf-home', () => {
     '~/*-old',
     '~name',
     '~/{a,b}',
+    '~>/dev/null',
+    '~/.ssh>/dev/null',
+    '/home/u</dev/null',
+    '~`',
   ])('matches %s', (target) => {
     expect(fires(target)).toBe(true);
   });
@@ -292,6 +328,7 @@ describe('the fallback pattern of block-rm-rf-home', () => {
     '/root/app',
     '~/dev/app/node_modules',
     '/homework',
+    '~/old-project>/dev/null',
     './node_modules',
   ])('does not match %s', (target) => {
     expect(fires(target)).toBe(false);

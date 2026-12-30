@@ -981,7 +981,10 @@ export const LONG_OUTPUT_THRESHOLD_BYTES = 100 * 1024;
 // in home (`rm -rf ~/old-project`) is the delete review, not a delete of the
 // home directory. Hidden and personal folders, `~/*` and home itself still are.
 // Histories scanned under v62 re-read.
-export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v63';
+// canonical-v64 (2026-12-30): a delete in home on the line `ssh` runs on another
+// machine is a finding also when that line touches a credential file. Histories
+// scanned under v63 re-read.
+export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v64';
 // 2026-12-25, hash bumped with NO version bump: the shell path rule reads
 // gcloud's other login stores (`access_tokens.db`, `legacy_credentials`) as
 // credential files, and a file held with its folder (`.kube/config`,
@@ -1116,7 +1119,7 @@ export const CANONICAL_EXTRACTOR_VERSION = 'canonical-v63';
  * files changed, this hash must change too, and you must consciously
  * decide whether to bump CANONICAL_EXTRACTOR_VERSION."
  */
-export const CANONICAL_EXTRACTOR_HASH = '39c04073f593d568';
+export const CANONICAL_EXTRACTOR_HASH = '66c352df17fe2a7a';
 
 // Dedupe key length cap — match what scan.ts:502 uses today.
 const DEDUPE_PREVIEW_LEN = 120;
