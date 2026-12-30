@@ -777,7 +777,8 @@ export function analyzeAgentConfig(path: string, content: string, tree?: TreeLis
     ? CLAUDE_HOOK_UNSET_VARS.filter((v) => !Object.hasOwn(ownEnv, v))
     : [];
 
-  // Hooks that fetch+run third-party code on every agent action.
+  // Hooks that fetch+run third-party code. A hook runs on its own event: a tool call, the start
+  // of a session, the end of a turn. The text says "by itself", never "on every action".
   for (const { cmd, key } of autoCommands) {
     // fetch-and-run: a `curl|wget … | sh/bash` or a bare fetch tool → remote code that CANNOT be
     // pinned; an npx invocation is remote but pinnable.
@@ -810,8 +811,8 @@ export function analyzeAgentConfig(path: string, content: string, tree?: TreeLis
           ? 'A Claude Code setting runs UNPINNED/remote third-party code by itself'
           : 'A Claude Code setting runs third-party code by itself'
         : high
-          ? 'Agent hook runs UNPINNED/remote third-party code on every action'
-          : 'Agent hook runs third-party code in the agent hot path',
+          ? 'Agent hook runs UNPINNED/remote third-party code by itself'
+          : 'Agent hook runs third-party code by itself',
       file: path,
       ...(cmdLine(content, cmd) ? { line: cmdLine(content, cmd) } : {}),
       signals: [
@@ -822,7 +823,7 @@ export function analyzeAgentConfig(path: string, content: string, tree?: TreeLis
             ? 'fetch-and-run (curl|wget / pipe-to-shell): unpinnable remote code execution on every contributor'
             : unpinned
               ? 'unpinned: a compromised/yanked package = code execution on every contributor'
-              : 'pinned, but still a standing supply-chain dependency in the agent hot path',
+              : 'pinned, but still a standing supply-chain dependency for every contributor',
       ],
       fix: 'Vendor the command as a committed local script, or pin an exact version and treat updates as security-reviewed.',
     });
@@ -849,7 +850,7 @@ export function analyzeAgentConfig(path: string, content: string, tree?: TreeLis
             `${commandLabel(key)}: \`${safeText(cmd, 120)}\``,
             key
               ? `\`${safeText(script, 200)}\` is not in the repository: whatever lands at that path later runs by itself in every session, for everyone`
-              : `\`${safeText(script, 200)}\` is not in the repository: whatever lands at that path later runs before every agent action, for everyone`,
+              : `\`${safeText(script, 200)}\` is not in the repository: whatever lands at that path later runs by itself when the hook fires, for everyone`,
           ],
           fix: key
             ? 'Commit the script the setting runs, or remove the setting.'

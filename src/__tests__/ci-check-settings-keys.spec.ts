@@ -148,7 +148,7 @@ describe('the script a settings command runs', () => {
     expect(f.signals.join(' ')).toContain('statusLine');
     expect(f.signals.join(' ')).not.toContain('before every agent action');
   });
-  it('a hook with a script that is not committed reads as it did', () => {
+  it('a hook with a script that is not committed says the hook runs it', () => {
     const fs = analyzeAgentConfig(
       SETTINGS,
       json({
@@ -160,7 +160,7 @@ describe('the script a settings command runs', () => {
     );
     const [f] = byRule(fs, 'CI-1.hook-script-missing');
     expect(f.title).toBe('Agent hook runs a script that is not committed');
-    expect(f.signals.join(' ')).toContain('before every agent action');
+    expect(f.signals.join(' ')).toContain('later runs by itself when the hook fires');
   });
   it('a script outside the paths read by name is read because the setting runs it', () => {
     const r = scanTree(
