@@ -76,6 +76,18 @@ describe('policyChangeLines', () => {
     ).toEqual(['Level: strict → standard']);
   });
 
+  it('says when evidence collection starts and stops', () => {
+    const on = body({ evidence: { mode: 'flagged' } });
+    expect(policyChangeLines(cache(body()), cache(on))).toEqual([
+      expect.stringMatching(/^Evidence for flagged calls: off → on /),
+    ]);
+    expect(policyChangeLines(cache(on), cache(body()))).toEqual([
+      'Evidence for flagged calls: on → off',
+    ]);
+    // Only the one mode this version knows counts.
+    expect(cache(body({ evidence: { mode: 'all' } })).evidence).toBeUndefined();
+  });
+
   it('names an add-on blocked, approved and cleared, and the rule for the undecided ones', () => {
     const blocked = managed({
       addons: {

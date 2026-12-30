@@ -13,8 +13,8 @@
 // A record also keeps fingerprints of what was read and of what the user
 // typed (exposure/fingerprint.ts), so a write to the agent's memory is held
 // only when its text repeats a run of the content read (node9Firewall#536).
-// Fingerprints only, in memory only: never the text, never on disk, never in
-// the audit log, never shipped.
+// Fingerprints only, in memory only: this store never holds the text, and
+// nothing in it is written to disk, to the audit log or shipped.
 
 import {
   SessionFingerprints,

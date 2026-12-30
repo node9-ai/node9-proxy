@@ -3,11 +3,12 @@
 // The turn number, through the real hook (dist/cli.js): a prompt is counted,
 // and every audit row of the calls that follow carries the count. One temp
 // HOME per test, shared by its calls; no daemon.
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, afterEach, vi } from 'vitest';
 import { spawnSync } from 'child_process';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import { noteSessionPrompt, sessionTurn } from '../audit/session-turn';
 
 const CLI = path.resolve(__dirname, '../../dist/cli.js');
 
@@ -145,5 +146,34 @@ describe('the turn number on audit rows', () => {
     prompt(home, 's-bad', 'second');
     bash(home, 's-bad', 'pwd');
     expect(turns(home, 's-bad')).toEqual([undefined, 1]);
+  });
+});
+
+describe('how long a count is kept', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+  });
+
+  it('outlives the 90 days a workspace may keep evidence, and is then removed', () => {
+    const home = newHome();
+    vi.stubEnv('HOME', home);
+    vi.stubEnv('USERPROFILE', home);
+    const dir = path.join(home, '.node9', 'session-turns');
+    const idle = (session: string, days: number) => {
+      const before = fs.existsSync(dir) ? fs.readdirSync(dir) : [];
+      noteSessionPrompt(session);
+      const name = fs.readdirSync(dir).find((f) => !before.includes(f))!;
+      const at = new Date(Date.now() - days * 24 * 60 * 60 * 1000);
+      fs.utimesSync(path.join(dir, name), at, at);
+    };
+    // No clean-up while the files are set up, then one for certain.
+    const random = vi.spyOn(Math, 'random').mockReturnValue(1);
+    idle('paused', 91);
+    idle('gone', 101);
+    random.mockReturnValue(0);
+    noteSessionPrompt('today');
+    expect(sessionTurn('paused')).toBe(1);
+    expect(sessionTurn('gone')).toBeUndefined();
   });
 });

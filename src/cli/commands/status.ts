@@ -6,6 +6,7 @@ import fs from 'fs';
 import path from 'path';
 import os from 'os';
 import { getCredentials, getConfig, checkPause } from '../../core';
+import { evidenceOn } from '../../evidence/store';
 import { projectFileStatus } from '../../notices/project-file-notice';
 import { localRulesInertLine } from '../../local-policy-notice';
 import { isDaemonRunning, probeDaemonHealth, DAEMON_PORT } from '../../auth/daemon';
@@ -99,6 +100,12 @@ export function registerStatusCommand(program: Command): void {
         } else if (health.lastCheckedAt) {
           console.log(chalk.gray(`    ↳ policy synced ${agoLabel(health.lastCheckedAt)}`));
         }
+        if (evidenceOn())
+          console.log(
+            chalk.gray(
+              '    ↳ evidence is on: the last three prompts and the full command of a flagged call are sent to your workspace, masked'
+            )
+          );
       } else if (creds && !settings.approvers.cloud) {
         console.log(
           chalk.blue('  ● Privacy mode 🛡️') + chalk.gray(' — all decisions stay on this machine')

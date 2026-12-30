@@ -135,6 +135,12 @@ export function policyChangeLines(prev: Cache | null, next: Cache): string[] {
           ? 'Your local policy: off → on (you are the only member of the workspace)'
           : 'Your local policy: on → off (the workspace has another member)'
       );
+    if (!prev.evidence !== !next.evidence)
+      lines.push(
+        next.evidence
+          ? 'Evidence for flagged calls: off → on (the prompts before a flagged call and its full command are sent to the workspace)'
+          : 'Evidence for flagged calls: on → off'
+      );
 
     const [ruleBefore, ruleNow] = [unapprovedOf(prev), unapprovedOf(next)];
     if (ruleBefore !== ruleNow)

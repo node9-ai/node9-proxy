@@ -3,8 +3,9 @@
 // made. The prompt hook counts, every audit row carries the number, and the
 // dashboard groups a long session into one chapter per prompt.
 //
-// A number and nothing else. The prompt's text is never read here, never
-// written and never sent: what a chapter says comes from what the calls did.
+// A number and nothing else: the prompt's text is never read or written here.
+// A workspace that collects evidence for flagged calls keeps the last prompts
+// in a file of their own (evidence/store.ts); that is off by default.
 //
 // One small file per session under ~/.node9/session-turns, named by a hash of
 // the session id (the exposure marker's pattern). Best-effort on both sides:
@@ -18,8 +19,10 @@ import { forecastRun } from '../auth/forecast-context';
 
 /** The count stops here; the cloud accepts up to this. */
 export const MAX_TURN = 100000;
-/** A session can pause for days and go on: its count must still be there. */
-const KEEP_MS = 30 * 24 * 60 * 60 * 1000;
+/** A session can pause for days and go on: its count must still be there. Also
+ *  longer than a workspace may keep evidence (90 days): a count that started
+ *  again would name the turns of prompts the workspace still holds. */
+const KEEP_MS = 100 * 24 * 60 * 60 * 1000;
 
 function dir(): string {
   return path.join(os.homedir(), '.node9', 'session-turns');

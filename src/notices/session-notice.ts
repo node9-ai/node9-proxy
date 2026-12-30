@@ -42,8 +42,8 @@ const LEVEL_NAMES: Readonly<Record<Level, string>> = {
 export const SESSION_NOTICE_ASK =
   'Start your next reply to the user with the line above, exactly as written, then continue.';
 
-/** The same ask when the notice has a line about agents node9 does not check
- *  (node9-proxy#522): two node9 lines, both to be shown. */
+/** The same ask when the notice carries another node9 line (agents node9 does
+ *  not check, node9-proxy#522; the budget; evidence): all of them are shown. */
 export const SESSION_NOTICE_ASK_LINES =
   'Start your next reply to the user with the node9 lines above, exactly as written, then continue.';
 
@@ -139,7 +139,7 @@ export function sessionNoticeOutput(
   return JSON.stringify({
     hookSpecificOutput: {
       hookEventName: event,
-      additionalContext: `${shown}\n${agentsLine ? SESSION_NOTICE_ASK_LINES : SESSION_NOTICE_ASK}`,
+      additionalContext: `${shown}\n${extraLine || agentsLine ? SESSION_NOTICE_ASK_LINES : SESSION_NOTICE_ASK}`,
     },
     systemMessage: shown,
   });

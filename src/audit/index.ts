@@ -9,6 +9,7 @@ import crypto from 'crypto';
 import { hashArgs } from './hasher.js';
 import { forecastRun } from '../auth/forecast-context';
 import { sessionTurn } from './session-turn';
+import { collectEvidence } from '../evidence/store';
 import { findProjectRoot, MAX_PROJECT_ROOT } from './read-outside';
 import { MAX_REF_EIDS, RAN_AFTER_FLAG } from '../blocked-calls';
 import { HOOK_ERROR_CHECKED_BY } from '../hook-error';
@@ -17,6 +18,7 @@ import {
   checkIdForCheckedBy,
   maskPersonalData,
   maskPersonalValue,
+  redactText,
   scanText,
   MAX_OUT_FACTS,
   MAX_RISK_FACTS,
@@ -88,6 +90,23 @@ export function redactAuditText(text: string): string {
  */
 export function redactAuditArgs(args: unknown): unknown {
   return maskPersonalValue(JSON.parse(redactSecrets(JSON.stringify(args))) as unknown);
+}
+
+/**
+ * Text that leaves the machine as evidence (evidence/store.ts): the audit
+ * log's masking, then every credential pattern the engine knows, not only a
+ * value behind a label.
+ */
+export function maskEvidenceText(text: string): string {
+  return redactText(redactAuditText(text)).result;
+}
+
+/** A flagged call's arguments as evidence, or undefined when there are none
+ *  or a credential is still recognizable in them. */
+function evidenceArgs(args: unknown): string | undefined {
+  if (args === undefined || args === null) return undefined;
+  const text = redactText(JSON.stringify(redactAuditArgs(args))).result;
+  return text === '{}' || scanText(text) !== null ? undefined : text;
 }
 
 /**
@@ -519,6 +538,22 @@ export function appendLocalAudit(
             : {}),
     };
   }
+  const turn = turnField(meta?.sessionId);
+  // The workspace may collect evidence for flagged calls (off by default).
+  // What withholds the preview above withholds the arguments here too.
+  const evidence =
+    // A test call leaves none. The second variable lets the tests see one.
+    (!('testRun' in testRun) ||
+      (process.env.NODE9_TESTING === '1' && process.env.NODE9_TEST_EVIDENCE === '1')) &&
+    collectEvidence({
+      eid,
+      decision,
+      checkedBy,
+      decidedBy: meta?.decidedBy,
+      sessionId: meta?.sessionId,
+      turn: turn.turn,
+      maskedArgs: () => (isDlpRow || unscanned ? undefined : evidenceArgs(args)),
+    });
   appendToLog(LOCAL_AUDIT_LOG, {
     // eid first: the outbox shipper dedups on it, and a fixed leading field
     // makes the JSONL easy to eyeball.
@@ -543,7 +578,9 @@ export function appendLocalAudit(
     ...taintFields,
     ...exposureFields,
     ...factFields(meta?.facts),
-    ...turnField(meta?.sessionId),
+    ...turn,
+    // Local only, so the user can see which calls had evidence sent.
+    ...(evidence && { evidence: true }),
     ...(meta?.decidedBy && { decidedBy: meta.decidedBy }),
     ...(meta?.channel && { channel: meta.channel }),
     ...(meta?.cardId && { cardId: meta.cardId }),
