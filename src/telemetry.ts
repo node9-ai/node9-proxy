@@ -1,5 +1,7 @@
 // src/telemetry.ts
-// The anonymous usage ping (fw#503): one switch, one notice, two events.
+// The anonymous usage ping (fw#503): one switch, one notice, two events. The
+// count of `node9 scan` runs (src/scan-count.ts) is sent from here too, under the
+// same switch and with a line of its own.
 //
 // What it answers: how many machines start the setup wizard (and which path
 // they pick), and how many machines run node9 on a given day. Nothing else.
@@ -32,9 +34,11 @@ import { telemetryTarget } from './telemetry-env';
 import {
   readTelemetryChoice,
   telemetryDisabled,
+  scanCountOn,
   telemetryStatus,
   writeTelemetryChoice,
 } from './telemetry-switch';
+import type { ScanRunVia } from './scan-count';
 
 export {
   readTelemetryChoice,
@@ -145,6 +149,45 @@ export async function postTelemetry(
   try {
     if (!telemetryStatus().on) return;
     await post(body, opts);
+  } catch {
+    /* best effort */
+  }
+}
+
+/** One `node9 scan` run (src/scan-count.ts). These six fields and nothing else. */
+export interface ScanPing {
+  event: 'scan';
+  machine_id: string;
+  os: string;
+  node9_version: string;
+  run_via: ScanRunVia;
+  finished: boolean;
+}
+
+export function buildScanPing(run_via: ScanRunVia, finished: boolean): ScanPing {
+  return {
+    event: 'scan',
+    machine_id: getMachineId(),
+    os: process.platform,
+    node9_version: node9Version(),
+    run_via,
+    finished,
+  };
+}
+
+/**
+ * Send one `scan` ping. Not `telemetryStatus()`: the scan says it is counted on
+ * the run itself, so it needs no earlier notice. The switches are read again
+ * here, so `node9 telemetry off` during the scan holds. Never throws.
+ */
+export async function sendScanCount(
+  via: ScanRunVia,
+  finished: boolean,
+  opts: SendOptions = {}
+): Promise<void> {
+  try {
+    if (!scanCountOn()) return;
+    await post(buildScanPing(via, finished), opts);
   } catch {
     /* best effort */
   }

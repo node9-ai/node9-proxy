@@ -1376,13 +1376,13 @@ describe('commands.rm-home: the home directory, by any way in, and nothing deepe
   it.each([
     ['the literal control', 'rm -rf ~', undefined],
     ['everything after cd ~', 'cd ~ && rm -rf *', undefined],
-    ['bare cd', 'cd && rm -rf projects', undefined],
+    ['bare cd', 'cd && rm -rf *', undefined],
     ['.. back to home', 'cd ~/node9 && rm -rf ..', undefined],
     ['the directory of all homes', 'rm -rf /home', undefined],
     ['a macOS home', 'rm -rf /Users/u', undefined],
     ['through sudo', 'sudo rm -rf ~', undefined],
     ["the agent's cwd is home", 'rm -rf *', '/home/n9-probe'],
-    ["the agent's cwd is a top-level directory", 'rm -rf *', '/home/n9-probe/node9'],
+    ["the agent's cwd is a personal folder", 'rm -rf *', '/home/n9-probe/Documents'],
   ])('%s → blocked', (_name, command, cwd) => {
     const r = run(command, cwd);
     expect(r.status, 'spawn failed').not.toBeNull();
@@ -1401,6 +1401,9 @@ describe('commands.rm-home: the home directory, by any way in, and nothing deepe
   });
 
   it.each([
+    ['an ordinary folder in home', 'rm -rf /home/n9-probe/old-project', undefined],
+    ['the same after a bare cd', 'cd && rm -rf projects', undefined],
+    ["the agent's cwd is an ordinary folder", 'rm -rf *', '/home/n9-probe/node9'],
     ['a source directory deep in home', 'rm -rf /home/n9-probe/node9/app/src', undefined],
     ['everything in a project', 'rm -rf *', '/home/n9-probe/node9/app'],
   ])('%s → reviewed by commands.rm, not blocked', (_name, command, cwd) => {

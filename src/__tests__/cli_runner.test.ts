@@ -121,10 +121,9 @@ describe('getGlobalSettings', () => {
 
 describe('smart runner — shell command policy', () => {
   it('blocks dangerous shell commands', async () => {
-    // /home/user/data is under $HOME and not in the cache allow-list, so the
-    // engine's AST FS-op tier returns block-rm-rf-home → 'block' (matches the
-    // CLI scan; previously reviewed-only via dangerous-words tier).
-    const result = await evaluatePolicy('shell', { command: 'rm -rf /home/user/data' });
+    // The engine's AST FS-op tier returns block-rm-rf-home (matches the CLI
+    // scan). An ordinary folder in home is the delete review.
+    const result = await evaluatePolicy('shell', { command: 'rm -rf /home/user' });
     expect(result.decision).toBe('block');
     expect(result.ruleName).toBe('block-rm-rf-home');
   });

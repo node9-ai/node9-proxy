@@ -599,13 +599,17 @@ describe('filesystem shield: block-rm-rf-home regex', () => {
   }
 
   it('matches rm -rf ~', () => expect(matches('rm -rf ~')).toBe(true));
-  it('matches rm -rf ~/projects', () => expect(matches('rm -rf ~/projects')).toBe(true));
+  it('matches rm -rf ~/*', () => expect(matches('rm -rf ~/*')).toBe(true));
   it('matches rm -rf $HOME', () => expect(matches('rm -rf $HOME')).toBe(true));
   it('matches rm -rf /home/user', () => expect(matches('rm -rf /home/user')).toBe(true));
   it('matches rm -rf /root', () => expect(matches('rm -rf /root')).toBe(true));
-  it('matches rm -fr ~/foo', () => expect(matches('rm -fr ~/foo')).toBe(true));
+  it('matches rm -fr ~/.ssh', () => expect(matches('rm -fr ~/.ssh')).toBe(true));
   it('matches rm --recursive /home/user', () =>
     expect(matches('rm --recursive /home/user')).toBe(true));
+
+  // An ordinary folder inside home is the normal rm review, not a home delete.
+  it('does not match rm -rf ~/projects', () => expect(matches('rm -rf ~/projects')).toBe(false));
+  it('does not match rm -fr ~/foo', () => expect(matches('rm -fr ~/foo')).toBe(false));
 
   it('does not match rm -rf /tmp (not a home path)', () =>
     expect(matches('rm -rf /tmp')).toBe(false));
