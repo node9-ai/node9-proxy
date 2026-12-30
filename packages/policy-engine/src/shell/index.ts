@@ -6575,6 +6575,36 @@ export function analyzeFsOperation(written: string, cwd?: string): FsOpVerdict |
   }
 }
 
+/**
+ * The delete of a home directory, or of a folder directly in one, that the
+ * command makes, whatever else it does. analyzeFsOperation gives one verdict
+ * for a command, and a credential review stands in front of the folder review
+ * there; a caller that applies commands.rm asks for the delete by itself.
+ */
+export function analyzeHomeDelete(written: string, cwd?: string): FsOpVerdict | null {
+  return readingDeletes(() => analyzeFsOperation(written, cwd));
+}
+
+/** Set while only home deletes are read: `stricter` then keeps nothing else, so
+ *  no other finding ends the walk or takes the delete's place. */
+let deletesOnly = false;
+function readingDeletes<T>(read: () => T): T {
+  const outer = deletesOnly;
+  deletesOnly = true;
+  try {
+    return read();
+  } finally {
+    deletesOnly = outer;
+  }
+}
+
+/** The home delete in one command line, also when another verdict wins there. */
+function homeDeleteOf(command: string): FsOpVerdict | null {
+  const v = analyzeCommandFs(command);
+  if (!v || isHomeDelete(v)) return v;
+  return readingDeletes(() => analyzeCommandFs(command));
+}
+
 /** How the command being judged reads its globs (shellGlobMode). */
 let jailGlobMode = { dot: false, nocase: false };
 /** The cache key: a verdict holds for the command under one glob mode. */
@@ -6588,9 +6618,8 @@ function analyzeFsOperationIn(command: string, cwd?: string): FsOpVerdict | null
   const own = local?.verdict === 'block' ? local : stricter(local, remoteHomeDelete(command));
   if (own?.verdict === 'block' || !cwd) return own;
   const dir = cwd.replace(/\\/g, '/');
-  const inCwd = (): FsOpVerdict | null =>
-    analyzeCommandFs(`cd '${dir.replace(/'/g, `'\\''`)}' && ${command}`);
-  if (isCredentialDir(cwd)) return stricter(own, inCwd());
+  const inCwd = `cd '${dir.replace(/'/g, `'\\''`)}' && ${command}`;
+  if (isCredentialDir(cwd)) return stricter(own, analyzeCommandFs(inCwd));
   // A relative delete in an agent that works in a home directory: `rm -rf *`
   // with cwd `/home/u` deletes the home directory's contents. Only the
   // home-delete verdict is taken from that reading; the jail reads the cwd
@@ -6604,10 +6633,8 @@ function analyzeFsOperationIn(command: string, cwd?: string): FsOpVerdict | null
     depth >= 0 &&
     (depth <= 1 || command.includes('..')) &&
     /\brm\b/.test(command.replace(/[\\'"]/g, ''))
-  ) {
-    const v = inCwd();
-    if (isHomeDelete(v)) return stricter(own, v);
-  }
+  )
+    return stricter(own, homeDeleteOf(inCwd));
   return own;
 }
 
@@ -6620,8 +6647,7 @@ function analyzeFsOperationIn(command: string, cwd?: string): FsOpVerdict | null
 function remoteHomeDelete(command: string): FsOpVerdict | null {
   let found: FsOpVerdict | null = null;
   for (const line of remoteCommands(command)) {
-    const v = analyzeCommandFs(line);
-    if (isHomeDelete(v)) found = stricter(found, v);
+    found = stricter(found, homeDeleteOf(line));
     if (found?.verdict === 'block') return found;
   }
   return found;
@@ -6650,6 +6676,8 @@ function isCredentialDir(cwd: string): boolean {
 }
 
 function analyzeCommandFs(command: string): FsOpVerdict | null {
+  // Not cached: the cache holds full readings.
+  if (deletesOnly) return analyzeFsOperationImpl(command);
   // The jail reads the command AS BASH WILL RUN IT: the raw text, parsed as-is.
   // It resolves quoting and escapes word by word itself (resolveWordLiteral:
   // `c''at .env` and `\rm` resolve), so it never needed the normalised reading
@@ -7246,10 +7274,14 @@ function analyzeFsOperationImpl(command: string, depth = 0): FsOpVerdict | null 
 
 /** Strictest wins, so no tier can be pre-empted by an earlier weaker one. */
 function stricter(a: FsOpVerdict | null, b: FsOpVerdict | null): FsOpVerdict | null {
+  if (deletesOnly) {
+    if (!isHomeDelete(a)) a = null;
+    if (!isHomeDelete(b)) b = null;
+  }
   if (!a) return b;
   if (!b) return a;
   // The delete review can be turned off on its own (commands.rm), so it never
-  // stands in front of another review.
+  // stands in front of another review. analyzeHomeDelete still gives it.
   if (a.ruleName === HOME_FOLDER_REVIEW && b.ruleName !== HOME_FOLDER_REVIEW) return b;
   return b.verdict === 'block' && a.verdict !== 'block' ? b : a;
 }

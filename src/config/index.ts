@@ -422,7 +422,7 @@ const HOME_DELETE_TARGET_PATTERN =
   // with at most three plain characters before it, a personal folder, `x/..`
   '(|/|/["\']?(\\.[^\\s/"\']*|[^\\s/"\'.]{0,3}[*?[{(][^\\s/"\']*|' +
   '(docu|desk|down|pict|musi|movi|vide|libr|appl|publ|appd|oned|drop|snap)\\w*|' +
-  '[^\\s"\']{1,99}/\\.\\.))/?\\*?["\']?(\\s|[;&|)]|$)';
+  '[^\\s"\']{1,99}/\\.\\.))/?\\*?["\']?([\\s;&|)<>`]|$)';
 
 // 2. The Master Default Config
 export const DEFAULT_CONFIG: Config = {

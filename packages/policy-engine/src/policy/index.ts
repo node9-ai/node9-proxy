@@ -22,6 +22,7 @@ import {
   downloadRunByShell,
   analyzeShellCommand,
   analyzeFsOperation,
+  analyzeHomeDelete,
   HOME_FOLDER_REVIEW,
   readingsPastLimit,
   analyzeUnknownCredentialReads,
@@ -902,12 +903,19 @@ async function evaluatePolicyCore(
     if (pipeVerdict?.logged) noteLogged(pipeVerdict);
     else if (pipeVerdict) return overFloor(pipeVerdict, bashCommand);
 
-    const fsRead = analyzeFsOperation(bashCommand, cwd);
+    let fsRead = analyzeFsOperation(bashCommand, cwd);
+    // Another review stands in front of a folder delete in the same command.
+    // The delete is read by itself, so commands.rm set to block still blocks it.
+    const beside =
+      fsRead?.verdict === 'review' && fsRead.ruleName !== HOME_FOLDER_REVIEW
+        ? analyzeHomeDelete(bashCommand, cwd)
+        : null;
+    if (beside?.verdict === 'block') fsRead = beside;
     // The delete review of a folder directly in home follows commands.rm. It is
     // carried like the reviews below, so the safe-path waiver, which reads the
     // whole command text, does not answer it.
-    const homeFolder = fsRead?.ruleName === HOME_FOLDER_REVIEW ? fsRead : null;
-    const fsVerdict = homeFolder ? null : fsRead;
+    const homeFolder = [fsRead, beside].find((v) => v?.ruleName === HOME_FOLDER_REVIEW);
+    const fsVerdict = fsRead === homeFolder ? null : fsRead;
     const rmAction = homeFolder ? cv('commands.rm') : 'off';
     if (homeFolder && rmAction !== 'off') {
       const v = applyCheckValue(rmAction, {
