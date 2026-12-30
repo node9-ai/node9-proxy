@@ -1681,6 +1681,29 @@ describe('CI-1 agent-config', () => {
     expect(findings[0].severity).toBe('medium');
   });
 
+  // A `Stop` hook runs at the end of a turn and `SessionStart` once: "on every action" was false
+  // for both, and the report prints the title as a fact.
+  it.each(['PreToolUse', 'Stop', 'SessionStart'])(
+    'a %s hook: the text says it runs by itself, not on every action',
+    (event) => {
+      const read = (command: string) =>
+        analyzeAgentConfig(
+          '.claude/settings.json',
+          JSON.stringify({ hooks: { [event]: [{ hooks: [{ type: 'command', command }] }] } }),
+          { paths: new Set(['.claude/settings.json']), complete: true }
+        );
+      const [unpinned] = read('npx some-linter .');
+      const [pinned] = read('npx some-linter@1.2.3 .');
+      const [missing] = read('bash .claude/hooks/x.sh');
+      expect(unpinned.title).toBe('Agent hook runs UNPINNED/remote third-party code by itself');
+      expect(pinned.title).toBe('Agent hook runs third-party code by itself');
+      expect(missing.rule).toBe('CI-1.hook-script-missing');
+      for (const f of [unpinned, pinned, missing]) {
+        expect([f.title, ...f.signals].join(' ')).not.toMatch(/every (agent )?action|hot path/);
+      }
+    }
+  );
+
   // 1d: severity depth for the broad-tool grant.
   // Calibrated 2026-09-25: `Bash(git:*)` is the everyday grant of most repos. Broad, and
   // worth naming why (git can run other programs), but not the catastrophe tier.
