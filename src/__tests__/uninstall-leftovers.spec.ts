@@ -18,6 +18,7 @@ import path from 'path';
 
 const CLI = path.resolve(__dirname, '../../dist/cli.js');
 let home: string;
+let standIn: string;
 
 const DECOYS = ['.aws/credentials', '.env.bak', '.ssh/id_rsa_backup'];
 const abs = (rel: string) => path.join(home, ...rel.split('/'));
@@ -35,6 +36,10 @@ function run(args: string[]) {
   // Keep the Windows Startup lookup inside the throwaway home (U7).
   delete env.APPDATA;
   delete env.NODE9_API_KEY;
+  // HOME does not isolate systemctl or launchctl: they act on the real user's
+  // services, so U7 used to stop the developer's own daemon. Windows uses a
+  // Startup file and calls neither.
+  if (process.platform !== 'win32') env.PATH = `${standIn}${path.delimiter}${env.PATH ?? ''}`;
   const r = spawnSync(process.execPath, [CLI, ...args], {
     encoding: 'utf-8',
     timeout: 90000,
@@ -49,6 +54,11 @@ const plantAll = () => {
   expect(r.status, r.stderr).toBe(0);
   for (const d of DECOYS) expect(fs.existsSync(abs(d)), `${d} should have been planted`).toBe(true);
 };
+/** What the CLI asked the service manager to do. */
+const serviceCalls = () => {
+  const log = path.join(standIn, 'calls.log');
+  return fs.existsSync(log) ? fs.readFileSync(log, 'utf-8') : '';
+};
 const registry = () => path.join(home, '.node9', 'canaries.json');
 
 beforeAll(() => {
@@ -57,8 +67,19 @@ beforeAll(() => {
 beforeEach(() => {
   home = fs.mkdtempSync(path.join(os.tmpdir(), 'node9-uninst-'));
   fs.mkdirSync(path.join(home, '.node9'), { recursive: true });
+  standIn = fs.mkdtempSync(path.join(os.tmpdir(), 'node9-uninst-bin-'));
+  for (const name of ['systemctl', 'launchctl', 'loginctl']) {
+    fs.writeFileSync(
+      path.join(standIn, name),
+      `#!/bin/sh\necho "${name} $*" >> "${path.join(standIn, 'calls.log')}"\n`,
+      { mode: 0o755 }
+    );
+  }
 });
-afterEach(() => fs.rmSync(home, { recursive: true, force: true }));
+afterEach(() => {
+  fs.rmSync(home, { recursive: true, force: true });
+  fs.rmSync(standIn, { recursive: true, force: true });
+});
 
 describe('U. uninstall removes what node9 put in the home', () => {
   it('U8 known-true: uninstall still succeeds and reports the wiring scan', () => {
@@ -162,5 +183,11 @@ describe('U. uninstall removes what node9 put in the home', () => {
     expect(fs.existsSync(target), 'the artefact that restarts the daemon must be removed').toBe(
       false
     );
+    // The stop request must reach the stand-in, never the real service manager.
+    if (process.platform === 'linux') {
+      expect(serviceCalls()).toContain('systemctl --user disable --now node9-daemon');
+    } else if (process.platform === 'darwin') {
+      expect(serviceCalls()).toContain(`launchctl unload -w ${target}`);
+    }
   });
 });

@@ -3291,6 +3291,26 @@ const FS_OP_PRESCREEN_RE = new RegExp(
 // needs no entry here.
 const HOME_CACHE_ALLOWLIST = ['.cache', '.pnpm-store'];
 
+// The folders directly in home that hold a person's own files or a program's
+// data under a fixed name, lower case. A delete of one stays a block; any other
+// plain-named folder there (`~/old-project`) is asked about.
+const HOME_PERSONAL_FOLDERS = [
+  'documents',
+  'desktop',
+  'downloads',
+  'pictures',
+  'music',
+  'movies',
+  'videos',
+  'library',
+  'applications',
+  'public',
+  'appdata',
+  'onedrive',
+  'dropbox',
+  'snap',
+];
+
 // ⚠️ Each matcher accepts a separator OR END-OF-STRING after the jail name,
 // but only when a separator is present SOMEWHERE -- `[/\\].ssh(sep|$)` or
 // `^.ssh sep`, never `^…$`.
@@ -3516,6 +3536,13 @@ export const AST_FS_REGEX_RULES = new Set<string>([
   'review-force-push',
   'review-git-destructive',
 ]);
+
+/**
+ * The delete review as this reader gives it, for an ordinary folder directly in
+ * home. It carries the name of the product's `review-rm` rule and follows the
+ * same check (commands.rm): to the user it is the one question about deletes.
+ */
+export const HOME_FOLDER_REVIEW = 'review-rm';
 
 /** The rules of AST_FS_REGEX_RULES whose parsed reader also reads the line a
  *  command runs on another machine (remote-command.ts). The path rules do not:
@@ -4940,25 +4967,44 @@ function isSelectAllSegment(s: string): boolean {
 }
 
 /**
- * True when a recursive delete of `rawPath` deletes a home directory, or a
- * directory directly in one: `~`, `$HOME`, `/home/<user>`, `/Users/<user>`,
- * `/root`, `~/Documents`, `~/.ssh`, `~/node9/*` (everything in a top-level
- * directory), and `/home` or `/Users` themselves. The tool-managed caches
- * directly in home (`~/.cache`, `~/.pnpm-store`) are not.
+ * Whether the name of a folder directly in home is one a delete must not take:
+ * a hidden folder (keys, sign-ins, settings), a personal folder by its usual
+ * name, or a pattern that can reach one of those. A pattern that starts with
+ * fewer than three plain characters (`~/D*`, `~/*-old`, `~/!(keep)`) can reach
+ * nearly anything, so it counts as well.
+ */
+function isHeldHomeFolder(segment: string): boolean {
+  if (segment.startsWith('.')) return !HOME_CACHE_ALLOWLIST.includes(segment);
+  const name = segment.toLowerCase();
+  if (!/[*?[({]/.test(name)) return HOME_PERSONAL_FOLDERS.includes(name);
+  const plain = name.slice(0, name.search(/[*?[({!@+]/));
+  return plain.length < 3 || HOME_PERSONAL_FOLDERS.some((folder) => folder.startsWith(plain));
+}
+
+/**
+ * What a recursive delete of `rawPath` takes, for commands.rm-home:
  *
- * A deeper path (`~/node9/app/dist`, a worktree's node_modules) is not: until
- * 2026-11-29 every path under home except the caches matched, so an agent
- * cleaning a build directory by its absolute path got a block that cannot be
- * lowered, labelled "Recursive delete of the home directory". A deeper delete
- * is commands.rm's to judge.
+ * - `home`: a home directory or everything in it (`~`, `$HOME`, `/home/<user>`,
+ *   `/Users/<user>`, `/root`, `~/*`), `/home` or `/Users` themselves, or a
+ *   hidden or personal folder directly in one (`~/.ssh`, `~/Documents`).
+ * - `folder`: any other folder directly in home (`~/old-project`,
+ *   `~/old-project/*`).
+ * - null: anything else. The tool-managed caches directly in home (`~/.cache`,
+ *   `~/.pnpm-store`) and every deeper path (`~/node9/app/dist`) are
+ *   commands.rm's to judge.
+ *
+ * History: until 2026-11-29 every path under home except the caches was held,
+ * so an agent cleaning a build directory by its absolute path got a block that
+ * cannot be lowered. Until 2026-12-30 every folder directly in home was, so
+ * `rm -rf ~/old-project` was called a delete of the home directory.
  *
  * `.` and `..` are folded the way the shell resolves them; a `..` that climbs
  * out of the home directory reaches `/home` and is held.
  */
-export function isProtectedHomePath(rawPath: string): boolean {
+export function homeDeleteTarget(rawPath: string): 'home' | 'folder' | null {
   const p = rawPath.replace(/\\/g, '/').replace(/^\$HOME(?=\/|$)|^\$\{HOME\}(?=\/|$)/, '~');
   // The directory every home is in.
-  if (/^(?:[A-Za-z]:)?\/(?:home|users)\/*$/i.test(p)) return true;
+  if (/^(?:[A-Za-z]:)?\/(?:home|users)\/*$/i.test(p)) return 'home';
   // Inside one home: what follows the home directory. macOS file systems
   // are case-insensitive by default, so `/users/u` is `/Users/u`.
   // `~name` is that user's home (`~+` and `~-` are directories, not homes).
@@ -4968,23 +5014,28 @@ export function isProtectedHomePath(rawPath: string): boolean {
     /^(?:[A-Za-z]:)?\/(?:home|users)\/[^/]+(\/.*)?$/i.exec(p) ??
     /^\/root(\/.*)?$/.exec(p);
   if (m) rest = m[1] ?? '';
-  if (rest === null) return false;
+  if (rest === null) return null;
 
   const segments: string[] = [];
   for (const s of rest.split('/')) {
     if (s === '' || s === '.') continue;
     if (s === '..') {
       // Out of the home directory: the directory of all homes.
-      if (segments.length === 0) return true;
+      if (segments.length === 0) return 'home';
       segments.pop();
     } else segments.push(s);
   }
   // `DIR/*` deletes everything in DIR: judged as DIR.
   while (segments.length > 0 && isSelectAllSegment(segments[segments.length - 1])) segments.pop();
-  if (segments.length === 0) return true;
-  if (segments.length > 1) return false;
-  // A directory directly in home, unless a tool-managed cache.
-  return !HOME_CACHE_ALLOWLIST.includes(segments[0]);
+  if (segments.length === 0) return 'home';
+  if (segments.length > 1 || HOME_CACHE_ALLOWLIST.includes(segments[0])) return null;
+  return isHeldHomeFolder(segments[0]) ? 'home' : 'folder';
+}
+
+/** True when a recursive delete of `rawPath` is a delete of the home directory
+ *  (homeDeleteTarget `home`): the part of commands.rm-home that blocks. */
+export function isProtectedHomePath(rawPath: string): boolean {
+  return homeDeleteTarget(rawPath) === 'home';
 }
 
 /**
@@ -6534,7 +6585,7 @@ const fsOpKey = (command: string): string =>
 
 function analyzeFsOperationIn(command: string, cwd?: string): FsOpVerdict | null {
   const local = analyzeCommandFs(command);
-  const own = local?.verdict === 'block' ? local : (remoteHomeDelete(command) ?? local);
+  const own = local?.verdict === 'block' ? local : stricter(local, remoteHomeDelete(command));
   if (own?.verdict === 'block' || !cwd) return own;
   const dir = cwd.replace(/\\/g, '/');
   const inCwd = (): FsOpVerdict | null =>
@@ -6555,7 +6606,7 @@ function analyzeFsOperationIn(command: string, cwd?: string): FsOpVerdict | null
     /\brm\b/.test(command.replace(/[\\'"]/g, ''))
   ) {
     const v = inCwd();
-    if (v?.ruleName === 'block-rm-rf-home') return v;
+    if (isHomeDelete(v)) return stricter(own, v);
   }
   return own;
 }
@@ -6567,11 +6618,18 @@ function analyzeFsOperationIn(command: string, cwd?: string): FsOpVerdict | null
  * machine, and a path on that line names a file of the other one.
  */
 function remoteHomeDelete(command: string): FsOpVerdict | null {
+  let found: FsOpVerdict | null = null;
   for (const line of remoteCommands(command)) {
     const v = analyzeCommandFs(line);
-    if (v?.ruleName === 'block-rm-rf-home') return v;
+    if (isHomeDelete(v)) found = stricter(found, v);
+    if (found?.verdict === 'block') return found;
   }
-  return null;
+  return found;
+}
+
+/** A delete that reaches a home directory: the block, or the folder review. */
+function isHomeDelete(v: FsOpVerdict | null): boolean {
+  return v?.ruleName === 'block-rm-rf-home' || v?.ruleName === HOME_FOLDER_REVIEW;
 }
 
 /**
@@ -7026,7 +7084,8 @@ function analyzeFsOperationImpl(command: string, depth = 0): FsOpVerdict | null 
             return q === p ? [p] : [p, q];
           });
           for (const p of reached) {
-            if (isProtectedHomePath(p)) {
+            const target = homeDeleteTarget(p);
+            if (target === 'home') {
               result = {
                 ruleName: 'block-rm-rf-home',
                 verdict: 'block',
@@ -7044,6 +7103,19 @@ function analyzeFsOperationImpl(command: string, depth = 0): FsOpVerdict | null 
                 path: p,
               };
               return false;
+            }
+            // Said here, not left to the `review-rm` pattern: the safe-path
+            // waiver reads the whole command text, so there
+            // `rm -rf ~/old-project /tmp/x` would pass with no question. Keep
+            // looking: a later target, or the rest of the command, may block.
+            if (target === 'folder') {
+              result = stricter(result, {
+                ruleName: HOME_FOLDER_REVIEW,
+                verdict: 'review',
+                reason:
+                  'Recursive delete of a folder in the home directory: confirm the target path',
+                path: p,
+              });
             }
           }
         }
@@ -7176,6 +7248,9 @@ function analyzeFsOperationImpl(command: string, depth = 0): FsOpVerdict | null 
 function stricter(a: FsOpVerdict | null, b: FsOpVerdict | null): FsOpVerdict | null {
   if (!a) return b;
   if (!b) return a;
+  // The delete review can be turned off on its own (commands.rm), so it never
+  // stands in front of another review.
+  if (a.ruleName === HOME_FOLDER_REVIEW && b.ruleName !== HOME_FOLDER_REVIEW) return b;
   return b.verdict === 'block' && a.verdict !== 'block' ? b : a;
 }
 

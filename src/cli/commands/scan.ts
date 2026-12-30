@@ -74,6 +74,7 @@ import { runBlast, labelColumnWidth, type BlastFinding } from './blast';
 import { addonStanding, type AddonStanding } from '../../addons/standing-report';
 import { addonsBandLines, historyPackagesLines, historyPackagesNote } from '../render/addons-band';
 import { resolveHistoryPackages, type HistoryPackages } from './scan-packages';
+import { startScanCount, type ScanCount } from '../../scan-count';
 import {
   INSTALL_COMMAND,
   PANEL_WIDTH,
@@ -3772,6 +3773,8 @@ export function renderPanelScorecard(input: CompactInput, now: Date = new Date()
 // ---------------------------------------------------------------------------
 
 export function registerScanCommand(program: Command): void {
+  // This run's anonymous count (src/scan-count.ts), or null when not counted.
+  let count: ScanCount | null = null;
   program
     .command('scan')
     .description('Forecast: scan agent history and show what node9 would catch if installed')
@@ -3800,6 +3803,8 @@ export function registerScanCommand(program: Command): void {
       'Backfill window: 30d | 3m | 6m | 1y | YYYY-MM-DD. Only used with --upload-history.',
       '30d'
     )
+    // Runs when the action below returned: the report was shown.
+    .hook('postAction', () => count?.finished())
     .action(
       async (options: {
         all?: boolean;
@@ -3847,18 +3852,19 @@ export function registerScanCommand(program: Command): void {
               d.setHours(0, 0, 0, 0);
               return d;
             })();
+        count = startScanCount();
         // An interrupted scan keeps what it judged: the cache index is flushed
-        // on the way out (fw#406).
+        // on the way out (fw#406). It stays for the whole run, so an interrupt
+        // during the package lookup, after the walk, is counted as stopped too.
         const onInterrupt = () => {
           flushScanCaches();
           process.exit(130);
         };
         process.once('SIGINT', onInterrupt);
         process.once('SIGTERM', onInterrupt);
-        const stopInterruptHandler = () => {
-          process.removeListener('SIGINT', onInterrupt);
-          process.removeListener('SIGTERM', onInterrupt);
-        };
+        // The terminal window was closed. Only for a counted run, which has a
+        // terminal: under nohup this signal is ignored and must stay so.
+        if (count) process.once('SIGHUP', onInterrupt);
 
         // "Wired" = node9 hooks are actually installed in at least one agent's
         // settings file (~/.claude/settings.json, ~/.gemini/settings.json, etc.).
@@ -3978,7 +3984,6 @@ export function registerScanCommand(program: Command): void {
           onLine,
           scanOpts
         );
-        stopInterruptHandler();
         // Installs the local malicious-package index could not settle: one
         // request for all of them, before the results are merged and counted.
         const historyPackages = await resolveHistoryPackages([

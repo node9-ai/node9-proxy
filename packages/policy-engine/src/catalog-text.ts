@@ -88,7 +88,7 @@ export const CHECK_TEXT: Readonly<Record<string, CheckText>> = {
   },
   'commands.rm-home': {
     plain:
-      'The agent tries to delete your home directory, a folder directly in it (such as ~/Documents or ~/.ssh), or the whole disk.',
+      'The agent tries to delete your home directory, everything in it, a hidden or personal folder in it (such as ~/.ssh or ~/Documents), or the whole disk. Any other folder in it is asked about.',
     example: 'rm -rf ~',
     advice: 'Always blocked. No project needs this.',
   },

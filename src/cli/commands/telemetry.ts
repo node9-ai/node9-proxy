@@ -23,6 +23,11 @@ export function registerTelemetryCommand(program: Command): void {
       const s = telemetryStatus();
       console.log(`Usage count: ${s.on ? 'on' : REASON[s.reason]}`);
       console.log(TELEMETRY_NOTICE);
+      if (!s.on && s.reason === 'never-shown') {
+        console.log(
+          'node9 scan and node9 scan-repo send their own anonymous count and say so on each run. Turn those off too: node9 telemetry off'
+        );
+      }
     });
 
   cmd
@@ -44,13 +49,20 @@ export function registerTelemetryCommand(program: Command): void {
       console.log(s.on ? 'Usage count: on.' : `Usage count: on here, but ${REASON[s.reason]}`);
     });
 
-  // Started detached by the hook on the first tool call of a UTC day. Sends
-  // `daily_active` if telemetry is on; prints nothing either way.
+  // Started detached by the hook on the first tool call of a UTC day (sends
+  // `daily_active`), and by `node9 scan` as it exits (--scan, see
+  // src/scan-count.ts). Sends only if telemetry is on; prints nothing either way.
   cmd
     .command('ping', { hidden: true })
     .description('Send the daily usage count (used by the hook)')
-    .action(async () => {
-      const { sendTelemetry } = await import('../../telemetry.js');
+    .option('--scan <outcome>', 'Count one scan instead: finished | stopped')
+    .option('--via <how>', 'How the scan was started: npx | installed')
+    .action(async (opts: { scan?: string; via?: string }) => {
+      const { sendTelemetry, sendScanCount } = await import('../../telemetry.js');
+      if (opts.scan !== undefined) {
+        await sendScanCount(opts.via === 'npx' ? 'npx' : 'installed', opts.scan === 'finished');
+        return;
+      }
       await sendTelemetry('daily_active');
     });
 }

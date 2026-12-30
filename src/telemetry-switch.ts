@@ -60,6 +60,15 @@ export function telemetryStatus(env: NodeJS.ProcessEnv = process.env): Telemetry
   return { on: false, reason: choice === 'off' ? 'off' : 'never-shown' };
 }
 
+/**
+ * Whether `node9 scan` counts its run (src/scan-count.ts). Every off switch
+ * applies. A machine with no recorded choice is counted: the scan prints its own
+ * line, before it starts, on every run that is counted.
+ */
+export function scanCountOn(env: NodeJS.ProcessEnv = process.env): boolean {
+  return !telemetryDisabled(env) && !isCI(env) && readTelemetryChoice() !== 'off';
+}
+
 // The notice for an install that never saw one (fw#503, B1)
 
 /**

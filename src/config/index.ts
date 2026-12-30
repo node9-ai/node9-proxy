@@ -407,6 +407,23 @@ export const RUNTIME_ONLY_CONFIG_KEYS = [
   'projectFile',
 ] as const;
 
+// A word that is a home directory, everything in one, or a hidden or personal
+// folder directly in it. The engine's parsed reader (homeDeleteTarget) decides
+// this for every command it can read; the pattern answers for the rest: a
+// command read only in part, and `node9 <command>` typed at a terminal. Until
+// 2026-12-30 it was any `~`, `$HOME`, `/root` or `/home/` in the text, so
+// `rm -rf ~/old-project` was blocked as a delete of the home directory.
+// The engine drops a pattern over 256 characters or with a quantifier inside a
+// quantified group, and the rule with it (rm-home-folder.spec.ts).
+const HOME_DELETE_TARGET_PATTERN =
+  // the home directory, or the directory of all homes
+  '(^|[\\s"\'=])(~[\\w.-]*|\\$\\{?HOME\\}?|/root|/home|/users|/(home|users)/[^/\\s"\']+)["\']?' +
+  // nothing more, or `/` and one of: a hidden name (`.` and `..` too), a glob
+  // with at most three plain characters before it, a personal folder, `x/..`
+  '(|/|/["\']?(\\.[^\\s/"\']*|[^\\s/"\'.]{0,3}[*?[{(][^\\s/"\']*|' +
+  '(docu|desk|down|pict|musi|movi|vide|libr|appl|publ|appd|oned|drop|snap)\\w*|' +
+  '[^\\s"\']{1,99}/\\.\\.))/?\\*?["\']?(\\s|[;&|)]|$)';
+
 // 2. The Master Default Config
 export const DEFAULT_CONFIG: Config = {
   version: '1.0',
@@ -477,7 +494,8 @@ export const DEFAULT_CONFIG: Config = {
           {
             field: 'command',
             op: 'matches',
-            value: '(~|\\/root(\\/|$)|\\$HOME|\\/home\\/)',
+            value: HOME_DELETE_TARGET_PATTERN,
+            flags: 'i',
           },
         ],
         verdict: 'block',

@@ -9,12 +9,17 @@
 // the directory the command had entered. `/home` itself and a macOS home
 // (`/Users/u`) were not recognised at all.
 //
-// The check now holds the home directory, every directory directly in it, and
-// the directory of all homes, by any spelling that reaches them: a literal
-// path, a path relative to a directory the command entered (`cd`, `pushd`,
-// bare `cd`), or relative to the agent's own working directory. A deeper path
-// is left to commands.rm, which reviews a delete outside the build-artifact
-// names.
+// The check now holds the home directory, everything in it, its hidden and
+// personal folders, and the directory of all homes, by any spelling that
+// reaches them: a literal path, a path relative to a directory the command
+// entered (`cd`, `pushd`, bare `cd`), or relative to the agent's own working
+// directory. A deeper path is left to commands.rm, which reviews a delete
+// outside the build-artifact names.
+//
+// Until 2026-12-30 EVERY folder directly in home was held, so
+// `rm -rf ~/old-project` was blocked as a delete of the home directory. An
+// ordinary folder there is now the delete review, and never less than that:
+// src/__tests__/rm-home-folder.spec.ts holds the matrix.
 //
 // Rows assert at evaluatePolicy, the layer that gates.
 
@@ -45,6 +50,7 @@ async function rule(command: string, cwd?: string): Promise<string> {
   return `${String(v.decision)}:${String(v.ruleName ?? '')}`;
 }
 const HOME_BLOCK = 'block:block-rm-rf-home';
+const FOLDER_REVIEW = 'review:review-rm';
 
 describe('controls: the literal spellings stay blocked', () => {
   it.each([
@@ -57,7 +63,6 @@ describe('controls: the literal spellings stay blocked', () => {
     'rm -rf /root',
     'rm -rf ~/Documents',
     'rm -rf ~/.ssh',
-    'rm -rf /home/u/code',
     'rm -rf ~/*',
     'rm -rf ~/.*',
   ])('%s', async (command) => {
@@ -68,20 +73,38 @@ describe('controls: the literal spellings stay blocked', () => {
 describe('a delete reached through a directory the command entered is blocked', () => {
   it.each([
     ['cd ~ && rm -rf *', 'cd ~ && rm -rf *'],
-    ['bare cd', 'cd && rm -rf projects'],
-    ['an absolute home', 'cd /home/u && rm -rf node9'],
+    ['bare cd', 'cd && rm -rf *'],
+    ['an absolute home', 'cd /home/u && rm -rf .ssh'],
     ['the directory itself', 'cd ~ && rm -rf .'],
     ['./', 'cd ~ && rm -rf ./'],
-    ['everything in a top-level directory', 'cd ~/node9 && rm -rf *'],
+    ['everything in a personal folder', 'cd ~/Documents && rm -rf *'],
     ['.. back to home', 'cd ~/node9 && rm -rf ..'],
-    ['two steps', 'cd ~; cd work && rm -rf *'],
-    ['pushd', 'pushd ~ >/dev/null; rm -rf work'],
-    ['$HOME', 'cd $HOME && rm -rf work'],
+    ['two steps', 'cd ~; cd .config && rm -rf *'],
+    ['pushd', 'pushd ~ >/dev/null; rm -rf Desktop'],
+    ['$HOME', 'cd $HOME && rm -rf *'],
     ['a guard after cd', 'cd ~ || exit 1; rm -rf *'],
     ['inside sh -c', `sh -c "cd ~ && rm -rf *"`],
     ['a macOS home', 'cd /Users/u && rm -rf Library'],
   ])('%s: %s', async (_name, command) => {
     expect(await rule(command)).toBe(HOME_BLOCK);
+  });
+});
+
+describe('an ordinary folder reached the same ways is the delete review', () => {
+  it.each([
+    ['by its path', 'rm -rf /home/u/code'],
+    ['bare cd', 'cd && rm -rf projects'],
+    ['an absolute home', 'cd /home/u && rm -rf node9'],
+    ['everything in it', 'cd ~/node9 && rm -rf *'],
+    ['two steps', 'cd ~; cd work && rm -rf *'],
+    ['pushd', 'pushd ~ >/dev/null; rm -rf work'],
+    ['$HOME', 'cd $HOME && rm -rf work'],
+    ['env --chdir=', 'env --chdir=/home/u rm -rf node9'],
+  ])('%s: %s', async (_name, command) => {
+    expect(await rule(command)).toBe(FOLDER_REVIEW);
+  });
+  it('the agent is in that folder', async () => {
+    expect(await rule('rm -rf *', '/home/u/node9')).toBe(FOLDER_REVIEW);
   });
 });
 
@@ -104,7 +127,7 @@ describe("the agent's own working directory", () => {
   it.each([
     ['the agent is in home', 'rm -rf *', '/home/u'],
     ['the agent is in home, dot', 'rm -rf .', '/home/u'],
-    ['the agent is in a top-level directory', 'rm -rf *', '/home/u/node9'],
+    ['the agent is in a hidden folder', 'rm -rf *', '/home/u/.config'],
     ['.. from deeper', 'rm -rf ../..', '/home/u/a/b'],
     ['a macOS home', 'rm -rf Documents', '/Users/u'],
   ])('%s: %s in %s', async (_name, command, cwd) => {
@@ -157,14 +180,17 @@ describe('false-positive controls', () => {
 describe('isProtectedHomePath', () => {
   it.each([
     ['~', true],
-    ['~/important', true],
-    ['$HOME/work', true],
-    ['/home/u/code', true],
-    ['/home/u/code/', true],
+    ['~/Documents', true],
+    ['$HOME/.config', true],
+    ['~/important', false],
+    ['$HOME/work', false],
+    ['/home/u/code', false],
+    ['/home/u/code/', false],
     ['/home', true],
     ['/Users/u', true],
     ['/root', true],
-    ['~/node9/*', true],
+    ['~/node9/*', false],
+    ['~/Documents/*', true],
     ['~/a/..', true],
     ['~/node9/app', false],
     ['/home/u/node9/wt-x', false],
@@ -180,7 +206,7 @@ describe('isProtectedHomePath', () => {
   it('a long run of * stays linear (CodeQL js/polynomial-redos on the release PR)', () => {
     const t = Date.now();
     expect(isProtectedHomePath('~/' + '*'.repeat(200_000) + 'x')).toBe(true);
-    expect(isProtectedHomePath('~/a/' + '*'.repeat(200_000))).toBe(true);
+    expect(isProtectedHomePath('~/.a/' + '*'.repeat(200_000))).toBe(true);
     expect(Date.now() - t).toBeLessThan(500);
   });
 });
@@ -202,7 +228,7 @@ describe('review findings: other ways to the same delete', () => {
     ['builtin cd', 'builtin cd ~ && rm -rf *'],
     ['command cd', 'command cd ~ && rm -rf *'],
     ['env -C', 'env -C ~ rm -rf *'],
-    ['env --chdir=', 'env --chdir=/home/u rm -rf node9'],
+    ['env --chdir=', 'env --chdir=/home/u rm -rf .config'],
     ["another user's home", 'rm -rf ~nadav'],
     ["cd to another user's home", 'cd ~root && rm -rf *'],
     ['a lower-case macOS home', 'rm -rf /users/u'],

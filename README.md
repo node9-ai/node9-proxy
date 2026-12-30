@@ -135,6 +135,12 @@ never sent in CI. A machine set up before this notice (2.79.0) prints it once
 the next time you run a node9 command in a terminal, and sends nothing before
 that. `node9 telemetry status` shows what this machine does.
 
+Each `node9 scan` you run in a terminal is counted too, and says so before it
+starts: the random install ID, the OS, the node9 version, whether it ran through
+npx or an install, and whether it finished. Your code, commands and findings stay
+on your machine. The same switches turn it off (`npx node9-ai telemetry off` if you
+have not installed node9).
+
 Run `node9 setup` to revisit setup, or `node9 setup <target>` to configure one agent.
 Once configured, bare `node9` shows help. `node9 init` remains available; for
 scripts use `node9 init --recommended` (no questions).

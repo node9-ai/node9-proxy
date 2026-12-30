@@ -213,7 +213,8 @@ const PRODUCT_CHECKS: readonly CheckDef[] = [
     group: 'commands',
     owasp: 'ASI02',
     title: 'Recursive delete of the home directory',
-    catches: 'rm -rf on the home directory, a folder directly in it, /home, /Users or /',
+    catches:
+      'rm -rf on the home directory, everything in it, its hidden or personal folders, /home, /Users or /',
     values: ['block'],
     defaultValue: 'block',
     floor: 'block',

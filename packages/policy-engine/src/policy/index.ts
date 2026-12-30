@@ -22,6 +22,7 @@ import {
   downloadRunByShell,
   analyzeShellCommand,
   analyzeFsOperation,
+  HOME_FOLDER_REVIEW,
   readingsPastLimit,
   analyzeUnknownCredentialReads,
   analyzeSqlDestructive,
@@ -901,7 +902,27 @@ async function evaluatePolicyCore(
     if (pipeVerdict?.logged) noteLogged(pipeVerdict);
     else if (pipeVerdict) return overFloor(pipeVerdict, bashCommand);
 
-    const fsVerdict = analyzeFsOperation(bashCommand, cwd);
+    const fsRead = analyzeFsOperation(bashCommand, cwd);
+    // The delete review of a folder directly in home follows commands.rm. It is
+    // carried like the reviews below, so the safe-path waiver, which reads the
+    // whole command text, does not answer it.
+    const homeFolder = fsRead?.ruleName === HOME_FOLDER_REVIEW ? fsRead : null;
+    const fsVerdict = homeFolder ? null : fsRead;
+    const rmAction = homeFolder ? cv('commands.rm') : 'off';
+    if (homeFolder && rmAction !== 'off') {
+      const v = applyCheckValue(rmAction, {
+        decision: 'review',
+        blockedByLabel: `Node9 (AST): ${homeFolder.ruleName}`,
+        reason: homeFolder.reason,
+        tier: 2,
+        ruleName: homeFolder.ruleName,
+        ruleDescription: homeFolder.reason,
+        checkId: 'commands.rm',
+      });
+      if (v?.logged) noteLogged(v);
+      else if (v?.decision === 'block') return v;
+      else if (v && !pendingAstReview) pendingAstReview = v;
+    }
     if (fsVerdict) {
       const isShieldRule = fsVerdict.ruleName.startsWith('shield:');
       const labelPrefix = isShieldRule ? 'project-jail (AST)' : 'Node9 (AST)';

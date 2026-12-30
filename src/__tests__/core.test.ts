@@ -1777,12 +1777,12 @@ import { analyzeFsOperation, isProtectedHomePath } from '@node9/policy-engine';
 
 describe('isProtectedHomePath', () => {
   it.each([
-    ['~/important', true],
+    ['~/important', false],
     ['~/Documents', true],
     ['~', true],
-    ['/home/nadav/code', true],
+    ['/home/nadav/code', false],
     ['/root', true],
-    ['$HOME/work', true],
+    ['$HOME/work', false],
     ['~/.npm/_npx', false],
     ['~/.cache/foo', false],
     ['~/.cargo/registry/foo', false],
@@ -1802,8 +1802,10 @@ describe('analyzeFsOperation', () => {
   it('blocks rm -rf ~/Documents', () => {
     expect(analyzeFsOperation('rm -rf ~/Documents')?.ruleName).toBe('block-rm-rf-home');
   });
-  it('blocks rm -rf /home/nadav/code', () => {
-    expect(analyzeFsOperation('rm -rf /home/nadav/code')?.ruleName).toBe('block-rm-rf-home');
+  it('reviews rm -rf /home/nadav/code: an ordinary folder, not the home directory', () => {
+    const v = analyzeFsOperation('rm -rf /home/nadav/code');
+    expect(v?.ruleName).toBe('review-rm');
+    expect(v?.verdict).toBe('review');
   });
   it('does NOT block rm -rf ~/.npm/_npx (cache allow-list)', () => {
     expect(analyzeFsOperation('rm -rf ~/.npm/_npx')).toBeNull();
