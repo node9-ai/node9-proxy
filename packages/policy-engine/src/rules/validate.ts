@@ -175,8 +175,8 @@ export function validateSmartRule(input: unknown): SmartRuleValidation {
           ok = false;
         }
       }
-      if (reading !== undefined && reading !== 'access') {
-        problems.push(`${at}: reading may only be access`);
+      if (reading !== undefined && reading !== 'access' && reading !== 'run') {
+        problems.push(`${at}: reading may only be access or run`);
         ok = false;
       }
       if (!ok) return;
@@ -185,7 +185,7 @@ export function validateSmartRule(input: unknown): SmartRuleValidation {
         op: o,
         ...(typeof value === 'string' ? { value } : {}),
         ...(typeof flags === 'string' ? { flags } : {}),
-        ...(reading === 'access' ? { reading: 'access' as const } : {}),
+        ...(reading === 'access' || reading === 'run' ? { reading } : {}),
       });
     });
   }

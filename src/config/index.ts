@@ -602,7 +602,12 @@ export const DEFAULT_CONFIG: Config = {
       {
         name: 'review-sudo',
         tool: 'bash',
-        conditions: [{ field: 'command', op: 'matches', value: '\\bsudo\\s', flags: 'i' }],
+        // The `run` reading: the word in text a command only prints, searches
+        // for or stores (`grep -rn 'sudo ' docs`, a note written with a
+        // heredoc) is not a sudo command (node9Firewall#536).
+        conditions: [
+          { field: 'command', op: 'matches', value: '\\bsudo\\s', flags: 'i', reading: 'run' },
+        ],
         conditionMode: 'all',
         verdict: 'review',
         reason: 'Command requires elevated privileges',

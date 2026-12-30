@@ -71,6 +71,10 @@ export {
 } from './dlp';
 export type { ScanView } from './dlp';
 
+// What stands between a hook command and the package runner it names (scan-repo).
+export { packageRunnerCalls } from './shell/hook-guards';
+export type { RunnerCall, RunnerCalls, RunnerGuard } from './shell/hook-guards';
+
 // Shell — AST-based detectors (mvdan-sh). Pure: input is a string, output is a verdict.
 export type {
   ShellCommandAnalysis,

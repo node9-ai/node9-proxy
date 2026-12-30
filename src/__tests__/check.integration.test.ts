@@ -2774,3 +2774,62 @@ describe("a command handed on gets the plain command's decision", () => {
     expect(r.decision, command).toBe('allow');
   });
 });
+
+// The sudo review reads what a command runs (node9Firewall#536): the word in
+// text a command only prints, searches for or stores is not a sudo command.
+describe('the sudo review reads what runs, not text a command only carries', () => {
+  let tmpHome: string;
+  beforeEach(() => {
+    tmpHome = makeTempHome({
+      settings: {
+        mode: 'standard',
+        autoStartDaemon: false,
+        approvalTimeoutMs: 0,
+        approvers: { native: false, browser: false, cloud: false, terminal: false },
+      },
+    });
+  });
+  afterEach(() => cleanupHome(tmpHome));
+
+  function decide(command: string): { status: number | null; decision: string } {
+    const r = runCheck(
+      {
+        hook_event_name: 'PreToolUse',
+        tool_name: 'Bash',
+        tool_input: { command },
+        session_id: 'sudo-run-reading',
+        tool_use_id: 'u1',
+      },
+      { HOME: tmpHome },
+      tmpHome
+    );
+    // A spawn that failed has no status: it must not read as an allow.
+    expect(r.status, command).not.toBeNull();
+    const out = r.stdout.trim();
+    const decision = out
+      ? ((JSON.parse(out) as { hookSpecificOutput?: { permissionDecision?: string } })
+          .hookSpecificOutput?.permissionDecision ?? 'allow')
+      : 'allow';
+    return { status: r.status, decision };
+  }
+
+  it.each([
+    "grep -rn 'sudo ' docs | head -3",
+    "echo 'run sudo apt update first'",
+    "cat > notes.md <<'EOF'\nRun sudo apt update before the build.\nEOF",
+  ])('allowed: %s', (command) => {
+    const r = decide(command);
+    expect(r.status, command).toBe(0);
+    expect(r.decision, command).toBe('allow');
+  });
+
+  it.each([
+    'sudo ls /root',
+    "echo 'sudo ls' | sh",
+    "cat > deploy.sh <<'EOF'\nsudo systemctl restart web\nEOF",
+    "cat > notes.md <<'EOF'\nsome text\nEOF\nsudo ls",
+  ])('still stopped: %s', (command) => {
+    const r = decide(command);
+    expect(r.status !== 0 || r.decision !== 'allow', command).toBe(true);
+  });
+});

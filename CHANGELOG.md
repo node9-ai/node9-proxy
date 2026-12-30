@@ -14,6 +14,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Changed
 
+- **`scan-repo`: a hook that only looks like it downloads code is listed, not counted.** A package runner (`npx`, `uvx`, ...) that a hook calls only after `command -v` found the tool, or behind a condition on `$STDIN_JSON` (a variable Claude Code does not set, so the condition is never true), was counted like a plain download. It is now shown under "Worth a look" as `CI-1.hook-remote-code-guarded`, and for the second case the finding says that the hook does nothing as written. A file name inside a test (`[[ "$FILE" == "setup.py" ]]`, `[ -f setup.py ]`) or a bare suffix (`basename "$FILE" .py`) is no longer taken for a script the hook runs and reported as missing. A hook with no such guard counts as before.
 - `node9 scan`: the first screen is written for a person who does not have node9. Each row says what the agent was
   about to do ("Read an SSH key file") with the file, site or command behind it, secrets masked, in place of a check
   id. A check that is on by default no longer says it needs a shield, and a shield that was off during the scan is

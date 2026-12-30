@@ -9,7 +9,7 @@ import pm from 'picomatch';
 import type { SmartRule } from '../types';
 import { normalizeCommandForPolicy } from '../shell';
 import { getCompiledRegex } from '../utils/regex';
-import { commandReadings, fileAccessView, remoteCommands } from '../shell';
+import { commandReadings, fileAccessView, remoteCommands, runView } from '../shell';
 
 /**
  * Glob match a tool name against one pattern or a list, with case-insensitive
@@ -192,14 +192,18 @@ function evaluateConditionsOn(args: unknown, rule: SmartRule): boolean {
   // separator in cmd/PowerShell, and nothing here knows which shell will run.
   // Testing a single reading silently drops matches that exist in the text.
   const readingsCache = new Map<string, string[]>();
-  const resolveFieldReadings = (field: string, reading?: 'access'): string[] => {
+  const resolveFieldReadings = (field: string, reading?: 'access' | 'run'): string[] => {
     // A file-access rule (the jail, fw#385) reads the command without its
     // interpreter line and with each program cut to its name, and with the
     // code body of a stdin interpreter kept (node9Firewall#414: a path in
     // `python3 - <<'PY'` is a file the program opens); every other rule reads
     // the whole text. Only `command` has the access view.
     const access = reading === 'access' && field === 'command';
-    const key = access ? `${field}\u0000access` : field;
+    // A rule about what runs (`reading: 'run'`, node9Firewall#536) reads the
+    // command without the text a text-only program prints, searches for or
+    // stores (runView). Where that view drops nothing, it is the whole text.
+    const run = reading === 'run' && field === 'command';
+    const key = access ? `${field}\u0000access` : run ? `${field}\u0000run` : field;
     const cached = readingsCache.get(key);
     if (cached) return cached;
     const primary = resolveField(field);
@@ -211,11 +215,13 @@ function evaluateConditionsOn(args: unknown, rule: SmartRule): boolean {
     if (field === 'command') {
       const raw = getNestedValue(args, field);
       if (typeof raw === 'string') {
-        const text = access ? fileAccessView(raw) : raw;
+        const text = access ? fileAccessView(raw) : run ? runView(raw) : raw;
         const collapsed = commandReadings(text, { codeBodies: access }).map((r) =>
           r.replace(/\s+/g, ' ').trim()
         );
-        out = access ? [...new Set(collapsed)] : [...new Set([primary, ...collapsed])];
+        // `primary` is the whole text: a view that dropped part of it leaves it out.
+        const viewOnly = access || (run && text !== raw);
+        out = viewOnly ? [...new Set(collapsed)] : [...new Set([primary, ...collapsed])];
       }
     }
     readingsCache.set(key, out);

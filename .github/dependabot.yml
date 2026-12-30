@@ -23,6 +23,13 @@
 #   Remove the rule when release.yml moves to Node 26.
 # - typescript 7 does not install: typescript-eslint supports <6.1.0.
 #   Remove the rule when typescript-eslint supports it.
+# - @inquirer/prompts 9 and later need a newer Node than the 22.12 that
+#   package.json promises (10.0.2: 22.22.2, and no Node 25). Remove the rule when
+#   our minimum moves past theirs.
+#
+# ret is held at every version: it must stay the parser safe-regex2 uses (~0.5.0
+# as of 5.1.2), or the two halves of the regex check read a pattern differently.
+# Move it by hand together with safe-regex2.
 version: 2
 updates:
   - package-ecosystem: npm
@@ -41,6 +48,13 @@ updates:
         update-types: [version-update:semver-major]
       - dependency-name: typescript
         update-types: [version-update:semver-major]
+      - dependency-name: '@inquirer/prompts'
+        update-types: [version-update:semver-major]
+      - dependency-name: ret
+        update-types:
+          - version-update:semver-major
+          - version-update:semver-minor
+          - version-update:semver-patch
     open-pull-requests-limit: 5
     commit-message:
       prefix: fix
@@ -70,6 +84,11 @@ updates:
     ignore:
       - dependency-name: typescript
         update-types: [version-update:semver-major]
+      - dependency-name: ret
+        update-types:
+          - version-update:semver-major
+          - version-update:semver-minor
+          - version-update:semver-patch
     open-pull-requests-limit: 5
     commit-message:
       prefix: fix
