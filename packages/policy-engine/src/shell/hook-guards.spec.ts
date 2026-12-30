@@ -16,7 +16,7 @@ describe('a runner behind a check that the tool is installed', () => {
     expect(guards('if command -v jest >/dev/null 2>&1; then npx jest "$F"; fi')).toEqual([
       'installed',
     ]);
-    expect(guards('which eslint >/dev/null && npx eslint@9 .')).toEqual(['installed']);
+    expect(guards('which eslint >/dev/null && npx eslint .')).toEqual(['installed']);
     expect(guards('type -p ruff && uvx ruff format')).toEqual(['installed']);
     expect(guards('hash prettier && pnpm dlx prettier --write .')).toEqual(['installed']);
   });
@@ -35,6 +35,18 @@ describe('a runner behind a check that the tool is installed', () => {
     expect(guards('command -v deno || npx deno')).toEqual([null]);
     expect(guards('if command -v jest; then echo ok; else npx jest; fi')).toEqual([null]);
     expect(guards('if command -v jest; then echo ok; fi; npx jest')).toEqual([null]);
+  });
+
+  it('a call that names a version or a tag may still download', () => {
+    expect(guards('which eslint >/dev/null && npx eslint@9 .')).toEqual([null]);
+    expect(guards('command -v prettier && npx prettier@latest --write .')).toEqual([null]);
+    expect(guards('command -v ruff && uvx ruff==0.8.1 format')).toEqual([null]);
+  });
+
+  it('a name the shell itself answers to is found on every machine', () => {
+    expect(guards('command -v test >/dev/null && npx test')).toEqual([null]);
+    expect(guards('type time && npx time')).toEqual([null]);
+    expect(guards('hash kill && bunx kill')).toEqual([null]);
   });
 
   it('a flag in front of the package name is not read as that name', () => {

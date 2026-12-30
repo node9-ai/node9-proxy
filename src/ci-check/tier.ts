@@ -150,6 +150,8 @@ export function reviewQuestion(rule: string): string {
     return 'Is this build output left in by mistake, or code the skill runs? Compiled code cannot be reviewed as written.';
   if (/plugin-hook-file-unscanned/.test(rule))
     return 'node9 did not read this hook file. What do its commands run for the people who install the plugin?';
+  if (/skill-allowed-tools/.test(rule))
+    return 'Does the skill need each of these tools? While it is active the agent uses them with no question.';
   if (/hook-remote-code-guarded/.test(rule))
     return 'Does this hook do what its author meant? As written, its package runner does not download anything.';
   if (/hook-script-missing/.test(rule))

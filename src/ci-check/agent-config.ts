@@ -399,20 +399,26 @@ const GIT_TOPLEVEL = '$NODE9_GIT_TOPLEVEL';
  *  shell operators glued to it (`a.sh;`, `(a.sh)`, `a.sh|tee`), so the script before a `;` is
  *  the one found and not the script after it. A quoted span (it holds whitespace) stays whole:
  *  it is a program, and a path inside it is relative to whatever that program does first. */
+const TEST_MAY_FOLLOW = new Set(['if', 'elif', 'while', 'until', 'then', 'else', 'do', '!', '{']);
 function commandWords(cmd: string): string[] {
   const out: string[] = [];
   // Inside `[[ ... ]]` and `[ ... ]` a word is an operand the test compares or looks up
   // (`[[ "$FILE" == "setup.py" ]]`, `[ -f setup.py ]`), never a command.
+  // A bracket opens a test only where a command can start; anywhere else it is an argument
+  // (`cut -d '[' -f2`), and what follows it is still the command.
   let closer: string | null = null;
+  let commandStart = true;
   for (const token of shellTokens(cmd)) {
     if (closer) {
       if (token.startsWith(closer)) closer = null;
+      commandStart = /[;&|]$/.test(token);
       continue;
     }
-    if (token === '[[' || token === '[') {
+    if (commandStart && (token === '[[' || token === '[')) {
       closer = token === '[[' ? ']]' : ']';
       continue;
     }
+    commandStart = /[;&|(]$/.test(token) || TEST_MAY_FOLLOW.has(token);
     if (/\s/.test(token)) out.push(token);
     else for (const part of token.split(/[;&|()]+/)) if (part) out.push(part);
   }
@@ -762,13 +768,22 @@ export function analyzeAgentConfig(path: string, content: string, tree?: TreeLis
     ...settingsCommandsOf(cfg).map((s) => ({ cmd: s.command, key: s.key })),
   ];
 
+  // A variable the file's own `env` block gives the session is not unset.
+  const ownEnv =
+    cfg.env && typeof cfg.env === 'object' && !Array.isArray(cfg.env)
+      ? (cfg.env as Record<string, unknown>)
+      : {};
+  const unsetVars = CLAUDE_SETTINGS_RE.test(path)
+    ? CLAUDE_HOOK_UNSET_VARS.filter((v) => !Object.hasOwn(ownEnv, v))
+    : [];
+
   // Hooks that fetch+run third-party code on every agent action.
   for (const { cmd, key } of autoCommands) {
     // fetch-and-run: a `curl|wget … | sh/bash` or a bare fetch tool → remote code that CANNOT be
     // pinned; an npx invocation is remote but pinnable.
     // A11: an interpreter one-liner that fetches and evaluates (`node -e "https.get(...eval)"`)
     // is the same thing without a fetch word.
-    const rc = remoteCodeOf(cmd, CLAUDE_SETTINGS_RE.test(path) ? CLAUDE_HOOK_UNSET_VARS : []);
+    const rc = remoteCodeOf(cmd, unsetVars);
     if (!rc) continue;
     if (rc.guard) {
       findings.push(guardedRunner(path, content, cmd, key, rc.guard));

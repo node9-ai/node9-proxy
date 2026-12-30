@@ -45,6 +45,14 @@ describe('a file name in a test is not the script a hook runs', () => {
     );
   });
 
+  it('a bracket that is an argument, not a test, hides nothing after it', () => {
+    expect(hookScriptPath(`jq -r .path | cut -d '[' -f2 | bash tools/run.sh`)).toBe('tools/run.sh');
+    expect(hookScriptPath('echo [ start; bash tools/run.sh')).toBe('tools/run.sh');
+    expect(hookScriptPath('cd src && [ -f x.sh ] && [[ -d y ]] || bash tools/d.sh')).toBe(
+      'tools/d.sh'
+    );
+  });
+
   it('a bare suffix is not a file', () => {
     expect(hookScriptPath('B=$(basename "$FILE" .py); echo "$B"')).toBeNull();
     expect(hookScriptPath('B=$(basename "$FILE" .rb); ruby tools/lint.rb "$B"')).toBe(
@@ -95,6 +103,14 @@ describe('a package runner behind a guard is listed, not counted', () => {
     expect(remoteCodeOf(cmd)).toMatchObject({ remoteExec: true });
     expect(remoteCodeOf(cmd)?.guard).toBeUndefined();
     expect(rulesOf(SETTINGS, cmd)).toEqual(['CI-1.hook-remote-code']);
+  });
+
+  it('a variable the settings file itself sets is not unset', () => {
+    const cfg = JSON.stringify({
+      ...JSON.parse(hookCfg(UNSET_HOOK)),
+      env: { STDIN_JSON: '{"tool_input":{"file_path":"a.ts"}}' },
+    });
+    expect(analyzeAgentConfig(SETTINGS, cfg).map((f) => f.rule)).toEqual(['CI-1.hook-remote-code']);
   });
 
   it('$STDIN_JSON is assumed unset only in Claude Code settings', () => {

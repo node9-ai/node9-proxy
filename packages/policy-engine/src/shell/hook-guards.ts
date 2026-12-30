@@ -217,6 +217,18 @@ function foundTools(stmt: PlainNode | null | undefined): string[] {
   return [];
 }
 
+/** Names `command -v`, `type` and `hash` find on every machine, because the shell itself
+ *  answers to them: finding one says nothing about an installed package of that name. */
+const SHELL_OWN_NAMES = new Set(
+  (
+    'alias bg bind break builtin caller case cd command compgen complete continue coproc ' +
+    'declare dirs disown do done echo elif else enable esac eval exec exit export false fc fg ' +
+    'fi for function getopts hash help history if in jobs kill let local logout mapfile popd ' +
+    'printf pushd pwd read readarray readonly return select set shift shopt source suspend ' +
+    'test then time times trap true type typeset ulimit umask unalias unset until wait while'
+  ).split(' ')
+);
+
 /** A condition of one statement; a list of several is not read. */
 const onlyStmt = (list: unknown): PlainNode | null =>
   Array.isArray(list) && list.length === 1 ? (list[0] as PlainNode) : null;
@@ -289,9 +301,14 @@ export function packageRunnerCalls(
     else return;
     const first = literalOf(rest[0]);
     const name = first && !first.startsWith('-') ? first.replace(/(?!^)@[^/]*$/, '') || null : null;
+    // The runner uses an installed copy only when it satisfies what was asked for: a call
+    // that names a version or a tag (`jest@latest`) may still download. And a name the
+    // shell itself answers to is found whether or not a package is installed.
+    const installed =
+      name !== null && first === name && ctx.found.has(name) && !SHELL_OWN_NAMES.has(name);
     const guard: RunnerGuard | null = ctx.unreachable
       ? 'unset-input'
-      : name !== null && ctx.found.has(name)
+      : installed
         ? 'installed'
         : null;
     calls.push({ name, guard });
