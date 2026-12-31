@@ -227,6 +227,89 @@ describe('Q — how it reads', () => {
     expect(top).not.toContain('prompt-override');
   });
 
+  it('a wrong package name is printed however long the list is', () => {
+    const item = (file: string, rule: string, title: string, line: number) => ({
+      check: 'CI-3',
+      rule,
+      dimension: 'agent-config',
+      severity: 'advisory' as const,
+      tier: 'review' as const,
+      title,
+      file,
+      line,
+      signals: ['`x`', 'fact'],
+      fix: 'Fix it.',
+    });
+    const quoted = (file: string, line: number) =>
+      item(file, 'CI-6.prompt-override', 'Quoted text', line);
+    const wrong = (file: string, name: string) =>
+      item(
+        file,
+        'CI-3.package-absent',
+        `Instructions name a package that is not on npm: ${name}`,
+        9
+      );
+    const findings = [
+      // Twelve files with two items each come first; the last two are past the ten shown.
+      ...Array.from({ length: 12 }, (_, i) => [
+        quoted(`a${i}.md`, 1),
+        quoted(`a${i}.md`, 2),
+      ]).flat(),
+      wrong('z1.md', 'n9-far'),
+      // The fourth item of a shown file.
+      ...[1, 2, 3].map((n) => quoted('top.md', n)),
+      wrong('top.md', 'n9-fourth'),
+    ];
+    const long = { ...res, findings } as unknown as typeof res;
+    const outputs = {
+      comment: comment.renderComment(long),
+      markdown: renderScanMarkdown(long),
+      terminal: renderScan(long),
+    };
+    for (const [name, text] of Object.entries(outputs)) {
+      expect(text, name).toMatch(/and 4 more files/);
+      expect(text, name).toMatch(/Package names not shown above/);
+      expect(text, name).toMatch(/n9-far/);
+      expect(text, name).toMatch(/n9-fourth/);
+      expect(text, name).toMatch(/z1\.md:9/);
+    }
+    const short = { ...res, findings: findings.slice(0, 2) } as unknown as typeof res;
+    expect(comment.renderComment(short)).not.toMatch(/Package names not shown/);
+    expect(renderScanMarkdown(short)).not.toMatch(/Package names not shown/);
+  });
+
+  it('the list of names never makes the comment too long for GitHub', () => {
+    const at = (i: number) => `skills/${'long-folder-name/'.repeat(9)}${i}/SKILL.md`;
+    const base = { dimension: 'agent-config', line: 1, fix: 'Fix it.' };
+    const findings = [
+      ...Array.from({ length: 40 }, (_, i) => ({
+        ...base,
+        check: 'CI-2',
+        rule: 'CI-2.injectable-workflow',
+        severity: 'high' as const,
+        tier: 'alert' as const,
+        title: 'An alert',
+        file: at(i),
+        signals: Array.from({ length: 10 }, () => 's'.repeat(90)),
+      })),
+      ...Array.from({ length: 150 }, (_, i) => ({
+        ...base,
+        check: 'CI-3',
+        rule: 'CI-3.package-absent',
+        severity: 'advisory' as const,
+        tier: 'review' as const,
+        title: `Instructions name a package that is not on npm: n9-canary-${i}`,
+        locator: `npm:n9-canary-${i}`,
+        file: at(i),
+        signals: ['`x`', 'fact'],
+      })),
+    ];
+    const md = comment.renderComment({ ...res, findings } as unknown as typeof res);
+    expect(md.length).toBeLessThan(65_536);
+    expect(md).toMatch(/Package names not shown above/);
+    expect(md).toMatch(/ {2}- and \d+ more\n/);
+  });
+
   it('annotations and the check-run count alerts only', () => {
     expect(comment.annotationLines(res)).toHaveLength(1);
     expect(comment.checkSummary(res).title).toMatch(/^1 agent-security finding/);

@@ -13,6 +13,8 @@ import {
   isReviewItem,
   reviewQuestion,
   REVIEW_FILES,
+  REVIEW_NAMES_LISTED,
+  packageNamesLeftOut,
   REVIEW_LINES_PER_FILE,
 } from './tier';
 import type { ScanResult, CiFinding, Explain, ScanDiff, Severity } from './types';
@@ -116,6 +118,14 @@ function reviewMd(findings: CiFinding[]): string[] {
     }
     const more = files.length - REVIEW_FILES;
     if (more > 0) L.push(`- and ${more} more file${more === 1 ? '' : 's'}`);
+    const left = packageNamesLeftOut(byFile);
+    if (left.length) {
+      L.push('- Package names not shown above:');
+      for (const f of left.slice(0, REVIEW_NAMES_LISTED))
+        L.push(`  - ${mdLine(f.title)} in \`${placeOf(f)}\``);
+      if (left.length > REVIEW_NAMES_LISTED)
+        L.push(`  - and ${left.length - REVIEW_NAMES_LISTED} more`);
+    }
   }
   if (grants) {
     L.push('');
@@ -126,6 +136,9 @@ function reviewMd(findings: CiFinding[]): string[] {
   L.push('', '</details>', '');
   return L;
 }
+
+const placeOf = (f: CiFinding): string =>
+  safeText(f.file, 300).replace(/`/g, "'") + (f.line ? `:${Number(f.line)}` : '');
 
 /** The registry's answer and the fix, for the terminal. */
 const packageTerminal = (f: CiFinding, pad: string): string[] => [
@@ -157,6 +170,14 @@ function reviewTerminal(findings: CiFinding[]): string[] {
     }
     const more = files.length - REVIEW_FILES;
     if (more > 0) L.push(chalk.gray(`   and ${more} more file${more === 1 ? '' : 's'}`));
+    const left = packageNamesLeftOut(byFile);
+    if (left.length) {
+      L.push(chalk.gray('   Package names not shown above:'));
+      for (const f of left.slice(0, REVIEW_NAMES_LISTED))
+        L.push(`     • ${safeText(f.title, 300)} ${chalk.gray(`in ${placeOf(f)}`)}`);
+      if (left.length > REVIEW_NAMES_LISTED)
+        L.push(chalk.gray(`     and ${left.length - REVIEW_NAMES_LISTED} more`));
+    }
   }
   if (grants)
     L.push(
