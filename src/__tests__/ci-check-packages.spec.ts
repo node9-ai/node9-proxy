@@ -395,6 +395,27 @@ describe('A1: registry step on scan findings', () => {
       expect(asked).toBeGreaterThan(0);
       expect(asked).toBeLessThanOrEqual(50);
     });
+    it.each([
+      'npx n9-canary-absent@latest init',
+      'npx -y n9-canary-absent@1.2.0 init',
+      'npm exec n9-canary-absent@latest',
+      'npx -p n9-canary-absent n9-canary-absent',
+      'npx --package=n9-canary-absent run-it',
+      'pnpm dlx n9-canary-absent init',
+      'yarn dlx n9-canary-absent init',
+    ])('a command that asks the registry whatever is installed is not excused: %s', async (cmd) => {
+      bin({ 'n9-canary-absent': 'bin/a' });
+      const text = '```bash\nnpm install @n9canary/sdk\n' + cmd + '\n```\n';
+      expect(await absent({ 'skills/x/SKILL.md': text })).toEqual(['skills/x/SKILL.md']);
+    });
+    it.each(['npx -y n9-canary-absent init', 'npm exec n9-canary-absent', 'bunx n9-canary-absent'])(
+      'a bare name runs the installed command: %s',
+      async (cmd) => {
+        bin({ 'n9-canary-absent': 'bin/a' });
+        const text = '```bash\nnpm install @n9canary/sdk\n' + cmd + '\n```\n';
+        expect(await absent({ 'skills/x/SKILL.md': text })).toEqual([]);
+      }
+    );
     it('never excuses what starts by itself', async () => {
       bin({ 'n9-canary-absent': 'bin/a' });
       const files = {

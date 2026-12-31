@@ -2569,9 +2569,16 @@ function jobReadsUntrustedItem(
 // null`) skips every fork. A whole atom only: `[0].head.repo.full_name != github.repository` is
 // true exactly when the entry is missing.
 const OWN_RUN_PR_ATOM = String.raw`^\s*github\.event\.workflow_run\.pull_requests\[0\](?:\.\w{1,40}){0,4}\s*(?:!=\s*(?:null|'')\s*|>\s*0\s*|==\s*'[^']{1,200}'\s*)?$`;
+// What started the run that this one follows. A push, a dispatch or a release takes write access
+// here, and a schedule is the repository's own: a push to a fork starts runs in the fork only. The
+// branch name is no such test, a fork can call its branch `main`.
+const OWN_RUN_EVENT = String.raw`'(?:push|schedule|workflow_dispatch|release)'`;
+const OWN_RUN_EVENT_ATOM = String.raw`github\.event\.workflow_run\.event\s*==\s*${OWN_RUN_EVENT}|${OWN_RUN_EVENT}\s*==\s*github\.event\.workflow_run\.event\b`;
+const OWN_RUN_EVENT_RE = new RegExp(OWN_RUN_EVENT_ATOM, 'i');
 const NONCONTAINS_GATE_RE = new RegExp(
   [
     OWN_RUN_PR_ATOM,
+    OWN_RUN_EVENT_ATOM,
     String.raw`==\s*['"]?(OWNER|MEMBER|COLLABORATOR)\b`,
     String.raw`==\s*['"](write|admin|maintain)`,
     String.raw`github\.actor\s*==`,
@@ -5247,7 +5254,13 @@ function maintainerStarts(job: Job, wf: Workflow, raw: Record<string, unknown>):
         // starts the agent, not what it reads. Not routine: medium at most.
         if (types.includes('closed')) other.add('merge');
       }
-    } else if (key === 'workflow_run' && !upstreamRunTrusted(wf, raw)) other.add('rerun');
+    } else if (
+      key === 'workflow_run' &&
+      !upstreamRunTrusted(wf, raw) &&
+      // No outsider's run to start again: the job follows this repository's own runs only.
+      !gateIfs(job, wf).some((x) => requiresAtom(x, OWN_RUN_EVENT_RE, ['workflow_run']))
+    )
+      other.add('rerun');
   }
   return [...routine, ...other];
 }
@@ -6388,6 +6401,7 @@ const SAME_REPO_GATE_RE = new RegExp(
     String.raw`head(?:\.repo|_repository)\.fork\s*==\s*false`,
     String.raw`head(?:\.repo|_repository)\.owner\.login\s*==\s*github\.repository_owner`,
     OWN_RUN_PR_ATOM,
+    OWN_RUN_EVENT_ATOM,
   ].join('|'),
   'i'
 );

@@ -420,10 +420,13 @@ async function binNamesOf(
   const base = endpoints().npmRegistry;
   if (!base) return null;
   try {
-    const doc = (await fetchJson(`${base}/${name.replace('/', '%2f')}/${encodeURIComponent(at)}`, {
-      timeoutMs: 3000,
-      maxBytes: 1024 * 1024,
-    })) as { bin?: unknown } | null;
+    const doc = (await fetchJson(
+      `${base}/${name.replace(/\//g, '%2f')}/${encodeURIComponent(at)}`,
+      {
+        timeoutMs: 3000,
+        maxBytes: 1024 * 1024,
+      }
+    )) as { bin?: unknown } | null;
     const bin = doc?.bin;
     const names =
       typeof bin === 'string'
@@ -448,6 +451,7 @@ const BIN_FAILURES_MAX = 3;
 /**
  * Does a package the same file installs bring the command this `npx X` runs? `npm install
  * @acme/sdk` and then `npx acme`: npx runs the installed one and asks no registry for `acme`.
+ * Not for `npx acme@latest` or `pnpm dlx acme`, which ask the registry all the same.
  * Only for a command an agent is told to run: what starts by itself runs with or without that
  * install. No answer from the registry excuses nothing.
  */
@@ -475,7 +479,7 @@ function suppliedInFile(
     return got;
   };
   return (r) => {
-    if (offline || r.autoRun || r.ecosystem !== 'npm' || !NPX_LIKE.has(r.manager))
+    if (offline || r.autoRun || r.ecosystem !== 'npm' || !r.localFirst)
       return Promise.resolve(false);
     if (!installs) {
       installs = new Map();

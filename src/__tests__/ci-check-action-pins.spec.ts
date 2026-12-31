@@ -145,6 +145,75 @@ describe('an `if:` that needs the first pull request of the run', () => {
   });
 });
 
+describe('an `if:` on what started the run', () => {
+  const EV = 'github.event.workflow_run.event';
+  const FAILED = "github.event.workflow_run.conclusion == 'failure'";
+  // Reads the log of a failed run with a shell: the shape of a CI triage job.
+  const triage = {
+    ref: OLD,
+    head: false,
+    args: '--allowedTools "Bash,Read"',
+    prompt: 'Read the log with gh run view ${{ github.event.workflow_run.id }} --log-failed',
+  };
+  const loud = ['high', 'critical'];
+  const secrets = (cond?: string) => {
+    const wf = afterCi({ ...triage, if: cond }).replace(
+      '        with:\n          anthropic',
+      '        env:\n          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}\n        with:\n          anthropic'
+    );
+    return analyzeWorkflowSecrets(WF, wf)?.severity ?? 'none';
+  };
+
+  it.each([
+    `${EV} == 'push'`,
+    `'push' == ${EV}`,
+    `${EV} == 'schedule' || ${EV} == 'workflow_dispatch'`,
+    `${FAILED} && github.event.workflow_run.head_branch == 'main' && ${EV} == 'push'`,
+    `github.event_name == 'workflow_dispatch' || (${FAILED} && ${EV} == 'push')`,
+  ])('only runs with write access can start: %s', (cond) => {
+    expect(loud).toContain(sev(triage));
+    expect(loud).toContain(secrets());
+    // Not even "once a maintainer runs it again": no outsider's run ever gets here.
+    expect(['none', 'advisory']).toContain(sev({ ...triage, if: cond }));
+    expect(['none', 'advisory']).toContain(secrets(cond));
+  });
+  it.each([
+    `${EV} == 'pull_request'`,
+    `${EV} == 'pull_request_target'`,
+    `${EV} == 'issue_comment'`,
+    `${EV} != 'push'`,
+    `${EV} == 'push' || ${EV} == 'pull_request'`,
+    `${FAILED} || ${EV} == 'push'`,
+    // A fork can call its branch `main`.
+    "github.event.workflow_run.head_branch == 'main'",
+  ])('an outsider can start it: %s', (cond) => {
+    const wrapped = `\${{ ${cond} }}`;
+    expect(loud).toContain(sev({ ...triage, if: wrapped }));
+    expect(loud).toContain(secrets(wrapped));
+  });
+  it('the test may sit on a job this one needs', () => {
+    const behind = (cond: string) =>
+      afterCi(triage)
+        .replace('on:\n', 'on:\n  workflow_dispatch:\n')
+        .replace(
+          /jobs:\n( {2}[\w-]+:\n)/,
+          `jobs:\n  gate:\n    if: ${cond}\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n$1    needs: gate\n`
+        );
+    const grade = (cond: string) => analyzeWorkflow(WF, behind(cond))?.severity ?? 'none';
+    const dispatch = "github.event_name == 'workflow_dispatch'";
+    expect(['none', 'advisory']).toContain(grade(`${EV} == 'push'`));
+    expect(['none', 'advisory']).toContain(grade(`${dispatch} || ${EV} == 'push'`));
+    expect(loud).toContain(grade(`${dispatch} || ${EV} == 'pull_request'`));
+  });
+  it('the fork-code rule reads it the same way', () => {
+    const on = (cond?: string) =>
+      analyzeForkCodeOnTrust(WF, afterCi({ ref: 'v1', args: '--allowedTools "Bash"', if: cond }));
+    expect(on(`${EV} == 'push'`)).toEqual([]);
+    expect(on(`${EV} == 'pull_request'`)).toEqual(on());
+    expect(on()).not.toEqual([]);
+  });
+});
+
 describe("the PR's own `.claude` on workflow_run", () => {
   const HOOK = /hook in the PR's own/;
   it('the agent starts in the PR code: its hooks are a shell next to the write token', () => {

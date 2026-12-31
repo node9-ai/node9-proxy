@@ -16,6 +16,7 @@ import {
   type PackageEcosystem,
 } from '@node9/policy-engine';
 import { isPrivateHost } from '../supply-chain/registries';
+import { LOCAL_FIRST_MANAGERS } from '../supply-chain/local-resolve';
 import { parse as parseToml } from 'smol-toml';
 import { lineAtIndex } from './lines';
 import type { DeclaredDep } from './deps';
@@ -47,6 +48,10 @@ export interface PackageRef {
   /** The command adds a source beside PyPI (`--extra-index-url`, `-f`): both are asked and the
    *  higher version is taken, so a name that is free on PyPI is open to a stranger. */
   alsoOtherIndex?: true;
+  /** A runner given the bare name (`npx acme`): it runs an installed command of that name and
+   *  asks the registry only when there is none. With a version or a tag, with `-p`, or through
+   *  `dlx`, the registry is asked whatever is installed. */
+  localFirst?: true;
 }
 
 /** Only these ecosystems have a registry client; the others are OSV-only and not in scope. */
@@ -139,6 +144,10 @@ function packageSources(full: string): Map<string, Source | null> {
   return out;
 }
 
+// `npx -p acme cmd`: the package is named on its own, so it is fetched by that name.
+const PACKAGE_FLAG_RE =
+  /\b(?:npx|bunx|npm\s+(?:exec|x))(?:\s+-[^\s=]{1,60}(?:=\S{1,200})?){0,8}?\s+(?:-p|--package)[\s=]/;
+
 function refsFromCommand(
   command: string,
   base: Omit<PackageRef, 'ecosystem' | 'name' | 'version' | 'manager' | 'command'>
@@ -162,6 +171,9 @@ function refsFromCommand(
       ...(r.version ? { version: r.version } : {}),
       manager: r.manager,
       command: command.trim().slice(0, 200),
+      ...(LOCAL_FIRST_MANAGERS.has(r.manager) && r.raw === r.name && !PACKAGE_FLAG_RE.test(command)
+        ? { localFirst: true as const }
+        : {}),
       ...(source === 'elsewhereFirst'
         ? { elsewhere: true as const, publicToo: true as const }
         : source
