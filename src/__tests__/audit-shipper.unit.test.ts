@@ -141,20 +141,29 @@ describe('buildWireRows', () => {
     expect(rows[0].args).toBeUndefined();
   });
 
-  // fw#318 review F2: a read of outside content stays in the local log; only
-  // the held send (with its edge) and the logged count are shipped.
-  it('fw#318: skips the read row, forwards the edge and the count; drops a malformed one', () => {
+  // The read of outside content ships beside the held send that names it, so
+  // the dashboard can say where the text came from. The server keeps read rows
+  // out of its counts (they used to stay local for that reason, fw#318 F2).
+  it('fw#318: ships the read row, the edge and the count; drops a malformed count', () => {
     const content =
-      row({ checkedBy: 'exposure-source', exposure: { kind: 'source', destinations: 2 } }) +
+      row({
+        eid: 'evt-read-1',
+        checkedBy: 'exposure-source',
+        exposure: { kind: 'source', destinations: 2 },
+      }) +
       row({ checkedBy: 'inline-review', ruleName: 'exposure', exposureFromEid: 'evt-read-1' }) +
       row({ exposure: { kind: 'logged', destinations: 1 } }) +
       row({ exposure: { kind: 'bogus', destinations: 'x' } });
     const { rows } = buildWireRows(Buffer.from(content));
-    expect(rows).toHaveLength(3);
-    expect(rows.some((r) => r.checkedBy === 'exposure-source')).toBe(false);
-    expect(rows[0]).toMatchObject({ exposureFromEid: 'evt-read-1' });
-    expect(rows[1]).toMatchObject({ exposure: { kind: 'logged', destinations: 1 } });
-    expect(rows[2].exposure).toBeUndefined();
+    expect(rows).toHaveLength(4);
+    expect(rows[0]).toMatchObject({
+      eid: 'evt-read-1',
+      checkedBy: 'exposure-source',
+      exposure: { kind: 'source', destinations: 2 },
+    });
+    expect(rows[1]).toMatchObject({ exposureFromEid: 'evt-read-1' });
+    expect(rows[2]).toMatchObject({ exposure: { kind: 'logged', destinations: 1 } });
+    expect(rows[3].exposure).toBeUndefined();
   });
 
   // node9Firewall#536 (redirect design R5): a memory write handed back to the

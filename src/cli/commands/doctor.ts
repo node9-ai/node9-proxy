@@ -10,6 +10,7 @@ import { isDaemonRunning, probeDaemonHealth, DAEMON_PORT, DAEMON_HOST } from '..
 import { CURRENT_BUILD, buildIdString, describeBuildDrift } from '../../daemon/build-id';
 import { readRefreshStamp } from '../../daemon/refresh-stamp';
 import { getConfig } from '../../config';
+import { droppedEvidence, evidenceOn, pendingEvidence } from '../../evidence/store';
 import { localRulesInertLine } from '../../local-policy-notice';
 import { getAgentWiring } from '../../agent-wiring';
 import { agentVerdict, NOTHING_TO_CHECK_LABEL } from '../../agent-verdict';
@@ -689,6 +690,18 @@ export function registerDoctorCommand(program: Command, version: string): void {
               'Start the daemon: node9 daemon --background'
             );
           }
+        }
+        if (evidenceOn()) {
+          const waiting = pendingEvidence();
+          pass(
+            `Evidence for flagged calls is on${waiting > 0 ? `: ${waiting} record${waiting === 1 ? '' : 's'} waiting to be sent` : ''}`
+          );
+          const dropped = droppedEvidence();
+          if (dropped && Date.now() - Date.parse(dropped.at) < 7 * 24 * 60 * 60 * 1000)
+            warn(
+              `${dropped.count} evidence record${dropped.count === 1 ? ' was' : 's were'} dropped because the outbox was full (last ${dropped.at})`,
+              'The workspace was not reachable for a long time. Audit rows are not affected.'
+            );
         }
       } catch (err) {
         warn(`Shipping status unavailable: ${(err as Error).message}`);

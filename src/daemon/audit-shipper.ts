@@ -37,6 +37,7 @@ import { getConfig } from '../config/index.js';
 import { MAX_TURN } from '../audit/session-turn.js';
 import { RAN_AFTER_FLAG, validRefEids } from '../blocked-calls.js';
 import { readCredentials } from './sync.js';
+import { shipEvidenceOnce } from './evidence-shipper.js';
 import { noteReadOutside } from './reads-outside.js';
 import { cloudDlpSample } from '../audit/cloud-sample.js';
 import { MAX_PROJECT_ROOT } from '../audit/read-outside.js';
@@ -76,16 +77,16 @@ const FETCH_TIMEOUT_MS = 10_000;
  * - 'cloud' row WITHOUT it  → legacy/pre-wire row; unlinkable, skip to avoid
  *   double-counting the BE-origin row.
  */
-// - 'exposure-source' (fw#318 review F2): a read of outside content, an
-//   informational row beside the call's own allow row. It stays in the local
-//   log (the read-to-send edge starts there); shipped, it counted every read
-//   twice on the dashboard.
 // - 'memory-redirect' (node9Firewall#536, redirect design R5): a memory write
 //   handed back to the agent. The call did not run and its row says `deny`,
 //   so the dashboard, which counts every stop as a block, would count one
 //   block per note. It stays in the local log (`node9 report` lists it)
 //   until the dashboard has a count of its own for it.
-const SKIP_CHECKED_BY = new Set(['ignored', 'exposure-source', 'memory-redirect']);
+//
+// 'exposure-source' (a read of outside content, beside the call's own allow
+// row) IS sent: a call held after it names it by eid, and the dashboard says
+// where the text came from. The server keeps these rows out of its counts.
+const SKIP_CHECKED_BY = new Set(['ignored', 'memory-redirect']);
 
 /** A catalog check id as the SaaS schema accepts it (`group.name`). */
 const CHECK_ID_RE =
@@ -645,8 +646,10 @@ export function startAuditShipper(): void {
     }
   })();
   // First pass shortly after boot (catch up a backlog), then steady ticks.
-  setTimeout(() => void shipOnce(), 3_000);
-  setInterval(() => void shipOnce(), intervalMs);
+  // Evidence goes after the rows it belongs to.
+  const pass = () => void shipOnce().then(() => shipEvidenceOnce());
+  setTimeout(pass, 3_000);
+  setInterval(pass, intervalMs);
 }
 
 /** Bounded, read-only sample of events eligible for the actual shipper. */

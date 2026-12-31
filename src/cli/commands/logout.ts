@@ -6,6 +6,7 @@ import * as path from 'path';
 import chalk from 'chalk';
 import { atomicWriteSync } from '../../utils/atomic-write';
 import { _resetConfigCache } from '../../config';
+import { clearEvidence } from '../../evidence/store';
 import { invalidConfig, SetupError } from '../interactive';
 import { postJson } from '../../utils/post-json';
 import { safeMessage } from '../../utils/safe-text';
@@ -137,6 +138,8 @@ export async function disconnectMachine(opts: {
       localRemoved = true;
     }
   }
+  // Nothing kept for the workspace waits for its next key.
+  if (localRemoved) clearEvidence();
   if (opts.resetCloudApprover) {
     writeConfigFile(configPath, (config) => {
       const settings = (config.settings ??= {});

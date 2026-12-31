@@ -64,9 +64,11 @@ import {
   HOOK_DEBUG_LOG,
   isTestCall,
   lastDenyAudit,
+  maskEvidenceText,
   takeFlaggedAuditEids,
 } from '../../audit';
-import { noteSessionPrompt } from '../../audit/session-turn';
+import { noteSessionPrompt, sessionTurn } from '../../audit/session-turn';
+import { claimEvidenceLine, keepPrompt } from '../../evidence/store';
 import { isKeyedForPolicy } from '../../config/keyed-guard';
 import {
   reviewCorrelationKey,
@@ -963,7 +965,9 @@ export function registerCheckCommand(program: Command): void {
                       config.settings.mode,
                       kind,
                       daemonStaysDown,
-                      null,
+                      claimEvidenceLine(
+                        typeof payload.session_id === 'string' ? payload.session_id : undefined
+                      ),
                       'SessionStart',
                       // node9-proxy#522: an agent on this machine that node9
                       // does not check is named once, with a session's notice.
@@ -1009,14 +1013,14 @@ export function registerCheckCommand(program: Command): void {
 
             // A prompt starts a turn: every audit row of the calls that follow
             // carries its number, so the dashboard can show a long session one
-            // prompt at a time. Only the count; the text is never recorded.
-            noteSessionPrompt(
+            // prompt at a time. Only the count.
+            const promptSession =
               typeof payload.session_id === 'string'
                 ? payload.session_id
                 : typeof payload.conversationId === 'string'
                   ? payload.conversationId
-                  : undefined
-            );
+                  : undefined;
+            noteSessionPrompt(promptSession);
 
             // node9Firewall#442: a session notice asked the agent to open its
             // reply with node9's line; the user's next prompt tells it the line
@@ -1151,6 +1155,10 @@ export function registerCheckCommand(program: Command): void {
               } catch {
                 /* never block the prompt on this */
               }
+              // The workspace may collect evidence for flagged calls (off by
+              // default): keep this prompt until a call is flagged. Only here,
+              // after both credential checks let it through.
+              keepPrompt(promptSession ?? '', sessionTurn(promptSession), prompt, maskEvidenceText);
               allowPrompt();
             }
             let canaryRec: ReturnType<typeof loadCanaries>[number] | null = null;
@@ -2050,6 +2058,9 @@ export function registerCheckCommand(program: Command): void {
               } catch {
                 /* UX only */
               }
+              // Evidence collection is told once per session, the same way.
+              const evidenceLine = claimEvidenceLine(safeSessionId);
+              if (evidenceLine) budgetLine = [budgetLine, evidenceLine].filter(Boolean).join('\n');
             }
             if (notice || budgetLine) {
               try {

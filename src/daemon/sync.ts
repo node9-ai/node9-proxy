@@ -45,6 +45,7 @@ import { getMachineId } from '../machine-id.js';
 import { createSyncTrigger } from './sync-trigger';
 import { createPushSoon } from './push-soon';
 import { policyChangeLines, recordPolicyChange } from './policy-change';
+import { clearEvidence } from '../evidence/store';
 import { recordSoleMemberChange } from '../local-policy-notice';
 
 // One row per session delta sent on /scan/report. The BE stores
@@ -183,6 +184,9 @@ export interface RulesCache {
   /** fw#550 phase 0: the server says this machine's owner is the workspace's
    *  only member, so the local policy stays in force (config/index.ts). */
   soleMember?: true;
+  /** The workspace collects evidence for flagged calls (evidence/store.ts).
+   *  Absent is off. */
+  evidence?: { mode: 'flagged' };
 }
 
 export interface WorkspaceConfigCache {
@@ -261,6 +265,8 @@ type FetchResult = { kind: 'fresh'; body: CloudPolicyBody; etag?: string } | { k
 export interface CloudPolicyBody {
   /** fw#550 phase 0. Only a literal `true` is kept. */
   soleMember?: unknown;
+  /** Only the literal mode 'flagged' is kept. */
+  evidence?: unknown;
   policies?: unknown[];
   rules?: unknown[]; // legacy field name from older /api/v1/policy responses
   panicMode?: boolean;
@@ -1051,6 +1057,8 @@ function writeCache(cache: RulesCache): string[] {
   recordPolicyChange(changes);
   // fw#550 phase 0: the local policy just stopped (or started) applying.
   recordSoleMemberChange(previous, cache.soleMember === true, cache.workspaceId);
+  // Evidence is off: what was kept for it goes now, not at its age limit.
+  if (!cache.evidence) clearEvidence();
   // Keep a last-known-good copy alongside the primary. If the primary is later
   // corrupted by anything OTHER than our (atomic) writer — a disk fault, a crash
   // during an external edit — getConfig falls back to this instead of silently
@@ -1100,6 +1108,9 @@ export function cacheFromSyncBody(body: CloudPolicyBody, etag?: string): RulesCa
     managedConfig: extractManagedConfig(body),
     config: extractWorkspaceConfig(body),
     ...(body.soleMember === true ? { soleMember: true as const } : {}),
+    ...((body.evidence as { mode?: unknown } | null | undefined)?.mode === 'flagged'
+      ? { evidence: { mode: 'flagged' as const } }
+      : {}),
   };
 }
 

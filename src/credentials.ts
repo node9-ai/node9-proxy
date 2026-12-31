@@ -5,6 +5,7 @@ import * as path from 'path';
 import { DEFAULT_CONFIG } from './config';
 import { DEFAULT_API_URL } from './auth/api-url';
 import { atomicWriteSync } from './utils/atomic-write';
+import { clearEvidence } from './evidence/store';
 
 // Shared credential + config writer — used by both `node9 login` and the
 // onboarding `node9 connect`. Writes ~/.node9/credentials.json (profile-merged,
@@ -52,7 +53,7 @@ export function writeCredentialsAndConfig(
   // fw#550: the cache outlives a logout, and its single-member flag belongs to
   // the workspace that synced it. A new key may be another (team) workspace:
   // until the first sync of THIS key says so, the machine is not single-member.
-  forgetSoleMember(home);
+  forgetWorkspaceAnswers(home);
 
   // The approvers block lives on the default profile only.
   let effectiveCloud: boolean | null = null;
@@ -98,16 +99,20 @@ export function writeCredentialsAndConfig(
   return { profileName, effectiveCloud };
 }
 
-/** Drop the single-member flag from the policy cache and its backup. Never throws. */
-export function forgetSoleMember(home: string = os.homedir()): void {
+/** Drop what only the last workspace could say from the policy cache and its
+ *  backup (the single-member flag, evidence collection), and the evidence kept
+ *  for it: a new key must never send one workspace's prompts to another.
+ *  Never throws. */
+export function forgetWorkspaceAnswers(home: string = os.homedir()): void {
   for (const name of ['rules-cache.json', 'rules-cache.last-good.json']) {
     const file = path.join(home, '.node9', name);
     try {
       const raw = JSON.parse(fs.readFileSync(file, 'utf-8')) as unknown;
       if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
       const cache = raw as Record<string, unknown>;
-      if (!('soleMember' in cache)) continue;
+      if (!('soleMember' in cache) && !('evidence' in cache)) continue;
       delete cache.soleMember;
+      delete cache.evidence;
       // The etag vouches for a body that had the flag: without dropping it the
       // next sync gets a 304 and the flag never comes back for a solo owner.
       delete cache.etag;
@@ -116,4 +121,5 @@ export function forgetSoleMember(home: string = os.homedir()): void {
       /* absent or unreadable: nothing to forget */
     }
   }
+  clearEvidence(home);
 }
