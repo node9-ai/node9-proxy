@@ -322,10 +322,10 @@ export const EVIDENCE_LINE =
 export function claimEvidenceLine(sessionId: string | undefined): string | null {
   if (!sessionId) return null;
   try {
-    // Every allowed call asks: the file that answers most of them comes first.
-    const told = `${sessionFile(sessionId)}.told`;
-    if (fs.existsSync(told) || !evidenceOn() || ensureOwnDir(promptsDir()) === null) return null;
-    fs.writeFileSync(told, '', { flag: 'wx', mode: 0o600 });
+    if (!evidenceOn() || ensureOwnDir(promptsDir()) === null) return null;
+    // Exclusive: it fails when this session's file is there, and the catch
+    // below then answers that the user was told.
+    fs.closeSync(fs.openSync(`${sessionFile(sessionId)}.told`, 'wx', 0o600));
     return EVIDENCE_LINE;
   } catch {
     return null;

@@ -46,6 +46,27 @@ export interface EvidenceShipResult {
   sent: number;
 }
 
+/** The file open for reading, or null when there is none. */
+function openIfThere(file: string): number | null {
+  try {
+    return fs.openSync(file, 'r');
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw err;
+  }
+}
+
+/** False when there is no file to move. */
+function moveIfThere(from: string, to: string): boolean {
+  try {
+    fs.renameSync(from, to);
+    return true;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw err;
+  }
+}
+
 let running = false;
 
 /** One pass: the older outbox file, then the current one. */
@@ -67,13 +88,13 @@ export async function shipEvidenceOnce(deps: EvidenceShipDeps = {}): Promise<Evi
 
     for (let part = 0; part < 2; part++) {
       const older = olderOutboxFile();
-      // A hook appends to the current file only, so it is moved aside before
-      // it is read: nothing written meanwhile is deleted with it.
-      if (!fs.existsSync(older)) {
-        if (!fs.existsSync(outboxFile())) break;
-        fs.renameSync(outboxFile(), older);
+      let fd = openIfThere(older);
+      if (fd === null) {
+        // A hook appends to the current file only, so it is moved aside before
+        // it is read: nothing written meanwhile is deleted with it.
+        if (!moveIfThere(outboxFile(), older)) break;
+        fd = fs.openSync(older, 'r');
       }
-      const fd = fs.openSync(older, 'r');
       let records: EvidenceRecord[];
       let inode: number;
       try {
