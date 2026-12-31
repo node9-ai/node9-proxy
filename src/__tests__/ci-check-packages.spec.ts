@@ -341,6 +341,90 @@ describe('A1: registry step on scan findings', () => {
     expect(pkg(res)).toEqual([]);
   });
 
+  describe('a command brought by a package the same file installs', () => {
+    const SDK = '```bash\nnpm install @n9canary/sdk\nnpx n9-canary-absent init\n```\n';
+    const scan = (files: Record<string, string>) =>
+      addPackageFindings(scanTree(tree(files)), { cacheDir: null });
+    const absent = async (files: Record<string, string>) =>
+      pkg(await scan(files))
+        .filter((f) => f.locator === 'npm:n9-canary-absent')
+        .map((f) => f.file);
+    const bin = (value: unknown) => {
+      routes[`${REG}/@n9canary%2fsdk/latest`] = () => json({ name: '@n9canary/sdk', bin: value });
+    };
+
+    it('its `bin` has the name: nothing to say', async () => {
+      bin({ 'n9-canary-absent': 'bin/a', other: 'bin/b' });
+      expect(await absent({ 'skills/x/SKILL.md': SDK })).toEqual([]);
+    });
+    it('its `bin` has other names, or none, or no answer comes: the item stays', async () => {
+      const file = { 'skills/x/SKILL.md': SDK };
+      bin({ other: 'bin/b' });
+      expect(await absent(file)).toEqual(['skills/x/SKILL.md']);
+      bin(undefined);
+      expect(await absent(file)).toEqual(['skills/x/SKILL.md']);
+      routes[`${REG}/@n9canary%2fsdk/latest`] = () => new Response('no', { status: 500 });
+      expect(await absent(file)).toEqual(['skills/x/SKILL.md']);
+    });
+    it('a plain-string `bin` is named after the package, not after the command', async () => {
+      bin('cli.js');
+      expect(await absent({ 'skills/x/SKILL.md': SDK })).toEqual(['skills/x/SKILL.md']);
+    });
+    it('another file that runs it with no install is still listed, alone', async () => {
+      bin({ 'n9-canary-absent': 'bin/a' });
+      const plain = '`npx n9-canary-absent`\n';
+      const res = await scan({ 'skills/a/SKILL.md': SDK, 'skills/b/SKILL.md': plain });
+      const f = pkg(res).filter((x) => x.locator === 'npm:n9-canary-absent');
+      expect(f.map((x) => x.file)).toEqual(['skills/b/SKILL.md']);
+      expect(f[0].signals.join(' ')).not.toMatch(/also named/);
+      const back = await scan({ 'skills/a/SKILL.md': plain, 'skills/b/SKILL.md': SDK });
+      const g = pkg(back).filter((x) => x.locator === 'npm:n9-canary-absent');
+      expect(g.map((x) => x.file)).toEqual(['skills/a/SKILL.md']);
+      expect(g[0].signals.join(' ')).not.toMatch(/also named/);
+    });
+    it('asks about a bounded number of packages, however many files name them', async () => {
+      const files: Record<string, string> = {};
+      for (let i = 0; i < 30; i++)
+        files[`skills/s${i}/SKILL.md`] =
+          '```bash\n' +
+          Array.from({ length: 8 }, (_, k) => `npm install @n9canary/p${i}x${k}\n`).join('') +
+          'npx n9-canary-absent\n```\n';
+      calls.length = 0;
+      await scan(files);
+      const asked = calls.filter((c) => /p\d+x\d+\/latest$/.test(c)).length;
+      expect(asked).toBeGreaterThan(0);
+      expect(asked).toBeLessThanOrEqual(50);
+    });
+    it.each([
+      'npx n9-canary-absent@latest init',
+      'npx -y n9-canary-absent@1.2.0 init',
+      'npm exec n9-canary-absent@latest',
+      'npx -p n9-canary-absent n9-canary-absent',
+      'npx --package=n9-canary-absent run-it',
+      'pnpm dlx n9-canary-absent init',
+      'yarn dlx n9-canary-absent init',
+    ])('a command that asks the registry whatever is installed is not excused: %s', async (cmd) => {
+      bin({ 'n9-canary-absent': 'bin/a' });
+      const text = '```bash\nnpm install @n9canary/sdk\n' + cmd + '\n```\n';
+      expect(await absent({ 'skills/x/SKILL.md': text })).toEqual(['skills/x/SKILL.md']);
+    });
+    it.each(['npx -y n9-canary-absent init', 'npm exec n9-canary-absent', 'bunx n9-canary-absent'])(
+      'a bare name runs the installed command: %s',
+      async (cmd) => {
+        bin({ 'n9-canary-absent': 'bin/a' });
+        const text = '```bash\nnpm install @n9canary/sdk\n' + cmd + '\n```\n';
+        expect(await absent({ 'skills/x/SKILL.md': text })).toEqual([]);
+      }
+    );
+    it('never excuses what starts by itself', async () => {
+      bin({ 'n9-canary-absent': 'bin/a' });
+      const files = {
+        '.claude/settings.json': HOOK('npm install @n9canary/sdk && npx -y n9-canary-absent'),
+      };
+      expect(await absent(files)).toEqual(['.claude/settings.json']);
+    });
+  });
+
   it('docs naming one package in twelve files give one review item that lists the others', async () => {
     const files: Record<string, string> = {};
     for (let i = 0; i < 12; i++) files[`skills/s${i}/SKILL.md`] = '`npx n9-canary-absent`\n';

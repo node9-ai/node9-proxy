@@ -406,13 +406,114 @@ function finding(
   };
 }
 
+/** What an npm package puts on the command line: the names in its `bin`, or null when the
+ *  registry gives no answer. A plain string is one command, named after the package. */
+async function binNamesOf(
+  name: string,
+  version: string | undefined,
+  cacheDir: string | null
+): Promise<string[] | null> {
+  const at = version && /^\d+\.\d+\.\d+[\w.+-]*$/.test(version) ? version : 'latest';
+  const key = `npm-bin\u0000${name}@${at}`;
+  const cached = readCache<string[]>(cacheDir, key);
+  if (cached !== undefined) return cached;
+  const base = endpoints().npmRegistry;
+  if (!base) return null;
+  try {
+    const doc = (await fetchJson(
+      `${base}/${name.replace(/\//g, '%2f')}/${encodeURIComponent(at)}`,
+      {
+        timeoutMs: 3000,
+        maxBytes: 1024 * 1024,
+      }
+    )) as { bin?: unknown } | null;
+    const bin = doc?.bin;
+    const names =
+      typeof bin === 'string'
+        ? [name.slice(name.indexOf('/') + 1)]
+        : bin && typeof bin === 'object'
+          ? Object.keys(bin)
+          : [];
+    writeCache(cacheDir, key, names);
+    return names;
+  } catch {
+    return null;
+  }
+}
+
+/** Install commands of one file asked for the command another line of it runs. */
+const SUPPLIERS_MAX = 10;
+/** Packages asked for their commands in one scan, and the failures after which it stops asking:
+ *  the files are the pull request author's, and may name any number of packages. */
+const BIN_LOOKUPS_MAX = 50;
+const BIN_FAILURES_MAX = 3;
+
+/**
+ * Does a package the same file installs bring the command this `npx X` runs? `npm install
+ * @acme/sdk` and then `npx acme`: npx runs the installed one and asks no registry for `acme`.
+ * Not for `npx acme@latest` or `pnpm dlx acme`, which ask the registry all the same.
+ * Only for a command an agent is told to run: what starts by itself runs with or without that
+ * install. No answer from the registry excuses nothing.
+ */
+function suppliedInFile(
+  refs: readonly PackageRef[],
+  cacheDir: string | null,
+  offline: boolean
+): (r: PackageRef) => Promise<boolean> {
+  let installs: Map<string, Map<string, PackageRef>> | null = null;
+  const memo = new Map<string, Promise<boolean>>();
+  const binsOf = new Map<string, Promise<string[] | null>>();
+  let failures = 0;
+  const bins = (x: PackageRef): Promise<string[] | null> => {
+    const key = `${x.name}@${x.version ?? ''}`;
+    let got = binsOf.get(key);
+    if (!got) {
+      if (binsOf.size >= BIN_LOOKUPS_MAX || failures >= BIN_FAILURES_MAX)
+        return Promise.resolve(null);
+      got = binNamesOf(x.name, x.version, cacheDir).then((names) => {
+        if (names === null) failures++;
+        return names;
+      });
+      binsOf.set(key, got);
+    }
+    return got;
+  };
+  return (r) => {
+    if (offline || r.autoRun || r.ecosystem !== 'npm' || !r.localFirst)
+      return Promise.resolve(false);
+    if (!installs) {
+      installs = new Map();
+      for (const x of refs) {
+        if (x.ecosystem !== 'npm' || NPX_LIKE.has(x.manager) || x.elsewhere) continue;
+        const inFile = installs.get(x.file) ?? new Map<string, PackageRef>();
+        if (inFile.size < SUPPLIERS_MAX) inFile.set(x.name, x);
+        installs.set(x.file, inFile);
+      }
+    }
+    const from = [...(installs.get(r.file)?.values() ?? [])].filter((x) => x.name !== r.name);
+    if (from.length === 0) return Promise.resolve(false);
+    const key = `${r.file}\u0000${r.name}`;
+    let hit = memo.get(key);
+    if (!hit) {
+      hit = Promise.all(from.map(bins)).then((all) => all.some((names) => names?.includes(r.name)));
+      memo.set(key, hit);
+    }
+    return hit;
+  };
+}
+
+/** A verdict on the name alone, which a package installed under another name can settle. */
+const nameInDoubt = (c: NameCheck): boolean =>
+  c.findings.some((f) => f.kind === 'absent' || f.kind === 'lookalike');
+
 /** The findings for one reference, from what the registries said about its package. */
 async function findingsFor(
   r: PackageRef,
   check: NameCheck,
   declared: ReadonlySet<string>,
   cacheDir: string | null,
-  scopeMemo: Map<string, boolean | null>
+  scopeMemo: Map<string, boolean | null>,
+  supplied: (r: PackageRef) => Promise<boolean>
 ): Promise<CiFinding[]> {
   const out: CiFinding[] = [];
   const reg = registryOf(r);
@@ -431,8 +532,10 @@ async function findingsFor(
       )
     );
   }
+  const excused = nameInDoubt(check) && (await supplied(r));
   for (const f of check.findings) {
     if (settledBySource(r, f)) continue;
+    if (excused && (f.kind === 'absent' || f.kind === 'lookalike')) continue;
     switch (f.kind) {
       case 'malicious':
         out.push(
@@ -623,6 +726,9 @@ export async function checkPackageRefs(
   // it. When an auto-run surface has the same package, the docs are named on that finding.
   const scopeMemo = new Map<string, boolean | null>();
   const scopeCache = opts.offline ? null : cacheDir;
+  const supplied = suppliedInFile(refs, scopeCache, !!opts.offline);
+  const excusedHere = async (r: PackageRef, c?: NameCheck) =>
+    !!c && nameInDoubt(c) && (await supplied(r));
   const findings: CiFinding[] = [];
   const byPackage = new Map<string, { anchor: CiFinding[]; files: Set<string> }>();
   const seen = new Set<string>();
@@ -632,8 +738,13 @@ export async function checkPackageRefs(
     const entry = byPackage.get(pkg);
     if (!r.autoRun && entry) {
       // A command whose own source settles the answer is not one more place to fix.
-      const own = r.elsewhere || r.alsoOtherIndex ? results.get(keyOf(r)) : undefined;
-      if (own && (await findingsFor(r, own, declared, scopeCache, scopeMemo)).length === 0)
+      const answer = results.get(keyOf(r));
+      const own =
+        r.elsewhere || r.alsoOtherIndex || (await excusedHere(r, answer)) ? answer : undefined;
+      if (
+        own &&
+        (await findingsFor(r, own, declared, scopeCache, scopeMemo, supplied)).length === 0
+      )
         continue;
       if (!entry.anchor.some((f) => f.file === r.file)) entry.files.add(r.file);
       continue;
@@ -642,11 +753,11 @@ export async function checkPackageRefs(
     seen.add(once);
     const check = results.get(keyOf(r));
     if (!check) continue;
-    let found = await findingsFor(r, check, declared, scopeCache, scopeMemo);
+    let found = await findingsFor(r, check, declared, scopeCache, scopeMemo, supplied);
     if (r.alertsOnly) found = found.filter((f) => f.severity !== 'advisory');
     if (found.length === 0) {
       // Nothing to say about this command; the same name in a plain command is still judged.
-      if (r.elsewhere || r.alsoOtherIndex) seen.delete(once);
+      if (r.elsewhere || r.alsoOtherIndex || (await excusedHere(r, check))) seen.delete(once);
       continue;
     }
     findings.push(...found);

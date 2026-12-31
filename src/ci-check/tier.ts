@@ -203,3 +203,18 @@ export function groupReview(findings: CiFinding[]): {
   }
   return { byFile: new Map([...byFile].sort(fileOrder)), grants };
 }
+
+/** Names listed one per line after the shown files. A pull request comment holds 65,536
+ *  characters. */
+export const REVIEW_NAMES_LISTED = 100;
+
+/** The package names the two limits above leave out of the printed list. A wrong name is a fact
+ *  to fix, not text that is usually harmless, so the report still says each one. comment.js
+ *  carries the same rule. */
+export function packageNamesLeftOut(byFile: Map<string, CiFinding[]>): CiFinding[] {
+  return [...byFile.values()].flatMap((fs, i) =>
+    (i < REVIEW_FILES ? fs.slice(REVIEW_LINES_PER_FILE) : fs).filter((f) =>
+      isPackageNameRule(f.rule)
+    )
+  );
+}

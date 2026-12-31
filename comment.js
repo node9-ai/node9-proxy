@@ -126,6 +126,8 @@ function reviewItems(result) {
 // says and the fix. It is not counted: it never fails the check (founder decision 2026-12-29).
 const PACKAGE_NAMES_OPEN = 10;
 const PACKAGE_NAMES_LISTED = 100;
+// GitHub refuses a comment over 65,536 characters. Some are kept back for the lines around it.
+const COMMENT_MAX = 64000;
 const ADDED_NAME_RE = /^[@a-z0-9][a-z0-9._/-]{0,79}$/i;
 const plural = (n, one) => `${n} ${one}${n === 1 ? '' : 's'}`;
 
@@ -215,7 +217,8 @@ function reviewTail(result) {
   const n = reviewItems(result).length;
   return n ? ` ${n} item${n === 1 ? '' : 's'} worth a look below.` : '';
 }
-function renderReview(result) {
+/** `room`: the characters left for this block. Only the list of names is cut to fit. */
+function renderReview(result, room = COMMENT_MAX) {
   const items = reviewItems(result);
   const grants = items.filter((f) => f.rule === GRANT_RULE);
   const rest = items.filter((f) => f.rule !== GRANT_RULE);
@@ -257,6 +260,25 @@ function renderReview(result) {
       L.push(
         `- and ${files.length - REVIEW_FILES} more file${files.length - REVIEW_FILES === 1 ? '' : 's'}`
       );
+    // A wrong name is a fact to fix, so the two limits above never hide one (tier.ts, same rule).
+    const left = files.flatMap((file, i) =>
+      (i < REVIEW_FILES ? byFile.get(file).slice(REVIEW_LINES_PER_FILE) : byFile.get(file)).filter(
+        (f) => PACKAGE_RULE_RE.test(String(f.rule))
+      )
+    );
+    if (left.length) {
+      L.push('- Package names not shown above:');
+      let used = L.join('\n').length + 1000; // and what follows the list
+      let listed = 0;
+      for (const f of left.slice(0, PACKAGE_NAMES_LISTED)) {
+        const line = `  - ${packageTitle(f)} in \`${safeInline(f.file)}${f.line ? ':' + Number(f.line) : ''}\``;
+        used += line.length + 1;
+        if (used > room) break;
+        L.push(line);
+        listed++;
+      }
+      if (left.length > listed) L.push(`  - and ${left.length - listed} more`);
+    }
   }
   if (grants.length) {
     L.push('');
@@ -598,10 +620,10 @@ function renderComment(result) {
 /** Render the sticky comment: lead with the ATTACK STORY (threat → mechanism → single fix),
  *  raw findings collapsed into <details>. Same ScanResult data, reframed for impact. */
 function renderCommentBody(result) {
-  const review = renderReview(result);
   const packages = renderAddedPackages(result);
   const packageN = addedPackageItems(result).length;
   const withReview = (L) => {
+    const review = renderReview(result, COMMENT_MAX - L.join('\n').length);
     if (review) L.push('', review);
     return L.join('\n');
   };
@@ -751,6 +773,7 @@ function renderCommentBody(result) {
   if (packages) L.push('', packages);
   L.push('');
   L.push(renderDetail(result));
+  const review = renderReview(result, COMMENT_MAX - L.join('\n').length);
   if (review) L.push('', review);
   L.push('');
   L.push(

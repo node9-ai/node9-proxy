@@ -286,14 +286,16 @@ describe('guards', () => {
     expect(withFetch).toBe(sev(review({ agent: agent('Review the change') })));
     expect(withFetch).not.toBe('medium');
   });
-  it('a comment trigger with no gate at all is graded as before', () => {
+  // Until 2026-12-31 the fetch changed nothing here. The action's own write check makes this a job
+  // a maintainer starts, and an agent told to fetch the comments reads the thread, as one that is
+  // handed the item's number does (ci-check-maintainer-text.spec.ts).
+  it('a comment trigger held by the action itself: the thread grade, not the team-item one', () => {
     const on = '  issue_comment:\n    types: [created]';
     const open = (prompt: string) =>
       ci2(review({ on, jobIf: '', prompt: `${prompt} \${{ github.event.comment.body }}` }));
     const withFetch = open('Answer the comment. Run gh pr view 12 --json comments first.');
-    const without = open('Answer the comment.');
-    expect(withFetch?.severity).toBe(without?.severity);
-    expect(withFetch?.title).toBe(without?.title);
+    expect(open('Answer the comment.')?.severity).toBe('advisory');
+    expect(withFetch?.severity).toBe('high');
     expect(signals(withFetch)).not.toMatch(/comments, which anyone can write/);
   });
   it("an outsider's item behind an actor gate keeps its own grade and sentence", () => {

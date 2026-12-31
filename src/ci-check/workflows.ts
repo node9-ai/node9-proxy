@@ -11,6 +11,7 @@ import { agentOutputSinks, logicalLines, writeTargets } from './env-sink';
 import { parseYamlStrict as parseYaml } from './yaml-strict';
 import { parseFrontmatter } from './frontmatter';
 import { lineOf, lineOfNth, lineOfRe, withLine } from './lines';
+import { claudeActionRelease } from './claude-action-releases';
 import type { CiFinding, Severity } from './types';
 import { SEVERITY_RANK } from './types';
 import { safeText } from './suppress';
@@ -1037,6 +1038,9 @@ const FUEL_WITH_KEY_RE =
 const AGENT_PATH_RE =
   /(?:^|[/_.-])(claude|codex|gemini|opencode|goose|aider|kilo(?:code)?)(?:$|[/_.-])/i;
 const PROMPT_INPUT_RE = /^(prompt|direct_prompt|prompt_file|prompt-file|agent)$/i;
+// A repository secret named as a model key.
+const MODEL_SECRET_RE =
+  /\bsecrets\.(?:ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|CLAUDE_CODE_OAUTH_TOKEN|OPENAI_API_KEY|GEMINI_API_KEY)\b/i;
 // Gap 3: pr-agent (forks keep the repository name; the image form carries a tag) reviews the PR
 // or answers the comment that started it, with no model key input of a known name and no prompt
 // input. Its commands are not limited to users with write access.
@@ -1064,10 +1068,14 @@ function isWrapperAgent(step: Step): boolean {
   // The job env reaches the action too (review, round 2). Gates round: a local action whose path
   // names an agent runtime and that takes a prompt is a wrapper too (`./.github/actions/claude-x`
   // with `prompt:` and an OAuth token under its own input name).
+  // Or one that takes a prompt and a model key under a general input name (`api_key: ${{
+  // secrets.OPENAI_API_KEY }}`), whatever its path says.
   if (/^\s*\.\//.test(uses))
     return (
       fuelEnv ||
-      (AGENT_PATH_RE.test(uses.trim()) && Object.keys(w).some((k) => PROMPT_INPUT_RE.test(k)))
+      (Object.keys(w).some((k) => PROMPT_INPUT_RE.test(k)) &&
+        (AGENT_PATH_RE.test(uses.trim()) ||
+          Object.values(w).some((v) => MODEL_SECRET_RE.test(str(v).slice(0, 500)))))
     );
   if (isPrAgent(step)) return true;
   const pathPart = actionPath(uses);
@@ -1076,13 +1084,28 @@ function isWrapperAgent(step: Step): boolean {
   );
 }
 
+// An agent binary where a command starts, with an argument after it: behind shell keywords
+// (`if`, `!`), runners with their flags (`npx --yes`, `env X=1`, `python -m`), and as a path or a
+// package (`~/bin/claude`, `@openai/codex`). Lower case, as it is typed: a line of a message may
+// open with the product's name (`Claude tried to fix ...`).
+const AGENT_WORD_CMD_RE = new RegExp(
+  String.raw`(?:^|[|;&({\x60]|\b(?:ba|z)?sh[ \t]+-\w{0,4}c[ \t]+["'])[ \t]*` +
+    String.raw`(?:(?:!|if|elif|while|until|then|do|else|exec|sudo|time|nohup|env|stdbuf|xargs|npx|bunx|uvx|pipx|pnpm|npm|yarn|bun|uv|run|dlx|x|python3?` +
+    String.raw`|timeout(?:[ \t]+-\S{1,40}){0,3}[ \t]+\w{1,12}|-\S{1,60}` +
+    String.raw`|[A-Za-z_]\w{0,60}=(?:"[^"\n]{0,200}"|'[^'\n]{0,200}'|[^\s"']{0,200}))[ \t]+){0,8}` +
+    String.raw`(?:[@~.\w$\{][@~.\w$\{\}-]{0,60}\/|\/)?(?:[\w.-]{1,60}\/){0,8}` +
+    String.raw`(?:claude|aider|codex|gemini)(?:-code|-cli|-chat)?(?:@[\w.-]{1,40})?[ \t]+["'$\w-]`,
+  'm'
+);
+
 function isAgentStep(step: Step): boolean {
   if (step.uses && AGENT_ACTION_RE.test(step.uses)) return true;
   if (step.uses && isWrapperAgent(step)) return true;
   if (typeof step.run !== 'string' || !step.run) return false;
-  // run-step heuristic: an agent CLI fed event context.
-  if (/\b(claude|aider|codex|gemini)\b/i.test(step.run) && /github\.event/.test(step.run))
-    return true;
+  // run-step heuristic: an agent CLI fed event context, whatever its flags. The word must be the
+  // command: in 151 steps of 766 clones that matched on the bare word, it was a file name
+  // (`CLAUDE.md`, `claude-review.yml`), a branch, a comment or a message, never an agent run.
+  if (/github\.event/.test(step.run) && AGENT_WORD_CMD_RE.test(agentCode(step))) return true;
   // T.2a: the event text often reaches the CLI through the step or job `env:`, and a CLI
   // started with a model key is an agent whatever its prompt.
   const code = agentCode(step);
@@ -1998,6 +2021,11 @@ const ITEM_HANDLE_RE =
 const PAYLOAD_TEXT_RE =
   /github\.event\.(issue|comment|pull_request|review|discussion)\.(body|title)|context\.payload\.(issue|comment|pull_request|review|discussion)\b|GITHUB_EVENT_PATH|github\.event_path/i;
 
+// The same without the text of the person who started a gated job: on a comment or review event
+// that is the maintainer's own command.
+const OUTSIDER_PAYLOAD_RE =
+  /github\.event\.(issue|pull_request|discussion)\.(body|title)|context\.payload\.(issue|pull_request|discussion)\b|GITHUB_EVENT_PATH|github\.event_path/i;
+
 /** How (if at all) the agent in this job reads the untrusted item other than through its
  *  prompt text: a read tool, the item's handle, or a prompt file an earlier step built from
  *  the payload. Job-scoped: an earlier step only feeds an agent step of the same job. */
@@ -2316,13 +2344,13 @@ function heldVarRef(st: Step, value: RegExp): RegExp | null {
 
 /** The files this step saves the item's text to: a shell line that fetches the item, or holds
  *  the event text, and redirects it to a file; or a github-script that does both. */
-function itemFilesOf(st: Step): string[] {
+function itemFilesOf(st: Step, payload: RegExp): string[] {
   const out = new Set<string>();
   const run = str(st.run);
   if (!st.uses && run && run.length <= ITEM_STEP_MAX) {
     // The step's variables that hold event text (`BODY: ${{ github.event.issue.body }}`).
-    const heldRe = heldVarRef(st, PAYLOAD_TEXT_RE);
-    if (heldRe || ITEM_FETCH_RE.test(run) || PAYLOAD_TEXT_RE.test(run))
+    const heldRe = heldVarRef(st, payload);
+    if (heldRe || ITEM_FETCH_RE.test(run) || payload.test(run))
       for (const line of logicalLines(run)) {
         // The command itself, without the heredoc body appended to it: a prompt that tells the
         // agent to run `gh pr view` is not a fetch by this step.
@@ -2337,7 +2365,7 @@ function itemFilesOf(st: Step): string[] {
             (/\bgh\s+pr\s+diff\b/i.test(command) ||
               !select ||
               ITEM_TEXT_FIELD_RE.test(command.slice(select.index)));
-        } else text = PAYLOAD_TEXT_RE.test(line) || !!heldRe?.test(line);
+        } else text = payload.test(line) || !!heldRe?.test(line);
         if (!text) continue;
         for (const t of writeTargets(line)) {
           const key = fileKey(t);
@@ -2349,7 +2377,7 @@ function itemFilesOf(st: Step): string[] {
   if (
     script &&
     script.length <= ITEM_STEP_MAX &&
-    (ITEM_FETCH_SCRIPT_RE.test(script) || PAYLOAD_TEXT_RE.test(script)) &&
+    (ITEM_FETCH_SCRIPT_RE.test(script) || payload.test(script)) &&
     // The script handles the text, not only the item's number or labels.
     SCRIPT_TEXT_RE.test(script)
   ) {
@@ -2378,16 +2406,18 @@ function openRunAgent(st: Step): boolean {
 /** Is the item's text saved to a file before a run-step agent of these steps, and named again by
  *  a later step up to that agent (the prompt, the command, a step that reshapes it)? The agent's
  *  own script counts when it saves the file and then names it. */
-function savedItemBefore(steps: Step[]): boolean {
-  let hit = SAVED_ITEM.get(steps);
-  if (hit === undefined) SAVED_ITEM.set(steps, (hit = savedItemScan(steps)));
+function savedItemBefore(steps: Step[], payload: RegExp): boolean {
+  const memo = payload === PAYLOAD_TEXT_RE ? SAVED_ITEM : SAVED_OUTSIDER_ITEM;
+  let hit = memo.get(steps);
+  if (hit === undefined) memo.set(steps, (hit = savedItemScan(steps, payload)));
   return hit;
 }
 // Asked several times per job (CI-2, CI-4, the steered grade): read once per steps list.
 const SAVED_ITEM = new WeakMap<Step[], boolean>();
+const SAVED_OUTSIDER_ITEM = new WeakMap<Step[], boolean>();
 const HANDLE_EXPORTED = new WeakMap<Step[], boolean>();
 
-function savedItemScan(steps: Step[]): boolean {
+function savedItemScan(steps: Step[], payload: RegExp): boolean {
   let last = -1;
   steps.forEach((st, i) => {
     if (openRunAgent(st)) last = i;
@@ -2404,7 +2434,7 @@ function savedItemScan(steps: Step[]): boolean {
       const text = (run + ' ' + str(st.with) + ' ' + str(st.env)).slice(0, ITEM_STEP_MAX);
       if (keys.some((k) => countNames(text, k, 1) > 0)) return true;
     }
-    const own = itemFilesOf(st);
+    const own = itemFilesOf(st, payload);
     if (!own.length) continue;
     if (openRunAgent(st)) {
       // Saved and read in the agent's own script: named at least twice there.
@@ -2442,11 +2472,19 @@ function handleExportScan(steps: Step[]): boolean {
   return false;
 }
 
-function jobReadsUntrustedItem(job: Job): ItemRead | null {
+/** `payload` says whose event text counts: anyone's, or (a job only a maintainer starts) the
+ *  item author's alone. */
+function jobReadsUntrustedItem(
+  job: Job,
+  payload: RegExp = PAYLOAD_TEXT_RE,
+  byTool = true
+): ItemRead | null {
+  const handles = (p: Step, re: RegExp) =>
+    re.test(str(p.run) + ' ' + str(p.with) + ' ' + str(p.env));
   const steps = job.steps ?? [];
   const agent = steps.filter(isAgentStep);
   if (!agent.length) return null;
-  if (ITEM_READ_TOOL_RE.test(collectTools(agent))) return 'tool';
+  if (byTool && ITEM_READ_TOOL_RE.test(collectTools(agent))) return 'tool';
   // pr-agent reads the PR or comment that started it from the event itself.
   if (agent.some(isPrAgent)) return 'handle';
   for (const st of agent)
@@ -2463,16 +2501,13 @@ function jobReadsUntrustedItem(job: Job): ItemRead | null {
     )
       return 'handle';
   if (handleExportedBefore(steps)) return 'handle';
-  if (savedItemBefore(steps)) return 'item-file';
+  if (savedItemBefore(steps, payload)) return 'item-file';
   for (let i = 0; i < steps.length; i++) {
     const st = steps[i];
     // `prompt_file` (claude-code-action) or `prompt-file` (openai/codex-action).
     if (!isAgentStep(st) || !str(st.with?.['prompt_file'] ?? st.with?.['prompt-file'])) continue;
     const earlier = steps.slice(0, i).filter((p) => !isAgentStep(p));
-    if (
-      earlier.some((p) => PAYLOAD_TEXT_RE.test(str(p.run) + ' ' + str(p.with) + ' ' + str(p.env)))
-    )
-      return 'prompt-file';
+    if (earlier.some((p) => handles(p, payload))) return 'prompt-file';
   }
   // T.4: the triggering run's artifacts land in the workspace before an agent step runs.
   const firstDownload = steps.findIndex(downloadsRunArtifacts);
@@ -2495,8 +2530,7 @@ function jobReadsUntrustedItem(job: Job): ItemRead | null {
     for (const m of input.matchAll(STEP_OUTPUT_REF_RE)) ids.add(m[1]);
     for (const id of ids) {
       const src = steps.slice(0, i).find((p) => p.id === id);
-      if (src && PAYLOAD_TEXT_RE.test(str(src.run) + ' ' + str(src.with) + ' ' + str(src.env)))
-        return 'step-output';
+      if (src && handles(src, payload)) return 'step-output';
     }
     // Any input or env of the agent that takes an earlier non-agent step's item-text output.
     // Each id once (an id repeated K times must not cost K agent tests of a large step); ids
@@ -2508,7 +2542,9 @@ function jobReadsUntrustedItem(job: Job): ItemRead | null {
       const src = steps
         .slice(0, i)
         .find((p) => typeof p.id === 'string' && p.id.toLowerCase() === id);
-      if (src && !isAgentStep(src)) return 'step-output';
+      // A step whose only event text is the maintainer's own comment outputs that comment.
+      if (src && !isAgentStep(src) && (handles(src, payload) || !handles(src, PAYLOAD_TEXT_RE)))
+        return 'step-output';
     }
   }
   return null;
@@ -2528,8 +2564,21 @@ function jobReadsUntrustedItem(job: Job): ItemRead | null {
 // `author_association` / `FIRST_TIME_CONTRIBUTOR` / `MEMBER` / `permission` tokens are gone.
 // Positive, restrictive clauses that do NOT use contains() (which needs a polarity check —
 // see below). Each RESTRICTS the agent to a trusted actor.
+// `workflow_run.pull_requests` lists only pull requests from this repository's own branches; for a
+// fork it is empty. So an `if:` that needs its first entry (`...pull_requests[0].number`, `... !=
+// null`) skips every fork. A whole atom only: `[0].head.repo.full_name != github.repository` is
+// true exactly when the entry is missing.
+const OWN_RUN_PR_ATOM = String.raw`^\s*github\.event\.workflow_run\.pull_requests\[0\](?:\.\w{1,40}){0,4}\s*(?:!=\s*(?:null|'')\s*|>\s*0\s*|==\s*'[^']{1,200}'\s*)?$`;
+// What started the run that this one follows. A push, a dispatch or a release takes write access
+// here, and a schedule is the repository's own: a push to a fork starts runs in the fork only. The
+// branch name is no such test, a fork can call its branch `main`.
+const OWN_RUN_EVENT = String.raw`'(?:push|schedule|workflow_dispatch|release)'`;
+const OWN_RUN_EVENT_ATOM = String.raw`github\.event\.workflow_run\.event\s*==\s*${OWN_RUN_EVENT}|${OWN_RUN_EVENT}\s*==\s*github\.event\.workflow_run\.event\b`;
+const OWN_RUN_EVENT_RE = new RegExp(OWN_RUN_EVENT_ATOM, 'i');
 const NONCONTAINS_GATE_RE = new RegExp(
   [
+    OWN_RUN_PR_ATOM,
+    OWN_RUN_EVENT_ATOM,
     String.raw`==\s*['"]?(OWNER|MEMBER|COLLABORATOR)\b`,
     String.raw`==\s*['"](write|admin|maintain)`,
     String.raw`github\.actor\s*==`,
@@ -3970,6 +4019,77 @@ function rootCheckout(job: Job): boolean {
   });
 }
 
+/** Does this agent step start in the PR's code, with the PR's own `.claude` still in place? A step
+ *  after the checkout that removes or overwrites that folder by name is taken at its word. */
+function headConfigLoaded(job: Job, agentStep: Step): boolean {
+  const steps = job.steps ?? [];
+  const before = steps.slice(0, steps.indexOf(agentStep));
+  const at = before.findIndex((st) => untrustedHeadCheckout([st], steps) === 'root');
+  return (
+    at >= 0 &&
+    !before
+      .slice(at)
+      .some((st) =>
+        /\b(?:rm|mv|git\s+(?:checkout|restore))\s[^\n]{0,300}\.claude(?:\/settings[\w.*-]{0,40}|\/)?(?=["'\s;&|)]|$)/m.test(
+          str(st.run)
+        )
+      )
+  );
+}
+
+// A prompt that names something of the triggering run or its pull request, or starts a command or
+// skill file, which may.
+const NAMES_ITEM_RE =
+  /\b(?:pull|prs?|issues?|comments?|discussions?|threads?|logs?|runs?|branch|ci|build|checks?|fail\w{0,4}|skills?|workflow)\b|github\.event|workflow_run|pull_requests|(?:^|\s)\/[a-z]|\.md\b/i;
+
+/** Is the only way outsider text could reach this open job a tool that could fetch some? A
+ *  `workflow_run` event carries no issue or pull request, so with no head checkout, no artifact or
+ *  log, and a prompt in the file that names nothing to fetch (or is an earlier step's output), a
+ *  `gh` grant is a possibility and not a read.
+ *  Such a job stays reported, medium at most. */
+function onlyCouldRead(job: Job, wf: Workflow, raw: Record<string, unknown>): boolean {
+  const reach = triggerReach(wf, raw);
+  if (!reach.workflowRun || !reach.firable) return false;
+  const open = openEventsOf(job, wf, reach.firable, labelTypeConfigured(wf, raw));
+  if (!open.length || open.some((ev) => ev.toLowerCase() !== 'workflow_run')) return false;
+  const steps = job.steps ?? [];
+  const agent = steps.filter(isAgentStep);
+  return (
+    !bypassArmed(agent) &&
+    untrustedHeadCheckout(steps) === null &&
+    !promptTakesUntrusted(agent) &&
+    jobReadsUntrustedItem(job, PAYLOAD_TEXT_RE, false) === null &&
+    agent.every(
+      (st) =>
+        !isRunAgent(st) &&
+        !str(st.with?.['prompt_file'] ?? st.with?.['prompt-file']) &&
+        !/system-prompt/i.test(str(st.with?.['claude_args'])) &&
+        !NAMES_ITEM_RE.test(
+          str(st.with?.['prompt']) + ' ' + str(st.with?.['direct_prompt']) + ' ' + str(st.env)
+        )
+    )
+  );
+}
+
+/** Is this `uses: ./dir/...` read from a second checkout that is not the PR's code? Actions kept in
+ *  a base-branch copy (`path: .trusted`) beside the head are the repository's own. */
+function usesBaseCopy(steps: Step[], step: Step): boolean {
+  const uses = str(step.uses).trim();
+  if (uses.includes('..')) return false;
+  const from = steps
+    .slice(0, steps.indexOf(step))
+    .reverse()
+    .find(
+      (st) =>
+        /^\s*actions\/checkout@/i.test(str(st.uses)) &&
+        /^\s*(?:\.\/)?[\w.-]/.test(str(st.with?.['path'])) &&
+        uses.startsWith(
+          `./${str(st.with?.['path']).trim().replace(/^\.\//, '').replace(/\/$/, '')}/`
+        )
+    );
+  return !!from && untrustedHeadCheckout([from], steps) === null;
+}
+
 /** `--setting-sources user` (no `project`, no `local`): Claude ignores the repository's settings. */
 function settingSourcesSkipProject(claudeArgs: string): boolean {
   const m = /--setting-sources[=\s]+["']?([\w,\s]{1,60})/i.exec(claudeArgs);
@@ -4019,10 +4139,18 @@ function defaultGateOwner(agentSteps: Step[]): string {
 const WORKFLOW_RUN_CHECK_MIN = 185; // claude-code-action v1.0.185, #1590 (2026-08-04)
 const SHA_REF_RE = /^[0-9a-f]{40}$/i;
 
+/** A ref of the official action as its release tag when it is the commit of a known release. */
+function releaseRef(ref: string): string {
+  const release = SHA_REF_RE.test(ref) ? claudeActionRelease(ref) : null;
+  return release ? `v${release}` : ref;
+}
+
 /** Does this ref of the official action check the actor on workflow_run? `@beta` and explicit
- *  `v1.0.N` with N < 185 do not. A moving ref (`v1`, `main`) does. A SHA pin is unknown to a
- *  static scanner and is given the benefit of the doubt; the finding asks to confirm it. */
-function workflowRunChecked(ref: string): boolean {
+ *  `v1.0.N` with N < 185 do not. A moving ref (`v1`, `main`) does. A SHA pin is looked up in the
+ *  release table (2026-12-31). One the table does not know is most often newer than the table, so
+ *  it is given the benefit of the doubt; the finding asks to confirm it. */
+function workflowRunChecked(pin: string): boolean {
+  const ref = releaseRef(pin);
   if (/^beta\b/i.test(ref) || /^v0(\.|$)/i.test(ref)) return false;
   const v = /^v1\.0\.(\d+)$/.exec(ref);
   if (v) return Number(v[1]) >= WORKFLOW_RUN_CHECK_MIN;
@@ -4164,14 +4292,14 @@ function claudeMintsAppToken(wf: Workflow, job: Job, agents: Step[]): boolean {
 const BRANCH_PIN_MIN: [number, number, number] = [1, 0, 273];
 
 /** Can this claude-code-action step push only to its own session branch? A floating `v1`
- *  follows the latest release; an exact pin must be v1.0.273 or newer. `@beta` (2025-08), a
- *  commit SHA (its release is not visible in the file) or a branch name are not known to. */
+ *  follows the latest release; an exact pin, or the commit of a known release, must be v1.0.273
+ *  or newer. `@beta` (2025-08), any other commit and a branch name are not known to. */
 function pushPinnedToOwnBranch(st: Step): boolean {
   const b = claudeActionBuild(st.uses);
   if (!b?.official) return false;
-  const ref = b.ref.trim();
+  const ref = releaseRef(b.ref.trim());
   if (/^v1$/i.test(ref)) return true;
-  return /^v?\d+\.\d+\.\d+$/.test(ref) && !pinnedBelow(str(st.uses), BRANCH_PIN_MIN);
+  return /^v?\d+\.\d+\.\d+$/.test(ref) && !pinnedBelow(`@${ref}`, BRANCH_PIN_MIN);
 }
 
 /** Does any of `jobs` hold a write scope matching `rx` under its EFFECTIVE (job-override-
@@ -4441,13 +4569,36 @@ function analyzeWorkflowInner(
   const scopedSteps = powerSteps.length ? powerSteps : agentSteps; // fallback: never blank
   // T.2b: `uses: ./…` after checking out the untrusted head to the workspace root runs the
   // head's own action code with the job's secrets: code execution, whatever the agent does.
-  const headActionRuns = head === 'root' && powerSteps.some((st) => /^\s*\.\//.test(str(st.uses)));
+  const headActionRuns =
+    head === 'root' &&
+    injJobs.some((j) =>
+      strangerSteps(j, wf, raw, workflowRun).some(
+        (st) => /^\s*\.\//.test(str(st.uses)) && !usesBaseCopy(j.steps ?? [], st)
+      )
+    );
   // fw#481 L3-a: a `run:` step after the root head checkout that may execute the checkout
   // (`python scripts/x.py`, `npm ci`, `make`) does the same as `uses: ./`, under a trigger that
   // hands the job the base repository's secrets. Only for the open jobs; a gated job is the
   // fork-code-on-trust rule's (T.7).
   const headScriptRuns =
     !headActionRuns && head === 'root' && secretExposed && injJobs.some(jobRunsHeadScript);
+  // On workflow_run the action does not put the base branch's `.claude` back (it does for a pull
+  // request event), so the agent loads the fork's `.claude/settings.json`, and the hooks in it are
+  // shell commands that run with no tool call at all.
+  const headHooksRun =
+    !headActionRuns &&
+    !headScriptRuns &&
+    secretExposed &&
+    injJobs.some(
+      (j) =>
+        jobOnWorkflowRun(j, workflowRun) &&
+        strangerSteps(j, wf, raw, workflowRun).some(
+          (st) =>
+            !!claudeActionBuild(st.uses)?.official &&
+            !settingSourcesSkipProject(str(st.with?.['claude_args'])) &&
+            headConfigLoaded(j, st)
+        )
+    );
   // fw#481 L4-a: an open job whose script pastes a stranger's text runs it as shell, with the
   // job's token and secrets, whatever the agent's own tool list says.
   const injectedScript = forkInput && injJobs.some(jobInjectsUntrusted);
@@ -4458,12 +4609,14 @@ function analyzeWorkflowInner(
   const toolsBlob =
     collectTools(scopedSteps) +
     (committedGrants ? ' ' + committedGrants : '') +
-    (headActionRuns || headScriptRuns || injectedScript ? ' Bash' : '');
+    (headActionRuns || headScriptRuns || headHooksRun || injectedScript ? ' Bash' : '');
   // S.1: the agent reads the untrusted item itself (tool, handle, payload-built prompt file).
   // Scoped to the INJECTABLE jobs, like the tools above: a gated job's read tool is unreachable.
   // Only for a workflow with its OWN stranger-firable trigger: a reusable template given the
   // item number is how a gated caller uses it too, and the caller is not visible here.
-  const itemRead = forkInput ? (injJobs.map(jobReadsUntrustedItem).find(Boolean) ?? null) : null;
+  const itemRead = forkInput
+    ? (injJobs.map((j) => jobReadsUntrustedItem(j)).find(Boolean) ?? null)
+    : null;
 
   // Reach REQUIRES an untrusted trigger AND at least one injectable (ungated) agent job.
   // If every agent job is actor-gated (injJobs empty), an untrusted trigger can't reach
@@ -4477,6 +4630,8 @@ function analyzeWorkflowInner(
           bypassActive ? 2 : 0
         )
       : 0;
+
+  const couldRead = injJobs.length > 0 && injJobs.every((j) => onlyCouldRead(j, wf, raw));
 
   const broadTools = BROAD_TOOL_RE.test(toolsBlob);
   // R4-3: id-token:write is inert without a tool that can mint+exfil the token.
@@ -4640,6 +4795,7 @@ function analyzeWorkflowInner(
   // write credential gets high, whatever the score of its narrow tools. The plain-pull_request,
   // reusable and text-only caps below still apply.
   if (writeChannel && reach > 0 && !gate && severity === 'medium') severity = 'high';
+  if (severity && SEVERITY_RANK[severity] > SEVERITY_RANK.medium && couldRead) severity = 'medium';
   // F14b: untrusted reach via a NON-privileged trigger (plain `pull_request` only) is
   // sandboxed — fork PRs run with a read-only token and no secrets, so an injected
   // agent can't write to the repo or exfil (worst case = an ephemeral runner). That's
@@ -4733,6 +4889,10 @@ function analyzeWorkflowInner(
     signals.push(
       "runs the checked-out head's own action (`uses: ./…`): the PR author's code runs with the job's secrets"
     );
+  if (headHooksRun)
+    signals.push(
+      "the agent starts in the checked-out PR code on workflow_run, where the action does not restore the base branch's `.claude`: a hook in the PR's own `.claude/settings.json` is a shell command that runs with the job's token and secrets"
+    );
   if (head === 'subdir') signals.push('checks out the untrusted PR head into an isolated subdir');
   // S.4: which claude-code-action build runs, and whether it checks the actor. A third-party
   // build is never credited with the official write gate (B21), on any event.
@@ -4762,9 +4922,9 @@ function analyzeWorkflowInner(
     const old = builds.find((b) => b.official && !workflowRunChecked(b.ref));
     if (old)
       signals.push(
-        `claude-code-action \`@${safeText(old.ref, 40)}\` predates v1.0.185, so it does not check the actor on workflow_run`
+        `claude-code-action \`@${safeText(old.ref, 40)}\`${releaseRef(old.ref) === old.ref ? '' : ` (${releaseRef(old.ref)})`} predates v1.0.185, so it does not check the actor on workflow_run`
       );
-    else if (builds.some((b) => b.official && SHA_REF_RE.test(b.ref)))
+    else if (builds.some((b) => b.official && SHA_REF_RE.test(releaseRef(b.ref))))
       signals.push(
         'claude-code-action is pinned by SHA on workflow_run: its actor check there exists from v1.0.185; confirm the pinned commit is that release or newer'
       );
@@ -4785,7 +4945,9 @@ function analyzeWorkflowInner(
                 : itemRead === 'step-output'
                   ? "the agent's prompt is an earlier step's output, built from untrusted PR/issue text"
                   : itemRead === 'tool'
-                    ? 'the agent fetches PR/issue text itself with a read tool (the text never appears in the prompt)'
+                    ? couldRead
+                      ? 'the agent has a tool that can fetch PR/issue text; nothing in this file tells it to'
+                      : 'the agent fetches PR/issue text itself with a read tool (the text never appears in the prompt)'
                     : 'the agent is given the PR/issue number and reads the text itself (the text never appears in the prompt)'
     );
   if (broadTools) {
@@ -5092,7 +5254,13 @@ function maintainerStarts(job: Job, wf: Workflow, raw: Record<string, unknown>):
         // starts the agent, not what it reads. Not routine: medium at most.
         if (types.includes('closed')) other.add('merge');
       }
-    } else if (key === 'workflow_run' && !upstreamRunTrusted(wf, raw)) other.add('rerun');
+    } else if (
+      key === 'workflow_run' &&
+      !upstreamRunTrusted(wf, raw) &&
+      // No outsider's run to start again: the job follows this repository's own runs only.
+      !gateIfs(job, wf).some((x) => requiresAtom(x, OWN_RUN_EVENT_RE, ['workflow_run']))
+    )
+      other.add('rerun');
   }
   return [...routine, ...other];
 }
@@ -5104,7 +5272,7 @@ const OUTSIDER_TEXT_RE = /github\.event\.(?:issue|pull_request)\.(?:body|title)/
 const PR_REVIEW_RE = /pull_request\.number|(?<![\w./-])\/(?:code-)?review(?![\w-])/i;
 
 /** What an outsider wrote that reaches the agent of this gated job, or null. */
-function outsiderContent(job: Job, starts: SteerStart[]): SteerContent | null {
+function outsiderContent(job: Job, starts: SteerStart[], payload: RegExp): SteerContent | null {
   const steps = job.steps ?? [];
   const agents = steps.filter(isAgentStep);
   if (untrustedHeadCheckout(steps)) return 'code';
@@ -5122,12 +5290,14 @@ function outsiderContent(job: Job, starts: SteerStart[]): SteerContent | null {
     if (OUTSIDER_TEXT_RE.test(blob) || scope(OUTSIDER_TEXT_RE)) return 'text';
     if (PR_REVIEW_RE.test(blob) || scope(PR_REVIEW_RE)) return 'code';
   }
-  const read = jobReadsUntrustedItem(job);
+  const read = jobReadsUntrustedItem(job, payload);
   if (read === 'artifact') return 'artifact';
   // The run's logs and files exist on the completed-run start only.
   if (read === 'run-log' || read === 'run-download')
     return !starts.includes('rerun') ? null : read === 'run-log' ? 'logs' : 'run-files';
   if (read) return 'thread';
+  // The prompt, or the command or skill file it starts, has the agent fetch the comments.
+  if (fetchesOpenComments(job, agents)) return 'thread';
   return null;
 }
 
@@ -5190,9 +5360,55 @@ function ancestorIfs(job: Job, wf: Workflow): string[] {
 
 /** The `if:` of a job and of the gate jobs it needs. */
 function gateIfs(job: Job, wf: Workflow): string[] {
-  const ifs = [str(job.if)];
+  const ifs = [withRepoGates(str(job.if), wf)];
   if (!STATUS_FN_RE.test(str(job.if))) ifs.push(...ancestorIfs(job, wf));
   return ifs;
+}
+
+const NEEDS_TRUE_G = /\bneeds\.([\w-]{1,100})\.outputs\.([\w-]{1,100})\s*==\s*(?:'true'|true\b)/g;
+const SAME_REPO_TEXT = 'github.event.pull_request.head.repo.full_name == github.repository';
+
+/** Is this job output `true` only for a pull request from this repository? The step behind it
+ *  looks `isCrossRepository` up, and every `true` it writes sits right under a test that the
+ *  answer is no. Anything else (a `true` for another reason, a test the other way round) is not
+ *  read as such a gate. */
+function sameRepoOutput(dep: Job | undefined, output: string): boolean {
+  const value = str((dep as { outputs?: Record<string, unknown> } | undefined)?.outputs?.[output]);
+  const ref = /^\s*\$\{\{\s*steps\.([\w-]{1,100})\.outputs\.([\w-]{1,100})\s*\}\}\s*$/.exec(value);
+  const step = ref && (dep?.steps ?? []).find((st) => st.id === ref[1]);
+  const run = str(step?.run);
+  if (!ref || !run || run.length > ITEM_STEP_MAX) return false;
+  const lines = logicalLines(run);
+  let held = '';
+  let writes = 0;
+  let test = ''; // the nearest condition above
+  for (const line of lines) {
+    const got =
+      /^\s*([A-Za-z_]\w{0,60})=["']?\$\(\s*gh\s+pr\s+view\b[^\n]*\bisCrossRepository\b/.exec(line);
+    if (got) held = got[1];
+    if (/^\s*(?:if|elif|else|fi|case|esac|while|for)\b/.test(line)) test = line;
+    const wrote =
+      /\b([\w-]{1,100})=(["']?)([^\s"'>]{1,200})\2["']?\s*>>\s*["']?\$\{?GITHUB_OUTPUT\b/.exec(
+        line
+      );
+    if (!wrote || wrote[1] !== ref[2] || wrote[3] === 'false') continue;
+    if (wrote[3] !== 'true' || !held) return false;
+    const no = new RegExp(
+      String.raw`^\s*(?:if|elif)\s+\[\[?\s+"?\$\{?${held}\}?"?\s+(?:==?\s+["']?false["']?|!=\s+["']?true["']?)\s+\]\]?\s*;?\s*(?:then)?\s*$`
+    );
+    if (!no.test(test)) return false;
+    writes++;
+  }
+  return writes > 0;
+}
+
+/** An `if:` with each `needs.<gate>.outputs.<x> == 'true'` that is a same-repository test (see
+ *  sameRepoOutput) written as one, for the readers of such gates. */
+function withRepoGates(src: string, wf: Workflow): string {
+  if (!src.includes('needs.')) return src;
+  return src.replace(NEEDS_TRUE_G, (all, job: string, output: string) =>
+    sameRepoOutput(wf.jobs?.[job], output) ? SAME_REPO_TEXT : all
+  );
 }
 
 /** Only the team's own items reach the job: branches of this repository, or an item whose author
@@ -5202,6 +5418,22 @@ function teamItemGate(ifs: string[]): boolean {
 }
 
 /** Gates round B: the grade an outsider can reach through this gated agent job, or null. */
+const ASSIGNEE_ATOM_G = /[\w.]{0,80}\bassignee\.login\s*==\s*'[^']{0,200}'/gi;
+
+/** Is the comment that started this gated job the maintainer's own? Not when all that holds the job
+ *  is who the item is assigned to: anyone can comment on an assigned issue. */
+function commentIsMaintainers(job: Job, wf: Workflow, raw: Record<string, unknown>): boolean {
+  if (![job, ...jobList(wf)].some((j) => /\bassignee\b/i.test(str(j.if)))) return true;
+  const open = (j: Job): Job => ({ ...j, if: str(j.if).replace(ASSIGNEE_ATOM_G, 'true') });
+  const jobs = Object.fromEntries(Object.entries(wf.jobs ?? {}).map(([k, j]) => [k, j && open(j)]));
+  if (jobGated(open(job), { ...wf, jobs } as Workflow, raw)) return true;
+  const agents = (job.steps ?? []).filter(isAgentStep);
+  return hasImplicitActorGate(agents, bypassArmed(agents), false, {
+    job,
+    dispatchable: dispatchable(wf, raw),
+  });
+}
+
 function steeredGrade(job: Job, wf: Workflow, raw: Record<string, unknown>): Steered | null {
   // Only branches of this repository reach the job, or the gate tests who wrote the item (an
   // author allowlist, the author's association): what the agent reads is not an outsider's. The
@@ -5210,7 +5442,8 @@ function steeredGrade(job: Job, wf: Workflow, raw: Record<string, unknown>): Ste
   if (teamItemGate(gateIfs(job, wf))) return null;
   const starts = maintainerStarts(job, wf, raw);
   if (!starts.length) return null;
-  const content = outsiderContent(job, starts);
+  const payload = commentIsMaintainers(job, wf, raw) ? OUTSIDER_PAYLOAD_RE : PAYLOAD_TEXT_RE;
+  const content = outsiderContent(job, starts, payload);
   if (!content) return null;
   const reach = steerReach(wf, job);
   if (!reach) return null;
@@ -5238,8 +5471,12 @@ function steeredGrade(job: Job, wf: Workflow, raw: Record<string, unknown>): Ste
  *  comments are part of what it reads. A prompt built from the item's body or title in an
  *  earlier step holds no comment to filter. */
 function readsThreadByFetch(job: Job): boolean {
-  const read = jobReadsUntrustedItem(job);
-  return read === 'tool' || read === 'handle';
+  const read = jobReadsUntrustedItem(job, OUTSIDER_PAYLOAD_RE);
+  return (
+    read === 'tool' ||
+    read === 'handle' ||
+    (read === null && fetchesOpenComments(job, (job.steps ?? []).filter(isAgentStep)))
+  );
 }
 
 // --- Team items: an outsider's comment on the team's own pull request or issue (2026-12-28) ---
@@ -5313,6 +5550,14 @@ function keepsNoText(cmd: string): boolean {
   return JQ_NO_TEXT_RE.test(last.slice(last.lastIndexOf('|') + 1).trim());
 }
 
+// The words right before a command that forbid it: "never with `gh pr view ...`". Not "do not
+// forget to run ...".
+const FORBIDS_NEXT_RE =
+  /\b(?:never|do not|don't|must not|should not|avoid|without|instead of|rather than)\s+(?!(?:forget|skip|fail|omit|miss|hesitate)\b)(?:[\w-]{1,30}\s+){0,3}[`"'(]{0,3}$/i;
+// "Read the comments only with this command: `...`": every other fetch in the text is ruled out.
+const ONLY_WITH_RE =
+  /\b(?:read|fetch|get|load)\b[^.\n]{0,60}\bcomments?\s+only\s+(?:with|through|via|using)\b[^`]{0,300}`([^`]{1,600})`/i;
+
 /** Does this text tell its reader to fetch an item's comments or reviews, with no author filter
  *  anywhere in it? */
 function tellsToFetchComments(text: string): boolean {
@@ -5321,9 +5566,14 @@ function tellsToFetchComments(text: string): boolean {
   if (!/\bgh\s|mcp__github/i.test(t) || AUTHOR_FILTER_RE.test(t)) return false;
   if (MCP_COMMENT_TOOL_RE.test(t)) return true;
   const joined = t.replace(/\\\r?\n[ \t]*/g, ' ');
+  const only = ONLY_WITH_RE.exec(joined);
+  const onlyTo = only ? only.index + only[0].length : 0;
+  const onlyFrom = only ? onlyTo - only[1].length - 1 : 0;
   GH_READ_CMD_G.lastIndex = 0;
   let m: RegExpExecArray | null;
   for (let n = 0; n < TEAM_COMMANDS_MAX && (m = GH_READ_CMD_G.exec(joined)); n++) {
+    if (only && (m.index < onlyFrom || m.index >= onlyTo)) continue;
+    if (FORBIDS_NEXT_RE.test(joined.slice(Math.max(0, m.index - 160), m.index))) continue;
     const eol = joined.indexOf('\n', m.index);
     let cmd = joined.slice(m.index, Math.min(eol < 0 ? joined.length : eol, m.index + 600));
     // One command: up to the next `gh` call on the line.
@@ -5792,6 +6042,8 @@ function evalAgentJob(
   // text, so it is exploitable the moment a caller wires a fork trigger.
   const loadedGun = head === 'root' || promptTakesUntrusted(jobAgentSteps);
   if (reusable && !loadedGun && SEVERITY_RANK[severity] > SEVERITY_RANK.medium) severity = 'medium';
+  if (SEVERITY_RANK[severity] > SEVERITY_RANK.medium && onlyCouldRead(job, wf, raw))
+    severity = 'medium';
   return { severity, secrets, injectable, canReadEnv, readsKeyFile };
 }
 
@@ -6148,7 +6400,8 @@ const SAME_REPO_GATE_RE = new RegExp(
     String.raw`github\.repository\s*==\s*github\.event\.(?:pull_request\.head\.repo|workflow_run\.head_repository)\.full_name`,
     String.raw`head(?:\.repo|_repository)\.fork\s*==\s*false`,
     String.raw`head(?:\.repo|_repository)\.owner\.login\s*==\s*github\.repository_owner`,
-    String.raw`workflow_run\.pull_requests\[0\]`,
+    OWN_RUN_PR_ATOM,
+    OWN_RUN_EVENT_ATOM,
   ].join('|'),
   'i'
 );
@@ -6316,7 +6569,7 @@ function analyzeForkCodeOnTrustInner(
     if (agent.every(readOnlySandbox)) continue;
     // "Same repository only", required on every way into the job, the agent steps, or the
     // head checkouts. A test on an unrelated step guards nothing (review, round 2).
-    if (requiresAtom(str(job.if), SAME_REPO_GATE_RE)) continue;
+    if (requiresAtom(withRepoGates(str(job.if), wf), SAME_REPO_GATE_RE)) continue;
     if (agent.every((st) => requiresAtom(str(st.if), SAME_REPO_GATE_RE))) continue;
     const heads = steps.filter((st) => untrustedHeadCheckout([st], steps) === 'root');
     if (heads.length && heads.every((st) => requiresAtom(str(st.if), SAME_REPO_GATE_RE))) continue;

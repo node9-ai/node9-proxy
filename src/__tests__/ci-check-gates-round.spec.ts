@@ -538,7 +538,15 @@ jobs:
   it('is an agent step when its path names the agent and it takes a prompt', () => {
     expect(sev(wf('./.github/actions/claude-with-retry'))).toBe('high');
   });
-  it('a local action that names no agent is not', () => {
-    expect(ci2(wf('./.github/actions/merge-helper'))).toBeNull();
+  // Changed 2026-12-31: a path that names no agent used to be enough to say "not an agent", also for
+  // an action handed Claude's own token and a prompt.
+  it('a local action that names no agent is one when it takes a model key and a prompt', () => {
+    expect(sev(wf('./.github/actions/merge-helper'))).toBe('high');
+  });
+  it('with another secret it is not', () => {
+    const other = wf('./.github/actions/merge-helper')
+      .replace('secrets.CLAUDE_CODE_OAUTH_TOKEN', 'secrets.MERGE_TOKEN')
+      .replace(/ {10}claude_args:.*\n/, '');
+    expect(ci2(other)).toBeNull();
   });
 });
